@@ -20,7 +20,7 @@ jobs:
         uses: DavidAnson/markdownlint-cli2-action@v25
 
       - name: Set up Node.js for OpenSpec
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
