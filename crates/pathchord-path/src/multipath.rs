@@ -878,6 +878,20 @@ impl MultipathSession {
         direction: ScheduleDirection,
         eligible: Option<&BTreeMap<PathId, u32>>,
     ) -> Result<StreamRetransmission, MultipathError> {
+        let plan =
+            self.plan_retransmit_range(stream_id, offset, excluded_path, direction, eligible)?;
+        self.record_retransmission(&plan)?;
+        Ok(plan)
+    }
+
+    pub(crate) fn plan_retransmit_range(
+        &mut self,
+        stream_id: StreamId,
+        offset: u64,
+        excluded_path: Option<PathId>,
+        direction: ScheduleDirection,
+        eligible: Option<&BTreeMap<PathId, u32>>,
+    ) -> Result<StreamRetransmission, MultipathError> {
         let key = (stream_id, offset);
         let length = {
             let retained = self
@@ -893,17 +907,25 @@ impl MultipathSession {
             eligible,
             SchedulePurpose::Existing,
         )?;
-        let retained = self
-            .retained
-            .get_mut(&key)
-            .expect("retained range was resolved above");
-        retained.last_path = schedule.path_id;
-        retained.attempts = retained.attempts.saturating_add(1);
+        let retained = &self.retained[&key];
         Ok(StreamRetransmission {
             path_id: schedule.path_id,
             data: retained.data.clone(),
-            attempt: retained.attempts,
+            attempt: retained.attempts.saturating_add(1),
         })
+    }
+
+    pub(crate) fn record_retransmission(
+        &mut self,
+        plan: &StreamRetransmission,
+    ) -> Result<(), MultipathError> {
+        let retained = self
+            .retained
+            .get_mut(&(plan.data.stream_id, plan.data.offset))
+            .ok_or(MultipathError::ConflictingRetainedRange)?;
+        retained.last_path = plan.path_id;
+        retained.attempts = plan.attempt;
+        Ok(())
     }
 
     /// Plans an additional copy of a retained range. This is separate from
@@ -1079,6 +1101,35 @@ impl MultipathSession {
         eligible: Option<&BTreeMap<PathId, u32>>,
         purpose: SchedulePurpose,
     ) -> Result<PathSchedule, MultipathError> {
+        self.schedule_matching(direction, bytes, eligible, purpose, |id| {
+            Some(id) != excluded
+        })
+    }
+
+    pub(crate) fn schedule_existing_writable(
+        &mut self,
+        direction: ScheduleDirection,
+        bytes: usize,
+        eligible: Option<&BTreeMap<PathId, u32>>,
+        writable: impl FnMut(PathId) -> bool,
+    ) -> Result<PathSchedule, MultipathError> {
+        self.schedule_matching(
+            direction,
+            bytes,
+            eligible,
+            SchedulePurpose::Existing,
+            writable,
+        )
+    }
+
+    fn schedule_matching(
+        &mut self,
+        direction: ScheduleDirection,
+        bytes: usize,
+        eligible: Option<&BTreeMap<PathId, u32>>,
+        purpose: SchedulePurpose,
+        mut accepts: impl FnMut(PathId) -> bool,
+    ) -> Result<PathSchedule, MultipathError> {
         if self.lifecycle.session_state() == SessionState::Closed {
             return Err(MultipathError::SessionClosed);
         }
@@ -1086,8 +1137,7 @@ impl MultipathSession {
             .paths
             .iter()
             .filter(|(path_id, path)| {
-                Some(**path_id) != excluded
-                    && eligible.is_none_or(|eligible| eligible.contains_key(path_id))
+                eligible.is_none_or(|eligible| eligible.contains_key(path_id))
                     && match purpose {
                         SchedulePurpose::Admission => {
                             self.path_is_schedulable_by_id(**path_id, path)
@@ -1095,6 +1145,7 @@ impl MultipathSession {
                         SchedulePurpose::Existing => self.path_can_carry_existing(**path_id, path),
                     }
                     && quality_exclusion(&path.observation).is_none()
+                    && accepts(**path_id)
             })
             .map(|(path_id, path)| {
                 // An eligible map owns the relationship weight for this flow.

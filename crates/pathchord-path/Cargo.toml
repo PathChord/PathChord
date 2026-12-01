@@ -17,7 +17,7 @@ tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time
 
 [dev-dependencies]
 pathchord-egress = { path = "../pathchord-egress" }
-tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true

@@ -45,18 +45,40 @@ in equal windows after increasing the interval to 30 seconds and after removing
 the policy. A failed cache replacement retained revision zero. A subsequent
 successful refresh advanced it to one, and another replacement failure preserved
 revision one and its successful receipt. SQLite rollback and restart recovery
-are also covered by deterministic tests.
+are also covered by deterministic tests. A queued refresh test injected
+a SQLite write failure, verified that the last successful nodes remained
+selectable, and observed a delayed retry succeed after the store recovered.
 
 A two-source daemon fixture changed the credentials of source A during a probe
 of source B. An administrator-tagged CONNECT through B succeeded and its
 delayed sample joined the previous sample after A advanced from revision one
 to two.
 
+In a Linux loopback comparison with 1,024 configured nodes, each build
+completed 360 HTTP CONNECT echo requests. The baseline took 190.87 ms at
+P99 and the updated build took 23.51 ms. This measures the combined changes
+to the local Ingress process under that workload.
+
+The Session actor queues ordered writes to a bounded writer for each Path.
+Tests exercise progress on a healthy Path while another writer is blocked,
+and charge retransmissions only after an enqueue succeeds. The Session
+keeps its control sequence ordered through shutdown, including a local EOF
+after a close request. The Linux Path suite passed 130 unit tests and three
+integration tests. The Egress suite passed 60 unit tests, and the loopback
+close and readmission regression passed 24 consecutive runs.
+
 With 4,096 nodes, flushing one observation changed two database rows (event
 and replay cursor). Patching one node changed five rows, including the audit
 and idempotency records. A blocked control writer allowed independent I/O to
 progress on a single Tokio worker. Both service binaries pass the production
 dependency-tree isolation check.
+
+The final Linux debug build passed the role artifact checks for both daemons
+and the management client. The locked workspace suite passed 1,198 tests
+across all targets. Cargo reported another 118 ignored cases with separate
+prerequisites. Formatting, workspace Clippy with warnings denied, Markdown
+lint, documentation contracts and configuration examples, and strict OpenSpec
+validation also passed.
 
 ## Runtime data-flow fixes
 

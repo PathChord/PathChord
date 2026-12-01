@@ -90,6 +90,11 @@ impl<T> ControlSender<T> {
         count
     }
 
+    /// Returns one outstanding operation by its assigned sequence.
+    pub fn get_pending(&self, sequence: u64) -> Option<&T> {
+        self.pending.get(&sequence)
+    }
+
     pub fn pending(&self) -> impl Iterator<Item = (u64, &T)> {
         self.pending
             .iter()

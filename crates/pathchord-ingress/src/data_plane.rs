@@ -436,6 +436,19 @@ impl TrustFailureState {
     }
 }
 
+/// Coalesces Session transitions between policy evaluations. A change which
+/// races a refresh stays pending, including when the refreshing flow is cancelled.
+#[derive(Default)]
+struct AdmissionChanges(std::sync::Mutex<BTreeMap<EgressId, u64>>);
+
+impl AdmissionChanges {
+    fn mark(&self, id: &EgressId) {
+        let mut changes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let version = changes.entry(id.clone()).or_default();
+        *version = version.wrapping_add(1);
+    }
+}
+
 pub struct IngressDataPlane {
     diagnostics: Arc<DiagnosticHistory>,
     ingress_id: String,
@@ -452,6 +465,8 @@ pub struct IngressDataPlane {
     transit_adapters: RwLock<BTreeMap<TransitProxyId, Arc<dyn TransitAdapter>>>,
     runtime: RwLock<RuntimeCatalog>,
     sessions: BTreeMap<EgressId, Arc<SessionSlot>>,
+    admission_changes: Arc<AdmissionChanges>,
+    admission_refresh: Mutex<()>,
     path_connect_timeout: Duration,
     shutting_down: std::sync::atomic::AtomicBool,
     retired_paths: Mutex<JoinSet<()>>,
@@ -552,8 +567,16 @@ impl IngressDataPlane {
                 );
             }
         }
-        for id in egresses.keys() {
-            runtime.set_egress(id.clone(), EgressRuntimeStatus::default());
+        for (id, egress) in &egresses {
+            runtime.set_egress(
+                id.clone(),
+                EgressRuntimeStatus {
+                    state: RuntimeNodeState::Down,
+                    usable_paths: 0,
+                    labels: egress.labels.clone(),
+                    tags: BTreeSet::new(),
+                },
+            );
         }
         let mut probes = crate::node_probe::ProbeStore::default();
         probes.configure(crate::TransitProbeConfig::from_policy(
@@ -574,6 +597,8 @@ impl IngressDataPlane {
             transit_adapters: RwLock::new(transit_adapters),
             runtime: RwLock::new(runtime),
             sessions,
+            admission_changes: Arc::default(),
+            admission_refresh: Mutex::new(()),
             path_connect_timeout: config.path_connect_timeout,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             retired_paths: Mutex::new(JoinSet::new()),
@@ -1510,12 +1535,13 @@ impl IngressDataPlane {
                 .await
                 .retain(|path_id, _| !removed_paths.contains(path_id));
             if let Some(session) = session {
-                let ready = session.snapshot().ready_path_ids;
+                let ready = session.ready_path_ids();
                 if !removed_paths.is_empty() && ready.iter().all(|id| removed_paths.contains(id)) {
                     // The last drained Path cannot return its Session to
                     // Active; preserve the old actor for admitted flows and
                     // let the next open establish a fresh Session.
                     session_guard.take();
+                    self.admission_changes.mark(&slot.egress.id);
                     paths.clear();
                     draining.clear();
                     let requested = configured_path_baseline(&slot.egress);
@@ -1609,7 +1635,7 @@ impl IngressDataPlane {
             if slot
                 .session_handle()
                 .await
-                .is_some_and(|session| !session.snapshot().closed)
+                .is_some_and(|session| !session.admission_summary().closed)
                 || !slot.baseline_attempt_due().await
             {
                 continue;
@@ -1639,7 +1665,7 @@ impl IngressDataPlane {
             let session = slot.session_handle().await;
             if session
                 .as_ref()
-                .is_none_or(|current| current.snapshot().closed)
+                .is_none_or(|current| current.admission_summary().closed)
             {
                 continue;
             }
@@ -2116,8 +2142,8 @@ impl IngressDataPlane {
         candidate: &EgressRouteCandidate,
     ) -> Option<(Arc<IngressSessionHandle>, BTreeMap<PathId, u32>)> {
         let session = slot.session_handle().await?;
-        let snapshot = session.snapshot();
-        if snapshot.closed {
+        let ready = session.ready_path_ids();
+        if ready.is_empty() {
             return None;
         }
         let paths = slot.transit_paths.lock().await;
@@ -2125,7 +2151,7 @@ impl IngressDataPlane {
         for transit in &candidate.transit_proxies {
             if let Some(path_ids) = paths.get(&transit.id) {
                 for path_id in path_ids {
-                    if snapshot.ready_path_ids.contains(path_id) {
+                    if ready.contains(path_id) {
                         eligible.insert(*path_id, transit.relationship_weight);
                     }
                 }
@@ -2652,7 +2678,7 @@ impl IngressDataPlane {
         let _dial = slot.dial_gate.lock().await;
         let existing = slot.session_handle().await;
         if let Some(session) = existing.as_ref()
-            && let snapshot = session.snapshot()
+            && let snapshot = session.admission_summary()
             && snapshot.closed
             && snapshot.trust_failure
         {
@@ -2665,7 +2691,7 @@ impl IngressDataPlane {
             return Err(DataPlaneError::NoUsableRoute);
         }
         if let Some(session) = existing.as_ref()
-            && !session.snapshot().closed
+            && !session.admission_summary().closed
         {
             let session_snapshot = session.snapshot();
             let draining = slot.draining_paths.lock().await;
@@ -2718,6 +2744,7 @@ impl IngressDataPlane {
             return Ok((Arc::clone(session), path_id));
         }
         slot.session.lock().await.take();
+        self.admission_changes.mark(egress_id);
         slot.transit_paths.lock().await.clear();
         slot.draining_paths.lock().await.clear();
         slot.path_endpoints.lock().await.clear();
@@ -2743,13 +2770,16 @@ impl IngressDataPlane {
             .dial_session_path(slot, transit_id, session_id, path_id, dial_timeout)
             .await?;
         let endpoint = attribution.egress_endpoint_index;
-        let session = Arc::new(IngressSessionHandle::start_observed(
+        let changes = Arc::clone(&self.admission_changes);
+        let changed_egress = egress_id.clone();
+        let session = Arc::new(IngressSessionHandle::start_with_admission_observer(
             path,
             Some(SessionDiagnostics {
                 history: Arc::clone(&self.diagnostics),
                 egress_id: egress_id.as_str().to_owned(),
                 attribution: Some(attribution),
             }),
+            Some(Box::new(move || changes.mark(&changed_egress))),
         )?);
         let weight = slot
             .eligible_transits
@@ -2780,6 +2810,7 @@ impl IngressDataPlane {
             handle: Arc::clone(&session),
             generation: self.policy_generation(),
         });
+        self.admission_changes.mark(egress_id);
         self.mark_egress(egress_id, RuntimeNodeState::Ready, 1)
             .await;
         Ok((session, path_id))
@@ -2886,7 +2917,7 @@ impl IngressDataPlane {
         self.mark_egress(
             &slot.egress.id,
             RuntimeNodeState::Ready,
-            session.snapshot().ready_paths as u32,
+            session.admission_summary().ready_paths as u32,
         )
         .await;
         Ok(())
@@ -3050,25 +3081,24 @@ impl IngressDataPlane {
     }
 
     async fn refresh_runtime(&self) {
-        for (egress_id, slot) in &self.sessions {
+        let _refresh = self.admission_refresh.lock().await;
+        let changes = self
+            .admission_changes
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        for (egress_id, version) in changes {
+            let slot = &self.sessions[&egress_id];
             let session = slot.session_handle().await;
-            if let Some(session) = &session {
-                let snapshot = session.snapshot();
-                if !snapshot.closed
-                    && snapshot
-                        .egress_status
-                        .as_ref()
-                        .is_some_and(|status| status.fresh)
-                {
-                    slot.trust_failures.lock().await.reset();
-                }
+            let admission = session.as_ref().map(|session| session.admission_summary());
+            if admission.is_some_and(|state| !state.closed && state.fresh_status) {
+                slot.trust_failures.lock().await.reset();
             }
-            let ready_paths = session
-                .as_ref()
-                .map_or(0, |session| session.snapshot().ready_paths as u32);
+            let ready_paths = admission.map_or(0, |state| state.ready_paths as u32);
             let ready = ready_paths > 0;
             self.mark_egress(
-                egress_id,
+                &egress_id,
                 if ready {
                     RuntimeNodeState::Ready
                 } else {
@@ -3077,6 +3107,14 @@ impl IngressDataPlane {
                 ready_paths,
             )
             .await;
+            let mut changes = self
+                .admission_changes
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if changes.get(&egress_id) == Some(&version) {
+                changes.remove(&egress_id);
+            }
         }
     }
 
@@ -3667,10 +3705,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn one_transit_relationship_tracks_independent_path_instances() {
-        let slot = SessionSlot::new(EgressConfig {
-            id: EgressId::new("edge"),
+    fn test_egress(id: &str) -> EgressConfig {
+        EgressConfig {
+            id: EgressId::new(id),
             endpoints: vec![pathchord_policy::Endpoint {
                 host: "127.0.0.1".into(),
                 port: 7443,
@@ -3685,7 +3722,50 @@ mod tests {
             admission: pathchord_policy::EgressAdmission::default(),
             transit: pathchord_policy::EgressTransitBinding::default(),
             traffic_policy: None,
-        });
+        }
+    }
+
+    #[tokio::test]
+    async fn short_flows_do_not_scan_unchanged_egress_sessions() {
+        let mut plane = data_plane(FallbackAction::Reject);
+        for index in 0..128 {
+            let config = test_egress(&format!("edge-{index}"));
+            plane
+                .sessions
+                .insert(config.id.clone(), Arc::new(SessionSlot::new(config)));
+        }
+        let active = EgressId::new("edge-0");
+        plane.admission_changes.mark(&active);
+        // Hold an unrelated slot for the whole burst. A scan on any admission
+        // would deadlock until the timeout; the changed slot still publishes.
+        let _held = plane.sessions[&EgressId::new("edge-127")]
+            .session
+            .lock()
+            .await;
+        let request = context("127.0.0.1:12345".parse().unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..256 {
+                assert!(matches!(
+                    plane.open_tcp(&request).await,
+                    Err(DataPlaneError::PolicyRejected)
+                ));
+                assert!(matches!(
+                    plane.open_udp(&request).await,
+                    Err(DataPlaneError::PolicyRejected)
+                ));
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            plane.runtime.read().await.egress(&active).unwrap().state,
+            RuntimeNodeState::Down
+        );
+    }
+
+    #[tokio::test]
+    async fn one_transit_relationship_tracks_independent_path_instances() {
+        let slot = SessionSlot::new(test_egress("edge"));
         assert!(
             slot.endpoint_states_snapshot()
                 .await

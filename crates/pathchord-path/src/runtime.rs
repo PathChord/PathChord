@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::pending;
 use std::pin::Pin;
+use std::sync::atomic::Ordering as AtomicOrdering;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -18,17 +19,22 @@ use pathchord_core::{
     StreamReceiveBuffer, StreamRst, StreamState, StreamWindow, TargetEndpoint, TrafficClassConfig,
     UdpClose, UdpDatagram, UdpOpen, UdpOpenErr,
 };
-use pathchord_noise::{
-    MAX_NOISE_MESSAGE_LEN, NoiseError, NoiseTransport, RECORD_ENVELOPE_HEADER_LEN,
-    ReplayAwareFrame, TRANSPORT_TAG_LEN,
-};
+#[cfg(test)]
+use pathchord_noise::NoiseTransport;
+use pathchord_noise::{NoiseError, RECORD_ENVELOPE_HEADER_LEN, TRANSPORT_TAG_LEN};
 use thiserror::Error;
-use tokio::io::{
-    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, duplex, split,
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, duplex, split};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
+
+mod path_io;
+use path_io::{
+    PathEvent, PathIo, PathWrite, PathWriteProgress, RecordEmission, StreamEmission, UdpWrite,
+    WriteCredits,
+};
+#[cfg(test)]
+use path_io::{RecordReader, record_reader_loop};
 
 use crate::udp::{UdpTargetEvent, UdpTargetOutcome, UdpTargetWorker, udp_datagram_fits};
 
@@ -48,6 +54,7 @@ const MAX_SESSION_STREAMS: usize = 256;
 const MAX_DEMAND_KEYS: usize = crate::multipath::MAX_DEMAND_KEYS;
 const COMMAND_QUEUE_CAPACITY: usize = 64;
 const FRAME_QUEUE_CAPACITY: usize = 64;
+const RESERVED_PATH_CONTROL_SLOTS: usize = 4;
 const MAX_READER_EVENTS_PER_TURN: usize = 16;
 const STREAM_EVENT_QUEUE_CAPACITY: usize = 256;
 const STREAM_COMMAND_QUEUE_CAPACITY: usize = 64;
@@ -395,6 +402,31 @@ impl SessionSnapshot {
     }
 }
 
+/// Cheap routing facts from one published Session generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionAdmissionSummary {
+    pub session_id: SessionId,
+    pub closed: bool,
+    pub trust_failure: bool,
+    pub fresh_status: bool,
+    pub ready_paths: usize,
+}
+
+impl From<&SessionSnapshot> for SessionAdmissionSummary {
+    fn from(state: &SessionSnapshot) -> Self {
+        SessionAdmissionSummary {
+            session_id: state.session_id,
+            closed: state.closed,
+            trust_failure: state.trust_failure,
+            fresh_status: state
+                .egress_status
+                .as_ref()
+                .is_some_and(|status| status.fresh),
+            ready_paths: state.ready_paths,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemandSnapshot {
     pub bytes_per_second: u64,
@@ -573,6 +605,18 @@ impl IngressSessionHandle {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        Self::start_with_admission_observer(path, diagnostics, None)
+    }
+
+    /// Notifies the routing owner after a new set of admission facts is visible.
+    pub fn start_with_admission_observer<S>(
+        path: IngressAdmittedPath<S>,
+        diagnostics: Option<SessionDiagnostics>,
+        observer: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, SessionRuntimeError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         let session_id = path.session_id();
         let path_id = path.path_id();
         let ready = path.limits().clone();
@@ -584,7 +628,7 @@ impl IngressSessionHandle {
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshot_tx, snapshots) = watch::channel(initial);
-        let actor = SessionActor::new(
+        let mut actor = SessionActor::new(
             records,
             SessionActorInit {
                 diagnostics,
@@ -602,6 +646,7 @@ impl IngressSessionHandle {
                 target_open_slots: None,
             },
         )?;
+        actor.admission_observer = observer;
         actor.publish_snapshot(false);
         let attached_paths = actor.attached_paths.subscribe();
         let task = tokio::spawn(actor.run());
@@ -882,6 +927,16 @@ impl IngressSessionHandle {
             .clone()
             .wait_for(|paths| !paths.contains(&path_id))
             .await;
+    }
+
+    /// Reads the routing facts without copying Path and Stream diagnostics.
+    pub fn admission_summary(&self) -> SessionAdmissionSummary {
+        SessionAdmissionSummary::from(&*self.snapshots.borrow())
+    }
+
+    /// Only the selected Egress needs the identities of ready candidate Paths.
+    pub fn ready_path_ids(&self) -> Vec<PathId> {
+        self.snapshots.borrow().ready_path_ids.clone()
     }
 
     #[must_use]
@@ -1224,7 +1279,7 @@ impl EgressSessionHandle {
         let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshot_tx, snapshots) = watch::channel(initial);
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
-        let actor = SessionActor::new(
+        let mut actor = SessionActor::new(
             records,
             SessionActorInit {
                 diagnostics,
@@ -1491,32 +1546,6 @@ struct FactoryCompletion {
     elapsed_ms: u64,
 }
 
-enum ReaderEvent {
-    Frame {
-        path_id: PathId,
-        frame: PathFrame,
-    },
-    Closed {
-        path_id: PathId,
-    },
-    Failed {
-        path_id: PathId,
-        error: SessionRuntimeError,
-    },
-}
-
-enum RecordRead {
-    Frame(PathFrame),
-    ReplayDropped,
-}
-
-enum PathWriterCommand {
-    Send {
-        message: Message,
-        reply: oneshot::Sender<Result<(), SessionRuntimeError>>,
-    },
-}
-
 enum StreamEvent {
     Data {
         stream_id: StreamId,
@@ -1558,6 +1587,7 @@ struct OutboundChunk {
 
 struct RetainedChunk {
     data: Vec<u8>,
+    queued_seq: Option<u64>,
     _permit: OwnedSemaphorePermit,
     last_path: PathId,
     last_sent_at: Instant,
@@ -1580,7 +1610,7 @@ struct ActiveStream {
     receive: StreamReceiveBuffer,
     inbound_permits: Vec<InboundPermit>,
     next_send_offset: u64,
-    emitted: Vec<AckRange>,
+    emitted: Arc<Mutex<Vec<AckRange>>>,
     acknowledged: Vec<AckRange>,
     pending: VecDeque<OutboundChunk>,
     retained: BTreeMap<u64, RetainedChunk>,
@@ -1590,12 +1620,6 @@ struct ActiveStream {
     remote_fin: bool,
     remote_fin_offset: Option<u64>,
     eligible_paths: Option<BTreeMap<PathId, u32>>,
-}
-
-struct ExtraPath {
-    sender: mpsc::Sender<PathWriterCommand>,
-    writer_task: JoinHandle<()>,
-    reader_task: JoinHandle<()>,
 }
 
 #[derive(Clone, Copy)]
@@ -1628,6 +1652,7 @@ impl SessionControlEntry {
 }
 
 struct PendingSessionControl {
+    emitted: Arc<Mutex<bool>>,
     retry_round: usize,
     message: SessionControlEntry,
     eligible_paths: Option<BTreeMap<PathId, u32>>,
@@ -1636,7 +1661,7 @@ struct PendingSessionControl {
 
 struct PathHealth {
     attribution: Option<PathAttribution>,
-    terminal_write: Option<(PathTerminationReason, Option<u64>)>,
+    write_progress: Arc<PathWriteProgress>,
     sender: ControlSender<PendingHeartbeat>,
     receiver: ControlReceiver,
     last_heartbeat_received: Instant,
@@ -1668,10 +1693,10 @@ struct PathHealth {
 }
 
 impl PathHealth {
-    fn new(now: Instant) -> Result<Self, ReliabilityError> {
+    fn new(now: Instant, write_progress: Arc<PathWriteProgress>) -> Result<Self, ReliabilityError> {
         Ok(Self {
             attribution: None,
-            terminal_write: None,
+            write_progress,
             sender: ControlSender::new(MAX_PENDING_CONTROL_MESSAGES)?,
             receiver: ControlReceiver::new(MAX_PENDING_CONTROL_MESSAGES)?,
             last_heartbeat_received: now,
@@ -1707,13 +1732,19 @@ impl PathHealth {
     }
 }
 
+struct ClosingPath {
+    emitted: Arc<Mutex<bool>>,
+    reply: oneshot::Sender<Result<(), SessionRuntimeError>>,
+}
+
 struct PendingUdpSend {
     datagram: UdpDatagram,
     reply: Option<oneshot::Sender<Result<(), OpenUdpError>>>,
     _permit: OwnedSemaphorePermit,
 }
 
-struct SessionActor<W> {
+struct SessionActor {
+    admission_observer: Option<Box<dyn Fn() + Send + Sync>>,
     attached_paths: watch::Sender<BTreeSet<PathId>>,
     diagnostics: Option<SessionDiagnostics>,
     session_control_sender: ControlSender<PendingSessionControl>,
@@ -1725,16 +1756,24 @@ struct SessionActor<W> {
     capabilities: u64,
     traffic_queue: crate::traffic_queue::TrafficQueue,
     stream_observations: BTreeMap<StreamId, StreamSnapshot>,
+    changed_streams: BTreeSet<StreamId>,
+    paths_changed: bool,
     closed_streams: VecDeque<StreamId>,
     udp_classes: HashMap<u64, TrafficClassConfig>,
     pending_udp: HashMap<u64, VecDeque<PendingUdpSend>>,
     closing_udp: HashMap<u64, Vec<oneshot::Sender<Result<(), OpenUdpError>>>>,
     role: ActorRole,
-    writer: RecordWriter<W>,
-    reader_task: Option<JoinHandle<()>>,
-    frame_tx: mpsc::Sender<ReaderEvent>,
-    frames: mpsc::Receiver<ReaderEvent>,
-    extra_paths: HashMap<PathId, ExtraPath>,
+    writer_budget: Arc<Semaphore>,
+    writer_control_budget: Arc<Semaphore>,
+    writer_available: Arc<tokio::sync::Notify>,
+    writer_backpressured: bool,
+    completed_stream_bytes: Arc<Mutex<BTreeMap<StreamId, u64>>>,
+    udp_writes: HashMap<u64, Arc<()>>,
+    udp_drained: Arc<tokio::sync::Notify>,
+    path_event_tx: mpsc::Sender<PathEvent>,
+    path_events: mpsc::Receiver<PathEvent>,
+    path_io: HashMap<PathId, PathIo>,
+    closing_paths: HashMap<PathId, ClosingPath>,
     multipath: MultipathSession,
     path_health: HashMap<PathId, PathHealth>,
     retired_path_states: BTreeMap<PathId, pathchord_core::PathLifecycleObservation>,
@@ -1759,6 +1798,7 @@ struct SessionActor<W> {
     pending_ingress_udp: HashMap<u64, PendingIngressUdp>,
     ingress_udp: HashMap<u64, IngressUdpAssociation>,
     udp_workers: HashMap<u64, UdpTargetWorker>,
+    visible_udp_workers: usize,
     udp_events: mpsc::Receiver<UdpTargetEvent>,
     udp_event_tx: mpsc::Sender<UdpTargetEvent>,
     udp_target_queue_budget: Arc<Semaphore>,
@@ -1772,7 +1812,6 @@ struct SessionActor<W> {
     limits: ProtocolLimits,
     buffer_limit: usize,
     chunk_size: usize,
-    next_frame_seq: u64,
     next_stream_id: u64,
     send_budget: Arc<Semaphore>,
     inbound_budget: Arc<Semaphore>,
@@ -1790,14 +1829,14 @@ struct SessionActor<W> {
     snapshots: watch::Sender<SessionSnapshot>,
 }
 
-impl<S> SessionActor<WriteHalf<S>>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-{
-    fn new(
+impl SessionActor {
+    fn new<S>(
         records: NoiseRecordStream<S>,
         init: SessionActorInit,
-    ) -> Result<Self, SessionRuntimeError> {
+    ) -> Result<Self, SessionRuntimeError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         let SessionActorInit {
             diagnostics,
             role,
@@ -1833,27 +1872,14 @@ where
         if chunk_size == 0 || buffer_limit > u32::MAX as usize {
             return Err(SessionRuntimeError::InvalidRuntimeLimit);
         }
-        let (io, noise) = records.into_parts();
-        let next_frame_seq = noise
-            .next_send_nonce()
-            .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
-        let noise = Arc::new(Mutex::new(noise));
-        let (read, write) = split(io);
-        let writer = RecordWriter {
-            diagnostics: diagnostics
-                .as_ref()
-                .map(|context| Arc::clone(&context.history)),
-            io: write,
-            noise: Arc::clone(&noise),
-            limits,
-        };
-        let (frame_tx, frames) = mpsc::channel(FRAME_QUEUE_CAPACITY);
-        let reader = RecordReader {
-            io: read,
-            noise,
-            limits,
-        };
-        let reader_task = tokio::spawn(record_reader_loop(path_id, reader, frame_tx.clone()));
+        let (path_event_tx, path_events) = mpsc::channel(FRAME_QUEUE_CAPACITY);
+        let primary = PathIo::start(
+            path_id,
+            records,
+            buffer_limit,
+            diagnostics.as_ref(),
+            &path_event_tx,
+        )?;
         let (stream_event_tx, stream_events) = mpsc::channel(STREAM_EVENT_QUEUE_CAPACITY);
         let (factory_result_tx, factory_results) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let outgoing_budget = session_replication_budget_bytes;
@@ -1869,10 +1895,14 @@ where
         multipath.add_path(path_id, MultipathPathObservation::default())?;
         let (udp_event_tx, udp_events) = mpsc::channel(STREAM_EVENT_QUEUE_CAPACITY);
         let now = Instant::now();
-        let path_health = HashMap::from([(path_id, PathHealth::new(now)?)]);
+        let path_health = HashMap::from([(
+            path_id,
+            PathHealth::new(now, Arc::clone(&primary.progress))?,
+        )]);
         let status_provider: Arc<dyn EgressStatusProvider> =
             status_provider.unwrap_or_else(|| Arc::new(StaticEgressStatusProvider(egress_status)));
         Ok(Self {
+            admission_observer: None,
             diagnostics,
             session_control_sender: ControlSender::new(MAX_SESSION_CONTROL_MESSAGES)?,
             next_session_control: 0,
@@ -1883,17 +1913,27 @@ where
             capabilities,
             traffic_queue: Default::default(),
             stream_observations: BTreeMap::new(),
+            changed_streams: BTreeSet::new(),
+            paths_changed: true,
             closed_streams: VecDeque::new(),
             udp_classes: HashMap::new(),
             pending_udp: HashMap::new(),
             closing_udp: HashMap::new(),
             role,
-            writer,
-            reader_task: Some(reader_task),
-            frame_tx,
-            frames,
+            writer_budget: Arc::new(Semaphore::new(buffer_limit)),
+            writer_control_budget: Arc::new(Semaphore::new(
+                buffer_limit.max(limits.max_control_payload() + FRAME_OVERHEAD_RESERVE),
+            )),
+            writer_available: Arc::default(),
+            writer_backpressured: false,
+            completed_stream_bytes: Arc::default(),
+            udp_writes: HashMap::new(),
+            udp_drained: Arc::default(),
+            path_event_tx,
+            path_events,
             attached_paths: watch::Sender::new(BTreeSet::from([path_id])),
-            extra_paths: HashMap::new(),
+            path_io: HashMap::from([(path_id, primary)]),
+            closing_paths: HashMap::new(),
             multipath,
             path_health,
             retired_path_states: BTreeMap::new(),
@@ -1918,6 +1958,7 @@ where
             pending_ingress_udp: HashMap::new(),
             ingress_udp: HashMap::new(),
             udp_workers: HashMap::new(),
+            visible_udp_workers: 0,
             udp_events,
             udp_event_tx,
             udp_target_queue_budget: Arc::new(Semaphore::new(buffer_limit)),
@@ -1931,7 +1972,6 @@ where
             limits,
             buffer_limit,
             chunk_size,
-            next_frame_seq,
             next_stream_id: 1,
             send_budget: Arc::new(Semaphore::new(buffer_limit)),
             inbound_budget: Arc::new(Semaphore::new(buffer_limit)),
@@ -1951,10 +1991,7 @@ where
     }
 }
 
-impl<W> SessionActor<W>
-where
-    W: AsyncWrite + Send + Unpin + 'static,
-{
+impl SessionActor {
     /// Validate one flow's immutable policy snapshot without mutating the
     /// Session-wide negotiated cap. A later flow must not inherit a stricter
     /// floor from an earlier low-budget flow.
@@ -2023,7 +2060,7 @@ where
         }
         self.cleanup().await;
         self.publish_snapshot(true);
-        result.map(|()| self.current_snapshot(true))
+        result.map(|()| self.snapshots.borrow().clone())
     }
 
     async fn run_loop(&mut self) -> Result<(), SessionRuntimeError> {
@@ -2035,7 +2072,9 @@ where
         let mut reader_events = Vec::with_capacity(MAX_READER_EVENTS_PER_TURN);
         loop {
             tokio::select! {
-                _ = tokio::task::yield_now(), if self.business_ready() => {},
+                _ = tokio::task::yield_now(), if !self.writer_backpressured && !self.is_closing() && self.business_ready() => {},
+                () = self.writer_available.notified(), if self.writer_backpressured => self.writer_backpressured = false,
+                () = self.udp_drained.notified(), if !self.closing_udp.is_empty() || !self.retired_udp_associations.is_empty() => {},
                 command = receive_command(&mut self.commands) => {
                     match command {
                         Some(command) => {
@@ -2048,13 +2087,24 @@ where
                         None => self.commands = None,
                     }
                 }
-                count = self.frames.recv_many(&mut reader_events, MAX_READER_EVENTS_PER_TURN) => {
+                count = self.path_events.recv_many(&mut reader_events, MAX_READER_EVENTS_PER_TURN) => {
                     if count == 0 {
                         return Err(SessionRuntimeError::PathClosed);
                     }
                     for event in reader_events.drain(..) {
                         match event {
-                            ReaderEvent::Frame { path_id, frame } => {
+                            PathEvent::LocalCloseWritten { path_id } => {
+                                if self.retire_path(path_id, false, PathTerminationReason::AdministrativeClose, None).await? {
+                                    return Ok(());
+                                }
+                            }
+                            PathEvent::WriteFailed { path_id, error } => {
+                                if self.path_health.contains_key(&path_id) &&
+                                    self.retire_write_failure(path_id, &error).await? {
+                                    return Err(error);
+                                }
+                            }
+                            PathEvent::Frame { path_id, frame } => {
                                 // A reader can have queued frames before its Path
                                 // was failed by a different event.
                                 if !self.path_health.contains_key(&path_id) {
@@ -2066,7 +2116,7 @@ where
                                     Err(error) => self.handle_runtime_error(error, Some(path_id)).await?,
                                 }
                             }
-                            ReaderEvent::Closed { path_id } => {
+                            PathEvent::Closed { path_id } => {
                                 if self.remote_closing { return Ok(()); }
                                 if self.retire_path(path_id, false, PathTerminationReason::PeerEof, None).await? {
                                     let retained = self.retained_outbound_bytes();
@@ -2077,7 +2127,7 @@ where
                                     };
                                 }
                             }
-                            ReaderEvent::Failed { path_id, error } => {
+                            PathEvent::Failed { path_id, error } => {
                                 if self.remote_closing { return Ok(()); }
                                 let reason = if matches!(&error, SessionRuntimeError::Io(_)) { PathTerminationReason::ReadError } else { PathTerminationReason::ProtocolError };
                                 if self.retire_path(path_id, false, reason, None).await? {
@@ -2109,6 +2159,7 @@ where
                     }
                 }
                 _ = retransmission_tick.tick() => {
+                    self.writer_backpressured = false;
                     if let Err(error) = self.retry_session_controls().await {
                         self.handle_runtime_error(error, None).await?;
                     }
@@ -2193,19 +2244,26 @@ where
     ) -> Result<bool, SessionRuntimeError> {
         match command {
             IngressCommand::Shutdown => {
-                if self.local_close_sequence.is_some() {
-                    return Ok(false);
-                }
-                let sequence = self
-                    .send_session_control(
-                        Message::SessionClose(SessionClose {
-                            error: ErrorClass::PathFailure,
-                            reason: b"Ingress shutdown".to_vec(),
-                        }),
-                        None,
-                    )
-                    .await?;
-                self.local_close_sequence = Some(sequence);
+                self.send_session_control(
+                    Message::SessionClose(SessionClose {
+                        error: ErrorClass::PathFailure,
+                        reason: b"Ingress shutdown".to_vec(),
+                    }),
+                    None,
+                )
+                .await?;
+                Ok(false)
+            }
+            IngressCommand::OpenTcp { reply, .. } if self.is_closing() => {
+                let _ = reply.send(Err(OpenStreamError::SessionClosed));
+                Ok(false)
+            }
+            IngressCommand::OpenUdp { reply, .. } if self.is_closing() => {
+                let _ = reply.send(Err(OpenUdpError::SessionClosed));
+                Ok(false)
+            }
+            IngressCommand::SendUdp { reply, .. } if self.is_closing() => {
+                let _ = reply.send(Err(OpenUdpError::SessionClosed));
                 Ok(false)
             }
             IngressCommand::OpenUdp {
@@ -2374,6 +2432,17 @@ where
                 reply,
             } => {
                 if close {
+                    if self.closing_paths.contains_key(&path_id) {
+                        let _ = reply.send(Err(SessionRuntimeError::PathClosed));
+                        return Ok(false);
+                    }
+                    self.closing_paths.insert(
+                        path_id,
+                        ClosingPath {
+                            emitted: Arc::default(),
+                            reply,
+                        },
+                    );
                     if let Err(error) = self
                         .send_message_on(
                             path_id,
@@ -2384,58 +2453,52 @@ where
                         )
                         .await
                     {
-                        let _ = reply.send(Err(SessionRuntimeError::PathClosed));
+                        let closing = self.closing_paths.remove(&path_id).expect("closing Path");
+                        let _ = closing.reply.send(Err(SessionRuntimeError::PathClosed));
                         if error.failed_path().is_none() && !error.is_flow_recoverable() {
                             return Err(error);
                         }
-                        if self.retire_write_failure(path_id, &error).await? {
+                        if error.failed_path().is_some()
+                            && self.retire_write_failure(path_id, &error).await?
+                        {
                             return Err(error);
                         }
                         return Ok(false);
                     }
-                    match self
-                        .retire_path(
-                            path_id,
-                            false,
-                            PathTerminationReason::AdministrativeClose,
-                            None,
-                        )
-                        .await
-                    {
-                        Ok(session_closed) => {
-                            let _ = reply.send(Ok(()));
-                            Ok(session_closed)
-                        }
-                        Err(error) => {
-                            let _ = reply.send(Err(SessionRuntimeError::PathClosed));
-                            Err(error)
-                        }
-                    }
+                    self.multipath.drain_path(path_id)?;
+                    self.paths_changed = true;
+                    Ok(false)
                 } else {
-                    if let Err(error) = self
-                        .send_message_on(
-                            path_id,
-                            Message::PathDrain(PathDrain {
-                                drain_reason: 0,
-                                deadline_ms: 0,
-                            }),
-                        )
-                        .await
-                    {
-                        let _ = reply.send(Err(SessionRuntimeError::PathClosed));
-                        if error.failed_path().is_none() && !error.is_flow_recoverable() {
+                    let drain = Message::PathDrain(PathDrain {
+                        drain_reason: 0,
+                        deadline_ms: 0,
+                    });
+                    let mut completion = Some(reply);
+                    if let Err(error) = self.queue_path_write(
+                        path_id,
+                        drain,
+                        WirePriority::Primary,
+                        &mut None,
+                        &mut completion,
+                    ) {
+                        let _ = completion
+                            .expect("write not enqueued")
+                            .send(Err(SessionRuntimeError::PathClosed));
+                        if error.failed_path().is_some()
+                            && self.retire_write_failure(path_id, &error).await?
+                        {
                             return Err(error);
                         }
-                        if self.retire_write_failure(path_id, &error).await? {
+                        if !error.is_flow_recoverable() && error.failed_path().is_none() {
                             return Err(error);
                         }
                         return Ok(false);
                     }
-                    let result = self.multipath.drain_path(path_id).map_err(Into::into);
+                    self.multipath.drain_path(path_id)?;
+                    self.paths_changed = true;
                     if let Some(health) = self.path_health.get_mut(&path_id) {
                         health.exclusion_reason = Some(PathExclusionReason::Draining);
                     }
-                    let _ = reply.send(result);
                     Ok(false)
                 }
             }
@@ -2444,6 +2507,7 @@ where
                 status,
                 reply,
             } => {
+                self.paths_changed = true;
                 let reason =
                     (!status.hard_available).then_some(PathExclusionReason::HardUnavailable);
                 let result = self
@@ -2473,6 +2537,7 @@ where
                 observation,
                 reply,
             } => {
+                self.paths_changed = true;
                 if let Some(health) = self.path_health.get_mut(&path_id) {
                     health.relationship_weight_basis_points = observation.weight_basis_points;
                     health.effective_capacity_bps = observation.effective_capacity_bps;
@@ -2621,48 +2686,18 @@ where
         {
             return Err(SessionRuntimeError::InvalidRuntimeLimit);
         }
+        self.paths_changed = true;
         self.multipath.add_path(path.path_id, observation.clone())?;
         let path_id = path.path_id;
-        let limits = path.records.limits();
-        let (io, noise) = path.records.into_parts();
-        let next_frame_seq = noise
-            .next_send_nonce()
-            .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
-        let noise = Arc::new(Mutex::new(noise));
-        let (read, write) = split(io);
-        let writer = RecordWriter {
-            diagnostics: self
-                .diagnostics
-                .as_ref()
-                .map(|context| Arc::clone(&context.history)),
-            io: write,
-            noise: Arc::clone(&noise),
-            limits,
-        };
-        let reader = RecordReader {
-            io: read,
-            noise,
-            limits,
-        };
-        let reader_task = tokio::spawn(record_reader_loop(path_id, reader, self.frame_tx.clone()));
-        let (sender, commands) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
-        let writer_task = tokio::spawn(path_writer_loop(
-            writer,
-            commands,
-            self.session_id,
+        let io = PathIo::start(
             path_id,
-            limits,
-            next_frame_seq,
-        ));
-        self.extra_paths.insert(
-            path_id,
-            ExtraPath {
-                sender,
-                writer_task,
-                reader_task,
-            },
-        );
-        let mut health = PathHealth::new(Instant::now())?;
+            path.records,
+            self.buffer_limit,
+            self.diagnostics.as_ref(),
+            &self.path_event_tx,
+        )?;
+        let mut health = PathHealth::new(Instant::now(), Arc::clone(&io.progress))?;
+        self.path_io.insert(path_id, io);
         health.attribution = path.attribution;
         health.relationship_weight_basis_points = observation.weight_basis_points;
         health.effective_capacity_bps = observation.effective_capacity_bps;
@@ -2765,28 +2800,39 @@ where
         if !self.path_health.contains_key(&path_id) {
             return Ok(self.multipath.state() == pathchord_core::SessionState::Closed);
         }
+        self.paths_changed = true;
         let health = self.path_health.remove(&path_id).expect("live Path");
-        let (reason, write_elapsed_ms) =
-            health.terminal_write.unwrap_or((reason, write_elapsed_ms));
+        let (mut reason, write_elapsed_ms) = health
+            .write_progress
+            .failure
+            .get()
+            .copied()
+            .unwrap_or((reason, write_elapsed_ms));
+        if let Some(closing) = self.closing_paths.remove(&path_id) {
+            let written = matches!(
+                reason,
+                PathTerminationReason::AdministrativeClose | PathTerminationReason::PeerEof
+            ) && *closing
+                .emitted
+                .lock()
+                .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
+            if written {
+                reason = PathTerminationReason::AdministrativeClose;
+            }
+            let _ = closing.reply.send(if written {
+                Ok(())
+            } else {
+                Err(SessionRuntimeError::PathClosed)
+            });
+        }
         let outcome = if drained {
             self.multipath.mark_path_closed(path_id)?
         } else {
             self.multipath.mark_path_failed(path_id)?
         };
         self.record_path_termination(path_id, &health, drained, reason, write_elapsed_ms);
-        if path_id == self.path_id {
-            if let Some(task) = self.reader_task.take() {
-                task.abort();
-                let _ = task.await;
-            }
-            let _ =
-                tokio::time::timeout(MIN_RETRANSMISSION_TIMEOUT, self.writer.io.shutdown()).await;
-        }
-        if let Some(path) = self.extra_paths.remove(&path_id) {
-            path.writer_task.abort();
-            path.reader_task.abort();
-            let _ = path.writer_task.await;
-            let _ = path.reader_task.await;
+        if let Some(path) = self.path_io.remove(&path_id) {
+            path.stop().await;
         }
         self.attached_paths.send_modify(|paths| {
             paths.remove(&path_id);
@@ -2817,7 +2863,7 @@ where
                 .collect();
             let mut reset = Vec::new();
             for (stream_id, offset, eligible) in retained {
-                let plan = self.multipath.retransmit_range(
+                let plan = self.multipath.plan_retransmit_range(
                     stream_id,
                     offset,
                     Some(path_id),
@@ -2857,13 +2903,18 @@ where
                     }
                     continue;
                 }
-                self.record_emitted_range(stream_id, offset, plan.data.data.len())?;
+                self.multipath.record_retransmission(&plan)?;
                 if let Some(stream) = self.streams.get_mut(&stream_id)
                     && let Some(retained) = stream.retained.get_mut(&offset)
                 {
                     retained.last_path = plan.path_id;
+                    retained.queued_seq = self
+                        .path_io
+                        .get(&plan.path_id)
+                        .map(|io| io.next_frame_seq - 1);
                     retained.last_sent_at = Instant::now();
                     retained.attempts = plan.attempt;
+                    self.changed_streams.insert(stream_id);
                     if let Some(snapshot) = self.stream_observations.get_mut(&stream_id) {
                         snapshot.retransmissions = snapshot.retransmissions.saturating_add(1);
                     }
@@ -2890,8 +2941,21 @@ where
         let now = Instant::now();
         let mut due = Vec::new();
         let mut exhausted = Vec::new();
-        for (stream_id, stream) in &self.streams {
-            for (offset, retained) in &stream.retained {
+        let multiple_paths = self.path_io.len() > 1;
+        for (stream_id, stream) in &mut self.streams {
+            for (offset, retained) in &mut stream.retained {
+                if let Some(seq) = retained.queued_seq
+                    && let Some(io) = self.path_io.get(&retained.last_path)
+                {
+                    if io.progress.next_written_seq.load(AtomicOrdering::Acquire) > seq {
+                        retained.queued_seq = None;
+                    } else if !multiple_paths || retained.attempts != 0 {
+                        // A queued retry cannot consume the peer's ACK timeout
+                        // before its writer completes or fails.
+                        retained.last_sent_at = now;
+                        continue;
+                    }
+                }
                 let timeout_ms = self.multipath.retransmission_timeout_ms(
                     retained.last_path,
                     MIN_RETRANSMISSION_TIMEOUT.as_millis() as u64,
@@ -2928,7 +2992,7 @@ where
             let excluded = (self.multipath.ready_path_count() > 1).then_some(last_path);
             let plan = self
                 .multipath
-                .retransmit_range(
+                .plan_retransmit_range(
                     stream_id,
                     offset,
                     excluded,
@@ -2939,7 +3003,7 @@ where
                     if error != MultipathError::NoSchedulablePath || excluded.is_none() {
                         return Err(error);
                     }
-                    self.multipath.retransmit_range(
+                    self.multipath.plan_retransmit_range(
                         stream_id,
                         offset,
                         None,
@@ -2978,13 +3042,18 @@ where
                 }
                 return Err(error);
             }
-            self.record_emitted_range(stream_id, offset, plan.data.data.len())?;
+            self.multipath.record_retransmission(&plan)?;
             if let Some(stream) = self.streams.get_mut(&stream_id)
                 && let Some(retained) = stream.retained.get_mut(&offset)
             {
                 retained.last_path = plan.path_id;
+                retained.queued_seq = self
+                    .path_io
+                    .get(&plan.path_id)
+                    .map(|io| io.next_frame_seq - 1);
                 retained.last_sent_at = now;
                 retained.attempts = plan.attempt;
+                self.changed_streams.insert(stream_id);
                 if let Some(snapshot) = self.stream_observations.get_mut(&stream_id) {
                     snapshot.retransmissions = snapshot.retransmissions.saturating_add(1);
                 }
@@ -3227,7 +3296,13 @@ where
         match event.outcome {
             UdpTargetOutcome::Response(message) => {
                 if let Message::UdpOpenOk(opened) = &message {
-                    worker.visible_port = Some(opened.target_visible_port);
+                    if worker
+                        .visible_port
+                        .replace(opened.target_visible_port)
+                        .is_none()
+                    {
+                        self.visible_udp_workers += 1;
+                    }
                 } else {
                     self.clear_udp_metadata(id);
                 }
@@ -3286,7 +3361,13 @@ where
             .retired_udp_associations
             .iter()
             .copied()
-            .filter(|id| self.pending_udp.get(id).is_none_or(VecDeque::is_empty))
+            .filter(|id| {
+                self.pending_udp.get(id).is_none_or(VecDeque::is_empty)
+                    && self
+                        .udp_writes
+                        .get(id)
+                        .is_none_or(|writes| Arc::strong_count(writes) == 1)
+            })
             .collect();
         for id in drained {
             self.clear_udp_metadata(id)
@@ -3301,7 +3382,14 @@ where
             }
         }
         self.ingress_udp.remove(&association_id);
-        self.udp_workers.remove(&association_id);
+        if self
+            .udp_workers
+            .remove(&association_id)
+            .is_some_and(|worker| worker.visible_port.is_some())
+        {
+            self.visible_udp_workers -= 1;
+        }
+        self.udp_writes.remove(&association_id);
         self.retired_udp_associations.remove(&association_id);
         self.pending_udp.remove(&association_id);
         self.udp_classes.remove(&association_id);
@@ -3313,7 +3401,13 @@ where
             .closing_udp
             .keys()
             .copied()
-            .filter(|id| self.pending_udp.get(id).is_none_or(VecDeque::is_empty))
+            .filter(|id| {
+                self.pending_udp.get(id).is_none_or(VecDeque::is_empty)
+                    && self
+                        .udp_writes
+                        .get(id)
+                        .is_none_or(|writes| Arc::strong_count(writes) == 1)
+            })
             .collect();
         for id in ready {
             self.send_udp_message(
@@ -3332,6 +3426,7 @@ where
 
     async fn handle_path_health(&mut self) -> Result<bool, SessionRuntimeError> {
         let now = Instant::now();
+        self.paths_changed = true;
         self.rotate_demand(now);
         let ingress = matches!(self.role, ActorRole::Ingress);
         let egress = !ingress;
@@ -3438,6 +3533,17 @@ where
         }
 
         for (path_id, health) in &mut self.path_health {
+            if let Some(path) = self.path_io.get(path_id) {
+                let bytes = path.progress.written_bytes.swap(0, AtomicOrdering::Relaxed);
+                health.bytes_since_observation =
+                    health.bytes_since_observation.saturating_add(bytes);
+                let directional = if ingress {
+                    &mut health.upstream_bytes_since_observation
+                } else {
+                    &mut health.downstream_bytes_since_observation
+                };
+                *directional = directional.saturating_add(bytes);
+            }
             let elapsed_ms = now
                 .duration_since(health.last_observation_at)
                 .as_millis()
@@ -3552,6 +3658,9 @@ where
         }
         for (path_id, message) in outgoing {
             if let Err(error) = self.send_message_on(path_id, message).await {
+                if matches!(error, SessionRuntimeError::WireBudgetExhausted) {
+                    continue;
+                }
                 failed.push((
                     path_id,
                     error.write_termination_reason(),
@@ -3589,6 +3698,7 @@ where
             return Ok(());
         };
         let _new = health.receiver.apply(heartbeat.control_seq)?;
+        self.paths_changed = true;
         health.last_heartbeat_received = Instant::now();
         self.multipath.activate_path(path_id)?;
         if let Some(highest_contiguous) = health.receiver.highest_contiguous() {
@@ -3606,6 +3716,7 @@ where
     }
 
     fn handle_control_ack(&mut self, path_id: PathId, ack: ControlAck) {
+        self.paths_changed = true;
         if let Some(health) = self.path_health.get_mut(&path_id) {
             let now = Instant::now();
             let samples: Vec<_> = health
@@ -3720,6 +3831,17 @@ where
                         .any(|range| range.end >= self.session_control_sender.next_sequence())
                 {
                     return Err(SessionRuntimeError::InvalidRuntimeLimit);
+                }
+                for (sequence, control) in self.session_control_sender.pending() {
+                    if (sequence <= ack.highest_contiguous
+                        || ack.ranges.iter().any(|range| range.contains(sequence)))
+                        && !*control
+                            .emitted
+                            .lock()
+                            .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?
+                    {
+                        return Err(SessionRuntimeError::InvalidRuntimeLimit);
+                    }
                 }
                 self.session_control_sender
                     .acknowledge(ack.highest_contiguous, &ack.ranges);
@@ -3982,6 +4104,7 @@ where
             Message::StreamFin(fin) => self.handle_stream_fin(fin, None).await?,
             Message::StreamRst(rst) => self.handle_stream_rst(rst).await,
             Message::PathDrain(drain) => {
+                self.paths_changed = true;
                 self.multipath.drain_path(path_id)?;
                 if let Some(health) = self.path_health.get_mut(&path_id) {
                     health.exclusion_reason = Some(PathExclusionReason::Draining);
@@ -4005,6 +4128,7 @@ where
                 } else {
                     report.configured_capacity_bps
                 };
+                self.paths_changed = true;
                 let disposition = self
                     .multipath
                     .apply_status_report(path_id, report.clone())?;
@@ -4365,6 +4489,7 @@ where
         traffic_class: Option<TrafficClassConfig>,
         replication_budget: FlowReplicationBudget,
     ) -> Result<(), SessionRuntimeError> {
+        self.changed_streams.insert(stream_id);
         if let Some(snapshot) = self.stream_observations.get_mut(&stream_id) {
             snapshot.state = StreamState::Open;
         }
@@ -4395,7 +4520,7 @@ where
                 receive,
                 inbound_permits: Vec::new(),
                 next_send_offset: 0,
-                emitted: Vec::new(),
+                emitted: Arc::default(),
                 acknowledged: Vec::new(),
                 pending: VecDeque::new(),
                 retained: BTreeMap::new(),
@@ -4437,6 +4562,7 @@ where
                         "session_id":self.session_id.to_string(),"stream_id":stream_id.to_string(),
                     }));
                 }
+                self.changed_streams.insert(stream_id);
                 let should_send = self.streams.get_mut(&stream_id).is_some_and(|stream| {
                     if stream.local_fin {
                         false
@@ -4516,6 +4642,7 @@ where
             .checked_add(data.len() as u64)
             .filter(|end| *end <= MAX_VARINT)
             .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
+        self.changed_streams.insert(stream_id);
         stream.pending.push_back(OutboundChunk {
             offset,
             data,
@@ -4567,12 +4694,16 @@ where
             .streams
             .get(&stream_id)
             .and_then(|stream| stream.eligible_paths.clone());
-        let selection = match eligible.as_ref() {
-            Some(eligible) => self
-                .multipath
-                .schedule_existing_eligible(direction, length, eligible),
-            None => self.multipath.schedule_existing(direction, length),
-        };
+        let selection = self.schedule_business_path(direction, length, eligible.as_ref());
+        if matches!(selection, Err(SessionRuntimeError::WireBudgetExhausted)) {
+            self.streams
+                .get_mut(&stream_id)
+                .expect("pending Stream")
+                .pending
+                .push_front(chunk);
+            self.writer_backpressured = true;
+            return Ok(());
+        }
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.history.log(DiagnosticLevel::Trace, "path_selection", || serde_json::json!({
                 "session_id":self.session_id.to_string(),"stream_id":stream_id.to_string(),
@@ -4604,6 +4735,7 @@ where
             .send_message_on(path_id, Message::StreamData(data))
             .await;
         if matches!(&send_result, Err(SessionRuntimeError::WireBudgetExhausted)) {
+            self.writer_backpressured = true;
             self.multipath.forget_retained(stream_id, chunk.offset);
             if let Some(stream) = self.streams.get_mut(&stream_id) {
                 stream.pending.push_front(chunk);
@@ -4611,15 +4743,16 @@ where
             return Ok(());
         }
         self.session_sent_total += length as u64;
-        self.bytes_sent += length as u64;
-        if let Some(snapshot) = self.stream_observations.get_mut(&stream_id) {
-            snapshot.bytes_sent = snapshot.bytes_sent.saturating_add(length as u64);
-        }
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.retained.insert(
                 chunk.offset,
                 RetainedChunk {
                     data: chunk.data,
+                    queued_seq: send_result
+                        .as_ref()
+                        .ok()
+                        .and_then(|_| self.path_io.get(&path_id))
+                        .map(|io| io.next_frame_seq - 1),
                     _permit: chunk._permit,
                     last_path: path_id,
                     last_sent_at: Instant::now(),
@@ -4627,48 +4760,11 @@ where
                 },
             );
         }
-        if send_result.is_ok() {
-            self.record_emitted_range(stream_id, chunk.offset, length)?;
-        }
         if let Err(error) = send_result
             && self.retire_write_failure(path_id, &error).await?
         {
             return Err(error);
         }
-        Ok(())
-    }
-
-    fn record_emitted_range(
-        &mut self,
-        stream_id: StreamId,
-        offset: u64,
-        length: usize,
-    ) -> Result<(), SessionRuntimeError> {
-        if length == 0 {
-            return Ok(());
-        }
-        let end = offset
-            .checked_add(length as u64 - 1)
-            .ok_or(SessionRuntimeError::InvalidRuntimeLimit)?;
-        let Some(stream) = self.streams.get_mut(&stream_id) else {
-            return Ok(());
-        };
-        stream.emitted.push(AckRange { start: offset, end });
-        stream.emitted.sort_by_key(|range| range.start);
-        let mut merged: Vec<AckRange> = Vec::with_capacity(stream.emitted.len());
-        for range in std::mem::take(&mut stream.emitted) {
-            if let Some(last) = merged.last_mut()
-                && range.start <= last.end.saturating_add(1)
-            {
-                last.end = last.end.max(range.end);
-            } else {
-                merged.push(range);
-            }
-        }
-        if merged.len() > ProtocolLimits::HARD_MAX_ACK_RANGES {
-            return Err(SessionRuntimeError::InvalidRuntimeLimit);
-        }
-        stream.emitted = merged;
         Ok(())
     }
 
@@ -4851,6 +4947,7 @@ where
         target: TargetEndpoint,
         traffic_class: Option<TrafficClassConfig>,
     ) {
+        self.changed_streams.insert(id);
         self.stream_observations
             .entry(id)
             .or_insert(StreamSnapshot {
@@ -4870,6 +4967,7 @@ where
             });
     }
     fn observe_closed(&mut self, id: StreamId, reason: &str, state: StreamState) {
+        self.changed_streams.insert(id);
         if let Some(snapshot) = self.stream_observations.get_mut(&id)
             && snapshot.closed_at_ms.is_none()
         {
@@ -4888,6 +4986,7 @@ where
         }
         while self.closed_streams.len() > 128 {
             if let Some(id) = self.closed_streams.pop_front() {
+                self.changed_streams.insert(id);
                 self.stream_observations.remove(&id);
             }
         }
@@ -4953,7 +5052,13 @@ where
         !self.ready_business().is_empty()
     }
     async fn flush_business(&mut self) -> Result<(), SessionRuntimeError> {
+        if self.is_closing() {
+            return Ok(());
+        }
         for _ in 0..8 {
+            if self.writer_backpressured {
+                break;
+            }
             let ready = self.ready_business();
             let Some(flow) = self.traffic_queue.select(&ready, self.chunk_size) else {
                 break;
@@ -4968,10 +5073,18 @@ where
                 crate::traffic_queue::FlowKey::Udp(id) => {
                     if let Some(chunk) = self.pending_udp.get_mut(&id).and_then(VecDeque::pop_front)
                     {
+                        let mut completion = Some(UdpWrite {
+                            reply: chunk.reply,
+                            _permit: chunk._permit,
+                            association: Some(Arc::clone(self.udp_writes.entry(id).or_default())),
+                            drained: Arc::clone(&self.udp_drained),
+                        });
                         let result = self
-                            .send_udp_now(id, Message::UdpDatagram(chunk.datagram))
+                            .send_udp_now(id, Message::UdpDatagram(chunk.datagram), &mut completion)
                             .await;
-                        if let Some(reply) = chunk.reply {
+                        if let Some(reply) =
+                            completion.as_mut().and_then(|write| write.reply.take())
+                        {
                             let reply_result = match &result {
                                 Ok(()) => Ok(()),
                                 Err(SessionRuntimeError::WireBudgetExhausted) => {
@@ -5088,6 +5201,7 @@ where
                     .saturating_add(data.data.len() as u64);
             }
             if data.offset != stream.receive.next_offset() {
+                self.paths_changed = true;
                 health.reordering_events = health.reordering_events.saturating_add(1);
             }
         }
@@ -5175,6 +5289,7 @@ where
         stream.inbound_permits = remaining;
         let commands = stream.commands.clone();
         let delivered = result.delivered;
+        self.changed_streams.insert(data.stream_id);
         if let Some(snapshot) = self.stream_observations.get_mut(&data.stream_id) {
             snapshot.bytes_received = snapshot
                 .bytes_received
@@ -5236,13 +5351,19 @@ where
             }
             return Err(SessionRuntimeError::SessionTrustFailure);
         };
-        if ack
-            .ranges
-            .iter()
-            .copied()
-            .any(|range| !Self::ack_range_is_emitted(&stream.emitted, range))
         {
-            return Err(SessionRuntimeError::SessionTrustFailure);
+            let emitted = stream
+                .emitted
+                .lock()
+                .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
+            if ack
+                .ranges
+                .iter()
+                .copied()
+                .any(|range| !Self::ack_range_is_emitted(&emitted, range))
+            {
+                return Err(SessionRuntimeError::SessionTrustFailure);
+            }
         }
         self.multipath.acknowledge(&ack);
         let Some(stream) = self.streams.get_mut(&ack.stream_id) else {
@@ -5272,6 +5393,7 @@ where
                 .iter()
                 .any(|range| range.contains(*offset) && range.contains(end))
         });
+        self.changed_streams.insert(ack.stream_id);
         if let Some(snapshot) = self.stream_observations.get_mut(&ack.stream_id) {
             snapshot.bytes_acked = acked;
         }
@@ -5297,6 +5419,7 @@ where
             .await?;
             return Ok(());
         }
+        self.changed_streams.insert(window.stream_id);
         stream.remote_receive_limit = window.stream_limit;
         self.remote_session_limit = self.remote_session_limit.max(window.session_limit);
         Ok(())
@@ -5341,6 +5464,7 @@ where
             if stream.remote_fin || !ready {
                 None
             } else {
+                self.changed_streams.insert(fin.stream_id);
                 stream.remote_fin = true;
                 Some(stream.commands.clone())
             }
@@ -5373,6 +5497,7 @@ where
             if !ready {
                 None
             } else {
+                self.changed_streams.insert(stream_id);
                 stream.remote_fin = true;
                 Some(stream.commands.clone())
             }
@@ -5542,7 +5667,7 @@ where
             self.queue_udp(datagram, None);
             Ok(())
         } else {
-            self.send_udp_now(association_id, message).await
+            self.send_udp_now(association_id, message, &mut None).await
         }
     }
 
@@ -5550,6 +5675,7 @@ where
         &mut self,
         association_id: u64,
         message: Message,
+        completion: &mut Option<UdpWrite>,
     ) -> Result<(), SessionRuntimeError> {
         // UDP Associations retain their own policy snapshot even though the
         // current v1 scheduler does not create optional datagram replicas.
@@ -5568,19 +5694,19 @@ where
             self.send_session_control(message, eligible).await?;
             return Ok(());
         }
-        if let Some(eligible) = eligible {
-            let bytes = match &message {
-                Message::UdpDatagram(datagram) => datagram.payload.len(),
-                _ => 0,
-            };
-            let path_id = self
-                .multipath
-                .schedule_existing_eligible(self.outbound_direction(), bytes, &eligible)?
-                .path_id;
-            self.send_message_on(path_id, message).await
-        } else {
-            self.send_message(message).await
-        }
+        let bytes = match &message {
+            Message::UdpDatagram(datagram) => datagram.payload.len(),
+            _ => 0,
+        };
+        let direction = self.outbound_direction();
+        let path = self.schedule_business_path(direction, bytes, eligible.as_ref())?;
+        self.queue_path_write(
+            path.path_id,
+            message,
+            WirePriority::Primary,
+            completion,
+            &mut None,
+        )
     }
 
     async fn send_message(&mut self, message: Message) -> Result<(), SessionRuntimeError> {
@@ -5614,11 +5740,22 @@ where
         self.send_raw_message_on(path_id, message).await
     }
 
+    fn is_closing(&self) -> bool {
+        self.local_close_sequence.is_some() || self.remote_closing
+    }
+
     async fn send_session_control(
         &mut self,
         message: Message,
         _eligible_paths: Option<BTreeMap<PathId, u32>>,
-    ) -> Result<u64, SessionRuntimeError> {
+    ) -> Result<(), SessionRuntimeError> {
+        // SESSION_CLOSE ends this sender's ordered control sequence. Late
+        // Stream/UDP events must not append a FIN or WINDOW past that point.
+        // Retries of pending controls and their ACKs use the raw writer.
+        if self.is_closing() {
+            return Ok(());
+        }
+        let closing = matches!(message, Message::SessionClose(_));
         let sequence = self.session_control_sender.next_sequence();
         let control = SessionControl {
             sequence,
@@ -5633,12 +5770,16 @@ where
         // Check the outer bound before consuming a sequence number.
         Message::SessionControl(control.clone()).encode(self.limits)?;
         let actual = self.session_control_sender.enqueue(PendingSessionControl {
+            emitted: Arc::default(),
             retry_round: 0,
             message: SessionControlEntry::Control(control.clone()),
             eligible_paths: None,
             last_sent_at: Instant::now(),
         })?;
         debug_assert_eq!(actual, sequence);
+        if closing {
+            self.local_close_sequence = Some(sequence);
+        }
         if let Err(error) = self
             .send_control_copies(Message::SessionControl(control), None, 0)
             .await
@@ -5652,7 +5793,7 @@ where
             }
             self.cancel_unroutable_flows().await?;
         }
-        Ok(sequence)
+        Ok(())
     }
 
     async fn send_control_copies(
@@ -5710,10 +5851,110 @@ where
         message: Message,
         priority: WirePriority,
     ) -> Result<(), SessionRuntimeError> {
+        self.queue_path_write(path_id, message, priority, &mut None, &mut None)
+    }
+
+    fn path_queue_reserve(&self, bytes: usize) -> usize {
+        // One backed-up Path cannot occupy both halves of a multipath Session's
+        // writer allowance. A maximum-size legal datagram can still be sent.
+        if self.path_io.len() <= 1 {
+            0
+        } else {
+            (self.buffer_limit / 2).min(self.buffer_limit.saturating_sub(bytes))
+        }
+    }
+
+    fn schedule_business_path(
+        &mut self,
+        direction: ScheduleDirection,
+        bytes: usize,
+        eligible: Option<&BTreeMap<PathId, u32>>,
+    ) -> Result<crate::PathSchedule, SessionRuntimeError> {
+        let charge = bytes.max(1);
+        if self.writer_budget.available_permits() < charge {
+            return Err(SessionRuntimeError::WireBudgetExhausted);
+        }
+        let required = charge + self.path_queue_reserve(charge);
+        let mut blocked = false;
+        let result = self
+            .multipath
+            .schedule_existing_writable(direction, bytes, eligible, |id| {
+                let accept = self.path_io.get(&id).is_some_and(|io| {
+                    io.sender.capacity() > RESERVED_PATH_CONTROL_SLOTS
+                        && io.queue_budget.available_permits() >= required
+                });
+                blocked |= !accept;
+                accept
+            });
+        match result {
+            Err(MultipathError::NoSchedulablePath) if blocked => {
+                Err(SessionRuntimeError::WireBudgetExhausted)
+            }
+            result => Ok(result?),
+        }
+    }
+
+    fn queue_path_write(
+        &mut self,
+        path_id: PathId,
+        message: Message,
+        priority: WirePriority,
+        udp: &mut Option<UdpWrite>,
+        drain: &mut Option<oneshot::Sender<Result<(), SessionRuntimeError>>>,
+    ) -> Result<(), SessionRuntimeError> {
+        let path = self
+            .path_io
+            .get(&path_id)
+            .ok_or(MultipathError::UnknownPath(path_id))?;
+        let seq = path.next_frame_seq;
+        let sender = path.sender.clone();
         let data_bytes = match &message {
-            Message::StreamData(data) => data.data.len() as u64,
-            Message::UdpDatagram(datagram) => datagram.payload.len() as u64,
-            _ => 0,
+            Message::StreamData(data) => Some(data.data.len()),
+            Message::UdpDatagram(datagram) => Some(datagram.payload.len()),
+            _ => None,
+        };
+        let business_charge = data_bytes.map(|size| size.max(1));
+        // Even an empty datagram uses a business slot and one byte of credit.
+        if let Some(bytes) = business_charge
+            && (sender.capacity() <= RESERVED_PATH_CONTROL_SLOTS
+                || path.queue_budget.available_permits() < bytes + self.path_queue_reserve(bytes))
+        {
+            return Err(SessionRuntimeError::WireBudgetExhausted);
+        }
+        let slot = sender.try_reserve().map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => SessionRuntimeError::WireBudgetExhausted,
+            mpsc::error::TrySendError::Closed(_) => SessionRuntimeError::PathWrite {
+                path_id,
+                source: Box::new(SessionRuntimeError::PathClosed),
+            },
+        })?;
+        let emission = match &message {
+            Message::StreamData(data) if !data.data.is_empty() => {
+                self.streams.get(&data.stream_id).map(|stream| {
+                    RecordEmission::Stream(StreamEmission {
+                        stream_id: data.stream_id,
+                        completed_bytes: Arc::clone(&self.completed_stream_bytes),
+                        intervals: Arc::clone(&stream.emitted),
+                        range: AckRange {
+                            start: data.offset,
+                            end: data.offset + data.data.len() as u64 - 1,
+                        },
+                    })
+                })
+            }
+            Message::SessionControl(control) => self
+                .session_control_sender
+                .get_pending(control.sequence)
+                .map(|op| RecordEmission::Control(Arc::clone(&op.emitted))),
+            Message::SessionControlCancel(control) => self
+                .session_control_sender
+                .get_pending(control.sequence)
+                .map(|op| RecordEmission::Control(Arc::clone(&op.emitted))),
+            Message::PathClose(_) => self
+                .closing_paths
+                .get(&path_id)
+                .map(|closing| RecordEmission::Control(Arc::clone(&closing.emitted))),
+            _ => None,
         };
         let payload = message.encode(self.limits)?;
         self.trace_frame(
@@ -5721,119 +5962,68 @@ where
             "send_attempt",
             &message,
             payload.len(),
-            (path_id == self.path_id).then_some(self.next_frame_seq),
+            Some(seq),
             Some(priority),
         );
-        let sizing_frame = PathFrame::new(
-            message.frame_type(),
-            FrameFlags::empty(),
-            self.session_id,
-            path_id,
-            if path_id == self.path_id {
-                self.next_frame_seq
-            } else {
-                MAX_VARINT
-            },
-            payload,
-            self.limits,
-        )?;
-        let wire_bytes = (sizing_frame.encode(self.limits)?.len()
-            + RECORD_ENVELOPE_HEADER_LEN
-            + TRANSPORT_TAG_LEN) as u64;
-        if !self.status_provider.try_reserve_wire(priority, wire_bytes) {
-            if let Some(diagnostics) = &self.diagnostics {
-                diagnostics
-                    .history
-                    .log(DiagnosticLevel::Trace, "wire_budget_blocked", || {
-                        serde_json::json!({
-                            "session_id":self.session_id.to_string(),"path_id":path_id.to_string(),
-                            "frame_type":message.frame_type() as u64,"wire_bytes":wire_bytes,
-                            "priority":format!("{priority:?}"),
-                        })
-                    });
-            }
-            return Err(SessionRuntimeError::WireBudgetExhausted);
-        }
-        if path_id != self.path_id {
-            let sender = self
-                .extra_paths
-                .get(&path_id)
-                .ok_or(MultipathError::UnknownPath(path_id))?
-                .sender
-                .clone();
-            let (reply, result) = oneshot::channel();
-            sender
-                .send(PathWriterCommand::Send { message, reply })
-                .await
-                .map_err(|_| SessionRuntimeError::PathWrite {
-                    path_id,
-                    source: Box::new(SessionRuntimeError::PathClosed),
-                })?;
-            let result = result.await.unwrap_or(Err(SessionRuntimeError::PathClosed));
-            if let Err(error) = result {
-                if let Some(health) = self.path_health.get_mut(&path_id) {
-                    health.terminal_write.get_or_insert((
-                        error.write_termination_reason(),
-                        error.write_elapsed_ms(),
-                    ));
-                }
-                return Err(SessionRuntimeError::PathWrite {
-                    path_id,
-                    source: Box::new(error),
-                });
-            }
-            if let Some(health) = self.path_health.get_mut(&path_id) {
-                health.bytes_since_observation =
-                    health.bytes_since_observation.saturating_add(data_bytes);
-                if matches!(&self.role, ActorRole::Ingress) {
-                    health.upstream_bytes_since_observation = health
-                        .upstream_bytes_since_observation
-                        .saturating_add(data_bytes);
-                } else {
-                    health.downstream_bytes_since_observation = health
-                        .downstream_bytes_since_observation
-                        .saturating_add(data_bytes);
-                }
-            }
-            return Ok(());
-        }
-        if self.next_frame_seq > MAX_VARINT {
-            return Err(SessionRuntimeError::FrameSequenceExhausted);
-        }
-        let payload = message.encode(self.limits)?;
         let frame = PathFrame::new(
             message.frame_type(),
             FrameFlags::empty(),
             self.session_id,
-            self.path_id,
-            self.next_frame_seq,
+            path_id,
+            seq,
             payload,
             self.limits,
         )?;
-        self.writer
-            .send(frame)
-            .await
-            .map_err(|error| SessionRuntimeError::PathWrite {
-                path_id,
-                source: Box::new(error),
-            })?;
-        self.next_frame_seq = self
-            .next_frame_seq
+        let wire_bytes =
+            frame.encode(self.limits)?.len() + RECORD_ENVELOPE_HEADER_LEN + TRANSPORT_TAG_LEN;
+        let (session_credit, path_credit) = if let Some(bytes) = business_charge {
+            (
+                Arc::clone(&self.writer_budget).try_acquire_many_owned(bytes as u32),
+                Some(
+                    Arc::clone(&path.queue_budget)
+                        .try_acquire_many_owned(bytes as u32)
+                        .map_err(|_| SessionRuntimeError::WireBudgetExhausted)?,
+                ),
+            )
+        } else {
+            (
+                Arc::clone(&self.writer_control_budget).try_acquire_many_owned(wire_bytes as u32),
+                None,
+            )
+        };
+        let session_credit =
+            session_credit.map_err(|_| SessionRuntimeError::WireBudgetExhausted)?;
+        if !self
+            .status_provider
+            .try_reserve_wire(priority, wire_bytes as u64)
+        {
+            if let Some(diagnostics) = &self.diagnostics {
+                diagnostics.history.log(DiagnosticLevel::Trace, "wire_budget_blocked", || serde_json::json!({
+                    "session_id": self.session_id.to_string(), "path_id": path_id.to_string(),
+                    "frame_type": message.frame_type() as u64, "wire_bytes": wire_bytes, "priority": format!("{priority:?}"),
+                }));
+            }
+            return Err(SessionRuntimeError::WireBudgetExhausted);
+        }
+        self.path_io
+            .get_mut(&path_id)
+            .expect("reserved Path writer")
+            .next_frame_seq = seq
             .checked_add(1)
             .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
-        if let Some(health) = self.path_health.get_mut(&path_id) {
-            health.bytes_since_observation =
-                health.bytes_since_observation.saturating_add(data_bytes);
-            if matches!(&self.role, ActorRole::Ingress) {
-                health.upstream_bytes_since_observation = health
-                    .upstream_bytes_since_observation
-                    .saturating_add(data_bytes);
-            } else {
-                health.downstream_bytes_since_observation = health
-                    .downstream_bytes_since_observation
-                    .saturating_add(data_bytes);
-            }
-        }
+        let credits = WriteCredits {
+            session: Some(session_credit),
+            path: path_credit,
+            available: Arc::clone(&self.writer_available),
+        };
+        slot.send(PathWrite {
+            frame,
+            emission,
+            data_bytes: data_bytes.unwrap_or_default() as u64,
+            udp: udp.take(),
+            drain: drain.take(),
+            credits,
+        });
         Ok(())
     }
 
@@ -5842,7 +6032,29 @@ where
             .saturating_sub(self.send_budget.available_permits())
     }
 
-    fn current_snapshot(&self, closed: bool) -> SessionSnapshot {
+    fn stream_snapshot(&self, id: StreamId) -> Option<StreamSnapshot> {
+        let snapshot = self.stream_observations.get(&id)?;
+        let mut snapshot = snapshot.clone();
+        if let Some(stream) = self.streams.get(&id) {
+            snapshot.reorder_buffer_bytes = stream.receive.buffered_bytes();
+            snapshot.receive_window = stream
+                .remote_receive_limit
+                .saturating_sub(stream.next_send_offset);
+            snapshot.state = match (stream.local_fin, stream.remote_fin, &self.role) {
+                (true, true, _) => StreamState::Closed,
+                (true, false, ActorRole::Ingress) | (false, true, ActorRole::Egress { .. }) => {
+                    StreamState::IngressHalfClosed
+                }
+                (true, false, ActorRole::Egress { .. }) | (false, true, ActorRole::Ingress) => {
+                    StreamState::EgressHalfClosed
+                }
+                _ => StreamState::Open,
+            };
+        }
+        Some(snapshot)
+    }
+
+    fn update_path_snapshot(&self, target: &mut SessionSnapshot) {
         let path_quality = self
             .path_health
             .iter()
@@ -5889,70 +6101,43 @@ where
             .map(|(id, path)| (*id, path.state))
             .collect();
         let (created_at_ms, last_change_at_ms) = lifecycle.session_timestamps();
-        SessionSnapshot {
-            session_id: self.session_id,
-            path_id: self.path_id,
-            ready_paths: self.multipath.ready_path_count(),
-            ready_path_ids: self.multipath.ready_path_ids(),
-            path_states,
-            path_lifecycles,
-            state: lifecycle.session_state(),
-            created_at_ms,
-            last_change_at_ms,
-            degraded_paths: self.multipath.degraded_path_count(),
-            effective_capacity_bps: self.multipath.effective_capacity_bps(),
-            egress_aggregate_capacity_bps: self.egress_aggregate_capacity_bps,
-            target_path_count: self.target_path_count,
-            path_quality,
-            demand: self
-                .demand_ewma_bps
-                .keys()
-                .map(|key| {
-                    (
-                        key.clone(),
-                        DemandSnapshot {
-                            bytes_per_second: self.demand_last_bps.get(key).copied().unwrap_or(0),
-                            ewma_bps: self.demand_ewma_bps.get(key).copied().unwrap_or(0),
-                        },
-                    )
-                })
-                .collect(),
-            streams: self
-                .stream_observations
-                .iter()
-                .map(|(id, snapshot)| {
-                    let mut snapshot = snapshot.clone();
-                    if let Some(stream) = self.streams.get(id) {
-                        snapshot.reorder_buffer_bytes = stream.receive.buffered_bytes();
-                        snapshot.receive_window = stream
-                            .remote_receive_limit
-                            .saturating_sub(stream.next_send_offset);
-                        snapshot.state = match (stream.local_fin, stream.remote_fin, &self.role) {
-                            (true, true, _) => StreamState::Closed,
-                            (true, false, ActorRole::Ingress)
-                            | (false, true, ActorRole::Egress { .. }) => {
-                                StreamState::IngressHalfClosed
-                            }
-                            (true, false, ActorRole::Egress { .. })
-                            | (false, true, ActorRole::Ingress) => StreamState::EgressHalfClosed,
-                            _ => StreamState::Open,
-                        };
-                    }
-                    (*id, snapshot)
-                })
-                .collect(),
-            active_streams: self.streams.len(),
-            active_udp_associations: if matches!(self.role, ActorRole::Ingress) {
-                self.ingress_udp.len()
-            } else {
-                self.udp_workers
-                    .values()
-                    .filter(|worker| worker.visible_port.is_some())
-                    .count()
-            },
-            pending_session_controls: self.session_control_sender.pending_len(),
-            egress_status: self
-                .latest_egress_status
+        target.ready_paths = self.multipath.ready_path_count();
+        target.ready_path_ids = self.multipath.ready_path_ids();
+        target.path_states = path_states;
+        target.path_lifecycles = path_lifecycles;
+        target.state = lifecycle.session_state();
+        target.created_at_ms = created_at_ms;
+        target.last_change_at_ms = last_change_at_ms;
+        target.degraded_paths = self.multipath.degraded_path_count();
+        target.effective_capacity_bps = self.multipath.effective_capacity_bps();
+        target.egress_aggregate_capacity_bps = self.egress_aggregate_capacity_bps;
+        target.target_path_count = self.target_path_count;
+        target.path_quality = path_quality;
+        target.demand = self
+            .demand_ewma_bps
+            .keys()
+            .map(|key| {
+                (
+                    key.clone(),
+                    DemandSnapshot {
+                        bytes_per_second: self.demand_last_bps.get(key).copied().unwrap_or(0),
+                        ewma_bps: self.demand_ewma_bps.get(key).copied().unwrap_or(0),
+                    },
+                )
+            })
+            .collect();
+    }
+
+    fn update_summary(&self, target: &mut SessionSnapshot, closed: bool) {
+        target.active_streams = self.streams.len();
+        target.active_udp_associations = if matches!(self.role, ActorRole::Ingress) {
+            self.ingress_udp.len()
+        } else {
+            self.visible_udp_workers
+        };
+        target.pending_session_controls = self.session_control_sender.pending_len();
+        target.egress_status =
+            self.latest_egress_status
                 .as_ref()
                 .map(|(report, received)| {
                     let age_ms = report.sample_age_ms.saturating_add(
@@ -5963,18 +6148,63 @@ where
                         age_ms,
                         fresh: age_ms <= report.expires_after_ms,
                     }
-                }),
-            pending_stream_opens: self.pending_ingress.len() + self.opening_tasks.len(),
-            retained_outbound_bytes: self.retained_outbound_bytes(),
-            bytes_sent: self.bytes_sent,
-            bytes_received: self.bytes_received,
-            closed,
-            trust_failure: self.trust_failure,
-        }
+                });
+        target.pending_stream_opens = self.pending_ingress.len() + self.opening_tasks.len();
+        target.retained_outbound_bytes = self.retained_outbound_bytes();
+        target.bytes_sent = self.bytes_sent;
+        target.bytes_received = self.bytes_received;
+        target.closed = closed;
+        target.trust_failure = self.trust_failure;
     }
 
-    fn publish_snapshot(&self, closed: bool) {
-        self.snapshots.send_replace(self.current_snapshot(closed));
+    #[cfg(test)]
+    fn current_snapshot(&self, closed: bool) -> SessionSnapshot {
+        let mut snapshot = SessionSnapshot::initial(self.session_id, self.path_id);
+        self.update_path_snapshot(&mut snapshot);
+        self.update_summary(&mut snapshot, closed);
+        snapshot.streams = self
+            .stream_observations
+            .keys()
+            .filter_map(|id| self.stream_snapshot(*id).map(|stream| (*id, stream)))
+            .collect();
+        snapshot
+    }
+
+    fn publish_snapshot(&mut self, closed: bool) {
+        let completed = std::mem::take(
+            &mut *self
+                .completed_stream_bytes
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        for (stream_id, bytes) in completed {
+            self.bytes_sent = self.bytes_sent.saturating_add(bytes);
+            if let Some(stream) = self.stream_observations.get_mut(&stream_id) {
+                stream.bytes_sent = stream.bytes_sent.saturating_add(bytes);
+                self.changed_streams.insert(stream_id);
+            }
+        }
+        let mut admission_changed = false;
+        self.snapshots.send_modify(|snapshot| {
+            let old = SessionAdmissionSummary::from(&*snapshot);
+            if self.paths_changed || closed {
+                self.update_path_snapshot(snapshot);
+            }
+            for id in &self.changed_streams {
+                if let Some(stream) = self.stream_snapshot(*id) {
+                    snapshot.streams.insert(*id, stream);
+                } else {
+                    snapshot.streams.remove(id);
+                }
+            }
+            self.update_summary(snapshot, closed);
+            admission_changed = old != SessionAdmissionSummary::from(&*snapshot);
+        });
+        self.paths_changed = false;
+        self.changed_streams.clear();
+        if admission_changed && let Some(observer) = &self.admission_observer {
+            observer();
+        }
     }
 
     fn record_demand(&mut self, key: Option<DemandKey>, bytes: u64) {
@@ -6027,15 +6257,8 @@ where
     /// retransmission. Trust failures must not allow any Path to keep serving
     /// the retired Session while the Ingress constructs a fresh SessionID.
     async fn terminate_paths(&mut self) {
-        for (_, path) in self.extra_paths.drain() {
-            path.writer_task.abort();
-            path.reader_task.abort();
-            let _ = path.writer_task.await;
-            let _ = path.reader_task.await;
-        }
-        if let Some(task) = self.reader_task.take() {
-            task.abort();
-            let _ = task.await;
+        for (_, path) in self.path_io.drain() {
+            path.stop().await;
         }
         for path_id in self
             .multipath
@@ -6046,10 +6269,14 @@ where
         {
             let _ = self.multipath.mark_path_closed(path_id);
         }
+        self.paths_changed = true;
         self.attached_paths.send_modify(BTreeSet::clear);
         for (path_id, health) in std::mem::take(&mut self.path_health) {
             let (reason, elapsed) = health
-                .terminal_write
+                .write_progress
+                .failure
+                .get()
+                .copied()
                 .unwrap_or((PathTerminationReason::SessionClosed, None));
             self.record_path_termination(path_id, &health, true, reason, elapsed);
         }
@@ -6073,6 +6300,8 @@ where
         }
         self.ingress_udp.clear();
         self.udp_workers.clear();
+        self.visible_udp_workers = 0;
+        self.udp_writes.clear();
         for (_, task) in self.opening_tasks.drain() {
             task.abort();
             let _ = task.await;
@@ -6082,33 +6311,19 @@ where
             stream.task.abort();
             let _ = stream.task.await;
         }
-        for (_, path) in self.extra_paths.drain() {
-            path.writer_task.abort();
-            path.reader_task.abort();
-            let _ = path.writer_task.await;
-            let _ = path.reader_task.await;
-        }
-        if let Some(task) = self.reader_task.take() {
-            task.abort();
-            let _ = task.await;
+        for (_, path) in self.path_io.drain() {
+            path.stop().await;
         }
     }
 }
 
-impl<W> Drop for SessionActor<W> {
+impl Drop for SessionActor {
     fn drop(&mut self) {
-        if let Some(task) = &self.reader_task {
-            task.abort();
-        }
         for task in self.opening_tasks.values() {
             task.abort();
         }
         for stream in self.streams.values() {
             stream.task.abort();
-        }
-        for path in self.extra_paths.values() {
-            path.writer_task.abort();
-            path.reader_task.abort();
         }
     }
 }
@@ -6223,156 +6438,6 @@ fn runtime_buffer_limit(ready: &pathchord_core::PathReady) -> Result<usize, Sess
         .ok()
         .filter(|limit| *limit > 0 && *limit <= ProtocolLimits::HARD_MAX_SESSION_BUFFERING)
         .ok_or(SessionRuntimeError::InvalidRuntimeLimit)
-}
-
-struct RecordWriter<W> {
-    diagnostics: Option<Arc<DiagnosticHistory>>,
-    io: W,
-    noise: Arc<Mutex<NoiseTransport>>,
-    limits: ProtocolLimits,
-}
-
-impl<W> RecordWriter<W>
-where
-    W: AsyncWrite + Unpin,
-{
-    async fn send(&mut self, frame: PathFrame) -> Result<(), SessionRuntimeError> {
-        let encoded = {
-            let mut noise = self
-                .noise
-                .lock()
-                .map_err(|_| SessionRuntimeError::NoiseStatePoisoned)?;
-            noise.seal_frame(&frame, self.limits)?.encode()
-        };
-        let started = Instant::now();
-        let result = tokio::time::timeout(PATH_WRITE_TIMEOUT, async {
-            self.io.write_all(&encoded).await?;
-            self.io.flush().await
-        })
-        .await;
-        if let Some(history) = &self.diagnostics {
-            history.log(DiagnosticLevel::Trace, "carrier_write", || {
-                let header = frame.header();
-                let (outcome, io_kind) = match &result {
-                    Ok(Ok(())) => ("success", None),
-                    Ok(Err(error)) => ("error", Some(format!("{:?}", error.kind()))),
-                    Err(_) => ("timeout", None),
-                };
-                serde_json::json!({
-                    "session_id":header.session_id().to_string(),"path_id":header.path_id().to_string(),
-                    "frame_sequence":header.frame_seq(),"frame_type":header.frame_type() as u64,
-                    "wire_bytes":encoded.len(),"elapsed_ms":started.elapsed().as_millis() as u64,
-                    "deadline_ms":PATH_WRITE_TIMEOUT.as_millis() as u64,"outcome":outcome,"io_kind":io_kind,
-                })
-            });
-        }
-        result.map_err(|_| SessionRuntimeError::PathWriteTimeout {
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        })??;
-        Ok(())
-    }
-}
-
-struct RecordReader<R> {
-    io: R,
-    noise: Arc<Mutex<NoiseTransport>>,
-    limits: ProtocolLimits,
-}
-
-impl<R> RecordReader<R>
-where
-    R: AsyncRead + Unpin,
-{
-    async fn receive(&mut self) -> Result<Option<RecordRead>, SessionRuntimeError> {
-        let mut header = [0_u8; RECORD_ENVELOPE_HEADER_LEN];
-        let first = self.io.read(&mut header[..1]).await?;
-        if first == 0 {
-            return Ok(None);
-        }
-        self.io.read_exact(&mut header[1..]).await?;
-        let ciphertext_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
-        if !(TRANSPORT_TAG_LEN..=MAX_NOISE_MESSAGE_LEN).contains(&ciphertext_len) {
-            return Err(SessionRuntimeError::InvalidCiphertextLength {
-                actual: ciphertext_len,
-                minimum: TRANSPORT_TAG_LEN,
-                maximum: MAX_NOISE_MESSAGE_LEN,
-            });
-        }
-        let mut encoded = Vec::with_capacity(RECORD_ENVELOPE_HEADER_LEN + ciphertext_len);
-        encoded.extend_from_slice(&header);
-        let mut ciphertext = vec![0_u8; ciphertext_len];
-        self.io.read_exact(&mut ciphertext).await?;
-        encoded.extend_from_slice(&ciphertext);
-        let mut noise = self
-            .noise
-            .lock()
-            .map_err(|_| SessionRuntimeError::NoiseStatePoisoned)?;
-        match noise.open_encoded_frame_replay_aware(&encoded, self.limits)? {
-            ReplayAwareFrame::Accepted(frame) => Ok(Some(RecordRead::Frame(frame))),
-            ReplayAwareFrame::Dropped => Ok(Some(RecordRead::ReplayDropped)),
-        }
-    }
-}
-
-async fn record_reader_loop<R>(
-    path_id: PathId,
-    mut reader: RecordReader<R>,
-    events: mpsc::Sender<ReaderEvent>,
-) where
-    R: AsyncRead + Send + Unpin + 'static,
-{
-    loop {
-        let event = match reader.receive().await {
-            Ok(Some(RecordRead::Frame(frame))) => ReaderEvent::Frame { path_id, frame },
-            Ok(Some(RecordRead::ReplayDropped)) => continue,
-            Ok(None) => ReaderEvent::Closed { path_id },
-            Err(error) => ReaderEvent::Failed { path_id, error },
-        };
-        let terminal = !matches!(event, ReaderEvent::Frame { .. });
-        if events.send(event).await.is_err() || terminal {
-            return;
-        }
-    }
-}
-
-async fn path_writer_loop<W>(
-    mut writer: RecordWriter<W>,
-    mut commands: mpsc::Receiver<PathWriterCommand>,
-    session_id: SessionId,
-    path_id: PathId,
-    limits: ProtocolLimits,
-    mut next_frame_seq: u64,
-) where
-    W: AsyncWrite + Send + Unpin + 'static,
-{
-    while let Some(PathWriterCommand::Send { message, reply }) = commands.recv().await {
-        let result = async {
-            if next_frame_seq > MAX_VARINT {
-                return Err(SessionRuntimeError::FrameSequenceExhausted);
-            }
-            let payload = message.encode(limits)?;
-            let frame = PathFrame::new(
-                message.frame_type(),
-                FrameFlags::empty(),
-                session_id,
-                path_id,
-                next_frame_seq,
-                payload,
-                limits,
-            )?;
-            writer.send(frame).await?;
-            next_frame_seq = next_frame_seq
-                .checked_add(1)
-                .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
-            Ok(())
-        }
-        .await;
-        let failed = result.is_err();
-        let _ = reply.send(result);
-        if failed {
-            return;
-        }
-    }
 }
 
 async fn run_stream_io(
@@ -6637,7 +6702,7 @@ mod tests {
         ingress_io.write_all(&first).await.unwrap();
         ingress_io.write_all(&second).await.unwrap();
         for expected in [10, 11] {
-            let Some(ReaderEvent::Frame { frame, .. }) = events.recv().await else {
+            let Some(PathEvent::Frame { frame, .. }) = events.recv().await else {
                 panic!("duplicate unexpectedly stopped reader");
             };
             assert_eq!(
@@ -6650,7 +6715,7 @@ mod tests {
         drop(ingress_io);
         assert!(matches!(
             events.recv().await,
-            Some(ReaderEvent::Closed { .. })
+            Some(PathEvent::Closed { .. })
         ));
         reader_task.await.unwrap();
     }
@@ -6776,8 +6841,15 @@ mod tests {
             .await
             .unwrap();
         actor.flush_stream(stream_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while actor.streams[&stream_id].emitted.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(
-            actor.streams[&stream_id].emitted,
+            *actor.streams[&stream_id].emitted.lock().unwrap(),
             [AckRange { start: 0, end: 4 }]
         );
         assert_eq!(actor.streams[&stream_id].retained.len(), 1);
@@ -7188,6 +7260,7 @@ mod tests {
         inner: S,
         fail: Arc<AtomicBool>,
         stall: bool,
+        flush_only: bool,
     }
 
     impl<S> AsyncRead for DropAllWrites<S>
@@ -7298,7 +7371,7 @@ mod tests {
             context: &mut Context<'_>,
             buffer: &[u8],
         ) -> Poll<std::io::Result<usize>> {
-            if self.fail.load(Ordering::Acquire) {
+            if !self.flush_only && self.fail.load(Ordering::Acquire) {
                 if self.stall {
                     return Poll::Pending;
                 }
@@ -7314,6 +7387,9 @@ mod tests {
             mut self: Pin<&mut Self>,
             context: &mut Context<'_>,
         ) -> Poll<std::io::Result<()>> {
+            if self.flush_only && self.fail.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
             Pin::new(&mut self.inner).poll_flush(context)
         }
 
@@ -7448,6 +7524,7 @@ mod tests {
         path_id: u128,
         fail: Arc<AtomicBool>,
         stall: bool,
+        flush_only: bool,
     ) -> (
         IngressAdmittedPath<DuplexStream>,
         EgressAdmittedPath<FailWrites<DuplexStream>>,
@@ -7461,6 +7538,7 @@ mod tests {
             inner: egress_io,
             fail,
             stall,
+            flush_only,
         };
         let (ingress, egress) = tokio::join!(
             dial_path(
@@ -8055,7 +8133,404 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
+    #[test]
+    fn admission_reads_at_128_paths_and_256_streams() {
+        let mut snapshot = SessionSnapshot::initial(SessionId::new(1), PathId::new(1));
+        snapshot.ready_paths = 128;
+        for id in 1..=128 {
+            snapshot
+                .path_states
+                .insert(PathId::new(id), pathchord_core::PathState::Active);
+        }
+        snapshot.ready_path_ids = snapshot.path_states.keys().copied().collect();
+        for id in 1..=256 {
+            let stream_id = StreamId::new(id).unwrap();
+            snapshot.streams.insert(
+                stream_id,
+                StreamSnapshot {
+                    stream_id,
+                    state: StreamState::Open,
+                    target: target("short-flow.test"),
+                    traffic_class: None,
+                    bytes_sent: 10,
+                    bytes_received: 10,
+                    bytes_acked: 10,
+                    retransmissions: 0,
+                    reorder_buffer_bytes: 0,
+                    receive_window: 4096,
+                    opened_at_ms: 0,
+                    closed_at_ms: None,
+                    close_reason: None,
+                },
+            );
+        }
+        let handle = IngressSessionHandle {
+            attached_paths: watch::channel(BTreeSet::new()).1,
+            commands: mpsc::channel(1).0,
+            snapshots: watch::channel(snapshot).1,
+            task: None,
+            stream_capacity: 0,
+        };
+        let start = std::time::Instant::now();
+        let mut ready = 0;
+        for _ in 0..1024 {
+            ready += std::hint::black_box(handle.snapshot()).ready_paths;
+        }
+        let full = start.elapsed();
+        let start = std::time::Instant::now();
+        let mut admission = 0;
+        for _ in 0..1024 {
+            admission += std::hint::black_box(handle.admission_summary()).ready_paths;
+        }
+        let lightweight = start.elapsed();
+        assert_eq!(ready, 128 * 1024);
+        assert_eq!(admission, ready);
+        eprintln!(
+            "1024 local Session reads, 128 Paths/256 Streams: full={full:?}, admission={lightweight:?}"
+        );
+    }
+
+    fn writer_test_actor<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+        path: EgressAdmittedPath<S>,
+    ) -> SessionActor {
+        let session_id = path.session_id();
+        let path_id = path.path_id();
+        let ready = path.limits().clone();
+        let capabilities = path.negotiated_capabilities();
+        let session_replication_budget_bytes = path.replication_budget_bytes_per_second();
+        let (snapshots, _) = watch::channel(SessionSnapshot::initial(session_id, path_id));
+        SessionActor::new(
+            path.into_transport(),
+            SessionActorInit {
+                diagnostics: None,
+                role: ActorRole::Ingress,
+                udp_factory: None,
+                session_id,
+                path_id,
+                ready,
+                commands: None,
+                snapshots,
+                egress_status: Default::default(),
+                status_provider: None,
+                capabilities,
+                session_replication_budget_bytes,
+                target_open_slots: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refusing_a_local_writer_reservation_preserves_the_stream_retry_allowance() {
+        let (peer, path) = admitted_pair().await;
+        let mut peer = peer.into_transport();
+        let mut actor = writer_test_actor(path);
+        let id = StreamId::new(1).unwrap();
+        let (stream, _local) = duplex(64);
+        actor
+            .spawn_active_stream(
+                id,
+                Box::new(stream),
+                None,
+                None,
+                FlowReplicationBudget::unlimited(0),
+            )
+            .unwrap();
+        let permit = Arc::clone(&actor.send_budget)
+            .try_acquire_many_owned(3)
+            .unwrap();
+        actor
+            .queue_stream_data(id, b"tcp".to_vec(), permit)
+            .await
+            .unwrap();
+        actor.flush_stream(id).await.unwrap();
+        assert_eq!(
+            peer.receive_frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .header()
+                .frame_type(),
+            FrameType::StreamData
+        );
+        let reservation = Arc::clone(&actor.writer_budget)
+            .acquire_many_owned(actor.buffer_limit as u32)
+            .await
+            .unwrap();
+        for _ in 0..=MAX_RETRANSMISSION_ATTEMPTS {
+            tokio::time::advance(MAX_RETRANSMISSION_TIMEOUT).await;
+            actor.handle_retransmission_timeouts().await.unwrap();
+            assert_eq!(actor.streams[&id].retained[&0].attempts, 0);
+        }
+        drop(reservation);
+        tokio::time::advance(MAX_RETRANSMISSION_TIMEOUT).await;
+        actor.handle_retransmission_timeouts().await.unwrap();
+        assert_eq!(actor.streams[&id].retained[&0].attempts, 1);
+        let retry = peer.receive_frame().await.unwrap().unwrap();
+        assert_eq!(
+            Message::decode(retry.header().frame_type(), retry.payload(), actor.limits).unwrap(),
+            Message::StreamData(StreamData {
+                stream_id: id,
+                offset: 0,
+                flags: 0,
+                data: b"tcp".to_vec()
+            })
+        );
+        actor
+            .handle_stream_ack(StreamAck {
+                stream_id: id,
+                ranges: vec![AckRange { start: 0, end: 2 }],
+            })
+            .await
+            .unwrap();
+        assert!(actor.streams[&id].retained.is_empty());
+        actor.cleanup().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_close_controls_do_not_acknowledge_or_finish_a_path_on_peer_eof() {
+        let (ingress_key, egress_key) = keys();
+        let fail = Arc::new(AtomicBool::new(false));
+        let (_peer, path) = admitted_pair_for_with_failing_egress_write(
+            &ingress_key,
+            &egress_key,
+            57,
+            Arc::clone(&fail),
+            true,
+            false,
+        )
+        .await;
+        let path_id = path.path_id();
+        let mut actor = writer_test_actor(path);
+        fail.store(true, Ordering::Release);
+        actor
+            .handle_command(IngressCommand::Shutdown)
+            .await
+            .unwrap();
+        let stream_id = StreamId::new(1).unwrap();
+        let (stream, _local) = duplex(64);
+        actor
+            .spawn_active_stream(
+                stream_id,
+                Box::new(stream),
+                None,
+                None,
+                FlowReplicationBudget::unlimited(0),
+            )
+            .unwrap();
+        actor
+            .handle_stream_event(StreamEvent::LocalFin { stream_id })
+            .await
+            .unwrap();
+        actor.flush_business().await.unwrap();
+        assert_eq!(actor.session_control_sender.next_sequence(), 1);
+        let control = Message::SessionControlAck(ControlAck {
+            highest_contiguous: 0,
+            ranges: vec![],
+        });
+        let ack = PathFrame::new(
+            control.frame_type(),
+            FrameFlags::empty(),
+            actor.session_id,
+            path_id,
+            4,
+            control.encode(actor.limits).unwrap(),
+            actor.limits,
+        )
+        .unwrap();
+        assert!(matches!(
+            actor.handle_frame(path_id, ack).await,
+            Err(SessionRuntimeError::InvalidRuntimeLimit)
+        ));
+        assert_eq!(actor.session_control_sender.pending_len(), 1);
+
+        let before_empty = actor.writer_control_budget.available_permits();
+        actor
+            .send_message_on(
+                path_id,
+                Message::UdpDatagram(UdpDatagram {
+                    association_id: 1,
+                    datagram_seq: 0,
+                    payload: vec![],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            actor.writer_control_budget.available_permits(),
+            before_empty
+        );
+        assert_eq!(
+            actor.writer_budget.available_permits(),
+            actor.buffer_limit - 1
+        );
+        let (reply, closed) = oneshot::channel();
+        actor
+            .handle_command(IngressCommand::PathControl {
+                path_id,
+                close: true,
+                reply,
+            })
+            .await
+            .unwrap();
+        actor
+            .retire_path(path_id, false, PathTerminationReason::PeerEof, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            closed.await.unwrap(),
+            Err(SessionRuntimeError::PathClosed)
+        ));
+        assert_eq!(actor.writer_budget.available_permits(), actor.buffer_limit);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acknowledges_an_emitted_record_while_flush_is_pending_and_bounds_unsent_records() {
+        let (ingress_key, egress_key) = keys();
+        let fail = Arc::new(AtomicBool::new(false));
+        let (peer, path) = admitted_pair_for_with_failing_egress_write(
+            &ingress_key,
+            &egress_key,
+            55,
+            Arc::clone(&fail),
+            true,
+            true,
+        )
+        .await;
+        let mut peer = peer.into_transport();
+        let path_id = path.path_id();
+        let mut actor = writer_test_actor(path);
+        let id = StreamId::new(1).unwrap();
+        let (io, _local) = duplex(1024);
+        actor.observe_open(id, target("flush.test"), None);
+        actor
+            .spawn_active_stream(
+                id,
+                Box::new(io),
+                None,
+                None,
+                FlowReplicationBudget::unlimited(0),
+            )
+            .unwrap();
+        let send_data = |offset, len| {
+            Message::StreamData(StreamData {
+                stream_id: id,
+                offset,
+                flags: 0,
+                data: vec![7; len],
+            })
+        };
+        let (healthy_peer, healthy) = admitted_pair_for(&ingress_key, &egress_key, 56).await;
+        let healthy_id = healthy.path_id();
+        let mut healthy_peer = healthy_peer.into_transport();
+        actor
+            .add_erased_path(
+                ErasedAdmittedPath::from_egress(healthy),
+                MultipathPathObservation::default(),
+            )
+            .unwrap();
+        fail.store(true, Ordering::Release);
+        let start = Instant::now();
+        actor
+            .send_message_on(path_id, send_data(0, 128))
+            .await
+            .unwrap();
+        assert_eq!(
+            peer.receive_frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .header()
+                .frame_type(),
+            FrameType::StreamData
+        );
+        actor
+            .handle_stream_ack(StreamAck {
+                stream_id: id,
+                ranges: vec![AckRange { start: 0, end: 127 }],
+            })
+            .await
+            .unwrap();
+
+        let mut offset = 128u64;
+        while actor
+            .send_message_on(path_id, send_data(offset, 2048))
+            .await
+            .is_ok()
+        {
+            offset += 2048;
+        }
+        assert!(offset > 128 && offset <= actor.buffer_limit as u64 / 2);
+        let seq = actor.path_io[&path_id].next_frame_seq;
+        assert!(matches!(
+            actor
+                .send_message_on(path_id, send_data(offset, 2048))
+                .await,
+            Err(SessionRuntimeError::WireBudgetExhausted)
+        ));
+        assert_eq!(actor.path_io[&path_id].next_frame_seq, seq);
+        assert!(matches!(
+            actor
+                .handle_stream_ack(StreamAck {
+                    stream_id: id,
+                    ranges: vec![AckRange {
+                        start: 128,
+                        end: 128
+                    }]
+                })
+                .await,
+            Err(SessionRuntimeError::SessionTrustFailure)
+        ));
+        actor
+            .handle_heartbeat(healthy_id, Heartbeat { control_seq: 0 })
+            .await
+            .unwrap();
+        assert_eq!(
+            healthy_peer
+                .receive_frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .header()
+                .frame_type(),
+            FrameType::ControlAck
+        );
+        actor
+            .send_message_on(healthy_id, send_data(offset, 2048))
+            .await
+            .unwrap();
+        assert_eq!(
+            healthy_peer
+                .receive_frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .header()
+                .frame_type(),
+            FrameType::StreamData
+        );
+        actor
+            .handle_stream_ack(StreamAck {
+                stream_id: id,
+                ranges: vec![AckRange {
+                    start: offset,
+                    end: offset + 2047,
+                }],
+            })
+            .await
+            .unwrap();
+        actor.publish_snapshot(false);
+        assert_eq!(actor.snapshots.borrow().bytes_sent, 128 + 2048);
+        assert_eq!(
+            actor.snapshots.borrow().streams[&id].bytes_acked,
+            128 + 2048
+        );
+        assert!(start.elapsed() < PATH_WRITE_TIMEOUT);
+        actor.cleanup().await;
+        assert_eq!(actor.writer_budget.available_permits(), actor.buffer_limit);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn business_response_path_failure_keeps_the_other_path_alive() {
         for stall in [false, true] {
             tokio::time::timeout(Duration::from_secs(6), async {
@@ -8070,6 +8545,7 @@ mod tests {
                         301,
                         Arc::clone(&fail),
                         stall,
+                        false,
                     )
                     .await;
                 let factory = EchoFactory::default();
@@ -8104,6 +8580,7 @@ mod tests {
                 // Path 301 is first in the control-copy order. Its writer fails
                 // after admission, so the Egress response must be retried over
                 // Path 302 instead of closing the Session.
+                let started = Instant::now();
                 fail.store(true, Ordering::Release);
                 let mut stream = tokio::time::timeout(
                     Duration::from_secs(4),
@@ -8116,6 +8593,17 @@ mod tests {
                 let mut echoed = [0_u8; 14];
                 stream.read_exact(&mut echoed).await.unwrap();
                 assert_eq!(&echoed, b"surviving-path");
+                if stall {
+                    assert!(
+                        started.elapsed() < PATH_WRITE_TIMEOUT,
+                        "healthy Path waited for the stalled writer"
+                    );
+                    assert_eq!(egress_controller.snapshot().ready_paths, 2);
+                }
+                tokio::join!(
+                    ingress.wait_path_closed(PathId::new(301)),
+                    egress_controller.wait_path_closed(PathId::new(301))
+                );
                 assert!(!ingress.snapshot().closed);
                 assert_eq!(ingress.snapshot().ready_paths, 1);
                 assert_eq!(egress_controller.snapshot().ready_paths, 1);
@@ -9173,30 +9661,22 @@ mod tests {
             AckRange { start: 0, end: 4 },
             AckRange { start: 10, end: 14 },
         ];
-        assert!(
-            SessionActor::<WriteHalf<DuplexStream>>::ack_range_is_emitted(
-                &emitted,
-                AckRange { start: 1, end: 4 }
-            )
-        );
-        assert!(
-            SessionActor::<WriteHalf<DuplexStream>>::ack_range_is_emitted(
-                &emitted,
-                AckRange { start: 10, end: 14 }
-            )
-        );
-        assert!(
-            !SessionActor::<WriteHalf<DuplexStream>>::ack_range_is_emitted(
-                &emitted,
-                AckRange { start: 5, end: 10 }
-            )
-        );
-        assert!(
-            !SessionActor::<WriteHalf<DuplexStream>>::ack_range_is_emitted(
-                &emitted,
-                AckRange { start: 0, end: 15 }
-            )
-        );
+        assert!(SessionActor::ack_range_is_emitted(
+            &emitted,
+            AckRange { start: 1, end: 4 }
+        ));
+        assert!(SessionActor::ack_range_is_emitted(
+            &emitted,
+            AckRange { start: 10, end: 14 }
+        ));
+        assert!(!SessionActor::ack_range_is_emitted(
+            &emitted,
+            AckRange { start: 5, end: 10 }
+        ));
+        assert!(!SessionActor::ack_range_is_emitted(
+            &emitted,
+            AckRange { start: 0, end: 15 }
+        ));
     }
 
     #[tokio::test]
@@ -9712,6 +10192,7 @@ mod tests {
                             .await
                             .unwrap();
                         actor.flush_business().await.unwrap();
+                        actor.udp_drained.notified().await;
                         actor.finish_pending_udp_closes().await.unwrap();
                         assert_eq!(closed.await.unwrap(), Ok(()));
                     }
