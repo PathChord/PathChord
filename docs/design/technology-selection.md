@@ -71,6 +71,9 @@ pathchord-egressd     Egress service entry point
 
 `pathchord-core` must not depend on Linux, Windows, FreeBSD, subscription formats, or listener implementations. Platform adapters communicate through narrow traits for byte transport, local sockets, target dialing, and process metadata.
 
+Each daemon owns its startup and uses shared diagnostics directly. Their
+production dependency trees follow the role split.
+
 ## Ingress control plane and observability
 
 Ingress owns a typed command/query service for mutable node metadata,
@@ -130,6 +133,10 @@ Each Path owns an independent Noise session and transport cipher state. The reco
 - report authentication failure as a Path failure;
 - never reuse transport cipher state across Paths.
 
+Each Path has an ordered, bounded writer. Session routing reads a compact
+admission view. Detailed observations reflect changes to Paths and Streams
+within the same published Session snapshot.
+
 Clatter owns the IK state machine, X25519 secret/DH-output containers, and transport cipher states. Its secret-bearing containers zeroize on drop. The SHA-256/HMAC adapter uses Orion with zeroization enabled so keyed hash state, chaining-key intermediates, and HMAC pads are cleared as well. PathChord explicitly clears live transport ciphers on teardown and freezes deterministic compatibility vectors in the wire profile. The record layer uses a bounded replay window whose size and retention semantics accommodate Session-level ACK retention and retransmission behavior.
 
 The implementation must not reuse WireGuard key material or treat the Transit Proxy as an authenticated peer.
@@ -146,6 +153,12 @@ defines the boundary between policy compilation and runtime evaluation.
 ## Configuration and hot reload
 
 Human configuration is parsed into typed data, validated, normalized, and compiled into an immutable snapshot. Snapshot replacement is atomic. Static Egress topology, Transit bindings, common Path requirements, resolved TrafficPolicies, and local key material remain startup configuration; Transit Proxy membership and compiled dynamic rules may be hot reloaded according to the configuration rules.
+
+The Ingress probe scheduler follows the applied policy's presence, period and
+parameters together. Subscription refresh recovery ties the durable revision
+to its cache. Publishing one source preserves other nodes' administrative
+metadata and probe history. The local control store commits changed rows and
+event additions in order while independent forwarding tasks can progress.
 
 SQLite transactions are used for Egress authorization changes. The running Egress process owns the database and publishes the resulting generation to its in-memory authorization snapshot.
 

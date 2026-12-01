@@ -3,6 +3,7 @@
 mod local_protocol;
 mod local_server;
 mod metrics_export;
+mod shutdown;
 mod web_gateway;
 
 pub use local_protocol::{
@@ -13,6 +14,7 @@ pub use local_protocol::{
 pub use local_server::{
     DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS, LocalControlServer, LocalServerError,
 };
+pub use shutdown::{service_shutdown_signal, wait_for_shutdown};
 pub use web_gateway::{
     SharedManagementDispatcher, WebBearerToken, WebGateway, WebGatewayConfig, WebGatewayError,
 };

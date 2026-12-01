@@ -355,7 +355,15 @@ pub struct SubscriptionState {
     pub refresh_state: SubscriptionRefreshState,
     pub last_error: Option<String>,
     pub cache_metadata: BTreeMap<String, String>,
+    pub(crate) cache_commit: Option<String>,
     pub last_refresh_at_ms: Option<u64>,
+}
+
+impl SubscriptionState {
+    #[must_use]
+    pub fn cache_commit(&self) -> Option<&str> {
+        self.cache_commit.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1419,6 +1427,7 @@ pub enum ControlError {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CachedCommand {
+    pub(crate) dirty: bool,
     pub(crate) fingerprint: String,
     pub(crate) receipt: MutationReceipt,
     pub(crate) created_at_ms: u64,
@@ -1457,19 +1466,19 @@ pub struct IngressControlService {
 }
 
 #[derive(Clone)]
-struct DurableCheckpoint {
-    snapshot: IngressControlSnapshot,
-    declarative_subscriptions: BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
+pub(crate) struct DurableCheckpoint {
+    pub(crate) snapshot: IngressControlSnapshot,
+    pub(crate) declarative_subscriptions: BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
     declarative_initialized: bool,
     events: VecDeque<ControlEvent>,
-    refresh_queue: VecDeque<SubscriptionId>,
+    pub(crate) refresh_queue: VecDeque<SubscriptionId>,
     request_cache: HashMap<(String, RequestId), CachedCommand>,
     next_event_id: u64,
     last_observation_gap: Option<u64>,
 }
 
 /// Tracks the last declaration without storing a second copy of its source URL.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DeclarativeSubscriptionBaseline {
     pub(crate) fingerprint: String,
     pub(crate) deleted: bool,
@@ -1520,6 +1529,7 @@ impl IngressControlService {
         response: &pathchord_core::management::ResponseEnvelope,
     ) {
         if let Some(cached) = self.request_cache.get_mut(&(actor.to_owned(), request_id)) {
+            cached.dirty = true;
             cached.response_fingerprint = Some(fingerprint);
             cached.response = Some(response.clone());
         }
@@ -1550,6 +1560,7 @@ impl IngressControlService {
         self.request_cache.insert(
             (actor.to_owned(), request_id),
             CachedCommand {
+                dirty: true,
                 fingerprint: fingerprint.clone(),
                 receipt: MutationReceipt {
                     generation,
@@ -1771,6 +1782,7 @@ impl IngressControlService {
                             refresh_state: SubscriptionRefreshState::Idle,
                             last_error: None,
                             cache_metadata: BTreeMap::new(),
+                            cache_commit: None,
                             last_refresh_at_ms: None,
                         },
                     );
@@ -1784,7 +1796,7 @@ impl IngressControlService {
             .saturating_add(u64::from(changed))
             .max(generation);
         self.declarative_initialized = true;
-        if let Err(error) = self.persist(None) {
+        if let Err(error) = self.persist_changes(Some(&checkpoint), None) {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
@@ -2146,6 +2158,11 @@ impl IngressControlService {
     }
 
     #[must_use]
+    pub fn node_admin(&self, id: &NodeId) -> Option<&NodeAdminState> {
+        self.snapshot.nodes.get(id)
+    }
+
+    #[must_use]
     pub fn observation_handle(&self) -> IngressObservationHandle {
         IngressObservationHandle {
             state: Arc::clone(&self.observations),
@@ -2321,7 +2338,9 @@ impl IngressControlService {
         if pending.is_empty() && !overflow {
             return Ok(());
         }
-        let checkpoint = self.durable_checkpoint();
+        let previous_id = self.next_event_id;
+        let previous_gap = self.last_observation_gap;
+        let previous_len = self.events.len();
         if overflow {
             self.next_event_id = self.next_event_id.saturating_add(1);
             self.last_observation_gap = Some(self.next_event_id);
@@ -2336,12 +2355,15 @@ impl IngressControlService {
                 emitted_at_ms: Some(event.emitted_at_ms),
                 payload: event.payload.clone(),
             });
-            if self.events.len() > MAX_EVENT_COUNT {
-                self.events.pop_front();
-            }
         }
-        if let Err(error) = self.persist(None) {
-            self.restore_checkpoint(checkpoint);
+        if let Some(store) = &self.store
+            && store
+                .commit_observations(self.next_event_id, &self.events)
+                .is_err()
+        {
+            self.events.truncate(previous_len);
+            self.next_event_id = previous_id;
+            self.last_observation_gap = previous_gap;
             let mut observations = self
                 .observations
                 .lock()
@@ -2354,8 +2376,10 @@ impl IngressControlService {
                 observations.pending_overflow = true;
             }
             observations.pending_overflow |= overflow;
-            return Err(error);
+            return Err(ControlError::PersistenceUnavailable);
         }
+        self.events
+            .drain(..self.events.len().saturating_sub(MAX_EVENT_COUNT));
         Ok(())
     }
 
@@ -2443,13 +2467,16 @@ impl IngressControlService {
         self.snapshot
             .nodes
             .insert(node_id, NodeAdminState::default());
-        if let Err(error) = self.persist(Some(AuditRecord::new(
-            "runtime",
-            None,
-            "node.add",
-            resource_id,
-            self.snapshot.generation,
-        ))) {
+        if let Err(error) = self.persist_changes(
+            Some(&checkpoint),
+            Some(AuditRecord::new(
+                "runtime",
+                None,
+                "node.add",
+                resource_id,
+                self.snapshot.generation,
+            )),
+        ) {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
@@ -2467,13 +2494,16 @@ impl IngressControlService {
             observations.nodes.remove(node_id);
             touch_observations(&mut observations);
         }
-        if let Err(error) = self.persist(Some(AuditRecord::new(
-            "runtime",
-            None,
-            "node.remove",
-            node_id.0.clone(),
-            self.snapshot.generation,
-        ))) {
+        if let Err(error) = self.persist_changes(
+            Some(&checkpoint),
+            Some(AuditRecord::new(
+                "runtime",
+                None,
+                "node.remove",
+                node_id.0.clone(),
+                self.snapshot.generation,
+            )),
+        ) {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
@@ -2531,6 +2561,7 @@ impl IngressControlService {
                 refresh_state: SubscriptionRefreshState::Idle,
                 last_error: None,
                 cache_metadata: BTreeMap::new(),
+                cache_commit: None,
                 last_refresh_at_ms: None,
             },
         );
@@ -2793,6 +2824,17 @@ impl IngressControlService {
         success: bool,
         error: Option<String>,
     ) -> Result<MutationReceipt, ControlError> {
+        self.complete_subscription_refresh_with_cache(id, success, error, None)
+    }
+
+    /// Commit the cache receipt and success revision in the same transaction.
+    pub fn complete_subscription_refresh_with_cache(
+        &mut self,
+        id: &SubscriptionId,
+        success: bool,
+        error: Option<String>,
+        cache_commit: Option<&str>,
+    ) -> Result<MutationReceipt, ControlError> {
         let checkpoint = self.durable_checkpoint();
         let subscription = self
             .snapshot
@@ -2801,6 +2843,8 @@ impl IngressControlService {
             .ok_or_else(|| ControlError::SubscriptionNotFound(id.clone()))?;
         self.refresh_queue.retain(|queued| queued != id);
         if success {
+            subscription.cache_metadata.remove("cache_diagnostic");
+            subscription.cache_commit = cache_commit.map(str::to_owned);
             subscription.revision += 1;
             subscription.refresh_state = SubscriptionRefreshState::Healthy;
             subscription.last_error = None;
@@ -2884,12 +2928,21 @@ impl IngressControlService {
         self.last_observation_gap = checkpoint.last_observation_gap;
     }
 
-    fn persist(&self, audit: Option<AuditRecord>) -> Result<(), ControlError> {
+    fn persist(&mut self, audit: Option<AuditRecord>) -> Result<(), ControlError> {
+        self.persist_changes(None, audit)
+    }
+
+    fn persist_changes(
+        &mut self,
+        before: Option<&DurableCheckpoint>,
+        audit: Option<AuditRecord>,
+    ) -> Result<(), ControlError> {
         let Some(store) = &self.store else {
             return Ok(());
         };
         store
             .commit(StoreCommit {
+                before,
                 snapshot: &self.snapshot,
                 declarative_subscriptions: &self.declarative_subscriptions,
                 declarative_initialized: self.declarative_initialized,
@@ -2899,7 +2952,11 @@ impl IngressControlService {
                 next_event_id: self.next_event_id,
                 audit,
             })
-            .map_err(|_| ControlError::PersistenceUnavailable)
+            .map_err(|_| ControlError::PersistenceUnavailable)?;
+        for cached in self.request_cache.values_mut() {
+            cached.dirty = false;
+        }
+        Ok(())
     }
 
     fn persist_or_restore(
@@ -2907,7 +2964,7 @@ impl IngressControlService {
         checkpoint: DurableCheckpoint,
         audit: AuditRecord,
     ) -> Result<(), ControlError> {
-        if let Err(error) = self.persist(Some(audit)) {
+        if let Err(error) = self.persist_changes(Some(&checkpoint), Some(audit)) {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
@@ -2980,6 +3037,7 @@ impl IngressControlService {
         self.request_cache.insert(
             (actor.to_owned(), request_id),
             CachedCommand {
+                dirty: true,
                 fingerprint: fingerprint_digest(&fingerprint),
                 receipt,
                 created_at_ms: now_ms(),
@@ -3166,6 +3224,7 @@ mod tests {
     #[test]
     fn request_cache_requires_both_elapsed_time_and_superseded_generation_to_expire() {
         let cached = CachedCommand {
+            dirty: false,
             fingerprint: "request".into(),
             receipt: MutationReceipt {
                 generation: 5,

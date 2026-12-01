@@ -65,6 +65,7 @@ pub struct StaticReloadOutcome {
 }
 
 pub struct PreparedStaticReload {
+    probe: Option<crate::TransitProbeConfig>,
     base_generation: u64,
     compiled: CompiledPolicy,
     configs: BTreeMap<TransitProxyId, TransitProxyConfig>,
@@ -554,6 +555,10 @@ impl IngressDataPlane {
         for id in egresses.keys() {
             runtime.set_egress(id.clone(), EgressRuntimeStatus::default());
         }
+        let mut probes = crate::node_probe::ProbeStore::default();
+        probes.configure(crate::TransitProbeConfig::from_policy(
+            policy.node_probe.as_ref(),
+        )?);
         Ok(Self {
             ingress_id: config.ingress_id,
             identity: Arc::new(config.identity),
@@ -572,7 +577,7 @@ impl IngressDataPlane {
             path_connect_timeout: config.path_connect_timeout,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             retired_paths: Mutex::new(JoinSet::new()),
-            probes: Mutex::new(crate::node_probe::ProbeStore::default()),
+            probes: Mutex::new(probes),
             probe_running: Mutex::new(()),
             diagnostics: Arc::new(
                 DiagnosticHistory::new(DiagnosticRole::Ingress)
@@ -776,6 +781,7 @@ impl IngressDataPlane {
             prepared.insert(id.clone(), adapter);
         }
         Ok(PreparedStaticReload {
+            probe: crate::TransitProbeConfig::from_policy(snapshot.config().node_probe.as_ref())?,
             base_generation: generation,
             compiled,
             configs: desired,
@@ -932,6 +938,7 @@ impl IngressDataPlane {
                 }
             }
         }
+        probes.configure(prepared.probe);
         *configs = prepared.configs;
         *adapters = next_adapters;
         *runtime = next_runtime;
@@ -982,6 +989,35 @@ impl IngressDataPlane {
         Ok(())
     }
 
+    /// Runs scheduled probes until the caller drops this future at shutdown.
+    pub async fn run_node_probes(&self) {
+        let mut policies = self.probes.lock().await.config.subscribe();
+        loop {
+            let interval = policies
+                .borrow_and_update()
+                .as_ref()
+                .map(|policy| policy.interval);
+            let Some(interval) = interval else {
+                if policies.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            };
+            let mut timer = tokio::time::interval(interval);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tokio::select! {
+                biased;
+                _ = policies.changed() => {},
+                () = async {
+                    loop {
+                        timer.tick().await;
+                        self.probe_transits().await;
+                    }
+                } => return,
+            }
+        }
+    }
+
     pub async fn probe_transits(&self) {
         let Ok(_running) = self.probe_running.try_lock() else {
             return;
@@ -989,7 +1025,7 @@ impl IngressDataPlane {
         let (config, candidates) = {
             let _configuration = self.configuration_gate.read().await;
             let mut probes = self.probes.lock().await;
-            let Some(config) = probes.config.clone() else {
+            let Some(config) = probes.config.borrow().clone() else {
                 return;
             };
             let adapters: Vec<_> = self
@@ -1047,7 +1083,7 @@ impl IngressDataPlane {
         let runtime = self.runtime.read().await;
         let mut probes = self.probes.lock().await;
         probes.finish_batch();
-        if probes.config.as_ref() != Some(&config) {
+        if probes.config.borrow().as_ref() != Some(&config) {
             return;
         }
         for (id, outcome) in results {
@@ -1153,6 +1189,10 @@ impl IngressDataPlane {
                 .as_ref()
                 .is_none_or(|next| !old.same_connection(next))
         });
+        let same_admission = previous
+            .as_ref()
+            .zip(admission.as_ref())
+            .is_some_and(|(old, next)| old.revocation().same(&next.revocation()));
         let mut path_draining = false;
         for slot in self.sessions.values() {
             if slot
@@ -1178,11 +1218,20 @@ impl IngressDataPlane {
             }
         }
         let id = config.id.clone();
-        self.probes.lock().await.forget(&id);
+        if !same_admission || blocked {
+            self.probes.lock().await.forget(&id);
+        }
         let mut configs = self.dynamic_transit_configs.write().await;
         let mut adapters = self.transit_adapters.write().await;
         let mut admissions = self.dynamic_admissions.write().await;
         let mut runtime = self.runtime.write().await;
+        if let Some(current) = runtime.transit_proxy(&id) {
+            status.labels.clone_from(&current.labels);
+            status.tags.clone_from(&current.tags);
+            if same_admission {
+                status.selection_score = current.selection_score;
+            }
+        }
         if let Some(previous) = admissions.remove(&id)
             && admission
                 .as_ref()
@@ -1240,6 +1289,10 @@ impl IngressDataPlane {
         let mut configs = self.dynamic_transit_configs.write().await;
         let admissions = self.dynamic_admissions.read().await;
         let mut runtime = self.runtime.write().await;
+        if let Some(current) = runtime.transit_proxy(&config.id) {
+            status.labels.clone_from(&current.labels);
+            status.tags.clone_from(&current.tags);
+        }
         if status.state != RuntimeNodeState::Ready
             && let Some(admission) = admissions.get(&config.id)
         {
@@ -1301,9 +1354,10 @@ impl IngressDataPlane {
     /// Releases a previously blocked source only after a worker has verified
     /// and refreshed its current full specification while holding the control
     /// dispatcher lock. Existing draining nodes are republished by the worker.
-    pub async fn allow_subscription_after_refresh(&self, subscription: &str) {
+    pub async fn allow_subscription_after_refresh(&self, subscription: &str) -> bool {
         let _configuration = self.configuration_gate.write().await;
-        self.blocked_subscriptions
+        let was_blocked = self
+            .blocked_subscriptions
             .write()
             .await
             .remove(subscription);
@@ -1323,6 +1377,7 @@ impl IngressDataPlane {
                 runtime.set_transit_proxy(config.id.clone(), status);
             }
         }
+        was_blocked
     }
 
     /// Initializes visibility from durable control state before any listener
@@ -1348,6 +1403,24 @@ impl IngressDataPlane {
         status.tags = tags;
         runtime.set_transit_proxy(id.clone(), status);
         true
+    }
+
+    pub(crate) async fn node_admin_transaction<T>(
+        &self,
+        id: &TransitProxyId,
+        commit: impl FnOnce() -> (T, Option<crate::NodeAdminState>) + Send,
+    ) -> T {
+        let _configuration = self.configuration_gate.write().await;
+        let mut runtime = self.runtime.write().await;
+        let (result, admin) = commit();
+        if let Some(admin) = admin
+            && let Some(mut status) = runtime.transit_proxy(id).cloned()
+        {
+            status.labels = admin.labels;
+            status.tags = admin.tags;
+            runtime.set_transit_proxy(id.clone(), status);
+        }
+        result
     }
 
     pub async fn drain_transit(&self, id: &TransitProxyId) {
@@ -1387,6 +1460,28 @@ impl IngressDataPlane {
     /// adapter behind an existing dynamic node identity.
     pub async fn retire_replaced_transit_paths(&self, ids: &[TransitProxyId]) {
         let _configuration = self.configuration_gate.write().await;
+        self.retire_replaced_transit_paths_inner(ids).await;
+    }
+
+    /// Withdraw only identities affected by this refresh before replacing
+    /// their cache and adapters. Other nodes keep their live admissions.
+    pub async fn suspend_dynamic_transit(&self, ids: &[TransitProxyId]) {
+        let _configuration = self.configuration_gate.write().await;
+        {
+            let admissions = self.dynamic_admissions.read().await;
+            let mut runtime = self.runtime.write().await;
+            let mut probes = self.probes.lock().await;
+            for id in ids {
+                if let Some(admission) = admissions.get(id) {
+                    admission.revocation().revoke();
+                    probes.forget(id);
+                    if let Some(mut status) = runtime.transit_proxy(id).cloned() {
+                        status.state = RuntimeNodeState::Draining;
+                        runtime.set_transit_proxy(id.clone(), status);
+                    }
+                }
+            }
+        }
         self.retire_replaced_transit_paths_inner(ids).await;
     }
 

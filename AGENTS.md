@@ -4,15 +4,16 @@
 
 PathChord has a runnable Rust implementation. Implementation and validation evidence is recorded in `openspec/implementation-status.md`; pending work is tracked as OpenSpec changes. `README.md` defines the project vocabulary and links the documentation sets. The `docs/design/` directory contains durable architecture and design decisions, and `docs/guides/` contains user-facing configuration and operation guides. `openspec/specs/` contains capability-based behavioral and format contracts, and `openspec/changes/` contains change proposals, designs, deltas, tasks, and supporting research. The root Cargo workspace contains protocol primitives and test fixtures under `crates/`.
 
-The Rust layout separates `pathchord-core`, `pathchord-noise`, `pathchord-path`, `pathchord-policy`, `pathchord-transit`, `pathchord-egress`, `pathchord-ingress`, and `pathchord-cli`. Keep `pathchord-core` independent of platforms, subscription formats, and listener implementations.
+The Rust workspace separates the protocol, Noise, Path, policy, Transit and role runtimes. `pathchord-config` and `pathchord-control` contain shared configuration and management code. Keep `pathchord-core` independent of platforms, subscription formats, and listener implementations. The shipped role daemons must build independently of the legacy `pathchord-cli` crate and of the other role's runtime.
 
 ## Build, test, and development commands
 
-The CLI starts the Ingress/Egress runtimes and exposes local control commands. Run the workspace quality gates with:
+The Ingress and Egress daemons each own their startup. `pathchordctl` exposes local control commands. Build the role binaries used by process tests and run the workspace quality gates with:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --workspace --bins
 cargo test --locked --workspace --all-targets
 ```
 

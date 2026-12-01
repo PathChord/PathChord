@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-01.
+Status snapshot: 2026-12-02.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -29,6 +29,34 @@ TCP/UDP loopback fixture, and interrupted adoption recovery. Windows GNU
 cross-checks for the CLI and Egress compile their platform-specific paths.
 Native package lifecycle and deployed interoperability evidence are recorded
 separately.
+
+## Runtime state publication and role isolation
+
+The [runtime state publication change](changes/isolate-runtime-state-publication/)
+links the subscription cache replacement to the SQLite success revision. The
+ordinary private cache retains its v3 format. A transitional file records both
+versions during commit and recovery selects the version matching the durable
+receipt. Independent probes follow the applied policy, and dynamic publication
+updates changed nodes while preserving administrator metadata.
+
+On Linux loopback the probe target received three connections in 3.2 seconds
+after hot-adding a one-second probe, matching a cold start. It received zero
+in equal windows after increasing the interval to 30 seconds and after removing
+the policy. A failed cache replacement retained revision zero. A subsequent
+successful refresh advanced it to one, and another replacement failure preserved
+revision one and its successful receipt. SQLite rollback and restart recovery
+are also covered by deterministic tests.
+
+A two-source daemon fixture changed the credentials of source A during a probe
+of source B. An administrator-tagged CONNECT through B succeeded and its
+delayed sample joined the previous sample after A advanced from revision one
+to two.
+
+With 4,096 nodes, flushing one observation changed two database rows (event
+and replay cursor). Patching one node changed five rows, including the audit
+and idempotency records. A blocked control writer allowed independent I/O to
+progress on a single Tokio worker. Both service binaries pass the production
+dependency-tree isolation check.
 
 ## Runtime data-flow fixes
 

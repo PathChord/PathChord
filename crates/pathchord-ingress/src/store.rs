@@ -6,14 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pathchord_core::RequestId;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use thiserror::Error;
 
 use crate::control::{
     CachedCommand, ControlEvent, ControlEventKind, DeclarativeSubscriptionBaseline,
-    IngressControlSnapshot, MAX_EVENT_COUNT, MAX_NODE_COUNT, MAX_REQUEST_CACHE_COUNT,
-    MAX_SUBSCRIPTION_COUNT, MutationReceipt, NodeAdminState, NodeId, REQUEST_CACHE_TTL_MS,
-    SubscriptionId, SubscriptionRefreshState, SubscriptionSpec, SubscriptionState,
+    DurableCheckpoint, IngressControlSnapshot, MAX_EVENT_COUNT, MAX_NODE_COUNT,
+    MAX_REQUEST_CACHE_COUNT, MAX_SUBSCRIPTION_COUNT, MutationReceipt, NodeAdminState, NodeId,
+    REQUEST_CACHE_TTL_MS, SubscriptionId, SubscriptionRefreshState, SubscriptionSpec,
+    SubscriptionState,
 };
 
 const MAX_AUDIT_ROWS: usize = 100_000;
@@ -49,6 +50,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     refresh_state TEXT NOT NULL,
     last_error TEXT,
     cache_metadata_json TEXT NOT NULL,
+    cache_commit TEXT CHECK (length(cache_commit) = 32),
     last_refresh_at_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS declarative_subscriptions (
@@ -99,7 +101,7 @@ CREATE TABLE IF NOT EXISTS control_audit (
 );
 "#;
 
-const SUBSCRIPTION_SCHEMA_MIGRATIONS: [(&str, &str); 9] = [
+const SUBSCRIPTION_SCHEMA_MIGRATIONS: [(&str, &str); 10] = [
     (
         "source_url",
         "ALTER TABLE subscriptions ADD COLUMN source_url TEXT NOT NULL DEFAULT 'https://legacy.invalid/subscription'",
@@ -127,6 +129,10 @@ const SUBSCRIPTION_SCHEMA_MIGRATIONS: [(&str, &str); 9] = [
     (
         "refresh_backoff_seconds",
         "ALTER TABLE subscriptions ADD COLUMN refresh_backoff_seconds INTEGER NOT NULL DEFAULT 5 CHECK (refresh_backoff_seconds BETWEEN 1 AND 3600)",
+    ),
+    (
+        "cache_commit",
+        "ALTER TABLE subscriptions ADD COLUMN cache_commit TEXT CHECK (length(cache_commit) = 32)",
     ),
     (
         "cache_path",
@@ -303,6 +309,7 @@ pub(crate) struct AuditRecord {
 }
 
 pub(crate) struct StoreCommit<'a> {
+    pub(crate) before: Option<&'a DurableCheckpoint>,
     pub(crate) snapshot: &'a IngressControlSnapshot,
     pub(crate) declarative_subscriptions:
         &'a BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
@@ -484,7 +491,7 @@ impl IngressControlStore {
 
         let mut subscriptions = BTreeMap::new();
         let mut statement = connection.prepare(
-            "SELECT subscription_id, source_type, display_name, source_url, credentials_ref, refresh_interval_seconds, refresh_timeout_seconds, refresh_max_attempts, refresh_backoff_seconds, cache_path, cache_max_age_seconds, enabled, revision, refresh_state, last_error, cache_metadata_json, last_refresh_at_ms, user_agent FROM subscriptions ORDER BY subscription_id LIMIT ?1",
+            "SELECT subscription_id, source_type, display_name, source_url, credentials_ref, refresh_interval_seconds, refresh_timeout_seconds, refresh_max_attempts, refresh_backoff_seconds, cache_path, cache_max_age_seconds, enabled, revision, refresh_state, last_error, cache_metadata_json, last_refresh_at_ms, user_agent, cache_commit FROM subscriptions ORDER BY subscription_id LIMIT ?1",
         )?;
         let rows = statement.query_map(
             [i64::try_from(MAX_SUBSCRIPTION_COUNT + 1).unwrap()],
@@ -508,6 +515,7 @@ impl IngressControlStore {
                     row.get::<_, String>(15)?,
                     row.get::<_, Option<i64>>(16)?,
                     row.get::<_, Option<String>>(17)?,
+                    row.get::<_, Option<String>>(18)?,
                 ))
             },
         )?;
@@ -531,6 +539,7 @@ impl IngressControlStore {
                 cache_metadata_json,
                 last,
                 user_agent,
+                cache_commit,
             ) = row?;
             if subscriptions.len() >= MAX_SUBSCRIPTION_COUNT {
                 return Err(IngressControlStoreError::InvalidState);
@@ -580,6 +589,7 @@ impl IngressControlStore {
                     refresh_state: decode_refresh_state(&refresh)?,
                     last_error: error,
                     cache_metadata,
+                    cache_commit,
                     last_refresh_at_ms: last.map(to_u64).transpose()?,
                 },
             );
@@ -678,6 +688,7 @@ impl IngressControlStore {
             request_cache.insert(
                 (actor, parse_request_id(&request_id)?),
                 CachedCommand {
+                    dirty: false,
                     fingerprint,
                     receipt: MutationReceipt {
                         generation: to_u64(generation)?,
@@ -742,12 +753,72 @@ impl IngressControlStore {
         })
     }
 
-    pub(crate) fn commit(&self, state: StoreCommit<'_>) -> Result<(), IngressControlStoreError> {
+    fn write_transaction(
+        &self,
+        write: impl FnOnce(&Transaction<'_>) -> Result<(), IngressControlStoreError>,
+    ) -> Result<(), IngressControlStoreError> {
         #[cfg(test)]
         if self.fail_next_commit.swap(false, Ordering::AcqRel) {
             return Err(IngressControlStoreError::InvalidState);
         }
+        let commit = || {
+            let mut connection = self
+                .connection
+                .lock()
+                .map_err(|_| IngressControlStoreError::Lock)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            write(&transaction)?;
+            transaction.commit()?;
+            Ok(())
+        };
+        // The daemon uses a multi-thread executor. Yield its worker to network
+        // tasks while the serialized SQLite writer waits for locks or storage.
+        match tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()) {
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(commit),
+            _ => commit(),
+        }
+    }
+
+    pub(crate) fn commit_observations(
+        &self,
+        next_event_id: u64,
+        events: &VecDeque<ControlEvent>,
+    ) -> Result<(), IngressControlStoreError> {
+        self.write_transaction(|transaction| {
+            transaction.execute(
+                "UPDATE control_metadata SET next_event_id=?1 WHERE singleton=1",
+                [to_i64(next_event_id)?],
+            )?;
+            append_events(transaction, events)
+        })
+    }
+
+    pub(crate) fn commit(&self, state: StoreCommit<'_>) -> Result<(), IngressControlStoreError> {
+        self.write_transaction(|transaction| state.write(transaction))
+    }
+
+    pub fn audit_count(&self) -> Result<u64, IngressControlStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| IngressControlStoreError::Lock)?;
+        let count = connection.query_row("SELECT COUNT(*) FROM control_audit", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        to_u64(count)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_commit(&self) {
+        self.fail_next_commit.store(true, Ordering::Release);
+    }
+}
+
+impl StoreCommit<'_> {
+    fn write(self, transaction: &Transaction<'_>) -> Result<(), IngressControlStoreError> {
         let StoreCommit {
+            before,
             snapshot,
             declarative_subscriptions,
             declarative_initialized,
@@ -756,7 +827,7 @@ impl IngressControlStore {
             request_cache,
             next_event_id,
             audit,
-        } = state;
+        } = self;
         if snapshot.nodes.len() > MAX_NODE_COUNT
             || snapshot.subscriptions.len() > MAX_SUBSCRIPTION_COUNT
             || declarative_subscriptions.len() > MAX_SUBSCRIPTION_COUNT
@@ -766,37 +837,154 @@ impl IngressControlStore {
         {
             return Err(IngressControlStoreError::InvalidState);
         }
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| IngressControlStoreError::Lock)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "UPDATE control_metadata SET generation = ?1, next_event_id = ?2, declarative_initialized = ?3 WHERE singleton = 1",
             params![to_i64(snapshot.generation)?, to_i64(next_event_id)?, i64::from(declarative_initialized)],
         )?;
 
-        transaction.execute("DELETE FROM node_admin", [])?;
-        for (id, state) in &snapshot.nodes {
+        if let Some(before) = before {
+            write_inventory_changes(
+                transaction,
+                before,
+                snapshot,
+                declarative_subscriptions,
+                refresh_queue,
+            )?;
+        }
+
+        let now = now_ms();
+        transaction.execute(
+            "DELETE FROM request_cache WHERE generation < ?1 AND created_at_ms < ?2",
+            params![
+                to_i64(snapshot.generation)?,
+                to_i64(now.saturating_sub(REQUEST_CACHE_TTL_MS))?
+            ],
+        )?;
+        for ((actor, request_id), cached) in request_cache
+            .iter()
+            .filter(|(_, cached)| cached.dirty && cached.is_live(snapshot.generation, now))
+        {
             transaction.execute(
-                "INSERT INTO node_admin(node_id, labels_json, tags_json) VALUES (?1, ?2, ?3)",
+                "INSERT OR REPLACE INTO request_cache(actor, request_id, fingerprint, generation, event_id, created_at_ms, system_proxy_status_json, response_fingerprint, response_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    actor,
+                    format_request_id(*request_id),
+                    cached.fingerprint,
+                    to_i64(cached.receipt.generation)?,
+                    to_i64(cached.receipt.event_id)?,
+                    to_i64(cached.created_at_ms)?,
+                    cached.system_proxy_status.as_ref().map(serde_json::to_string).transpose()?,
+                    cached.response_fingerprint,
+                    cached.response.as_ref().map(serde_json::to_string).transpose()?,
+                ],
+            )?;
+        }
+
+        append_events(transaction, events)?;
+        if let Some(audit) = audit {
+            transaction.execute(
+                "INSERT INTO control_audit(timestamp_ms, actor, request_id, operation, resource_id, generation, event_id, source, expected_scope, expected_value, applied_scope, applied_value, result, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![
+                    to_i64(audit.timestamp_ms)?,
+                    audit.actor,
+                    audit.request_id,
+                    audit.operation,
+                    audit.resource_id,
+                    to_i64(audit.generation)?,
+                    audit.event_id.map(to_i64).transpose()?,
+                    audit.source,
+                    audit.expected.as_ref().map(|value| value.scope.as_str()),
+                    audit.expected.as_ref().and_then(|value| i64::try_from(value.value).ok()),
+                    audit.applied.as_ref().map(|value| value.scope.as_str()),
+                    audit.applied.as_ref().map(|value| to_i64(value.value)).transpose()?,
+                    audit.result,
+                    audit.reason,
+                ],
+            )?;
+            transaction.execute(
+                "DELETE FROM control_audit WHERE audit_id <= (SELECT audit_id FROM control_audit ORDER BY audit_id DESC LIMIT 1 OFFSET ?1)",
+                [to_i64(MAX_AUDIT_ROWS as u64)?],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn write_inventory_changes(
+    transaction: &Transaction<'_>,
+    before: &DurableCheckpoint,
+    snapshot: &IngressControlSnapshot,
+    declarative_subscriptions: &BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
+    refresh_queue: &VecDeque<SubscriptionId>,
+) -> Result<(), IngressControlStoreError> {
+    for id in before
+        .snapshot
+        .nodes
+        .keys()
+        .filter(|id| !snapshot.nodes.contains_key(*id))
+    {
+        transaction.execute("DELETE FROM node_admin WHERE node_id = ?1", [id.as_str()])?;
+    }
+    for (id, state) in &snapshot.nodes {
+        if before.snapshot.nodes.get(id) == Some(state) {
+            continue;
+        }
+        transaction.execute(
+                "INSERT INTO node_admin(node_id, labels_json, tags_json) VALUES (?1, ?2, ?3) ON CONFLICT(node_id) DO UPDATE SET labels_json=excluded.labels_json, tags_json=excluded.tags_json",
                 params![
                     id.as_str(),
                     serde_json::to_string(&state.labels)?,
                     serde_json::to_string(&state.tags)?,
                 ],
             )?;
-        }
+    }
 
-        transaction.execute("DELETE FROM refresh_queue", [])?;
-        transaction.execute("DELETE FROM subscriptions", [])?;
-        for (id, state) in &snapshot.subscriptions {
-            state
-                .spec
-                .validate()
-                .map_err(|_| IngressControlStoreError::InvalidState)?;
-            transaction.execute(
-                "INSERT INTO subscriptions(subscription_id, source_type, display_name, source_url, credentials_ref, refresh_interval_seconds, refresh_timeout_seconds, refresh_max_attempts, refresh_backoff_seconds, cache_path, cache_max_age_seconds, enabled, revision, refresh_state, last_error, cache_metadata_json, last_refresh_at_ms, user_agent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+    for id in before
+        .snapshot
+        .subscriptions
+        .keys()
+        .filter(|id| !snapshot.subscriptions.contains_key(*id))
+    {
+        transaction.execute(
+            "DELETE FROM subscriptions WHERE subscription_id = ?1",
+            [id.as_str()],
+        )?;
+    }
+    for (id, state) in &snapshot.subscriptions {
+        if before.snapshot.subscriptions.get(id) == Some(state) {
+            continue;
+        }
+        state
+            .spec
+            .validate()
+            .map_err(|_| IngressControlStoreError::InvalidState)?;
+        transaction.execute(
+                "INSERT INTO subscriptions(
+                    subscription_id, source_type, display_name, source_url,
+                    credentials_ref, refresh_interval_seconds, refresh_timeout_seconds, refresh_max_attempts,
+                    refresh_backoff_seconds, cache_path, cache_max_age_seconds, enabled,
+                    revision, refresh_state, last_error, cache_metadata_json,
+                    last_refresh_at_ms, user_agent, cache_commit
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                ON CONFLICT(subscription_id) DO UPDATE SET
+                    source_type = excluded.source_type,
+                    display_name = excluded.display_name,
+                    source_url = excluded.source_url,
+                    credentials_ref = excluded.credentials_ref,
+                    refresh_interval_seconds = excluded.refresh_interval_seconds,
+                    refresh_timeout_seconds = excluded.refresh_timeout_seconds,
+                    refresh_max_attempts = excluded.refresh_max_attempts,
+                    refresh_backoff_seconds = excluded.refresh_backoff_seconds,
+                    cache_path = excluded.cache_path,
+                    cache_max_age_seconds = excluded.cache_max_age_seconds,
+                    enabled = excluded.enabled,
+                    revision = excluded.revision,
+                    refresh_state = excluded.refresh_state,
+                    last_error = excluded.last_error,
+                    cache_metadata_json = excluded.cache_metadata_json,
+                    last_refresh_at_ms = excluded.last_refresh_at_ms,
+                    user_agent = excluded.user_agent,
+                    cache_commit = excluded.cache_commit",
                 params![
                     id.as_str(),
                     state.spec.source_type,
@@ -821,19 +1009,34 @@ impl IngressControlStore {
                     serde_json::to_string(&state.cache_metadata)?,
                     state.last_refresh_at_ms.map(to_i64).transpose()?,
                     state.spec.user_agent,
+                    state.cache_commit,
                 ],
             )?;
+    }
+    for id in before
+        .declarative_subscriptions
+        .keys()
+        .filter(|id| !declarative_subscriptions.contains_key(*id))
+    {
+        transaction.execute(
+            "DELETE FROM declarative_subscriptions WHERE subscription_id = ?1",
+            [id.as_str()],
+        )?;
+    }
+    for (id, baseline) in declarative_subscriptions {
+        if before.declarative_subscriptions.get(id) == Some(baseline) {
+            continue;
         }
-        transaction.execute("DELETE FROM declarative_subscriptions", [])?;
-        for (id, baseline) in declarative_subscriptions {
-            if !valid_declaration_fingerprint(&baseline.fingerprint) {
-                return Err(IngressControlStoreError::InvalidState);
-            }
-            transaction.execute(
-                "INSERT INTO declarative_subscriptions(subscription_id, fingerprint, deleted) VALUES (?1, ?2, ?3)",
+        if !valid_declaration_fingerprint(&baseline.fingerprint) {
+            return Err(IngressControlStoreError::InvalidState);
+        }
+        transaction.execute(
+                "INSERT INTO declarative_subscriptions(subscription_id, fingerprint, deleted) VALUES (?1, ?2, ?3) ON CONFLICT(subscription_id) DO UPDATE SET fingerprint=excluded.fingerprint, deleted=excluded.deleted",
                 params![id.as_str(), baseline.fingerprint, i64::from(baseline.deleted)],
             )?;
-        }
+    }
+    if &before.refresh_queue != refresh_queue {
+        transaction.execute("DELETE FROM refresh_queue", [])?;
         for (position, id) in refresh_queue.iter().enumerate() {
             transaction.execute(
                 "INSERT INTO refresh_queue(position, subscription_id) VALUES (?1, ?2)",
@@ -843,32 +1046,31 @@ impl IngressControlStore {
                 ],
             )?;
         }
+    }
+    Ok(())
+}
 
-        let now = now_ms();
-        transaction.execute("DELETE FROM request_cache", [])?;
-        for ((actor, request_id), cached) in request_cache
-            .iter()
-            .filter(|(_, cached)| cached.is_live(snapshot.generation, now))
-        {
-            transaction.execute(
-                "INSERT INTO request_cache(actor, request_id, fingerprint, generation, event_id, created_at_ms, system_proxy_status_json, response_fingerprint, response_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    actor,
-                    format_request_id(*request_id),
-                    cached.fingerprint,
-                    to_i64(cached.receipt.generation)?,
-                    to_i64(cached.receipt.event_id)?,
-                    to_i64(cached.created_at_ms)?,
-                    cached.system_proxy_status.as_ref().map(serde_json::to_string).transpose()?,
-                    cached.response_fingerprint,
-                    cached.response.as_ref().map(serde_json::to_string).transpose()?,
-                ],
-            )?;
-        }
-
-        transaction.execute("DELETE FROM control_events", [])?;
-        for event in events {
-            transaction.execute(
+fn append_events(
+    transaction: &Transaction<'_>,
+    events: &VecDeque<ControlEvent>,
+) -> Result<(), IngressControlStoreError> {
+    let excess = events.len().saturating_sub(MAX_EVENT_COUNT);
+    if let Some(first) = events.get(excess) {
+        transaction.execute(
+            "DELETE FROM control_events WHERE event_id < ?1",
+            [to_i64(first.id)?],
+        )?;
+    }
+    let last_id: i64 = transaction.query_row(
+        "SELECT COALESCE(MAX(event_id), 0) FROM control_events",
+        [],
+        |row| row.get(0),
+    )?;
+    let start = events
+        .partition_point(|event| event.id <= last_id as u64)
+        .max(excess);
+    for event in events.range(start..) {
+        transaction.execute(
                 "INSERT INTO control_events(event_id, generation, kind, resource_id, emitted_at_ms, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     to_i64(event.id)?,
@@ -879,51 +1081,8 @@ impl IngressControlStore {
                     serde_json::to_string(&event.payload)?,
                 ],
             )?;
-        }
-        if let Some(audit) = audit {
-            transaction.execute(
-                "INSERT INTO control_audit(timestamp_ms, actor, request_id, operation, resource_id, generation, event_id, source, expected_scope, expected_value, applied_scope, applied_value, result, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![
-                    to_i64(audit.timestamp_ms)?,
-                    audit.actor,
-                    audit.request_id,
-                    audit.operation,
-                    audit.resource_id,
-                    to_i64(audit.generation)?,
-                    audit.event_id.map(to_i64).transpose()?,
-                    audit.source,
-                    audit.expected.as_ref().map(|value| value.scope.as_str()),
-                    audit.expected.as_ref().and_then(|value| i64::try_from(value.value).ok()),
-                    audit.applied.as_ref().map(|value| value.scope.as_str()),
-                    audit.applied.as_ref().map(|value| to_i64(value.value)).transpose()?,
-                    audit.result,
-                    audit.reason,
-                ],
-            )?;
-            transaction.execute(
-                "DELETE FROM control_audit WHERE audit_id NOT IN (SELECT audit_id FROM control_audit ORDER BY audit_id DESC LIMIT ?1)",
-                [to_i64(MAX_AUDIT_ROWS as u64)?],
-            )?;
-        }
-        transaction.commit()?;
-        Ok(())
     }
-
-    pub fn audit_count(&self) -> Result<u64, IngressControlStoreError> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| IngressControlStoreError::Lock)?;
-        let count = connection.query_row("SELECT COUNT(*) FROM control_audit", [], |row| {
-            row.get::<_, i64>(0)
-        })?;
-        to_u64(count)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fail_next_commit(&self) {
-        self.fail_next_commit.store(true, Ordering::Release);
-    }
+    Ok(())
 }
 
 fn encode_refresh_state(state: SubscriptionRefreshState) -> &'static str {
@@ -1019,6 +1178,88 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_DATABASE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn flushing_observations_and_patching_one_node_write_only_changed_rows() {
+        let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+        let mut service = IngressControlService::open(Arc::clone(&store)).unwrap();
+        let nodes = (0..MAX_NODE_COUNT).map(|n| NodeId::new(format!("node-{n}")).unwrap());
+        service
+            .reconcile_declarative_resources(1, nodes, [])
+            .unwrap();
+        let changes = || store.connection.lock().unwrap().total_changes();
+        let before = changes();
+        service
+            .observation_handle()
+            .replace_data_plane_observations(BTreeMap::new(), [], [], [])
+            .unwrap();
+        let previous_id = service.latest_event_id();
+        store.fail_next_commit();
+        assert!(service.flush_observation_events().is_err());
+        assert_eq!(service.latest_event_id(), previous_id);
+        service.flush_observation_events().unwrap();
+        assert_eq!(service.latest_event_id(), previous_id + 1);
+        assert_eq!(changes() - before, 2, "one event and the replay cursor");
+
+        let before = changes();
+        let generation = service.snapshot().generation;
+        service
+            .patch_node(
+                "admin",
+                RequestId::new(1),
+                NodeId::new("node-0").unwrap(),
+                generation,
+                NodeAdminPatch {
+                    add_tags: BTreeSet::from(["selected".into()]),
+                    ..NodeAdminPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            changes() - before,
+            5,
+            "node, cursor, request, event and audit"
+        );
+        let restored = store.load().unwrap();
+        assert_eq!(restored.snapshot, service.snapshot());
+        assert_eq!(restored.next_event_id, service.latest_event_id());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_blocked_control_write_allows_the_forwarding_worker_to_progress() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+        let mut service = IngressControlService::open(Arc::clone(&store)).unwrap();
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (unlock, release) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _connection = store.connection.lock().unwrap();
+            locked.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(5)).is_ok()
+        });
+        ready.await.unwrap();
+        let (entering, entered) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn(async move {
+            entering.send(()).unwrap();
+            service.add_node(NodeId::new("waiting").unwrap())
+        });
+        let (mut client, mut server) = tokio::io::duplex(1);
+        let forward = tokio::spawn(async move {
+            entered.await.unwrap();
+            let byte = server.read_u8().await.unwrap();
+            server.write_u8(byte).await.unwrap();
+        });
+        client.write_u8(0x42).await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), 0x42);
+        let _ = unlock.send(());
+        assert!(
+            holder.join().unwrap(),
+            "forwarding waited on the control database"
+        );
+        forward.await.unwrap();
+        writer.await.unwrap().unwrap();
+    }
 
     fn database_path() -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -1207,7 +1448,7 @@ mod tests {
         {
             let connection = Connection::open(&path).unwrap();
             connection
-                .execute_batch("ALTER TABLE subscriptions DROP COLUMN user_agent")
+                .execute_batch("ALTER TABLE subscriptions DROP COLUMN user_agent; ALTER TABLE subscriptions DROP COLUMN cache_commit")
                 .unwrap();
             let fingerprint: String = connection
                 .query_row(
@@ -1480,14 +1721,31 @@ mod tests {
                 BTreeMap::from([("etag".to_owned(), "revision-a".to_owned())]),
             )
             .unwrap();
+        let first_receipt = "00112233445566778899aabbccddeeff";
         service
-            .complete_subscription_refresh(&id, true, None)
+            .complete_subscription_refresh_with_cache(&id, true, None, Some(first_receipt))
             .unwrap();
         let expected = service.snapshot();
+        store.fail_next_commit();
+        assert!(
+            service
+                .complete_subscription_refresh_with_cache(
+                    &id,
+                    true,
+                    None,
+                    Some("ffeeddccbbaa99887766554433221100")
+                )
+                .is_err()
+        );
+        assert_eq!(service.snapshot(), expected);
         drop(service);
 
         let mut reopened = IngressControlService::open(Arc::clone(&store)).unwrap();
         assert_eq!(reopened.snapshot(), expected);
+        assert_eq!(
+            reopened.snapshot().subscriptions[&id].cache_commit(),
+            Some(first_receipt)
+        );
         assert_eq!(
             reopened.snapshot().subscriptions[&id].cache_metadata["etag"],
             "revision-a"

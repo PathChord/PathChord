@@ -2371,20 +2371,20 @@ dependencies = [
  "async-trait",
  "base64",
  "clap",
- "getifaddrs",
  "getrandom 0.4.3",
  "nix 0.32.0",
  "pathchord-config",
+ "pathchord-control",
  "pathchord-core",
  "pathchord-egress",
  "pathchord-ingress",
+ "pathchord-ingressd",
  "pathchord-noise",
  "pathchord-policy",
  "pathchord-transit",
  "serde_json",
  "thiserror",
  "tokio",
- "url",
  "zeroize",
 ]
 
@@ -2393,6 +2393,7 @@ name = "pathchord-config"
 version = "0.1.2"
 dependencies = [
  "atomic-write-file",
+ "base64",
  "nix 0.32.0",
  "noyalib-serde-yaml",
  "pathchord-policy",
@@ -2400,6 +2401,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2455,7 +2457,6 @@ dependencies = [
 name = "pathchord-egressd"
 version = "0.1.2"
 dependencies = [
- "base64",
  "clap",
  "notify",
  "pathchord-config",
@@ -2468,7 +2469,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "zeroize",
 ]
 
 [[package]]
@@ -2519,18 +2519,21 @@ dependencies = [
 name = "pathchord-ingressd"
 version = "0.1.2"
 dependencies = [
+ "async-trait",
+ "base64",
  "clap",
- "pathchord-cli",
+ "getifaddrs",
  "pathchord-config",
  "pathchord-control",
  "pathchord-core",
  "pathchord-ingress",
  "pathchord-noise",
+ "pathchord-path",
  "pathchord-policy",
  "pathchord-transit",
  "thiserror",
  "tokio",
- "zeroize",
+ "url",
 ]
 
 [[package]]

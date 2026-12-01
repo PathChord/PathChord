@@ -2,9 +2,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use pathchord_cli::{
-    DiagnosticLevel, DiagnosticRole, IngressArgs, log_service_event, run_ingress_service,
-};
+use pathchord_ingressd::{IngressArgs, run_ingress_service};
+use pathchord_path::diagnostics::{DiagnosticLevel, DiagnosticRole, log_service_event};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -20,7 +19,7 @@ struct Cli {
     args: IngressArgs,
 }
 
-#[tokio::main(flavor = "current_thread")]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> ExitCode {
     let Cli { socket, args } = Cli::parse();
     let result = run_ingress_service(socket, args).await;

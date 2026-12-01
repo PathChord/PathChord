@@ -1323,6 +1323,96 @@ impl TransitAdapter for ControlledProbe {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn committed_probe_policy_starts_reschedules_and_stops_the_running_worker() {
+    let node = proxy("scheduled", "127.0.0.1:1080".parse().unwrap());
+    let initial = policy(1, vec![node.clone()]);
+    let plane = plane(initial.clone());
+    let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let adapter = Arc::new(ControlledProbe {
+        metadata: TransitMetadata {
+            adapter_id: node.id.as_str().into(),
+            kind: AdapterKind::ExternalProxy {
+                protocol: "fixture".into(),
+            },
+            labels: BTreeMap::new(),
+        },
+        behavior: Arc::new(AtomicU8::new(1)),
+        active: Arc::default(),
+        maximum: Arc::default(),
+        targets: targets.clone(),
+        release: Arc::new(Notify::new()),
+    });
+    plane
+        .register_transit_adapter(
+            node.id.clone(),
+            adapter,
+            TransitProxyRuntimeStatus {
+                state: RuntimeNodeState::Ready,
+                capabilities: BTreeSet::from([FlowProtocol::Tcp]),
+                ..TransitProxyRuntimeStatus::default()
+            },
+        )
+        .await
+        .unwrap();
+    let registry = registry(&[node]);
+    let worker = tokio::spawn({
+        let plane = Arc::clone(&plane);
+        async move {
+            plane.run_node_probes().await;
+        }
+    });
+    async fn elapse(seconds: u64) {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let snapshot = |generation, interval: Option<u64>| {
+        let mut config = initial.config().clone();
+        config.node_probe =
+            interval.map(|interval_seconds| pathchord_policy::NodeProbePolicySpec {
+                target: Endpoint {
+                    host: "probe.test".into(),
+                    port: 443,
+                },
+                interval_seconds,
+                timeout_seconds: 1,
+                max_concurrency: 1,
+                window_size: 8,
+                max_nodes_per_batch: 1,
+            });
+        ValidatedPolicySnapshot::new(Generation::new(generation), config).unwrap()
+    };
+    elapse(10).await;
+    assert!(targets.lock().unwrap().is_empty());
+    plane
+        .apply_static_snapshot(&snapshot(2, Some(1)), &registry)
+        .await
+        .unwrap();
+    elapse(0).await;
+    elapse(1).await;
+    assert_eq!(targets.lock().unwrap().len(), 2);
+    plane
+        .apply_static_snapshot(&snapshot(3, Some(30)), &registry)
+        .await
+        .unwrap();
+    elapse(0).await;
+    let rescheduled = targets.lock().unwrap().len();
+    elapse(29).await;
+    assert_eq!(targets.lock().unwrap().len(), rescheduled);
+    elapse(1).await;
+    assert_eq!(targets.lock().unwrap().len(), rescheduled + 1);
+    plane
+        .apply_static_snapshot(&snapshot(4, None), &registry)
+        .await
+        .unwrap();
+    elapse(60).await;
+    assert_eq!(targets.lock().unwrap().len(), rescheduled + 1);
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test]
 async fn probes_require_an_explicit_target_are_bounded_and_recover_without_inventing_bandwidth() {
     let configs: Vec<_> = (0..5)

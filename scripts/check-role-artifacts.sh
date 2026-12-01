@@ -2,27 +2,32 @@
 set -eu
 
 root_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-egress_tree=$(cargo tree --offline -p pathchord-egressd --edges normal)
-case "$egress_tree" in
-	*pathchord-ingress*|*pathchord-transit*)
-		echo "Egress artifact unexpectedly depends on Ingress or Transit" >&2
-		exit 1
-		;;
-esac
+cd "$root_dir"
+artifact_dir=${1:-"$root_dir/target/release"}
+ingress_tree=$(cargo tree --offline --locked -p pathchord-ingressd --edges normal --prefix none)
+if printf '%s\n' "$ingress_tree" | grep -Eq '^pathchord-(egressd?|cli) '; then
+	echo "Ingress artifact unexpectedly depends on Egress or the legacy CLI" >&2
+	exit 1
+fi
+egress_tree=$(cargo tree --offline --locked -p pathchord-egressd --edges normal --prefix none)
+if printf '%s\n' "$egress_tree" | grep -Eq '^pathchord-(ingressd?|transit|cli) '; then
+	echo "Egress artifact unexpectedly depends on Ingress, Transit or the legacy CLI" >&2
+	exit 1
+fi
 
 for binary in pathchord-ingressd pathchord-egressd pathchordctl; do
-	path="$root_dir/target/release/$binary"
+	path="$artifact_dir/$binary"
 	[ -x "$path" ] || {
-		echo "missing release artifact: $path" >&2
+		echo "missing role artifact: $path" >&2
 		exit 1
 	}
 	version=$("$path" --version)
 	printf '%s\n' "$version"
 done
 
-ingress_version=$("$root_dir/target/release/pathchord-ingressd" --version | awk '{print $2}')
-egress_version=$("$root_dir/target/release/pathchord-egressd" --version | awk '{print $2}')
-ctl_version=$("$root_dir/target/release/pathchordctl" --version | awk '{print $2}')
+ingress_version=$("$artifact_dir/pathchord-ingressd" --version | awk '{print $2}')
+egress_version=$("$artifact_dir/pathchord-egressd" --version | awk '{print $2}')
+ctl_version=$("$artifact_dir/pathchordctl" --version | awk '{print $2}')
 [ "$ingress_version" = "$egress_version" ]
 [ "$ingress_version" = "$ctl_version" ]
 printf '%s\n' "role artifact dependency and version checks passed"

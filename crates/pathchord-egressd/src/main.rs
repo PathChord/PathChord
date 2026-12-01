@@ -1,11 +1,9 @@
-use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::{ArgAction, Args, Parser};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use pathchord_config::{
@@ -14,7 +12,7 @@ use pathchord_config::{
 };
 use pathchord_control::{
     DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS, LocalControlServer, WebBearerToken, WebGateway,
-    WebGatewayConfig,
+    WebGatewayConfig, service_shutdown_signal, wait_for_shutdown,
 };
 use pathchord_core::{PathReady, ProtocolLimits};
 use pathchord_egress::{
@@ -25,9 +23,7 @@ use pathchord_noise::StaticKeypair;
 use pathchord_policy::{EgressServiceSpec, EgressWebSettings};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
-use zeroize::{Zeroize, Zeroizing};
 
-const IDENTITY_FILE_HEADER: &[u8] = b"PATHCHORD-IDENTITY-V1\n";
 const DEFAULT_BIND: &str = "0.0.0.0:7443";
 const DEFAULT_MAX_CONCURRENT_PATHS: usize = 256;
 
@@ -106,7 +102,6 @@ enum ServiceError {
     Configuration(String),
     #[error("identity file is invalid")]
     InvalidIdentity,
-    #[cfg(unix)]
     #[error("identity file permissions must deny group and other access")]
     InsecureIdentityPermissions,
     #[error("identity file I/O failed: {0}")]
@@ -521,102 +516,36 @@ fn start_restart_watcher(
 }
 
 fn load_identity(path: &Path) -> Result<StaticKeypair, ServiceError> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err(ServiceError::InvalidIdentity);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(ServiceError::InsecureIdentityPermissions);
-        }
-    }
-    let file = std::fs::File::open(path)?;
-    let mut encoded = Zeroizing::new(Vec::new());
-    file.take(4097).read_to_end(&mut encoded)?;
-    if encoded.len() > 4096 || !encoded.starts_with(IDENTITY_FILE_HEADER) {
-        return Err(ServiceError::InvalidIdentity);
-    }
-    let body = encoded[IDENTITY_FILE_HEADER.len()..]
-        .strip_suffix(b"\n")
-        .unwrap_or(&encoded[IDENTITY_FILE_HEADER.len()..]);
-    if body.is_empty() || body.contains(&b'\n') || body.contains(&b'\r') {
-        return Err(ServiceError::InvalidIdentity);
-    }
-    let mut decoded = Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(body)
-            .map_err(|_| ServiceError::InvalidIdentity)?,
-    );
-    let private: [u8; 32] = decoded
-        .as_slice()
-        .try_into()
-        .map_err(|_| ServiceError::InvalidIdentity)?;
-    decoded.zeroize();
-    Ok(StaticKeypair::from_private(private))
+    pathchord_config::read_identity_key(path)
+        .map(|key| StaticKeypair::from_private(*key))
+        .map_err(|error| match error {
+            pathchord_config::PrivateFileError::InsecurePermissions => {
+                ServiceError::InsecureIdentityPermissions
+            }
+            pathchord_config::PrivateFileError::Io(err) => ServiceError::IdentityIo(err),
+            _ => ServiceError::InvalidIdentity,
+        })
 }
 
 fn load_web_token(path: &Path) -> Result<WebBearerToken, ServiceError> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
-        return Err(ServiceError::Configuration(
-            "web token file is invalid".into(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(ServiceError::Configuration(
-                "web token file permissions are insecure".into(),
-            ));
-        }
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    std::fs::File::open(path)?
-        .take(4097)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 4096 {
-        return Err(ServiceError::Configuration(
-            "web token file is too large".into(),
-        ));
-    }
-    while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-        bytes.pop();
-    }
-    let token = String::from_utf8(bytes.to_vec())
-        .map_err(|_| ServiceError::Configuration("web token file is not UTF-8".into()))?;
-    if token.is_empty() || token.contains(['\n', '\r']) {
-        return Err(ServiceError::Configuration(
-            "web token file is invalid".into(),
-        ));
-    }
-    Ok(WebBearerToken::new(token))
-}
-
-async fn wait_for_shutdown(mut shutdown: watch::Receiver<bool>) {
-    while !*shutdown.borrow() {
-        if shutdown.changed().await.is_err() {
-            break;
-        }
-    }
-}
-
-async fn service_shutdown_signal() -> Result<(), std::io::Error> {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = tokio::signal::ctrl_c() => result,
-            _ = terminate.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await
-    }
+    use pathchord_config::PrivateFileError;
+    pathchord_config::read_web_token(path)
+        .map(|token| WebBearerToken::new(token.as_str()))
+        .map_err(|error| match error {
+            PrivateFileError::Io(err) => ServiceError::IdentityIo(err),
+            PrivateFileError::InsecurePermissions => {
+                ServiceError::Configuration("web token file permissions are insecure".into())
+            }
+            PrivateFileError::InvalidUtf8 => {
+                ServiceError::Configuration("web token file is not UTF-8".into())
+            }
+            PrivateFileError::TooLarge => {
+                ServiceError::Configuration("web token file is too large".into())
+            }
+            PrivateFileError::Invalid => {
+                ServiceError::Configuration("web token file is invalid".into())
+            }
+        })
 }
 
 #[cfg(test)]

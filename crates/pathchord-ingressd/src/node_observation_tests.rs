@@ -204,7 +204,6 @@ async fn subscription_sync_preserves_probes_and_probe_updates_preserve_diagnosti
     let policy = PolicyConfig::default();
     sync_control_nodes(
         &control,
-        &plane,
         &policy,
         &snapshot,
         &BTreeMap::new(),
@@ -230,7 +229,6 @@ async fn subscription_sync_preserves_probes_and_probe_updates_preserve_diagnosti
     };
     sync_control_nodes(
         &control,
-        &plane,
         &policy,
         &snapshot,
         &BTreeMap::from([(node.config.id.clone(), diagnostic.clone())]),
@@ -277,7 +275,6 @@ async fn subscription_sync_preserves_probes_and_probe_updates_preserve_diagnosti
         .port = 9090;
     sync_control_nodes(
         &control,
-        &plane,
         &policy,
         &replacement,
         &BTreeMap::new(),
@@ -297,20 +294,17 @@ async fn subscription_sync_preserves_probes_and_probe_updates_preserve_diagnosti
 #[tokio::test]
 async fn stale_subscription_registration_cannot_follow_deletion() {
     let control = observation_test_control();
-    let plane = observation_test_plane();
     let (subscription, snapshot) = observation_test_subscription().await;
     let generation = declare_subscription(&control, &subscription).await;
     let node_id = NodeId::new(snapshot.nodes.values().next().unwrap().config.id.as_str()).unwrap();
     let mut dispatcher = control.lock().await;
     let registration = tokio::spawn({
         let control = Arc::clone(&control);
-        let plane = Arc::clone(&plane);
         let subscription = subscription.clone();
         let snapshot = snapshot.clone();
         async move {
             sync_control_nodes(
                 &control,
-                &plane,
                 &PolicyConfig::default(),
                 &snapshot,
                 &BTreeMap::new(),
@@ -339,7 +333,6 @@ async fn stale_subscription_registration_cannot_follow_deletion() {
         .unwrap();
     sync_control_nodes(
         &control,
-        &plane,
         &PolicyConfig::default(),
         &snapshot,
         &BTreeMap::new(),
@@ -370,7 +363,6 @@ async fn stale_subscription_registration_cannot_follow_deletion() {
     };
     sync_control_nodes(
         &control,
-        &plane,
         &PolicyConfig::default(),
         &snapshot,
         &BTreeMap::new(),
@@ -388,6 +380,14 @@ async fn stale_subscription_registration_cannot_follow_deletion() {
             .node_metadata
             .contains_key(&node_id)
     );
+}
+
+async fn publish_dynamic_transit(
+    plane: &IngressDataPlane,
+    manager: &mut SubscriptionManager,
+) -> BTreeMap<pathchord_policy::TransitProxyId, pathchord_transit::NodeDiagnostic> {
+    let ids = manager.snapshot().nodes.keys().cloned().collect();
+    publish_dynamic_nodes(plane, manager, ids, &IngressControlService::new()).await
 }
 
 #[tokio::test]
@@ -451,6 +451,108 @@ async fn unchanged_refresh_keeps_verified_siblings_selectable_before_republicati
         .validated_admission(&old.config.id)
         .unwrap();
     assert!(Arc::ptr_eq(&old_admission.adapter(), &retained.adapter()));
+}
+
+#[tokio::test]
+async fn changed_connection_fences_only_its_node_and_routing_weight_reuses_the_adapter() {
+    use std::collections::VecDeque;
+
+    struct Documents(std::sync::Mutex<VecDeque<Vec<u8>>>);
+    #[async_trait]
+    impl pathchord_transit::SubscriptionFetcher for Documents {
+        async fn fetch(
+            &self,
+            _: pathchord_transit::SubscriptionFetchRequest,
+        ) -> Result<Vec<u8>, pathchord_transit::SubscriptionError> {
+            Ok(self.0.lock().unwrap().pop_front().unwrap())
+        }
+    }
+
+    let document = |port: u16, weight: u32| {
+        format!("proxies: [{{name: moved, type: http, server: 127.0.0.1, port: {port}}}, {{name: sibling, type: http, server: 127.0.0.1, port: 9080, weight: {weight}}}]").into_bytes()
+    };
+    let (source, _) = observation_test_subscription().await;
+    let mut other = source.clone();
+    other.id = pathchord_policy::SubscriptionId::new("other-source");
+    let mut manager = SubscriptionManager::new(
+        Arc::new(Documents(std::sync::Mutex::new(VecDeque::from([
+            document(8880, 100),
+            b"proxies: [{name: untouched, type: http, server: 127.0.0.1, port: 9081}]".to_vec(),
+            document(8881, 200),
+        ])))),
+        std::env::temp_dir(),
+        BTreeSet::from(["http".into()]),
+    );
+    manager.refresh(&source).await;
+    manager.refresh(&other).await;
+    let registry = AdapterRegistry::native(
+        Arc::new(FileTransitCredentialProvider::new(std::env::temp_dir()).unwrap()),
+        Duration::from_secs(1),
+    );
+    manager
+        .commit_prepared_adapters(manager.snapshot().prepare_adapters(&registry).await)
+        .unwrap();
+    let plane = observation_test_plane();
+    assert!(
+        publish_dynamic_transit(&plane, &mut manager)
+            .await
+            .is_empty()
+    );
+    let prior = manager.snapshot().clone();
+    let id_for = |name: &str| {
+        prior
+            .nodes
+            .iter()
+            .find(|(_, node)| node.config.labels["source.name"] == name)
+            .unwrap()
+            .0
+            .clone()
+    };
+    let moved = id_for("moved");
+    let sibling = id_for("sibling");
+    let untouched = id_for("untouched");
+    let previous_sibling = prior.validated_admission(&sibling).unwrap();
+    let control = observation_test_control();
+    let generation = declare_subscription(&control, &source).await;
+    let candidate = manager.prepare_refresh(&source, generation).await;
+    let mut dispatcher = control.lock().await;
+    assert!(matches!(
+        commit_subscription_refresh(
+            &mut manager,
+            candidate,
+            generation,
+            &mut dispatcher,
+            &ControlSubscriptionId::new(source.id.as_str()).unwrap(),
+            &plane,
+            &registry,
+            &EndpointProtection::new(&PolicyConfig::default()),
+        )
+        .await
+        .unwrap(),
+        RefreshOutcome::Published { .. }
+    ));
+    assert!(prior.validated_adapter(&moved).is_none());
+    assert!(!previous_sibling.matches_config(&prior.nodes[&sibling].config));
+    assert!(previous_sibling.revocation().is_valid());
+    assert!(Arc::ptr_eq(
+        &previous_sibling.adapter(),
+        &manager.snapshot().validated_adapter(&sibling).unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &prior.validated_adapter(&untouched).unwrap(),
+        &manager.snapshot().validated_adapter(&untouched).unwrap()
+    ));
+    manager
+        .commit_prepared_adapters(manager.snapshot().prepare_adapters(&registry).await)
+        .unwrap();
+    let changed: BTreeSet<_> = manager.snapshot().changed_nodes(&prior).cloned().collect();
+    assert_eq!(changed, BTreeSet::from([moved, sibling.clone()]));
+    assert!(
+        publish_dynamic_nodes(&plane, &mut manager, changed, dispatcher.service())
+            .await
+            .is_empty()
+    );
+    assert_eq!(manager.snapshot().nodes[&sibling].config.weight, 200);
 }
 
 #[tokio::test]

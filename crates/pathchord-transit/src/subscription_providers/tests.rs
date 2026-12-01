@@ -545,7 +545,7 @@ async fn same_name_subscriptions_keep_namespace_identity_through_refresh_cache_a
         serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
     forged.nodes[0].config.id =
         TransitProxyId::in_namespace("beta", forged.nodes[0].config.id.resource_name());
-    atomic_write(&cache_path, &serde_json::to_vec(&forged).unwrap())
+    atomic_write(&cache_path, serde_json::to_vec(&forged).unwrap())
         .await
         .unwrap();
     let mut isolated = SubscriptionManager::new(
@@ -677,7 +677,7 @@ async fn long_same_prefix_sources_keep_nodes_isolated_through_cache_refresh_and_
         );
         legacy_ids.insert(node.config.id.clone());
     }
-    atomic_write(&cache_path, &serde_json::to_vec(&legacy).unwrap())
+    atomic_write(&cache_path, serde_json::to_vec(&legacy).unwrap())
         .await
         .unwrap();
     let mut migrated = SubscriptionManager::new(

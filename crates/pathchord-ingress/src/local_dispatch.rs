@@ -83,13 +83,14 @@ impl LocalControlDispatcher {
     #[must_use]
     pub fn dispatch(&mut self, request: RequestEnvelope) -> ResponseEnvelope {
         if self.subscription_data_plane.is_some()
-            && is_subscription_visibility_mutation(&request.operation)
+            && (is_subscription_visibility_mutation(&request.operation)
+                || is_node_admin_mutation(&request.operation))
         {
             return self.failure(
                 request.request_id,
                 self.observed_generation(),
                 ErrorCode::PersistenceUnavailable,
-                "subscription mutations require the asynchronous runtime dispatcher",
+                "routing mutations require the asynchronous runtime dispatcher",
                 None,
             );
         }
@@ -104,6 +105,25 @@ impl LocalControlDispatcher {
         let Some(data_plane) = self.subscription_data_plane.clone() else {
             return self.dispatch_with_source(request, source);
         };
+        if is_node_admin_mutation(&request.operation)
+            && let Some(id) = request
+                .body
+                .get("node_id")
+                .and_then(Value::as_str)
+                .and_then(|id| crate::NodeId::new(id).ok())
+        {
+            return data_plane
+                .node_admin_transaction(&pathchord_policy::TransitProxyId::new(id.as_str()), || {
+                    let response = self.dispatch_with_source(request, source);
+                    let admin = if response.ok {
+                        self.service.node_admin(&id).cloned()
+                    } else {
+                        None
+                    };
+                    (response, admin)
+                })
+                .await;
+        }
         if !is_subscription_visibility_mutation(&request.operation) {
             return self.dispatch_with_source(request, source);
         }
@@ -2012,6 +2032,10 @@ fn is_subscription_visibility_mutation(operation: &str) -> bool {
             | "subscriptions.disable"
             | "subscriptions.delete"
     )
+}
+
+fn is_node_admin_mutation(operation: &str) -> bool {
+    matches!(operation, "nodes.patch_labels" | "nodes.patch_tags")
 }
 
 fn session_value(

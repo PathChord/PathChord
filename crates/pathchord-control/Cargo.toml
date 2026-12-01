@@ -21,7 +21,7 @@ serde_json.workspace = true
 socket2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 url.workspace = true
 zeroize.workspace = true
 

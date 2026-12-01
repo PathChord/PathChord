@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroize;
 
+#[path = "subscription_cache.rs"]
+mod cache_transaction;
+
 #[path = "subscription_import.rs"]
 mod import;
 #[path = "subscription_providers.rs"]
@@ -429,6 +432,9 @@ impl DynamicTransitNode {
 pub struct AdmissionRevocation(Arc<AtomicBool>);
 
 impl AdmissionRevocation {
+    fn active() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.0.load(Ordering::Acquire)
@@ -450,6 +456,7 @@ pub struct ValidatedTransitAdapter {
     credential: SubscriptionCredential,
     adapter: Arc<dyn crate::TransitAdapter>,
     revocation: AdmissionRevocation,
+    publication: AdmissionRevocation,
 }
 
 impl fmt::Debug for ValidatedTransitAdapter {
@@ -463,7 +470,7 @@ impl fmt::Debug for ValidatedTransitAdapter {
 impl ValidatedTransitAdapter {
     #[must_use]
     pub fn matches_config(&self, config: &TransitProxyConfig) -> bool {
-        self.revocation.is_valid() && &self.config == config
+        self.revocation.is_valid() && self.publication.is_valid() && &self.config == config
     }
     #[must_use]
     pub fn adapter(&self) -> Arc<dyn crate::TransitAdapter> {
@@ -475,10 +482,22 @@ impl ValidatedTransitAdapter {
     }
     #[must_use]
     pub fn same_connection(&self, other: &Self) -> bool {
-        self.config == other.config
+        same_adapter_config(&self.config, &other.config)
             && self.source_fingerprint == other.source_fingerprint
             && self.credential.fields == other.credential.fields
     }
+}
+
+/// Tags and selection weight belong to routing. The adapter consumes the
+/// remaining settings, including the labels exposed by its metadata.
+fn same_adapter_config(left: &TransitProxyConfig, right: &TransitProxyConfig) -> bool {
+    left.id == right.id
+        && left.source == right.source
+        && left.protocol == right.protocol
+        && left.endpoint == right.endpoint
+        && left.credentials_ref == right.credentials_ref
+        && left.labels == right.labels
+        && left.options == right.options
 }
 
 #[derive(Clone)]
@@ -487,6 +506,9 @@ struct AdmittedNode {
     adapter: Arc<dyn crate::TransitAdapter>,
     capabilities: BTreeSet<FlowProtocol>,
     valid: AdmissionRevocation,
+    // A routing-only update replaces this proof while connect probes keep
+    // the same adapter and connection revocation token.
+    publication: AdmissionRevocation,
 }
 
 impl fmt::Debug for AdmittedNode {
@@ -504,19 +526,38 @@ impl PartialEq for AdmittedNode {
             && self.capabilities == other.capabilities
             && Arc::ptr_eq(&self.adapter, &other.adapter)
             && self.valid.same(&other.valid)
+            && self.publication.same(&other.publication)
     }
 }
 impl Eq for AdmittedNode {}
 
 impl AdmittedNode {
     fn matches(&self, node: &DynamicTransitNode) -> bool {
+        self.matches_connection(node)
+            && self.publication.is_valid()
+            && self.original.config == node.config
+    }
+
+    fn matches_connection(&self, node: &DynamicTransitNode) -> bool {
         self.valid.is_valid()
             && node.state == DynamicNodeState::Active
             && node.diagnostic.is_none()
-            && node.config == self.original.config
+            && same_adapter_config(&node.config, &self.original.config)
             && node.source_subscription == self.original.source_subscription
             && node.source_fingerprint == self.original.source_fingerprint
             && node.credential.fields == self.original.credential.fields
+    }
+
+    fn retain_connection(&mut self, node: &DynamicTransitNode) -> bool {
+        if !self.matches_connection(node) {
+            return false;
+        }
+        if self.original.config != node.config {
+            self.publication.revoke();
+            self.publication = AdmissionRevocation::active();
+            self.original.config.clone_from(&node.config);
+        }
+        true
     }
 
     fn revoke(&self) {
@@ -553,6 +594,24 @@ pub struct DynamicTransitSnapshot {
 }
 
 impl DynamicTransitSnapshot {
+    /// Nodes whose selection data or prepared adapter changed since the last
+    /// publication. Revocation tokens are shared across snapshot clones.
+    pub fn changed_nodes<'a>(
+        &'a self,
+        previous: &'a Self,
+    ) -> impl Iterator<Item = &'a TransitProxyId> {
+        self.nodes.iter().filter_map(move |(id, node)| {
+            let same_admission = match (previous.admissions.get(id), self.admissions.get(id)) {
+                (Some(old), Some(new)) => {
+                    old.valid.same(&new.valid) && old.publication.same(&new.publication)
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            (!same_admission || previous.nodes.get(id) != Some(node)).then_some(id)
+        })
+    }
+
     #[cfg(test)]
     fn candidate_nodes(&self) -> impl Iterator<Item = &DynamicTransitNode> {
         self.nodes.values().filter(|node| {
@@ -593,6 +652,7 @@ impl DynamicTransitSnapshot {
             credential: node.credential.clone(),
             adapter: Arc::clone(&admission.adapter),
             revocation: admission.valid.clone(),
+            publication: admission.publication.clone(),
         })
     }
 
@@ -728,7 +788,7 @@ pub struct PreparedSubscriptionRefresh {
     captured_control_generation: u64,
     attempts: u32,
     nodes: Vec<NormalizedNode>,
-    staged_cache: Option<atomic_write_file::AtomicWriteFile>,
+    staged_cache: Option<cache_transaction::PreparedCache>,
 }
 
 impl fmt::Debug for PreparedSubscriptionRefresh {
@@ -767,7 +827,7 @@ impl PreparedSubscriptionRefresh {
                         candidate.state,
                         DynamicNodeState::Active | DynamicNodeState::Pending
                     ) && candidate.diagnostic.is_none()
-                        && candidate.config == previous.config
+                        && same_adapter_config(&candidate.config, &previous.config)
                         && candidate.credential.fields == previous.credential.fields
                         && previous.source_fingerprint == self.source_fingerprint
                 });
@@ -904,7 +964,8 @@ impl SubscriptionManager {
                             original: candidate,
                             adapter,
                             capabilities,
-                            valid: AdmissionRevocation(Arc::new(AtomicBool::new(true))),
+                            valid: AdmissionRevocation::active(),
+                            publication: AdmissionRevocation::active(),
                         },
                     );
                 }
@@ -933,17 +994,28 @@ impl SubscriptionManager {
 
     /// Fence the old adapters while a source refresh is being committed.
     pub fn suspend_source_admissions(&mut self, source: &SubscriptionId) {
-        let mut suspended = Vec::new();
-        for (id, node) in &mut self.snapshot.nodes {
-            if &node.source_subscription == source && node.state == DynamicNodeState::Active {
+        let ids = self
+            .snapshot
+            .nodes
+            .iter()
+            .filter(|(_, node)| &node.source_subscription == source)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        self.suspend_admissions(&ids);
+    }
+
+    pub fn suspend_admissions(&mut self, ids: &[TransitProxyId]) {
+        let mut changed = false;
+        for id in ids {
+            if let Some(node) = self.snapshot.nodes.get_mut(id)
+                && node.state == DynamicNodeState::Active
+            {
                 node.state = DynamicNodeState::Pending;
-                suspended.push(id.clone());
+                self.revoke_admission(id);
+                changed = true;
             }
         }
-        for id in &suspended {
-            self.revoke_admission(id);
-        }
-        if !suspended.is_empty() {
+        if changed {
             self.snapshot.generation = self.snapshot.generation.saturating_add(1);
         }
     }
@@ -1084,20 +1156,21 @@ impl SubscriptionManager {
         prepared: PreparedSubscriptionRefresh,
         current_control_generation: u64,
     ) -> RefreshOutcome {
-        self.commit_prepared_refresh_with(prepared, current_control_generation, || Ok(()))
+        self.commit_prepared_refresh_with(prepared, current_control_generation, None, |_| Ok(()))
             .await
     }
 
     /// The caller holds its control lock across this call. `commit_control`
-    /// durably records success after validation, before cache replacement.
+    /// durably records the cache receipt with the successful revision.
     pub async fn commit_prepared_refresh_with<F>(
         &mut self,
         prepared: PreparedSubscriptionRefresh,
         current_control_generation: u64,
+        previous_cache_commit: Option<String>,
         commit_control: F,
     ) -> RefreshOutcome
     where
-        F: FnOnce() -> Result<(), SubscriptionError>,
+        F: FnOnce(Option<String>) -> Result<(), SubscriptionError>,
     {
         let PreparedSubscriptionRefresh {
             config,
@@ -1123,7 +1196,29 @@ impl SubscriptionManager {
                 error,
             };
         }
-        if let Err(error) = commit_control() {
+        let cache_commit = if let Some(cache) = &staged_cache {
+            match cache.install(previous_cache_commit.as_deref()).await {
+                Ok(receipt) => Some(receipt),
+                Err(error) => {
+                    return RefreshOutcome::Retained {
+                        generation: self.snapshot.generation,
+                        attempts,
+                        error,
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(error) = commit_control(cache_commit) {
+            if let Some(cache) = &staged_cache {
+                let _ = cache_transaction::read_committed(
+                    &cache.path,
+                    &cache.owner,
+                    previous_cache_commit.as_deref(),
+                )
+                .await;
+            }
             return RefreshOutcome::Retained {
                 generation: self.snapshot.generation,
                 attempts,
@@ -1131,28 +1226,27 @@ impl SubscriptionManager {
             };
         }
         if let Some(cache) = staged_cache {
-            let result = tokio::task::spawn_blocking(move || cache.commit()).await;
-            if !matches!(result, Ok(Ok(()))) {
-                return RefreshOutcome::Retained {
-                    generation: self.snapshot.generation,
-                    attempts,
-                    error: SubscriptionError::CacheIo,
-                };
-            }
+            // The durable receipt already selects the new content. A canceled
+            // compaction or a disk error here is recovered by the next load.
+            let _ = tokio::task::spawn_blocking(move || cache.final_file.commit()).await;
         }
-        match self.publish(&config.id, &source_fingerprint, nodes) {
-            Ok(diff) => RefreshOutcome::Published { attempts, diff },
-            Err(error) => RefreshOutcome::Retained {
-                generation: self.snapshot.generation,
-                attempts,
-                error,
-            },
+        RefreshOutcome::Published {
+            attempts,
+            diff: self.publish_validated(&config.id, &source_fingerprint, nodes),
         }
     }
 
     pub async fn load_cache(
         &mut self,
         config: &SubscriptionConfig,
+    ) -> Result<CacheLoadOutcome, SubscriptionError> {
+        self.load_cache_with_commit(config, None).await
+    }
+
+    pub async fn load_cache_with_commit(
+        &mut self,
+        config: &SubscriptionConfig,
+        committed: Option<&str>,
     ) -> Result<CacheLoadOutcome, SubscriptionError> {
         if config
             .source
@@ -1173,19 +1267,10 @@ impl SubscriptionManager {
             return Ok(CacheLoadOutcome::NotConfigured);
         };
         let path = resolve_cache_path(&self.cache_root, &cache.path)?;
-        let metadata = match tokio::fs::metadata(&path).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(CacheLoadOutcome::Missing);
-            }
-            Err(_) => return Err(SubscriptionError::CacheIo),
+        let Some(encoded) = cache_transaction::read_committed(&path, &config.id, committed).await?
+        else {
+            return Ok(CacheLoadOutcome::Missing);
         };
-        if metadata.len() > MAX_CACHE_BYTES {
-            return Err(SubscriptionError::InvalidCache);
-        }
-        let encoded = tokio::fs::read(&path)
-            .await
-            .map_err(|_| SubscriptionError::CacheIo)?;
         let envelope: serde_json::Value =
             serde_json::from_slice(&encoded).map_err(|_| SubscriptionError::InvalidCache)?;
         let version = envelope
@@ -1261,7 +1346,8 @@ impl SubscriptionManager {
                 }
             })
             .collect();
-        let diff = self.publish(&config.id, &source_fingerprint, nodes)?;
+        self.validate_candidate(&config.id, &nodes)?;
+        let diff = self.publish_validated(&config.id, &source_fingerprint, nodes);
         Ok(CacheLoadOutcome::Loaded { diff })
     }
 
@@ -1452,13 +1538,12 @@ impl SubscriptionManager {
         Ok(())
     }
 
-    fn publish(
+    fn publish_validated(
         &mut self,
         subscription_id: &SubscriptionId,
         source_fingerprint: &str,
         nodes: Vec<NormalizedNode>,
-    ) -> Result<SnapshotDiff, SubscriptionError> {
-        self.validate_candidate(subscription_id, &nodes)?;
+    ) -> SnapshotDiff {
         let candidate_ids: BTreeSet<_> = nodes.iter().map(|node| node.config.id.clone()).collect();
 
         let mut diff = SnapshotDiff::default();
@@ -1510,8 +1595,8 @@ impl SubscriptionManager {
                 if !self
                     .snapshot
                     .admissions
-                    .get(&id)
-                    .is_some_and(|admission| admission.matches(&node))
+                    .get_mut(&id)
+                    .is_some_and(|admission| admission.retain_connection(&node))
                 {
                     self.revoke_admission(&id);
                     node.state = DynamicNodeState::Pending;
@@ -1545,14 +1630,14 @@ impl SubscriptionManager {
         }
         self.snapshot.generation = self.snapshot.generation.saturating_add(1);
         diff.generation = self.snapshot.generation;
-        Ok(diff)
+        diff
     }
 
     async fn prepare_cache(
         &self,
         config: &SubscriptionConfig,
         nodes: &[NormalizedNode],
-    ) -> Result<Option<atomic_write_file::AtomicWriteFile>, SubscriptionError> {
+    ) -> Result<Option<cache_transaction::PreparedCache>, SubscriptionError> {
         let Some(cache) = config.cache.as_ref() else {
             return Ok(None);
         };
@@ -1579,7 +1664,13 @@ impl SubscriptionManager {
         if encoded.len() as u64 > MAX_CACHE_BYTES {
             return Err(SubscriptionError::InvalidCache);
         }
-        stage_atomic_write(path, encoded).await.map(Some)
+        let final_file = stage_atomic_write(path.clone(), encoded.clone()).await?;
+        Ok(Some(cache_transaction::PreparedCache {
+            path,
+            owner: config.id.clone(),
+            contents: encoded,
+            final_file,
+        }))
     }
 }
 
@@ -1876,9 +1967,8 @@ fn resolve_cache_path(root: &Path, configured: &str) -> Result<PathBuf, Subscrip
     Ok(root.join(path))
 }
 
-#[cfg(test)]
-async fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), SubscriptionError> {
-    let file = stage_atomic_write(path.to_owned(), contents.to_vec()).await?;
+async fn atomic_write(path: &Path, contents: Vec<u8>) -> Result<(), SubscriptionError> {
+    let file = stage_atomic_write(path.to_owned(), contents).await?;
     tokio::task::spawn_blocking(move || file.commit())
         .await
         .map_err(|_| SubscriptionError::CacheIo)?
@@ -2530,6 +2620,127 @@ proxies:
     }
 
     #[tokio::test]
+    async fn failed_cache_commit_does_not_record_success_or_change_the_snapshot() {
+        let directory = temp_directory("failed-cache-commit");
+        let config = config(
+            SubscriptionSourceType::Clash,
+            Some(SubscriptionCache {
+                path: "provider.snapshot".into(),
+                max_age_seconds: 3600,
+            }),
+        );
+        let mut manager = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new([Ok(CLASH.as_bytes().to_vec())])),
+            &directory,
+            BTreeSet::new(),
+        );
+        manager.reconcile(std::slice::from_ref(&config));
+        let generation = manager.snapshot().generation;
+        let prepared = manager.prepare_refresh(&config, 4).await.unwrap();
+        std::fs::create_dir(directory.join("provider.snapshot")).unwrap();
+        let result = manager
+            .commit_prepared_refresh_with(prepared, 4, None, |_| {
+                panic!("a failed cache commit must never reach the durable success hook")
+            })
+            .await;
+        assert!(matches!(
+            result,
+            RefreshOutcome::Retained {
+                error: SubscriptionError::CacheIo,
+                ..
+            }
+        ));
+        assert_eq!(manager.snapshot().generation, generation);
+        assert!(manager.snapshot().nodes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cache_recovery_selects_the_durable_revision_after_interruption() {
+        let directory = temp_directory("recover-cache-commit");
+        let config = config(
+            SubscriptionSourceType::Clash,
+            Some(SubscriptionCache {
+                path: "provider.snapshot".into(),
+                max_age_seconds: 3600,
+            }),
+        );
+        let path = directory.join("provider.snapshot");
+        let mut manager = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new(std::iter::repeat_n(
+                Ok(CLASH.as_bytes().to_vec()),
+                5,
+            ))),
+            &directory,
+            BTreeSet::from(["vless".into(), "ss".into()]),
+        );
+        manager.reconcile(std::slice::from_ref(&config));
+        let prepare = || manager.prepare_refresh(&config, 1);
+
+        // First-ever candidate installed on disk, owner never committed.
+        let first = prepare().await.unwrap().staged_cache.unwrap();
+        first.install(None).await.unwrap();
+        drop(first);
+        let other = SubscriptionId::new("other");
+        assert!(matches!(
+            cache_transaction::read_committed(&path, &other, None).await,
+            Err(SubscriptionError::CacheIo)
+        ));
+        assert!(path.is_file());
+        assert_eq!(
+            cache_transaction::read_committed(&path, &config.id, None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(!path.exists());
+
+        // An existing valid v3 cache from an older database has no receipt.
+        let legacy = prepare().await.unwrap().staged_cache.unwrap();
+        let mut prior = serde_json::from_slice::<serde_json::Value>(&legacy.contents).unwrap();
+        prior["published_at_unix_seconds"] = serde_json::json!(1);
+        let prior = serde_json::to_vec(&prior).unwrap();
+        atomic_write(&path, prior.clone()).await.unwrap();
+        let installed = legacy.install(None).await.unwrap();
+        drop(legacy);
+        assert_eq!(
+            cache_transaction::read_committed(&path, &config.id, None)
+                .await
+                .unwrap(),
+            Some(prior.clone())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), prior);
+
+        // SQLite committed, process exited before the final file replacement.
+        let current = prepare().await.unwrap().staged_cache.unwrap();
+        let expected = current.contents.clone();
+        let receipt = current.install(None).await.unwrap();
+        assert_ne!(installed, receipt);
+        drop(current);
+        assert!(matches!(
+            manager
+                .load_cache_with_commit(&config, Some(&receipt))
+                .await
+                .unwrap(),
+            CacheLoadOutcome::Loaded { .. }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        let next = manager.prepare_refresh(&config, 1).await.unwrap();
+        assert!(matches!(
+            manager
+                .commit_prepared_refresh_with(next, 1, Some(receipt), |_| Err(
+                    SubscriptionError::ControlCommit
+                ))
+                .await,
+            RefreshOutcome::Retained {
+                error: SubscriptionError::ControlCommit,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+
+    #[tokio::test]
     async fn cache_is_atomic_private_and_respects_max_age() {
         let directory = temp_directory("cache");
         let cache = SubscriptionCache {
@@ -2581,7 +2792,7 @@ proxies:
         let mut envelope: CacheEnvelope =
             serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
         envelope.published_at_unix_seconds = 1;
-        atomic_write(&cache_path, &serde_json::to_vec(&envelope).unwrap())
+        atomic_write(&cache_path, serde_json::to_vec(&envelope).unwrap())
             .await
             .unwrap();
         let mut expired = SubscriptionManager::new(
@@ -2618,7 +2829,7 @@ proxies:
                     }
                 }]
             });
-            atomic_write(&cache_path, &serde_json::to_vec(&old_envelope).unwrap())
+            atomic_write(&cache_path, serde_json::to_vec(&old_envelope).unwrap())
                 .await
                 .unwrap();
 
@@ -2698,7 +2909,7 @@ proxies:
         let mut envelope: CacheEnvelope =
             serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
         envelope.source_fingerprint = Some(old_fingerprint.to_owned());
-        atomic_write(&cache_path, &serde_json::to_vec(&envelope).unwrap())
+        atomic_write(&cache_path, serde_json::to_vec(&envelope).unwrap())
             .await
             .unwrap();
         let mut old_cache = SubscriptionManager::new(
@@ -2713,7 +2924,7 @@ proxies:
         assert!(old_cache.snapshot().nodes.is_empty());
         envelope.version = 1;
         envelope.source_fingerprint = None;
-        atomic_write(&cache_path, &serde_json::to_vec(&envelope).unwrap())
+        atomic_write(&cache_path, serde_json::to_vec(&envelope).unwrap())
             .await
             .unwrap();
         let mut legacy = SubscriptionManager::new(

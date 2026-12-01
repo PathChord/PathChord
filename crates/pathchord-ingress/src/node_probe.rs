@@ -14,6 +14,7 @@ use tokio::time::{Instant, timeout};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransitProbeConfig {
     pub target: Endpoint,
+    pub interval: Duration,
     pub timeout: Duration,
     pub max_concurrency: usize,
     pub window_size: usize,
@@ -25,10 +26,22 @@ impl TransitProbeConfig {
     pub fn new(target: Endpoint) -> Self {
         Self {
             target,
+            interval: Duration::from_secs(30),
             timeout: Duration::from_secs(5),
             max_concurrency: 8,
             window_size: 32,
             max_nodes_per_batch: 128,
+        }
+    }
+
+    pub(crate) fn from_policy(
+        spec: Option<&pathchord_policy::NodeProbePolicySpec>,
+    ) -> Result<Option<Self>, crate::DataPlaneError> {
+        let config = spec.map(Self::from);
+        if config.as_ref().is_some_and(|config| !config.valid()) {
+            Err(crate::DataPlaneError::InvalidProbeConfig)
+        } else {
+            Ok(config)
         }
     }
 
@@ -37,11 +50,29 @@ impl TransitProbeConfig {
             && self.target.host.len() <= 255
             && !self.target.host.chars().any(char::is_control)
             && self.target.port > 0
+            && !self.interval.is_zero()
+            && self.interval <= Duration::from_secs(86_400)
             && !self.timeout.is_zero()
             && self.timeout <= Duration::from_secs(30)
             && (1..=64).contains(&self.max_concurrency)
             && (1..=128).contains(&self.window_size)
             && (1..=1024).contains(&self.max_nodes_per_batch)
+    }
+}
+
+impl From<&pathchord_policy::NodeProbePolicySpec> for TransitProbeConfig {
+    fn from(spec: &pathchord_policy::NodeProbePolicySpec) -> Self {
+        Self {
+            target: Endpoint {
+                host: spec.target.host.clone(),
+                port: spec.target.port,
+            },
+            interval: Duration::from_secs(spec.interval_seconds),
+            timeout: Duration::from_secs(spec.timeout_seconds),
+            max_concurrency: spec.max_concurrency,
+            window_size: spec.window_size,
+            max_nodes_per_batch: spec.max_nodes_per_batch,
+        }
     }
 }
 
@@ -101,7 +132,7 @@ impl Default for TransitProbeObservation {
 
 #[derive(Default)]
 pub(crate) struct ProbeStore {
-    pub config: Option<TransitProbeConfig>,
+    pub config: watch::Sender<Option<TransitProbeConfig>>,
     pub cursor: usize,
     samples: BTreeMap<TransitProxyId, Samples>,
     active: BTreeMap<TransitProxyId, watch::Sender<bool>>,
@@ -125,12 +156,12 @@ struct Samples {
 
 impl ProbeStore {
     pub fn configure(&mut self, config: Option<TransitProbeConfig>) {
-        if self.config != config {
+        if *self.config.borrow() != config {
             self.samples.clear();
             self.active.clear();
             self.cursor = 0;
+            self.config.send_replace(config);
         }
-        self.config = config;
     }
 
     pub fn forget(&mut self, id: &TransitProxyId) {

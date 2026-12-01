@@ -205,8 +205,7 @@ async fn successful_disable_or_delete_fences_new_flows_even_after_stale_publicat
     }
 }
 
-#[tokio::test]
-async fn subscription_disable_revokes_cloned_verified_snapshots_and_stale_registration() {
+async fn verified_subscription() -> pathchord_transit::DynamicTransitSnapshot {
     struct FixtureFetcher;
     #[async_trait::async_trait]
     impl pathchord_transit::SubscriptionFetcher for FixtureFetcher {
@@ -217,7 +216,6 @@ async fn subscription_disable_revokes_cloned_verified_snapshots_and_stale_regist
             Ok(b"proxies: [{name: node, type: http, server: proxy.test, port: 8080}]".to_vec())
         }
     }
-    let (plane, mut dispatcher, _) = setup().await;
     let config = pathchord_policy::SubscriptionConfig {
         id: pathchord_policy::SubscriptionId::new("provider"),
         enabled: true,
@@ -247,7 +245,71 @@ async fn subscription_disable_revokes_cloned_verified_snapshots_and_stale_regist
     .unwrap();
     let prepared = manager.snapshot().prepare_adapters(&registry).await;
     manager.commit_prepared_adapters(prepared).unwrap();
-    let old = manager.snapshot().clone();
+    manager.snapshot().clone()
+}
+
+#[tokio::test]
+async fn publishing_node_usage_preserves_admin_selection_and_inflight_probe_until_revocation() {
+    let (plane, mut dispatcher, _) = setup().await;
+    let snapshot = verified_subscription().await;
+    let node = snapshot.selectable_nodes().next().unwrap();
+    let id = &node.config.id;
+    let admission = snapshot.validated_admission(id).unwrap();
+    plane
+        .register_verified_dynamic_transit_adapter(node.config.clone(), admission.clone(), ready())
+        .await;
+    let control_id = crate::NodeId::new(id.as_str()).unwrap();
+    dispatcher.service_mut().add_node(control_id).unwrap();
+    let mut patch = request(
+        "nodes.patch_tags",
+        "exclude-node",
+        dispatcher.service().snapshot().generation,
+    );
+    patch.actor.capabilities = vec!["nodes:write".into()];
+    patch.body = json!({"node_id": id.as_str(), "add": ["admin.exclude"]});
+    assert!(dispatch(&mut dispatcher, patch).await.ok);
+    let probe = {
+        let mut probes = plane.probes.lock().await;
+        probes.record(id.clone(), Ok(7), 8);
+        probes.arm(id)
+    };
+
+    let mut updated = ready();
+    updated.quota_remaining = Some(1024);
+    plane
+        .register_verified_dynamic_transit_adapter(node.config.clone(), admission, updated)
+        .await;
+    {
+        let runtime = plane.runtime.read().await;
+        let status = runtime.transit_proxy(id).unwrap();
+        assert!(status.tags.contains("admin.exclude"));
+        assert_eq!(status.quota_remaining, Some(1024));
+    }
+    assert_eq!(plane.transit_observations().await[id].rtt_ms, Some(7));
+    assert!(!*probe.borrow());
+    assert!(!probe.has_changed().unwrap());
+
+    plane
+        .suspend_dynamic_transit(std::slice::from_ref(id))
+        .await;
+    assert!(*probe.borrow());
+    assert_eq!(plane.transit_observations().await[id].rtt_ms, None);
+    assert!(
+        plane
+            .runtime
+            .read()
+            .await
+            .transit_proxy(id)
+            .unwrap()
+            .tags
+            .contains("admin.exclude")
+    );
+}
+
+#[tokio::test]
+async fn subscription_disable_revokes_cloned_verified_snapshots_and_stale_registration() {
+    let (plane, mut dispatcher, _) = setup().await;
+    let old = verified_subscription().await;
     let node = old.selectable_nodes().next().unwrap();
     let id = node.config.id.clone();
     let admission = old.validated_admission(&id).unwrap();

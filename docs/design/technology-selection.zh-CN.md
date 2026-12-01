@@ -54,6 +54,8 @@ pathchord-egressd     Egress 服务入口
 
 `pathchord-core` 不得依赖 Linux、Windows、FreeBSD、订阅格式或监听器实现。平台适配器通过面向字节传输、本地套接字、目标拨号和进程元数据的窄 trait 进行通信。
 
+两个守护进程分别负责自身的启动，直接使用共享诊断模块，各自的生产依赖遵循角色划分。
+
 ## Ingress 控制面和可观测性
 
 Ingress 拥有一个类型化 command/query service，用于节点元数据、订阅、运行时快照、连接视图和结构化事件。权威本地适配器是 Linux 和 FreeBSD 上的 Unix domain socket，或 Windows 上的 Named Pipe，使用协议设计中选定的带版本长度分隔 JSON 封装。
@@ -85,6 +87,8 @@ Prometheus 导出通过 Web Gateway 的认证与 capability 边界，从同一�
 - 将身份验证失败报告为 Path 故障；
 - 绝不跨 Path 重用传输密码状态。
 
+每条 Path 使用有序且有界的写队列。Session 路由读取精简的准入状态，详细观测在同一份已发布的 Session 快照中反映 Path 和 Stream 的变化。
+
 Clatter 拥有 IK 状态机、X25519 私钥/DH 输出容器和传输密码状态，其含密钥容器在 Drop 时清零。SHA-256/HMAC adapter 使用启用清零的 Orion，因此 keyed hash 状态、chaining-key 中间值和 HMAC pad 也会被清理。PathChord 在 teardown 时显式清理仍存活的传输密码，并在 wire profile 中冻结确定性兼容向量。记录层使用有界重放窗口，其大小和保留语义必须兼容 Session 级 ACK 保留及重传行为。
 
 实现不得重用 WireGuard 密钥材料，也不得将 Transit Proxy 视为经过身份验证的对等方。
@@ -98,6 +102,8 @@ Clatter 拥有 IK 状态机、X25519 私钥/DH 输出容器和传输密码状态
 ## 配置和热重载
 
 人工编写的配置会被解析为强类型数据，经过验证、规范化并编译为不可变快照。快照替换是原子的。静态 Egress 拓扑、Transit 绑定、公共 Path 要求、已解析 TrafficPolicy 和本地密钥材料仍是启动配置；Transit Proxy 成员和编译后的动态规则可以依照配置规则进行热重载。
+
+Ingress 探测调度器随当前生效的策略统一更新启用状态、周期和参数。订阅刷新恢复时，持久化修订号决定使用哪一版缓存。发布一个订阅源时，其他节点保留管理员元数据和探测历史。本地控制库按顺序提交变化的行和新增事件，独立的转发任务可以同时推进。
 
 Egress 授权变更使用 SQLite 事务。运行中的 Egress 进程拥有数据库，并将生成的代次编号发布到其内存授权快照。
 

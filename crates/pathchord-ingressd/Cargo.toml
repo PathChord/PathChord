@@ -7,23 +7,31 @@ license.workspace = true
 publish.workspace = true
 description = "PathChord Ingress service"
 
+[lib]
+path = "src/runtime.rs"
+
 [[bin]]
 name = "pathchord-ingressd"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 clap.workspace = true
+getifaddrs.workspace = true
 pathchord-config = { path = "../pathchord-config" }
 pathchord-control = { path = "../pathchord-control" }
 pathchord-core = { path = "../pathchord-core" }
-pathchord-cli = { path = "../pathchord-cli" }
 pathchord-ingress = { path = "../pathchord-ingress" }
 pathchord-noise = { path = "../pathchord-noise" }
+pathchord-path = { path = "../pathchord-path" }
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-transit = { path = "../pathchord-transit" }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "macros", "time", "signal"] }
-zeroize.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "sync", "macros", "time", "signal"] }
+url.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
 
 [lints]
 workspace = true
