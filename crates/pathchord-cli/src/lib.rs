@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{ArgAction, Args, Parser, Subcommand};
 use getrandom::fill;
-use pathchord_core::{PathReady, PathState, ProtocolLimits, SessionState};
+use pathchord_core::{PathReady, ProtocolLimits};
 #[cfg(test)]
 use pathchord_egress::TargetRequest;
 use pathchord_egress::{
@@ -31,10 +31,9 @@ use pathchord_ingress::{
     IngressPlatformConfig, IngressPlatformFactories, IngressPlatformRuntime, LOCAL_API_VERSION,
     ListenerCredentialError, ListenerCredentialVerifier, ListenerCredentialVerifierFactory,
     ListenerDescriptor, ListenerKind, LocalControlDispatcher, LocalControlServer, LocalDnsAdapter,
-    LocalProtocolError, NodeHealthState, NodeId, NodeObservation, PathObservation,
-    PlatformProxyAdapter, ProtectedEndpointSet, RejectListenerCredentials, RequestEnvelope,
-    ResponseEnvelope, RuntimeCounts, RuntimeError, SessionObservation,
-    StaticListenerCredentialVerifier, StreamObservation,
+    LocalProtocolError, MAX_NODE_COUNT, NodeHealthState, NodeId, NodeObservation, PathObservation,
+    PlatformProxyAdapter, RejectListenerCredentials, RequestEnvelope, ResponseEnvelope,
+    RuntimeError, SessionObservation, StaticListenerCredentialVerifier, StreamObservation,
     SubscriptionCacheSpec as ControlSubscriptionCacheSpec, SubscriptionId as ControlSubscriptionId,
     SubscriptionRefreshSpec as ControlSubscriptionRefreshSpec,
     SubscriptionSpec as ControlSubscriptionSpec, SystemProxyPlatform, TcpFlowOpener,
@@ -58,6 +57,8 @@ use pathchord_policy::{
 };
 
 mod configuration;
+mod endpoint_protection;
+use endpoint_protection::EndpointProtection;
 mod egress_configuration;
 #[cfg(test)]
 mod node_observation_tests;
@@ -865,10 +866,10 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
         adapter_registry.available_protocols(),
     );
     subscription_manager.reconcile(&effective_subscriptions);
+    set_subscription_node_inventory(&mut subscription_manager, control_snapshot.nodes.keys());
     for subscription in &effective_subscriptions {
-        if let Ok(pathchord_transit::CacheLoadOutcome::Incompatible { code }) =
-            subscription_manager.load_cache(subscription).await
-        {
+        let loaded = subscription_manager.load_cache(subscription).await;
+        if let Some(code) = cache_rejection(&loaded) {
             let id = ControlSubscriptionId::new(subscription.id.as_str())?;
             control_service.set_subscription_cache_metadata(
                 &id,
@@ -905,15 +906,11 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
     // Give startup one bounded opportunity to establish a catch-all Path.
     // Maintenance continues after listeners start even if this node stalls.
     let _ = tokio::time::timeout(Duration::from_secs(1), data_plane.bootstrap_paths()).await;
-    let protected_endpoints = ProtectedEndpointSet::default();
-    protected_endpoints.replace(
-        collect_protected_endpoints(
-            &policy_config,
-            dns_runtime.as_deref(),
-            Some(subscription_manager.snapshot()),
-        )
-        .await,
-    );
+    let protection = EndpointProtection::new(&policy_config);
+    protection.configure(&policy_config);
+    protection.subscriptions(&effective_subscriptions);
+    protection.adapters(subscription_manager.snapshot());
+    let protected_endpoints = protection.endpoints.clone();
     let tcp_opener: Arc<dyn TcpFlowOpener> = data_plane.clone();
     let udp_opener: Arc<dyn UdpFlowOpener> = data_plane.clone();
     let platform_factories = IngressPlatformFactories {
@@ -935,6 +932,7 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
     .await?;
     let mut dispatcher = LocalControlDispatcher::with_service(platform, control_service);
     dispatcher.set_subscription_data_plane(Arc::clone(&data_plane));
+    dispatcher.set_protected_endpoints(protected_endpoints.clone());
     for listener in &policy_config.listeners {
         // TUN and UDP-only TPROXY listeners have no TCP socket address, but
         // they are still runnable resources and must be visible to control
@@ -944,7 +942,7 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
             .register_listener(listener_descriptor(listener.clone())?);
     }
     let observation_handle = dispatcher.service().observation_handle();
-    let (runtime_events, mut event_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (runtime_events, mut event_receiver) = tokio::sync::mpsc::channel(256);
     runtime.set_listener_event_sender(runtime_events);
     let server = LocalControlServer::bind(socket.to_owned(), dispatcher)?;
     let control_dispatcher = server.shared_dispatcher();
@@ -988,14 +986,13 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
             Arc::clone(&control_dispatcher),
         )
         .await?;
-        let address = gateway.local_addr()?;
-        let mut protected = protected_endpoints.snapshot();
-        protected.insert(address);
-        protected_endpoints.replace(protected);
         Some(gateway)
     } else {
         None
     };
+    if let Some(gateway) = &web_gateway {
+        protection.web(gateway.local_addr()?, gateway.wildcard_accepts_ipv4()?);
+    }
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let runtime_future = runtime.run_until_shutdown(wait_for_shutdown(shutdown.subscribe()));
     let server_future = server.run_until_shutdown(
@@ -1021,8 +1018,6 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
         .iter()
         .map(|egress| egress.id.as_str().to_owned())
         .collect();
-    let mut session_timing: BTreeMap<pathchord_core::SessionId, (u64, u64, String)> =
-        BTreeMap::new();
     log_service_event(
         DiagnosticRole::Ingress,
         DiagnosticLevel::Info,
@@ -1030,6 +1025,17 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
         None,
     );
     let observation_shutdown = shutdown.subscribe();
+    let listener_plane = Arc::clone(&observation_plane);
+    let listener_observations = observation_handle.clone();
+    let listener_events_future = async move {
+        while let Some(event) = event_receiver.recv().await {
+            listener_plane.log_listener_event(&event);
+            listener_observations
+                .apply_listener_event(event)
+                .map_err(|error| CliError::Observation(error.to_string()))?;
+        }
+        Ok::<(), CliError>(())
+    };
     let observation_future = async move {
         let mut shutdown = observation_shutdown;
         let mut interval = tokio::time::interval(Duration::from_secs(1));
@@ -1040,76 +1046,32 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
                         return Ok::<(), CliError>(());
                     }
                 }
-                event = event_receiver.recv() => {
-                    let Some(event) = event else {
-                        return Ok(());
-                    };
-                    observation_plane.log_listener_event(&event);
-                    observation_handle
-                        .apply_listener_event(event)
-                        .map_err(|error| CliError::Observation(error.to_string()))?;
-                }
                 _ = interval.tick() => {
-                    let captured_at_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64;
-                    let snapshot = observation_plane.snapshot().await;
                     let session_snapshots = observation_plane.session_snapshots().await;
-                    let current_session_ids: BTreeSet<_> = session_snapshots
-                        .iter()
-                        .map(|entry| entry.session.session_id)
-                        .collect();
-                    session_timing.retain(|id, _| current_session_ids.contains(id));
-                    for egress_id in &observation_egresses {
+                    let egress_runtime = observation_egresses.iter().map(|egress_id| {
                         let session = session_snapshots.iter().find(|entry| &entry.egress_id == egress_id);
                         let status = session.and_then(|entry| entry.session.egress_status.as_ref());
-                        observation_handle.set_egress_runtime(
+                        (
                             egress_id.clone(),
-                            status.map(|status| status.report.clone()),
-                            status.map_or(0, |status| status.age_ms),
-                            status.is_some_and(|status| status.fresh),
-                            session.map_or(0, |entry| entry.session.active_udp_associations),
-                            session.map_or(0, |entry| entry.session.pending_session_controls),
-                        ).map_err(|error| CliError::Observation(error.to_string()))?;
-                    }
-                    let sessions = session_snapshots.iter().map(|entry| {
-                        let state = if entry.session.closed {
-                            SessionState::Closed
-                        } else if entry.session.ready_paths == 0 {
-                            SessionState::Connecting
-                        } else if entry.session.degraded_paths > 0 {
-                            SessionState::Degraded
-                        } else {
-                            SessionState::Active
-                        };
-                        let fingerprint = format!(
-                            "{state:?}:{}:{}:{}:{}:{}:{}:{}:{}:{:?}",
-                            entry.session.ready_paths,
-                            entry.session.active_streams,
-                            entry.session.active_udp_associations,
-                            entry.minimum_usable_paths,
-                            entry.requested_target_usable_paths,
-                            entry.effective_target_usable_paths,
-                            entry.target_path_count,
-                            entry.target_shortfall,
-                            entry.target_shortfall_reason
-                        );
-                        let timing = session_timing
-                            .entry(entry.session.session_id)
-                            .or_insert((captured_at_ms, captured_at_ms, fingerprint.clone()));
-                        if timing.2 != fingerprint {
-                            timing.1 = captured_at_ms;
-                            timing.2 = fingerprint;
-                        }
+                            pathchord_ingress::EgressRuntimeObservation {
+                                report: status.map(|status| status.report.clone()),
+                                age_ms: status.map_or(0, |status| status.age_ms),
+                                fresh: status.is_some_and(|status| status.fresh),
+                                active_udp_associations: session
+                                    .map_or(0, |entry| entry.session.active_udp_associations),
+                                pending_session_controls: session
+                                    .map_or(0, |entry| entry.session.pending_session_controls),
+                            },
+                        )
+                    }).collect();
+                    let sessions: Vec<_> = session_snapshots.iter().map(|entry| {
                         SessionObservation {
                             session_id: entry.session.session_id,
                             egress_id: entry.egress_id.clone(),
-                            state,
-                            admission_generation: None,
-                            created_at_ms: Some(timing.0),
-                            last_change_at_ms: Some(timing.1),
+                            state: entry.session.state,
+                            admission_generation: Some(entry.admission_generation),
+                            created_at_ms: entry.session.created_at_ms,
+                            last_change_at_ms: entry.session.last_change_at_ms,
                             close_reason: None,
                             ready_paths: entry.session.ready_paths,
                             active_streams: entry.session.active_streams,
@@ -1152,25 +1114,13 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
                                 .collect(),
                             path_endpoints: entry.path_endpoint.clone(),
                         }
-                    });
-                    let paths = session_snapshots.iter().flat_map(|entry| {
-                        let ready: BTreeSet<_> = entry.session.ready_path_ids.iter().copied().collect();
-                        let path_ids: BTreeSet<_> = ready
-                            .iter()
-                            .copied()
-                            .chain(entry.session.path_quality.keys().copied())
-                            .collect();
-                        path_ids.into_iter().map(move |path_id| {
+                    }).collect();
+                    let paths: Vec<_> = session_snapshots.iter().flat_map(|entry| {
+                        entry.session.path_lifecycles.iter().map(move |(&path_id, lifecycle)| {
                             let quality = entry.session.path_quality.get(&path_id);
                             let exclusion_reason = quality
                                 .and_then(|quality| quality.exclusion_reason)
                                 .map(|reason| format!("{reason:?}").to_ascii_lowercase());
-                            let state = match exclusion_reason.as_deref() {
-                                Some("draining") => PathState::Draining,
-                                Some(_) => PathState::Degraded,
-                                None if ready.contains(&path_id) => PathState::Active,
-                                None => PathState::Degraded,
-                            };
                             PathObservation {
                                 path_id,
                                 session_id: entry.session.session_id,
@@ -1178,9 +1128,9 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
                                 endpoint_index: entry.path_endpoint.get(&path_id).copied(),
                                 transit_proxy_id: entry.path_transit.get(&path_id).cloned(),
                                 transit: quality.and_then(|quality| quality.attribution.clone()),
-                                state,
-                                ready_since_ms: None,
-                                last_change_at_ms: None,
+                                state: lifecycle.state,
+                                ready_since_ms: lifecycle.ready_since_ms,
+                                last_change_at_ms: Some(lifecycle.last_change_at_ms),
                                 rtt_ms: quality.map(|quality| quality.rtt_ms),
                                 jitter_ms: quality.map(|quality| quality.jitter_ms),
                                 loss_ppm: quality.map(|quality| quality.loss_ppm),
@@ -1200,11 +1150,8 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
                                 exclusion_reason,
                             }
                         })
-                    });
-                    observation_handle
-                        .replace_session_observations(sessions, paths)
-                        .map_err(|error| CliError::Observation(error.to_string()))?;
-                    let streams = session_snapshots.iter().flat_map(|entry| {
+                    }).collect();
+                    let streams: Vec<_> = session_snapshots.iter().flat_map(|entry| {
                         let session_id = entry.session.session_id;
                         entry.session.streams.values().map(move |stream| {
                             let hostname = String::from_utf8_lossy(&stream.target.hostname);
@@ -1224,19 +1171,9 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
                                 close_reason: stream.close_reason.clone(),
                             }
                         })
-                    });
+                    }).collect();
                     observation_handle
-                        .replace_stream_observations(streams)
-                        .map_err(|error| CliError::Observation(error.to_string()))?;
-                    observation_handle
-                        .set_runtime_counts(RuntimeCounts {
-                            sessions: snapshot.sessions as u64,
-                            ready_paths: snapshot.ready_paths as u64,
-                            streams: snapshot.streams as u64,
-                            // Target connections are maintained from listener
-                            // lifecycle events by the observation service.
-                            target_connections: 0,
-                        })
+                        .replace_data_plane_observations(egress_runtime, sessions, paths, streams)
                         .map_err(|error| CliError::Observation(error.to_string()))?;
                     publish_probe_observations(&node_control, observation_plane.as_ref(), &observation_dynamic_snapshot).await?;
                 }
@@ -1254,8 +1191,7 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
         data_plane: subscription_plane,
         control: Arc::clone(&control_dispatcher),
         reload: reload_handle.clone(),
-        protected_endpoints: protected_endpoints.clone(),
-        dns_runtime: dns_runtime.clone(),
+        protection: protection.clone(),
         dynamic_snapshot: Arc::clone(&dynamic_snapshot),
     }
     .run(shutdown.subscribe());
@@ -1273,17 +1209,21 @@ async fn run_ingress(socket: Option<PathBuf>, args: IngressArgs) -> Result<(), C
         Arc::clone(&data_plane),
         control_dispatcher,
         Arc::clone(&adapter_registry),
-        protected_endpoints.clone(),
-        dns_runtime.clone(),
-        Arc::clone(&dynamic_snapshot),
+        protection.clone(),
         shutdown.subscribe(),
     );
+    let protection_future = protection.run(shutdown.subscribe());
     let combined = async {
         let _ = tokio::try_join!(
             async { runtime_future.await.map(|_| ()).map_err(CliError::from) },
             async { server_future.await.map_err(CliError::from) },
             web_future,
             observation_future,
+            async {
+                protection_future.await;
+                Ok(())
+            },
+            listener_events_future,
             subscription_future,
             maintenance_future,
             async { reload_future.await.map_err(CliError::from) },
@@ -1568,8 +1508,7 @@ struct SubscriptionWorker {
     data_plane: Arc<IngressDataPlane>,
     control: Arc<tokio::sync::Mutex<LocalControlDispatcher>>,
     reload: ConfigReloadHandle,
-    protected_endpoints: ProtectedEndpointSet,
-    dns_runtime: Option<Arc<DnsRuntime>>,
+    protection: EndpointProtection,
     dynamic_snapshot: Arc<tokio::sync::RwLock<DynamicTransitSnapshot>>,
 }
 
@@ -1581,10 +1520,10 @@ impl SubscriptionWorker {
         let data_plane = self.data_plane;
         let control = self.control;
         let reload = self.reload;
-        let protected_endpoints = self.protected_endpoints;
-        let dns_runtime = self.dns_runtime;
+        let protection = self.protection;
         let dynamic_snapshot = self.dynamic_snapshot;
         let mut adapter_diagnostics = self.adapter_diagnostics;
+        let mut inventory_generation = None;
         let mut due: BTreeMap<_, _> = configs
             .iter()
             .map(|config| (config.id.clone(), tokio::time::Instant::now()))
@@ -1607,7 +1546,12 @@ impl SubscriptionWorker {
                     let latest = snapshot.subscriptions.into_values()
                         .map(|state| state.spec.runtime_config())
                         .collect::<Result<Vec<_>, _>>()?;
+                    if inventory_generation != Some(observed_generation) {
+                        set_subscription_node_inventory(&mut manager, snapshot.nodes.keys());
+                        inventory_generation = Some(observed_generation);
+                    }
                     if latest != configs {
+                        protection.subscriptions(&latest);
                         let changed_ids: BTreeSet<_> = latest.iter()
                             .filter(|next| configs.iter().find(|old| old.id == next.id) != Some(*next))
                             .map(|config| config.id.clone())
@@ -1633,7 +1577,8 @@ impl SubscriptionWorker {
                                         )?;
                                         observed_generation = dispatcher.service().snapshot().generation;
                                     }
-                                    Ok(pathchord_transit::CacheLoadOutcome::Incompatible { code }) => {
+                                    outcome => {
+                                        let Some(code) = cache_rejection(&outcome) else {continue;};
                                         let control_id = ControlSubscriptionId::new(config.id.as_str())?;
                                         let mut dispatcher = control.lock().await;
                                         dispatcher.service_mut().set_subscription_cache_metadata(
@@ -1642,7 +1587,6 @@ impl SubscriptionWorker {
                                         )?;
                                         observed_generation = dispatcher.service().snapshot().generation;
                                     }
-                                    Ok(_) | Err(_) => {}
                                 }
                             }
                         }
@@ -1681,7 +1625,7 @@ impl SubscriptionWorker {
                             return Ok(());
                         }
                         let outcome = commit_subscription_refresh(
-                            &mut manager, candidate, observed_generation, &mut dispatcher, &requested, &data_plane, &registry,
+                            &mut manager, candidate, observed_generation, &mut dispatcher, &requested, &data_plane, &registry, &protection,
                         ).await?;
                         observed_generation = dispatcher.service().snapshot().generation;
                         if matches!(outcome, RefreshOutcome::Published { .. }) { releasable.insert(config.id.clone()); }
@@ -1713,7 +1657,7 @@ impl SubscriptionWorker {
                             return Ok(());
                         }
                         let outcome = commit_subscription_refresh(
-                            &mut manager, candidate, observed_generation, &mut dispatcher, &control_id, &data_plane, &registry,
+                            &mut manager, candidate, observed_generation, &mut dispatcher, &control_id, &data_plane, &registry, &protection,
                         ).await?;
                         observed_generation = dispatcher.service().snapshot().generation;
                         if matches!(outcome, RefreshOutcome::Published { .. }) { releasable.insert(config.id.clone()); }
@@ -1772,24 +1716,40 @@ impl SubscriptionWorker {
                             return Ok(());
                         }
                         if manager.commit_prepared_adapters(prepared).is_err() { return Ok(()); }
+                        protection.adapters(manager.snapshot());
                         for id in &releasable {
                             data_plane.allow_subscription_after_refresh(id.as_str()).await;
                         }
                         adapter_diagnostics = publish_dynamic_transit(data_plane.as_ref(), &mut manager).await;
                         *dynamic_snapshot.write().await = manager.snapshot().clone();
                         drop(dispatcher);
-                        let policy = reload.snapshot()?.config;
-                        protected_endpoints.replace(
-                            collect_protected_endpoints(
-                                &policy,
-                                dns_runtime.as_deref(),
-                                Some(manager.snapshot()),
-                            )
-                            .await,
-                        );
                     }
                     let policy = reload.snapshot()?.config;
-                    sync_control_nodes(&control, data_plane.as_ref(), &policy, manager.snapshot(), &adapter_diagnostics, &configs, observed_generation).await?;
+                    if let Err(error) = sync_control_nodes(
+                        &control,
+                        data_plane.as_ref(),
+                        &policy,
+                        manager.snapshot(),
+                        &adapter_diagnostics,
+                        &configs,
+                        observed_generation,
+                    )
+                    .await
+                    {
+                        if matches!(
+                            error,
+                            CliError::Control(pathchord_ingress::ControlError::ResourceLimit { .. })
+                        ) {
+                            log_service_event(
+                                DiagnosticRole::Ingress,
+                                DiagnosticLevel::Warn,
+                                "subscription_nodes_over_limit",
+                                Some("control_node_capacity"),
+                            );
+                            return Ok::<(), CliError>(());
+                        }
+                        return Err(error);
+                    }
                     let observations = control.lock().await.service().observation_handle();
                     for config in &configs {
                         let count = manager.snapshot().nodes.values().filter(|node| {
@@ -1846,6 +1806,31 @@ async fn cancellable_subscription_refresh(
     }
 }
 
+fn set_subscription_node_inventory<'a>(
+    manager: &mut SubscriptionManager,
+    nodes: impl Iterator<Item = &'a NodeId>,
+) {
+    manager.set_node_inventory(
+        MAX_NODE_COUNT,
+        nodes
+            .map(|id| pathchord_policy::TransitProxyId::new(id.as_str()))
+            .collect(),
+    );
+}
+
+fn cache_rejection(
+    outcome: &Result<pathchord_transit::CacheLoadOutcome, pathchord_transit::SubscriptionError>,
+) -> Option<&'static str> {
+    match outcome {
+        Ok(pathchord_transit::CacheLoadOutcome::Incompatible { code }) => Some(code),
+        Err(pathchord_transit::SubscriptionError::NodeInventoryLimit) => {
+            Some("control_node_capacity")
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn commit_subscription_refresh(
     manager: &mut SubscriptionManager,
     candidate: Result<pathchord_transit::PreparedSubscriptionRefresh, RefreshOutcome>,
@@ -1854,6 +1839,7 @@ async fn commit_subscription_refresh(
     id: &ControlSubscriptionId,
     data_plane: &IngressDataPlane,
     registry: &AdapterRegistry<FileTransitCredentialProvider>,
+    protection: &EndpointProtection,
 ) -> Result<RefreshOutcome, CliError> {
     // Fence adapters whose admitted identity changes before publishing them.
     // Unchanged admissions must remain usable while cache I/O and adapter
@@ -1903,6 +1889,7 @@ async fn commit_subscription_refresh(
             .prepare_source_adapters(registry, Some(&source))
             .await;
         manager.commit_prepared_adapters(prepared)?;
+        protection.adapters(manager.snapshot());
         data_plane
             .allow_subscription_after_refresh(id.as_str())
             .await;
@@ -1966,9 +1953,7 @@ async fn apply_reloaded_policies(
     data_plane: Arc<IngressDataPlane>,
     control: Arc<tokio::sync::Mutex<LocalControlDispatcher>>,
     adapter_registry: Arc<AdapterRegistry<FileTransitCredentialProvider>>,
-    protected_endpoints: ProtectedEndpointSet,
-    dns_runtime: Option<Arc<DnsRuntime>>,
-    dynamic_snapshot: Arc<tokio::sync::RwLock<DynamicTransitSnapshot>>,
+    protection: EndpointProtection,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), CliError> {
     let mut applied_generation = handle.status().active_generation;
@@ -2007,6 +1992,8 @@ async fn apply_reloaded_policies(
                 let mut dispatcher = control.lock().await;
                 let previous_subscriptions = dispatcher.service().snapshot().subscriptions;
                 let handle_for_commit = handle.clone();
+                let protection = &protection;
+                let candidate_policy = Arc::clone(&snapshot.config);
                 let outcome = data_plane.commit_static_snapshot_with_subscription_visibility(prepared, move || {
                     let committed = handle_for_commit
                         .commit_runtime_candidate(snapshot.generation, || {
@@ -2021,6 +2008,7 @@ async fn apply_reloaded_policies(
                         })
                         .map_err(|_| pathchord_ingress::DataPlaneError::ControlCommitRejected)?;
                     if committed {
+                        protection.configure(&candidate_policy);
                         let current = dispatcher.service().snapshot().subscriptions;
                         let mut visibility: BTreeMap<String, (bool, bool)> = previous_subscriptions.keys()
                             .map(|id| (id.as_str().to_owned(), (false, true)))
@@ -2045,13 +2033,6 @@ async fn apply_reloaded_policies(
                 data_plane
                     .configure_node_probe(node_probe_config(snapshot.config.node_probe.as_ref()))
                     .await?;
-                let dynamic = dynamic_snapshot.read().await.clone();
-                let endpoints = cancellable_ingress_work(
-                    shutdown.clone(),
-                    collect_protected_endpoints(&snapshot.config, dns_runtime.as_deref(), Some(&dynamic)),
-                ).await;
-                let Some(endpoints) = endpoints else { return Ok(()); };
-                protected_endpoints.replace(endpoints);
                 applied_generation = outcome.generation;
             }
         }
@@ -2095,63 +2076,6 @@ fn declarative_control_resources(
         })
         .collect::<Result<Vec<_>, pathchord_ingress::ControlError>>()?;
     Ok((nodes, subscriptions))
-}
-
-async fn collect_protected_endpoints(
-    policy: &PolicyConfig,
-    dns: Option<&DnsRuntime>,
-    dynamic: Option<&DynamicTransitSnapshot>,
-) -> BTreeSet<SocketAddr> {
-    let mut endpoints = dns.map(DnsRuntime::protected_endpoints).unwrap_or_default();
-    for endpoint in policy
-        .egresses
-        .iter()
-        .flat_map(|egress| egress.endpoints.iter())
-        .chain(
-            policy
-                .transit_proxies
-                .iter()
-                .filter(|proxy| proxy.protocol != "direct")
-                .map(|proxy| &proxy.endpoint),
-        )
-    {
-        if let Ok(address) = endpoint.host.parse() {
-            endpoints.insert(SocketAddr::new(address, endpoint.port));
-            continue;
-        }
-        if let Ok(addresses) =
-            tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port)).await
-        {
-            endpoints.extend(addresses);
-        }
-    }
-    if let Some(dynamic) = dynamic {
-        for node in dynamic.nodes.values() {
-            extend_resolved_endpoint(
-                &mut endpoints,
-                &node.config.endpoint.host,
-                node.config.endpoint.port,
-            )
-            .await;
-        }
-    }
-    for subscription in &policy.subscriptions {
-        if let Ok(url) = url::Url::parse(&subscription.source.url)
-            && let Some(host) = url.host_str()
-        {
-            let port = url.port_or_known_default().unwrap_or(443);
-            extend_resolved_endpoint(&mut endpoints, host, port).await;
-        }
-    }
-    endpoints
-}
-
-async fn extend_resolved_endpoint(endpoints: &mut BTreeSet<SocketAddr>, host: &str, port: u16) {
-    if let Ok(address) = host.parse() {
-        endpoints.insert(SocketAddr::new(address, port));
-    } else if let Ok(addresses) = tokio::net::lookup_host((host, port)).await {
-        endpoints.extend(addresses);
-    }
 }
 
 async fn publish_dynamic_transit(
@@ -2912,7 +2836,7 @@ mod tests {
         SocketAddr,
         oneshot::Sender<()>,
         tokio::task::JoinHandle<pathchord_ingress::RuntimeReport>,
-        mpsc::UnboundedReceiver<pathchord_ingress::ListenerRuntimeEvent>,
+        mpsc::Receiver<pathchord_ingress::ListenerRuntimeEvent>,
     ) {
         let mut runtime = ListenerRuntime::new(TcpIngressDialer::new(&PolicyConfig {
             fallback: Some(FallbackAction::Direct),
@@ -2920,7 +2844,7 @@ mod tests {
         }));
         let address = listener.local_addr().expect("proxy address");
         runtime.add_listener(listener).expect("runtime listener");
-        let (events, receiver) = mpsc::unbounded_channel();
+        let (events, receiver) = mpsc::channel(64);
         runtime.set_event_sender(events);
         let (shutdown, signal) = oneshot::channel();
         let task = tokio::spawn(async move {

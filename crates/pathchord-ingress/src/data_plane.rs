@@ -120,6 +120,7 @@ pub struct DataPlaneSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataPlaneSessionSnapshot {
+    pub admission_generation: u64,
     pub egress_id: String,
     pub session: SessionSnapshot,
     pub path_transit: BTreeMap<PathId, String>,
@@ -210,9 +211,15 @@ pub enum DataPlaneError {
     ControlCommitRejected,
 }
 
+#[derive(Clone)]
+struct AdmittedSession {
+    handle: Arc<IngressSessionHandle>,
+    generation: u64,
+}
+
 struct SessionSlot {
     egress: EgressConfig,
-    session: Mutex<Option<Arc<IngressSessionHandle>>>,
+    session: Mutex<Option<AdmittedSession>>,
     dial_gate: Mutex<()>,
     transit_paths: Mutex<BTreeMap<TransitProxyId, BTreeSet<PathId>>>,
     draining_paths: Mutex<BTreeMap<PathId, (TransitProxyId, Instant)>>,
@@ -246,6 +253,14 @@ struct BaselineRetryState {
 }
 
 impl SessionSlot {
+    async fn session_handle(&self) -> Option<Arc<IngressSessionHandle>> {
+        self.session
+            .lock()
+            .await
+            .as_ref()
+            .map(|session| Arc::clone(&session.handle))
+    }
+
     fn new(egress: EgressConfig) -> Self {
         let min_paths = configured_minimum_paths(&egress);
         let endpoint_count = egress.endpoints.len();
@@ -874,7 +889,7 @@ impl IngressDataPlane {
         let mut guarded_paths = Vec::new();
         if !retired.is_empty() {
             for slot in self.sessions.values() {
-                let session = slot.session.lock().await.clone();
+                let session = slot.session_handle().await;
                 guarded_paths.push((
                     session,
                     slot.transit_paths.lock().await,
@@ -1347,7 +1362,7 @@ impl IngressDataPlane {
             return;
         }
         for slot in self.sessions.values() {
-            let session = slot.session.lock().await.clone();
+            let session = slot.session_handle().await;
             let path_ids = slot
                 .transit_paths
                 .lock()
@@ -1380,7 +1395,9 @@ impl IngressDataPlane {
         while retirement.try_join_next().is_some() {}
         for slot in self.sessions.values() {
             let mut session_guard = slot.session.lock().await;
-            let session = session_guard.clone();
+            let session = session_guard
+                .as_ref()
+                .map(|session| Arc::clone(&session.handle));
             let mut paths = slot.transit_paths.lock().await;
             let mut draining = slot.draining_paths.lock().await;
             let mut eligible = slot.eligible_transits.lock().await;
@@ -1495,10 +1512,8 @@ impl IngressDataPlane {
                 eligible.extend(candidates.iter().cloned());
             }
             if slot
-                .session
-                .lock()
+                .session_handle()
                 .await
-                .as_ref()
                 .is_some_and(|session| !session.snapshot().closed)
                 || !slot.baseline_attempt_due().await
             {
@@ -1526,7 +1541,7 @@ impl IngressDataPlane {
         // Existing Sessions still receive their low-frequency aggregate demand
         // sample and autoscaling decision after the unconditional bootstrap.
         for (egress_id, slot) in &self.sessions {
-            let session = slot.session.lock().await.clone();
+            let session = slot.session_handle().await;
             if session
                 .as_ref()
                 .is_none_or(|current| current.snapshot().closed)
@@ -1666,7 +1681,7 @@ impl IngressDataPlane {
             .sessions
             .get(egress_id)
             .ok_or(DataPlaneError::NoUsableRoute)?;
-        let session = slot.session.lock().await.clone();
+        let session = slot.session_handle().await;
         if let Some(session) = &session {
             let due: Vec<_> = slot
                 .draining_paths
@@ -2005,7 +2020,7 @@ impl IngressDataPlane {
         slot: &SessionSlot,
         candidate: &EgressRouteCandidate,
     ) -> Option<(Arc<IngressSessionHandle>, BTreeMap<PathId, u32>)> {
-        let session = slot.session.lock().await.clone()?;
+        let session = slot.session_handle().await?;
         let snapshot = session.snapshot();
         if snapshot.closed {
             return None;
@@ -2253,7 +2268,7 @@ impl IngressDataPlane {
             ..DataPlaneSnapshot::default()
         };
         for slot in self.sessions.values() {
-            let session = slot.session.lock().await.clone();
+            let session = slot.session_handle().await;
             let Some(session) = session else {
                 continue;
             };
@@ -2279,8 +2294,9 @@ impl IngressDataPlane {
     pub async fn session_snapshots(&self) -> Vec<DataPlaneSessionSnapshot> {
         let mut snapshots = Vec::new();
         for (egress_id, slot) in &self.sessions {
-            if let Some(session) = slot.session.lock().await.clone() {
-                let session_snapshot = session.snapshot();
+            let admitted = slot.session.lock().await.clone();
+            if let Some(admitted) = admitted {
+                let session_snapshot = admitted.handle.snapshot();
                 if session_snapshot.closed {
                     continue;
                 }
@@ -2297,6 +2313,7 @@ impl IngressDataPlane {
                 let no_eligible_transit = slot.eligible_transits.lock().await.is_empty();
                 let connect_failed = slot.baseline_retry.lock().await.failures > 0;
                 snapshots.push(DataPlaneSessionSnapshot {
+                    admission_generation: admitted.generation,
                     egress_id: egress_id.as_str().to_owned(),
                     session: session_snapshot,
                     minimum_usable_paths: configured_minimum_paths(&slot.egress),
@@ -2349,7 +2366,7 @@ impl IngressDataPlane {
         for slot in self.sessions.values() {
             let session = slot.session.lock().await.take();
             if let Some(session) = session {
-                shutdown_session(session).await?;
+                shutdown_session(session.handle).await?;
             }
         }
         Ok(self.snapshot().await)
@@ -2538,7 +2555,7 @@ impl IngressDataPlane {
         // locks across a network dial. Observability and flows with an
         // existing eligible Path must remain responsive while a node stalls.
         let _dial = slot.dial_gate.lock().await;
-        let existing = slot.session.lock().await.clone();
+        let existing = slot.session_handle().await;
         if let Some(session) = existing.as_ref()
             && let snapshot = session.snapshot()
             && snapshot.closed
@@ -2664,7 +2681,10 @@ impl IngressDataPlane {
             slot.record_path_endpoint(path_id, endpoint).await;
         }
         slot.reset_baseline_retry().await;
-        *slot.session.lock().await = Some(Arc::clone(&session));
+        *slot.session.lock().await = Some(AdmittedSession {
+            handle: Arc::clone(&session),
+            generation: self.policy_generation(),
+        });
         self.mark_egress(egress_id, RuntimeNodeState::Ready, 1)
             .await;
         Ok((session, path_id))
@@ -2675,7 +2695,7 @@ impl IngressDataPlane {
         if self.shutting_down.load(Ordering::Acquire) || !slot.baseline_attempt_due().await {
             return 0;
         }
-        let Some(session) = slot.session.lock().await.clone() else {
+        let Some(session) = slot.session_handle().await else {
             return 0;
         };
         let snapshot = session.snapshot();
@@ -2936,7 +2956,7 @@ impl IngressDataPlane {
 
     async fn refresh_runtime(&self) {
         for (egress_id, slot) in &self.sessions {
-            let session = slot.session.lock().await.clone();
+            let session = slot.session_handle().await;
             if let Some(session) = &session {
                 let snapshot = session.snapshot();
                 if !snapshot.closed
@@ -4032,7 +4052,10 @@ mod tests {
                 .unwrap(),
             );
             let slot = &plane.sessions[&egress_id];
-            *slot.session.lock().await = Some(session);
+            *slot.session.lock().await = Some(AdmittedSession {
+                handle: session,
+                generation: plane.policy_generation(),
+            });
             slot.transit_paths
                 .lock()
                 .await

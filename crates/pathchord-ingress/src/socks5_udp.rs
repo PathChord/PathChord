@@ -166,7 +166,7 @@ impl Socks5Runtime {
             tokio::select! {
                 () = shutdown.as_mut() => break,
                 joined = tasks.join_next(), if !tasks.is_empty() => {
-                    collect_client(joined, &mut report, &listener_id, &self.events)?;
+                    collect_client(joined, &mut report, &listener_id, &self.events).await?;
                 }
                 permit = Arc::clone(&permits).acquire_owned() => {
                     let permit = permit.map_err(|error| Socks5RuntimeError::Task(error.to_string()))?;
@@ -221,7 +221,7 @@ impl Socks5Runtime {
         let _ = cancel.send(true);
         let drain = async {
             while let Some(joined) = tasks.join_next().await {
-                collect_client(Some(joined), &mut report, &listener_id, &self.events)?;
+                collect_client(Some(joined), &mut report, &listener_id, &self.events).await?;
             }
             Ok::<(), Socks5RuntimeError>(())
         };
@@ -236,7 +236,7 @@ impl Socks5Runtime {
     }
 }
 
-fn collect_client(
+async fn collect_client(
     joined: Option<Result<Result<Socks5RuntimeReport, Socks5RuntimeError>, tokio::task::JoinError>>,
     report: &mut Socks5RuntimeReport,
     listener_id: &crate::ListenerId,
@@ -270,20 +270,26 @@ fn collect_client(
         Some(Ok(Err(error))) => {
             report.rejected_requests = report.rejected_requests.saturating_add(1);
             match error {
-                Socks5RuntimeError::Policy(reason) => emit(
-                    events,
-                    crate::ListenerRuntimeEvent::PolicyRejected {
-                        listener_id: listener_id.clone(),
-                        reason,
-                    },
-                ),
-                Socks5RuntimeError::Protocol(reason) => emit(
-                    events,
-                    crate::ListenerRuntimeEvent::ProtocolRejected {
-                        listener_id: listener_id.clone(),
-                        reason,
-                    },
-                ),
+                Socks5RuntimeError::Policy(reason) => {
+                    emit(
+                        events,
+                        crate::ListenerRuntimeEvent::PolicyRejected {
+                            listener_id: listener_id.clone(),
+                            reason,
+                        },
+                    )
+                    .await
+                }
+                Socks5RuntimeError::Protocol(reason) => {
+                    emit(
+                        events,
+                        crate::ListenerRuntimeEvent::ProtocolRejected {
+                            listener_id: listener_id.clone(),
+                            reason,
+                        },
+                    )
+                    .await
+                }
                 _ => {}
             }
         }
@@ -418,7 +424,8 @@ async fn handle_client(
         }
         SocksCommand::UdpAssociate if config.udp_enabled => {
             let requested_source = associate_source(&request.target, source)?;
-            emit_connection_accepted(&events, &descriptor.id, &connection_id, &request.target);
+            emit_connection_accepted(&events, &descriptor.id, &connection_id, &request.target)
+                .await;
             match run_udp_association(
                 stream,
                 source,
@@ -444,11 +451,12 @@ async fn handle_client(
                                 target_to_local_bytes: report.udp_bytes_sent,
                             },
                         },
-                    );
+                    )
+                    .await;
                     Ok(report)
                 }
                 Err(error) => {
-                    emit_connection_failed(&events, descriptor.id, connection_id, &error);
+                    emit_connection_failed(&events, descriptor.id, connection_id, &error).await;
                     Err(Socks5RuntimeError::Flow(error.to_string()))
                 }
             }
@@ -480,7 +488,8 @@ async fn bridge_tcp_client(
         &listener_id,
         &connection_id,
         &accepted.context.target,
-    );
+    )
+    .await;
     let result = until_cancelled(cancel, crate::bridge_connection(accepted, tcp_opener)).await;
     let Some(result) = result else {
         emit_connection_failed(
@@ -488,7 +497,8 @@ async fn bridge_tcp_client(
             listener_id,
             connection_id,
             &crate::FlowBridgeError::ShuttingDown,
-        );
+        )
+        .await;
         return Ok(Socks5RuntimeReport::default());
     };
     match result {
@@ -500,14 +510,15 @@ async fn bridge_tcp_client(
                     connection_id,
                     stats,
                 },
-            );
+            )
+            .await;
             Ok(Socks5RuntimeReport {
                 tcp_connections: 1,
                 ..Socks5RuntimeReport::default()
             })
         }
         Err(error) => {
-            emit_connection_failed(events, listener_id, connection_id, &error);
+            emit_connection_failed(events, listener_id, connection_id, &error).await;
             Err(Socks5RuntimeError::Flow(error.to_string()))
         }
     }
@@ -531,13 +542,16 @@ async fn until_cancelled<T>(
     tokio::select! { value = work => Some(value), () = shutdown => None }
 }
 
-fn emit(events: &Option<crate::ListenerRuntimeEventSender>, event: crate::ListenerRuntimeEvent) {
+async fn emit(
+    events: &Option<crate::ListenerRuntimeEventSender>,
+    event: crate::ListenerRuntimeEvent,
+) {
     if let Some(events) = events {
-        let _ = events.send(event);
+        let _ = events.send(event).await;
     }
 }
 
-fn emit_connection_accepted(
+async fn emit_connection_accepted(
     events: &Option<crate::ListenerRuntimeEventSender>,
     listener_id: &crate::ListenerId,
     connection_id: &str,
@@ -550,10 +564,11 @@ fn emit_connection_accepted(
             connection_id: connection_id.to_owned(),
             target_display: display_target(target),
         },
-    );
+    )
+    .await;
 }
 
-fn emit_connection_failed(
+async fn emit_connection_failed(
     events: &Option<crate::ListenerRuntimeEventSender>,
     listener_id: crate::ListenerId,
     connection_id: String,
@@ -566,7 +581,8 @@ fn emit_connection_failed(
             connection_id: Some(connection_id),
             error: error.to_string(),
         },
-    );
+    )
+    .await;
 }
 
 fn display_target(target: &TargetAddress) -> String {

@@ -401,6 +401,10 @@ impl MultipathSession {
         self.lifecycle.path_state(path_id) == Some(PathState::Draining)
     }
 
+    pub(crate) fn lifecycle(&self) -> &SessionPathLifecycle {
+        &self.lifecycle
+    }
+
     /// Drain lifecycle events emitted by the Session/Path owner.
     pub fn take_lifecycle_events(&mut self) -> Vec<LifecycleTransitionEvent> {
         self.lifecycle.take_events()
@@ -634,7 +638,7 @@ impl MultipathSession {
             return Err(MultipathError::InvalidObservation);
         }
         if !status.hard_available {
-            self.lifecycle.transition_path(path_id, PathState::Failed)?;
+            self.transition_path_terminal(path_id, PathState::Failed)?;
         }
         let path = self
             .paths
@@ -840,6 +844,11 @@ impl MultipathSession {
 
     pub fn forget_retained(&mut self, stream_id: StreamId, offset: u64) {
         self.retained.remove(&(stream_id, offset));
+    }
+
+    pub(crate) fn discard_stream(&mut self, stream_id: StreamId) {
+        self.retained.retain(|(id, _), _| *id != stream_id);
+        self.stream_replication_used.remove(&stream_id);
     }
 
     pub fn acknowledge(&mut self, ack: &StreamAck) -> usize {

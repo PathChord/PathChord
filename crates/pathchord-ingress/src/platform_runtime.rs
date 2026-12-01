@@ -685,7 +685,8 @@ impl IngressPlatformRuntime {
                     .iter()
                     .find(|item| item.id == entry.listener_id),
                 None,
-            );
+            )
+            .await;
             standalone_listeners.push(entry.listener_id.clone());
             let receiver = cancel.subscribe();
             tasks.spawn(async move {
@@ -706,7 +707,8 @@ impl IngressPlatformRuntime {
                     .iter()
                     .find(|item| item.id == entry.listener_id),
                 address,
-            );
+            )
+            .await;
             standalone_listeners.push(entry.listener_id.clone());
             let receiver = cancel.subscribe();
             tasks.spawn(async move {
@@ -730,7 +732,8 @@ impl IngressPlatformRuntime {
                     &self.event_sender,
                     descriptor,
                     descriptor.and_then(|item| item.bind),
-                );
+                )
+                .await;
                 standalone_listeners.push(entry.listener_id.clone());
             }
             let receiver = cancel.subscribe();
@@ -828,14 +831,16 @@ impl IngressPlatformRuntime {
         }
         if let Some(sender) = &self.event_sender {
             for listener_id in standalone_listeners {
-                let _ = sender.send(crate::ListenerRuntimeEvent::ListenerStopped { listener_id });
+                let _ = sender
+                    .send(crate::ListenerRuntimeEvent::ListenerStopped { listener_id })
+                    .await;
             }
         }
         first_error.map_or(Ok(report), Err)
     }
 }
 
-fn emit_platform_started(
+async fn emit_platform_started(
     sender: &Option<crate::ListenerRuntimeEventSender>,
     descriptor: Option<&ListenerDescriptor>,
     bind: Option<SocketAddr>,
@@ -843,13 +848,15 @@ fn emit_platform_started(
     let (Some(sender), Some(descriptor)) = (sender, descriptor) else {
         return;
     };
-    let _ = sender.send(crate::ListenerRuntimeEvent::ListenerStarted {
-        listener_id: descriptor.id.clone(),
-        bind,
-        interface: descriptor.interface.clone(),
-        address: descriptor.address.clone(),
-        mtu: descriptor.mtu,
-    });
+    let _ = sender
+        .send(crate::ListenerRuntimeEvent::ListenerStarted {
+            listener_id: descriptor.id.clone(),
+            bind,
+            interface: descriptor.interface.clone(),
+            address: descriptor.address.clone(),
+            mtu: descriptor.mtu,
+        })
+        .await;
 }
 
 enum PlatformTask {
@@ -1395,7 +1402,7 @@ mod tests {
             let admission = Arc::new(Semaphore::new(2));
             runtime.set_connection_admission(Arc::clone(&admission));
             let addresses = runtime.listener_addresses().unwrap();
-            let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (events, mut receiver) = tokio::sync::mpsc::channel(64);
             runtime.set_listener_event_sender(events);
             let (shutdown, signal) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(runtime.run_until_shutdown(async move {
@@ -1519,7 +1526,7 @@ mod tests {
         let addresses = runtime.listener_addresses().unwrap();
         assert_eq!(addresses.len(), 2);
         let socks_address = addresses[&pathchord_policy::ListenerId::new("socks")];
-        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
         runtime.set_listener_event_sender(events_tx);
         let (shutdown, signal) = oneshot::channel();
         let task = tokio::spawn(runtime.run_until_shutdown(async move {

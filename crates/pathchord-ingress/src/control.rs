@@ -773,51 +773,8 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
-        let mut changes = Vec::new();
-        for (id, session) in &sessions {
-            if state.sessions.get(id) != Some(session) {
-                changes.push((ControlEventKind::SessionChanged, id.to_string(), json!({"session_id": id.to_string(), "egress_id": session.egress_id, "state": format!("{:?}", session.state).to_ascii_lowercase(), "admission_generation": session.admission_generation, "created_at_ms": session.created_at_ms, "last_change_at_ms": session.last_change_at_ms, "close_reason": session.close_reason, "ready_path_count": session.ready_paths, "usable_path_count": session.usable_paths, "minimum_usable_paths": session.minimum_usable_paths, "requested_target_usable_paths": session.requested_target_usable_paths, "effective_target_usable_paths": session.effective_target_usable_paths, "target_path_count": session.target_path_count, "target_shortfall": session.target_shortfall, "target_shortfall_reason": session.target_shortfall_reason, "eligible_transit_count": session.eligible_transit_count, "traffic_policy_id": session.traffic_policy_id, "traffic_policy_generation": session.traffic_policy_generation, "active_streams": session.active_streams, "active_udp_associations": session.active_udp_associations, "pending_session_controls": session.pending_session_controls})));
-            }
-        }
-        for id in state
-            .sessions
-            .keys()
-            .filter(|id| !sessions.contains_key(*id))
-        {
-            changes.push((
-                ControlEventKind::SessionChanged,
-                id.to_string(),
-                json!({"session_id": id.to_string(), "state": "removed"}),
-            ));
-        }
-        for (id, path) in &paths {
-            if state.paths.get(id) != Some(path) {
-                changes.push((ControlEventKind::PathChanged, id.to_string(), json!({"path_id": id.to_string(), "session_id": path.session_id.to_string(), "egress_id": path.egress_id, "transit_proxy_id": path.transit_proxy_id, "transit": path.transit.as_ref().map(|value| value.fields()), "state": format!("{:?}", path.state).to_ascii_lowercase(), "ready_since_ms": path.ready_since_ms, "last_change_at_ms": path.last_change_at_ms, "rtt_ms": path.rtt_ms, "jitter_ms": path.jitter_ms, "loss_ppm": path.loss_ppm, "throughput_bps": path.throughput_bps, "upstream_throughput_bps": path.upstream_throughput_bps, "downstream_throughput_bps": path.downstream_throughput_bps, "available_capacity_bps": path.available_capacity_bps, "control_pending": path.control_pending, "control_retransmissions": path.control_retransmissions, "exclusion_reason": path.exclusion_reason})));
-            }
-        }
-        for id in state.paths.keys().filter(|id| !paths.contains_key(*id)) {
-            changes.push((
-                ControlEventKind::PathChanged,
-                id.to_string(),
-                json!({"path_id": id.to_string(), "state": "removed"}),
-            ));
-        }
-        state.runtime.sessions = sessions.len() as u64;
-        state.runtime.ready_paths = paths
-            .values()
-            .filter(|path| matches!(path.state, PathState::Active | PathState::Degraded))
-            .count() as u64;
-        state.runtime.streams = sessions
-            .values()
-            .map(|session| session.active_streams as u64)
-            .sum();
-        state.sessions = sessions;
-        state.paths = paths;
-        state.last_updated_ms = Some(now_ms());
-        state.generation = state.generation.saturating_add(1);
-        for (kind, id, payload) in changes {
-            queue_observation_event(&mut state, kind, id, payload);
-        }
+        touch_observations(&mut state);
+        state.publish_sessions_and_paths(sessions, paths);
         Ok(())
     }
 
@@ -838,23 +795,60 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
-        let mut changes = Vec::new();
-        for (key, stream) in &streams {
-            if state.streams.get(key) != Some(stream) {
-                changes.push((format!("{}:{}", stream.session_id, stream.stream_id), json!({"session_id": stream.session_id.to_string(), "stream_id": stream.stream_id.to_string(), "state": format!("{:?}", stream.state).to_ascii_lowercase(), "bytes_sent": stream.bytes_sent, "bytes_received": stream.bytes_received, "bytes_acked": stream.bytes_acked, "close_reason": stream.close_reason})));
-            }
-        }
-        for (session_id, stream_id) in state
-            .streams
-            .keys()
-            .filter(|key| !streams.contains_key(*key))
-        {
-            changes.push((format!("{session_id}:{stream_id}"), json!({"session_id": session_id.to_string(), "stream_id": stream_id.to_string(), "state": "removed"})));
-        }
-        state.streams = streams;
         touch_observations(&mut state);
-        for (id, payload) in changes {
-            queue_observation_event(&mut state, ControlEventKind::StreamChanged, id, payload);
+        state.publish_streams(streams);
+        Ok(())
+    }
+
+    /// Replaces all data-plane observations under one generation and lock.
+    /// Listener-owned target connection counts remain untouched.
+    pub fn replace_data_plane_observations(
+        &self,
+        egress_runtime: BTreeMap<String, EgressRuntimeObservation>,
+        sessions: impl IntoIterator<Item = SessionObservation>,
+        paths: impl IntoIterator<Item = PathObservation>,
+        streams: impl IntoIterator<Item = StreamObservation>,
+    ) -> Result<(), ControlError> {
+        let sessions: BTreeMap<_, _> = sessions
+            .into_iter()
+            .map(|session| (session.session_id, session))
+            .collect();
+        let paths: BTreeMap<_, _> = paths.into_iter().map(|path| (path.path_id, path)).collect();
+        let streams: BTreeMap<_, _> = streams
+            .into_iter()
+            .map(|stream| ((stream.session_id, stream.stream_id), stream))
+            .collect();
+        if egress_runtime.len() > MAX_NODE_COUNT
+            || sessions.len() > MAX_CONNECTION_OBSERVATIONS
+            || paths.len() > MAX_CONNECTION_OBSERVATIONS
+            || streams.len() > MAX_CONNECTION_OBSERVATIONS
+        {
+            return Err(ControlError::ResourceLimit {
+                resource: "data-plane observations",
+            });
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ControlError::ObservationUnavailable)?;
+        let changed = state.egress_runtime != egress_runtime
+            || state.sessions != sessions
+            || state.paths != paths
+            || state.streams != streams;
+        let first = state.last_updated_ms.is_none();
+        state.last_updated_ms = Some(now_ms());
+        if first || changed {
+            state.generation = state.generation.saturating_add(1);
+            state.egress_runtime = egress_runtime;
+            state.publish_sessions_and_paths(sessions, paths);
+            state.publish_streams(streams);
+            let counts = state.runtime;
+            queue_observation_event(
+                &mut state,
+                ControlEventKind::ObservationChanged,
+                "runtime".to_owned(),
+                json!({"state":"data_plane_snapshot_replaced","sessions":counts.sessions,"ready_paths":counts.ready_paths,"streams":counts.streams,"target_connections":counts.target_connections}),
+            );
         }
         Ok(())
     }
@@ -904,6 +898,7 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        let mut listener_reset_connections = Vec::new();
         let event_connection_id = match &event {
             crate::runtime::ListenerRuntimeEvent::ConnectionAccepted { connection_id, .. }
             | crate::runtime::ListenerRuntimeEvent::ConnectionCompleted { connection_id, .. }
@@ -958,16 +953,25 @@ impl IngressObservationHandle {
                     .collect();
                 let had_affected = !affected.is_empty();
                 for connection_id in affected {
-                    if let Some(connection) = state.connections.get_mut(&connection_id)
+                    let reset = if let Some(connection) = state.connections.get_mut(&connection_id)
                         && matches!(
                             connection.state,
                             ConnectionState::Opening
                                 | ConnectionState::Open
                                 | ConnectionState::HalfClosed
-                        )
-                    {
+                        ) {
                         connection.state = ConnectionState::Reset;
+                        Some((
+                            connection_id.clone(),
+                            connection.bytes_sent,
+                            connection.bytes_received,
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(reset) = reset {
                         retain_terminal_connection(&mut state, &connection_id);
+                        listener_reset_connections.push(reset);
                     }
                 }
                 removed || had_affected || previous.as_ref() != Some(&status)
@@ -1040,6 +1044,19 @@ impl IngressObservationHandle {
                     ControlEventKind::ConnectionChanged,
                     id,
                     payload,
+                );
+            }
+            for (id, bytes_sent, bytes_received) in listener_reset_connections {
+                queue_observation_event(
+                    &mut state,
+                    ControlEventKind::ConnectionChanged,
+                    id.clone(),
+                    json!({
+                        "connection_id": id,
+                        "state": "reset",
+                        "bytes_sent": bytes_sent,
+                        "bytes_received": bytes_received,
+                    }),
                 );
             }
         } else {
@@ -1131,6 +1148,154 @@ fn refresh_target_connection_count(state: &mut SharedObservationState) {
             )
         })
         .count() as u64;
+}
+
+impl SharedObservationState {
+    fn freshness(&self, captured_at_ms: u64) -> RuntimeSnapshotState {
+        match self.last_updated_ms {
+            None => RuntimeSnapshotState::Unavailable,
+            Some(updated)
+                if captured_at_ms.saturating_sub(updated) > DEFAULT_OBSERVATION_STALE_AFTER_MS =>
+            {
+                RuntimeSnapshotState::Stale
+            }
+            Some(_) => RuntimeSnapshotState::Fresh,
+        }
+    }
+
+    fn publish_sessions_and_paths(
+        &mut self,
+        sessions: BTreeMap<SessionId, SessionObservation>,
+        paths: BTreeMap<PathId, PathObservation>,
+    ) {
+        let previous_sessions = std::mem::take(&mut self.sessions);
+        let previous_paths = std::mem::take(&mut self.paths);
+        for (id, session) in &sessions {
+            if previous_sessions.get(id) != Some(session) {
+                queue_observation_event(
+                    self,
+                    ControlEventKind::SessionChanged,
+                    id.to_string(),
+                    json!({
+                        "session_id": id.to_string(),
+                        "egress_id": session.egress_id,
+                        "state": format!("{:?}", session.state).to_ascii_lowercase(),
+                        "admission_generation": session.admission_generation,
+                        "created_at_ms": session.created_at_ms,
+                        "last_change_at_ms": session.last_change_at_ms,
+                        "close_reason": session.close_reason,
+                        "ready_path_count": session.ready_paths,
+                        "usable_path_count": session.usable_paths,
+                        "minimum_usable_paths": session.minimum_usable_paths,
+                        "requested_target_usable_paths": session.requested_target_usable_paths,
+                        "effective_target_usable_paths": session.effective_target_usable_paths,
+                        "target_path_count": session.target_path_count,
+                        "target_shortfall": session.target_shortfall,
+                        "target_shortfall_reason": session.target_shortfall_reason,
+                        "eligible_transit_count": session.eligible_transit_count,
+                        "traffic_policy_id": session.traffic_policy_id,
+                        "traffic_policy_generation": session.traffic_policy_generation,
+                        "active_streams": session.active_streams,
+                        "active_udp_associations": session.active_udp_associations,
+                        "pending_session_controls": session.pending_session_controls
+                    }),
+                );
+            }
+        }
+        for id in previous_sessions
+            .keys()
+            .filter(|id| !sessions.contains_key(*id))
+        {
+            queue_observation_event(
+                self,
+                ControlEventKind::SessionChanged,
+                id.to_string(),
+                json!({"session_id": id.to_string(), "state": "removed"}),
+            );
+        }
+        for (id, path) in &paths {
+            if previous_paths.get(id) != Some(path) {
+                queue_observation_event(
+                    self,
+                    ControlEventKind::PathChanged,
+                    id.to_string(),
+                    json!({
+                        "path_id": id.to_string(),
+                        "session_id": path.session_id.to_string(),
+                        "egress_id": path.egress_id,
+                        "transit_proxy_id": path.transit_proxy_id,
+                        "transit": path.transit.as_ref().map(|value| value.fields()),
+                        "state": format!("{:?}", path.state).to_ascii_lowercase(),
+                        "ready_since_ms": path.ready_since_ms,
+                        "last_change_at_ms": path.last_change_at_ms,
+                        "rtt_ms": path.rtt_ms,
+                        "jitter_ms": path.jitter_ms,
+                        "loss_ppm": path.loss_ppm,
+                        "throughput_bps": path.throughput_bps,
+                        "upstream_throughput_bps": path.upstream_throughput_bps,
+                        "downstream_throughput_bps": path.downstream_throughput_bps,
+                        "available_capacity_bps": path.available_capacity_bps,
+                        "control_pending": path.control_pending,
+                        "control_retransmissions": path.control_retransmissions,
+                        "exclusion_reason": path.exclusion_reason
+                    }),
+                );
+            }
+        }
+        for id in previous_paths.keys().filter(|id| !paths.contains_key(*id)) {
+            queue_observation_event(
+                self,
+                ControlEventKind::PathChanged,
+                id.to_string(),
+                json!({"path_id": id.to_string(), "state": "removed"}),
+            );
+        }
+        self.runtime.sessions = sessions.len() as u64;
+        self.runtime.ready_paths = sessions
+            .values()
+            .map(|session| session.ready_paths as u64)
+            .sum();
+        self.runtime.streams = sessions
+            .values()
+            .map(|session| session.active_streams as u64)
+            .sum();
+        self.sessions = sessions;
+        self.paths = paths;
+    }
+
+    fn publish_streams(&mut self, streams: BTreeMap<(SessionId, StreamId), StreamObservation>) {
+        let previous_streams = std::mem::take(&mut self.streams);
+        for (key, stream) in &streams {
+            if previous_streams.get(key) != Some(stream) {
+                queue_observation_event(
+                    self,
+                    ControlEventKind::StreamChanged,
+                    format!("{}:{}", stream.session_id, stream.stream_id),
+                    json!({
+                        "session_id": stream.session_id.to_string(),
+                        "stream_id": stream.stream_id.to_string(),
+                        "state": format!("{:?}", stream.state).to_ascii_lowercase(),
+                        "bytes_sent": stream.bytes_sent,
+                        "bytes_received": stream.bytes_received,
+                        "bytes_acked": stream.bytes_acked,
+                        "close_reason": stream.close_reason
+                    }),
+                );
+            }
+        }
+        for (session_id, stream_id) in previous_streams
+            .keys()
+            .filter(|key| !streams.contains_key(*key))
+        {
+            queue_observation_event(
+                self,
+                ControlEventKind::StreamChanged,
+                format!("{session_id}:{stream_id}"),
+                json!({"session_id": session_id.to_string(), "stream_id": stream_id.to_string(), "state": "removed"}),
+            );
+        }
+        self.streams = streams;
+    }
 }
 
 fn touch_observations(state: &mut SharedObservationState) {
@@ -1419,11 +1584,11 @@ impl IngressControlService {
                 },
                 ..SystemProxyStatus::default()
             },
-            Err(error) => SystemProxyStatus {
+            Err(_error) => SystemProxyStatus {
                 state: SystemProxyState::Failed,
                 platform_effect: SystemProxyPlatformEffect::Failed,
                 restoration_state: SystemProxyRestorationState::Failed,
-                error: Some(error.to_string()),
+                error: Some("platform proxy recovery failed".to_owned()),
                 ..SystemProxyStatus::default()
             },
         };
@@ -1802,7 +1967,8 @@ impl IngressControlService {
         };
         let effect = match self.platform_proxy.apply(&request) {
             Ok(effect) => effect,
-            Err(error) => {
+            Err(_error) => {
+                let message = "platform proxy apply failed";
                 self.system_proxy = SystemProxyStatus {
                     state: SystemProxyState::Failed,
                     enabled: false,
@@ -1811,7 +1977,7 @@ impl IngressControlService {
                     environment_applied: false,
                     operating_system_applied: false,
                     restoration_state: SystemProxyRestorationState::Failed,
-                    error: Some(error.to_string()),
+                    error: Some(message.to_owned()),
                 };
                 self.increment_observation_generation()?;
                 self.emit(
@@ -1819,7 +1985,7 @@ impl IngressControlService {
                     listener_id.as_str().to_owned(),
                 );
                 return Err(ControlError::PlatformProxy {
-                    message: error.to_string(),
+                    message: message.to_owned(),
                 });
             }
         };
@@ -1900,11 +2066,12 @@ impl IngressControlService {
         self.system_proxy.state = SystemProxyState::Restoring;
         let effect = match self.platform_proxy.restore() {
             Ok(effect) => effect,
-            Err(error) => {
+            Err(_error) => {
+                let message = "platform proxy restore failed";
                 self.system_proxy.state = SystemProxyState::Failed;
                 self.system_proxy.platform_effect = SystemProxyPlatformEffect::Failed;
                 self.system_proxy.restoration_state = SystemProxyRestorationState::Failed;
-                self.system_proxy.error = Some(error.to_string());
+                self.system_proxy.error = Some(message.to_owned());
                 self.increment_observation_generation()?;
                 self.emit(
                     ControlEventKind::SystemProxyChanged,
@@ -1913,7 +2080,7 @@ impl IngressControlService {
                         .map_or_else(|| "system-proxy".to_owned(), |id| id.as_str().to_owned()),
                 );
                 return Err(ControlError::PlatformProxy {
-                    message: error.to_string(),
+                    message: message.to_owned(),
                 });
             }
         };
@@ -1992,15 +2159,7 @@ impl IngressControlService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let captured_at_ms = now_ms();
-        let runtime_state = match observations.last_updated_ms {
-            None => RuntimeSnapshotState::Unavailable,
-            Some(updated)
-                if captured_at_ms.saturating_sub(updated) > DEFAULT_OBSERVATION_STALE_AFTER_MS =>
-            {
-                RuntimeSnapshotState::Stale
-            }
-            Some(_) => RuntimeSnapshotState::Fresh,
-        };
+        let runtime_state = observations.freshness(captured_at_ms);
         ObservationSnapshot {
             generation: observations.generation,
             captured_at_ms,
@@ -2036,6 +2195,13 @@ impl IngressControlService {
             .observations
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        if observations.nodes.get(&node_id) == Some(&observation) {
+            return Ok(MutationReceipt {
+                generation: self.snapshot.generation,
+                event_id: self.next_event_id,
+                replayed: false,
+            });
+        }
         observations.nodes.insert(node_id.clone(), observation);
         touch_observations(&mut observations);
         drop(observations);
@@ -2105,11 +2271,16 @@ impl IngressControlService {
     }
 
     pub fn events_since(&self, last_event_id: Option<u64>) -> Vec<ControlEvent> {
+        self.retained_events_since(last_event_id).cloned().collect()
+    }
+
+    pub(crate) fn retained_events_since(
+        &self,
+        last_event_id: Option<u64>,
+    ) -> impl Iterator<Item = &ControlEvent> {
         self.events
             .iter()
-            .filter(|event| last_event_id.is_none_or(|id| event.id > id))
-            .cloned()
-            .collect()
+            .filter(move |event| last_event_id.is_none_or(|id| event.id > id))
     }
 
     #[must_use]
@@ -2854,14 +3025,20 @@ impl IngressControlService {
 
     fn emit(&mut self, kind: ControlEventKind, resource_id: String) -> MutationReceipt {
         self.next_event_id += 1;
-        let observation = self.observation_snapshot();
+        let (observation_generation, runtime, freshness) = {
+            let state = self
+                .observations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.generation, state.runtime, state.freshness(now_ms()))
+        };
         let generation = match kind {
             ControlEventKind::ObservationChanged
             | ControlEventKind::AuditNotice
             | ControlEventKind::PathChanged
             | ControlEventKind::SessionChanged
             | ControlEventKind::StreamChanged
-            | ControlEventKind::ConnectionChanged => observation.generation,
+            | ControlEventKind::ConnectionChanged => observation_generation,
             _ => self.snapshot.generation,
         };
         let payload = match kind {
@@ -2896,11 +3073,11 @@ impl IngressControlService {
                     }),
                 ),
             ControlEventKind::ObservationChanged => json!({
-                "sessions": observation.runtime.sessions,
-                "ready_paths": observation.runtime.ready_paths,
-                "streams": observation.runtime.streams,
-                "target_connections": observation.runtime.target_connections,
-                "freshness": format!("{:?}", observation.runtime_state).to_ascii_lowercase(),
+                "sessions": runtime.sessions,
+                "ready_paths": runtime.ready_paths,
+                "streams": runtime.streams,
+                "target_connections": runtime.target_connections,
+                "freshness": format!("{:?}", freshness).to_ascii_lowercase(),
             }),
             ControlEventKind::SystemProxyChanged => json!({
                 "enabled": self.system_proxy.enabled,
@@ -3252,7 +3429,7 @@ mod tests {
         service.add_node(node.clone()).unwrap();
         service
             .set_node_observation(
-                node,
+                node.clone(),
                 NodeObservation {
                     diagnostic: None,
                     usage: None,
@@ -3282,6 +3459,10 @@ mod tests {
             streams: 4,
             target_connections: 5,
         });
+        let duplicate = service.observation_snapshot().nodes[&node].clone();
+        let events = service.events_since(None);
+        service.set_node_observation(node, duplicate).unwrap();
+        assert_eq!(service.events_since(None), events);
         let snapshot = service.observation_snapshot();
         assert_eq!(service.snapshot().generation, 0);
         assert_eq!(snapshot.generation, 3);
@@ -3312,12 +3493,13 @@ mod tests {
 
     #[test]
     fn path_quality_observations_are_retained_in_the_control_snapshot() {
-        let service = IngressControlService::new();
+        let mut service = IngressControlService::new();
         let handle = service.observation_handle();
         let session_id = SessionId::new(41);
         let path_id = PathId::new(42);
         handle
-            .replace_session_observations(
+            .replace_data_plane_observations(
+                BTreeMap::new(),
                 [SessionObservation {
                     session_id,
                     egress_id: "egress-a".into(),
@@ -3374,9 +3556,65 @@ mod tests {
                     control_retransmissions: None,
                     exclusion_reason: Some("status_stale".into()),
                 }],
+                [StreamObservation {
+                    session_id,
+                    stream_id: StreamId::new(7).unwrap(),
+                    state: pathchord_core::StreamState::Closed,
+                    target_display: "test:1".into(),
+                    bytes_sent: 3,
+                    bytes_received: 5,
+                    bytes_acked: 3,
+                    retransmissions: 0,
+                    reorder_buffer_bytes: 0,
+                    receive_window: 4,
+                    opened_at_ms: 1,
+                    closed_at_ms: Some(2),
+                    close_reason: None,
+                }],
             )
             .unwrap();
         let snapshot = service.observation_snapshot();
+        assert_eq!(
+            snapshot.runtime.streams, 2,
+            "closed history must not replace the actor's live count"
+        );
+        service.flush_observation_events().unwrap();
+        let events = service.events_since(None);
+        for kind in [
+            ControlEventKind::SessionChanged,
+            ControlEventKind::PathChanged,
+            ControlEventKind::StreamChanged,
+        ] {
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.generation == snapshot.generation && event.kind == kind)
+            );
+        }
+        let last_event = events.last().unwrap().id;
+        handle
+            .replace_data_plane_observations(BTreeMap::new(), [], [], [])
+            .unwrap();
+        service.flush_observation_events().unwrap();
+        let removed = service.events_since(Some(last_event));
+        assert_eq!(
+            removed
+                .iter()
+                .filter(|event| event.payload["state"] == "removed"
+                    && event.generation == snapshot.generation + 1)
+                .count(),
+            3
+        );
+        {
+            let mut shared = handle.state.lock().unwrap();
+            shared.last_updated_ms = Some(0);
+        }
+        handle
+            .replace_data_plane_observations(BTreeMap::new(), [], [], [])
+            .unwrap();
+        let idle = service.observation_snapshot();
+        assert_eq!(idle.generation, snapshot.generation + 1);
+        assert_eq!(idle.runtime_state, RuntimeSnapshotState::Fresh);
         let path = snapshot.paths.get(&path_id).expect("path observation");
         assert_eq!(path.rtt_ms, Some(12));
         assert_eq!(path.jitter_ms, Some(3));
@@ -3706,7 +3944,7 @@ mod tests {
             status
                 .error
                 .as_deref()
-                .is_some_and(|value| value.contains("registry denied"))
+                .is_some_and(|value| value == "platform proxy apply failed")
         );
     }
 }

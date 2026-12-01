@@ -113,6 +113,22 @@ pub struct LifecycleTransitionEvent {
     pub to: LifecycleState,
 }
 
+/// Path lifecycle and its wall-clock transition times, recorded by the state owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PathLifecycleObservation {
+    pub state: PathState,
+    pub ready_since_ms: Option<u64>,
+    pub last_change_at_ms: u64,
+}
+
+fn lifecycle_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
 /// Single owner for the lifecycle state of one Session and its PathSet.
 ///
 /// Callers submit requested transitions here instead of assigning state in a
@@ -121,7 +137,9 @@ pub struct LifecycleTransitionEvent {
 #[derive(Debug)]
 pub struct SessionPathLifecycle {
     session: SessionState,
-    paths: BTreeMap<PathId, PathState>,
+    session_created_at_ms: Option<u64>,
+    session_changed_at_ms: Option<u64>,
+    paths: BTreeMap<PathId, PathLifecycleObservation>,
     events: VecDeque<LifecycleTransitionEvent>,
     next_sequence: u64,
 }
@@ -137,6 +155,8 @@ impl SessionPathLifecycle {
     pub const fn new() -> Self {
         Self {
             session: SessionState::Configured,
+            session_created_at_ms: None,
+            session_changed_at_ms: None,
             paths: BTreeMap::new(),
             events: VecDeque::new(),
             next_sequence: 0,
@@ -150,12 +170,25 @@ impl SessionPathLifecycle {
 
     #[must_use]
     pub fn path_state(&self, path_id: PathId) -> Option<PathState> {
-        self.paths.get(&path_id).copied()
+        self.paths.get(&path_id).map(|path| path.state)
     }
 
     #[must_use]
     pub fn path_states(&self) -> BTreeMap<PathId, PathState> {
-        self.paths.clone()
+        self.paths
+            .iter()
+            .map(|(id, path)| (*id, path.state))
+            .collect()
+    }
+
+    #[must_use]
+    pub const fn session_timestamps(&self) -> (Option<u64>, Option<u64>) {
+        (self.session_created_at_ms, self.session_changed_at_ms)
+    }
+
+    #[must_use]
+    pub fn path_observations(&self) -> &BTreeMap<PathId, PathLifecycleObservation> {
+        &self.paths
     }
 
     /// Counts authenticated Paths that are still ready for Session liveness.
@@ -166,7 +199,7 @@ impl SessionPathLifecycle {
             .values()
             .filter(|state| {
                 matches!(
-                    state,
+                    state.state,
                     PathState::Active | PathState::Degraded | PathState::Draining
                 )
             })
@@ -178,7 +211,7 @@ impl SessionPathLifecycle {
     pub fn schedulable_path_count(&self) -> usize {
         self.paths
             .values()
-            .filter(|state| state.can_admit_business())
+            .filter(|path| path.state.can_admit_business())
             .count()
     }
 
@@ -191,7 +224,15 @@ impl SessionPathLifecycle {
         if self.paths.contains_key(&path_id) {
             return Err(StateTransitionError::DuplicateLifecyclePath(path_id));
         }
-        self.paths.insert(path_id, state);
+        let now = lifecycle_time_ms();
+        self.paths.insert(
+            path_id,
+            PathLifecycleObservation {
+                state,
+                ready_since_ms: state.can_admit_business().then_some(now),
+                last_change_at_ms: now,
+            },
+        );
         self.emit(
             LifecycleEntity::Path(path_id),
             None,
@@ -205,14 +246,19 @@ impl SessionPathLifecycle {
         path_id: PathId,
         next: PathState,
     ) -> Result<PathState, StateTransitionError> {
-        let current = self
+        let path = self
             .paths
-            .get(&path_id)
-            .copied()
+            .get_mut(&path_id)
             .ok_or(StateTransitionError::UnknownLifecyclePath(path_id))?;
+        let current = path.state;
         let next = current.transition(next)?;
         if current != next {
-            self.paths.insert(path_id, next);
+            let now = lifecycle_time_ms().max(path.last_change_at_ms);
+            path.state = next;
+            path.last_change_at_ms = now;
+            if next.can_admit_business() {
+                path.ready_since_ms.get_or_insert(now);
+            }
             self.emit(
                 LifecycleEntity::Path(path_id),
                 Some(LifecycleState::Path(current)),
@@ -230,6 +276,9 @@ impl SessionPathLifecycle {
         let next = current.transition(next, self.ready_path_count())?;
         if current != next {
             self.session = next;
+            let now = lifecycle_time_ms().max(self.session_changed_at_ms.unwrap_or_default());
+            self.session_created_at_ms.get_or_insert(now);
+            self.session_changed_at_ms = Some(now);
             self.emit(
                 LifecycleEntity::Session,
                 Some(LifecycleState::Session(current)),
@@ -241,9 +290,7 @@ impl SessionPathLifecycle {
 
     pub fn unregister_path(&mut self, path_id: PathId) -> Result<PathState, StateTransitionError> {
         let current = self
-            .paths
-            .get(&path_id)
-            .copied()
+            .path_state(path_id)
             .ok_or(StateTransitionError::UnknownLifecyclePath(path_id))?;
         if current != PathState::Closed {
             match current {
@@ -268,6 +315,7 @@ impl SessionPathLifecycle {
         }
         self.paths
             .remove(&path_id)
+            .map(|path| path.state)
             .ok_or(StateTransitionError::UnknownLifecyclePath(path_id))
     }
 
@@ -672,6 +720,30 @@ mod tests {
         for (runtime, expected) in cases {
             assert_eq!(runtime.service_state(), expected);
         }
+    }
+
+    #[test]
+    fn lifecycle_timestamps_belong_to_accepted_transitions() {
+        let id = PathId::new(1);
+        let mut owner = SessionPathLifecycle::new();
+        owner.transition_session(SessionState::Connecting).unwrap();
+        let (created, _) = owner.session_timestamps();
+        owner.register_path(id, PathState::Probing).unwrap();
+        assert_eq!(owner.path_observations()[&id].ready_since_ms, None);
+        owner.transition_path(id, PathState::Active).unwrap();
+        let ready = owner.path_observations()[&id];
+        assert_eq!(ready.ready_since_ms, Some(ready.last_change_at_ms));
+        owner.transition_session(SessionState::Active).unwrap();
+        assert!(created.is_some());
+        assert_eq!(owner.session_timestamps().0, created);
+        owner.transition_path(id, PathState::Degraded).unwrap();
+        let degraded = owner.path_observations()[&id];
+        assert_eq!(degraded.ready_since_ms, ready.ready_since_ms);
+        assert!(degraded.last_change_at_ms >= ready.last_change_at_ms);
+        owner.transition_path(id, PathState::Degraded).unwrap();
+        assert_eq!(owner.path_observations()[&id], degraded);
+        assert!(owner.transition_path(id, PathState::Probing).is_err());
+        assert_eq!(owner.path_observations()[&id], degraded);
     }
 
     #[test]

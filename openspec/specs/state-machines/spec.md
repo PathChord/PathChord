@@ -43,12 +43,22 @@ Draining Paths and Sessions SHALL reject new business work while retaining exist
 
 ### Requirement: Stream and association resource ownership
 
-An opening TCP Stream SHALL use one idempotent RequestID and create at most one target connection; FIN SHALL follow preceding bytes and RST SHALL discard pending bytes. An open UDP Association SHALL own exactly one Egress-side socket context, retain datagram boundaries, and release its socket on its documented close transitions.
+An opening TCP Stream SHALL use one idempotent RequestID and create at most one target connection; FIN SHALL follow preceding bytes and RST SHALL discard pending bytes. An open UDP Association SHALL own exactly one Egress-side socket context, retain datagram boundaries, and release its socket on its documented close transitions. A stalled Egress target write SHALL reset its Stream after a bounded no-progress interval.
 
 #### Scenario: UDP drain deadline is reached
 
 - **WHEN** a draining UDP Association reaches its deadline
 - **THEN** its socket closes at the deadline without waiting for unfinished queued datagrams, and no new datagrams are admitted
+
+#### Scenario: Target stops consuming an active write
+
+- **WHEN** an Egress target blocks a pending Stream write beyond the no-progress deadline
+- **THEN** Egress reports a target failure for that Stream and releases the target connection while other Streams continue
+
+#### Scenario: Slow target continues consuming data
+
+- **WHEN** a target accepts successive portions of a pending write within each no-progress deadline
+- **THEN** the write continues until the complete byte sequence is delivered or the target reports an error
 
 ### Requirement: Atomic subscription refresh and failure retention
 
@@ -358,6 +368,8 @@ failure enters `RESET` or `CLOSED` with a normalized error. FIN is ordered
 after preceding bytes and changes only its direction. RST discards pending
 bytes and closes the target connection. A Stream remains bound to its Egress
 and Session while its data MAY move between eligible Paths.
+
+Egress starts the no-progress timer when a target write is pending and renews it after each successful partial write. A pending write shutdown also has a deadline. On expiry, Egress resets the affected Stream, releases the target reservation and returns the Session receive credit consumed by its discarded bytes.
 
 ### UDP Association
 

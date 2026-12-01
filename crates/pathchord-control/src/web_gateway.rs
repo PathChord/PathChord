@@ -173,6 +173,18 @@ impl WebGateway {
         self.listener.local_addr().map_err(WebGatewayError::Io)
     }
 
+    /// Reports the kernel's actual family mode for an IPv6 wildcard listener.
+    pub fn wildcard_accepts_ipv4(&self) -> Result<bool, WebGatewayError> {
+        let bound = self.local_addr()?;
+        if bound.is_ipv6() && bound.ip().is_unspecified() {
+            return socket2::SockRef::from(&self.listener)
+                .only_v6()
+                .map(|only_v6| !only_v6)
+                .map_err(WebGatewayError::Io);
+        }
+        Ok(bound.is_ipv4())
+    }
+
     pub async fn run(self) -> Result<(), WebGatewayError> {
         self.run_until_shutdown(std::future::pending()).await
     }

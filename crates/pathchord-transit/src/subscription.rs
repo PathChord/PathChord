@@ -109,6 +109,8 @@ pub enum SubscriptionError {
     MalformedDocument { format: &'static str },
     #[error("subscription contains too many nodes")]
     TooManyNodes,
+    #[error("combined node inventory exceeds capacity")]
+    NodeInventoryLimit,
     #[error("subscription node {index} is invalid: {reason}")]
     InvalidNode { index: usize, reason: String },
     #[error("subscription protocol is not registered")]
@@ -796,6 +798,7 @@ pub struct SubscriptionManager {
     cache_root: PathBuf,
     available_adapters: BTreeSet<String>,
     snapshot: DynamicTransitSnapshot,
+    node_inventory: Option<(usize, BTreeSet<TransitProxyId>)>,
     current_sources: BTreeMap<SubscriptionId, String>,
     pending_nodes: BTreeMap<SubscriptionId, PendingSubscriptionNodes>,
 }
@@ -824,6 +827,7 @@ impl SubscriptionManager {
             cache_root: cache_root.into(),
             available_adapters,
             snapshot: DynamicTransitSnapshot::default(),
+            node_inventory: None,
             current_sources: BTreeMap::new(),
             pending_nodes: BTreeMap::new(),
         }
@@ -842,6 +846,7 @@ impl SubscriptionManager {
             cache_root: cache_root.into(),
             available_adapters,
             snapshot: DynamicTransitSnapshot::default(),
+            node_inventory: None,
             current_sources: BTreeMap::new(),
             pending_nodes: BTreeMap::new(),
         }
@@ -850,6 +855,12 @@ impl SubscriptionManager {
     #[must_use]
     pub fn snapshot(&self) -> &DynamicTransitSnapshot {
         &self.snapshot
+    }
+
+    /// Bound the combined management inventory, including previously accepted
+    /// source nodes that have not reached the management index yet.
+    pub fn set_node_inventory(&mut self, limit: usize, registered: BTreeSet<TransitProxyId>) {
+        self.node_inventory = Some((limit, registered));
     }
 
     /// Publish adapter preparation only if the complete captured snapshot and
@@ -1423,6 +1434,19 @@ impl SubscriptionManager {
                 .is_some_and(|existing| &existing.source_subscription != subscription_id)
             {
                 return Err(SubscriptionError::NodeIdentityConflict);
+            }
+        }
+        if let Some((limit, registered)) = &self.node_inventory {
+            let occupied: BTreeSet<_> = registered
+                .iter()
+                .chain(self.snapshot.nodes.keys())
+                .collect();
+            let new_ids = candidate_ids
+                .iter()
+                .filter(|id| !occupied.contains(id))
+                .count();
+            if occupied.len().saturating_add(new_ids) > *limit {
+                return Err(SubscriptionError::NodeInventoryLimit);
             }
         }
         Ok(())
@@ -2168,6 +2192,69 @@ proxies:
             );
             assert_eq!(manager.snapshot().selectable_nodes().count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn node_inventory_limit_retains_previous_sources_across_refresh_and_cache_restore() {
+        let directory = temp_directory("combined-node-capacity");
+        let a = config(
+            SubscriptionSourceType::Clash,
+            Some(SubscriptionCache {
+                path: "a.snapshot".into(),
+                max_age_seconds: 3600,
+            }),
+        );
+        let mut b = a.clone();
+        b.id = SubscriptionId::new("provider-b");
+        b.cache.as_mut().unwrap().path = "b.snapshot".into();
+        let large = CLASH.as_bytes().to_vec();
+        let small = b"proxies: [{name: node, type: http, server: 127.0.0.1, port: 9000}]".to_vec();
+        let fetcher = Arc::new(ScriptedFetcher::new([
+            Ok(small.clone()),
+            Ok(large.clone()),
+            Ok(large),
+        ]));
+        let mut writer =
+            SubscriptionManager::new(fetcher, &directory, BTreeSet::from(["http".into()]));
+        writer.set_node_inventory(3, BTreeSet::from([TransitProxyId::new("static")]));
+        assert!(matches!(
+            writer.refresh(&a).await,
+            RefreshOutcome::Published { .. }
+        ));
+        let original = writer.snapshot().clone();
+        // A different source updates before the control index records A.
+        assert!(matches!(
+            writer.refresh(&b).await,
+            RefreshOutcome::Retained {
+                error: SubscriptionError::NodeInventoryLimit,
+                ..
+            }
+        ));
+        assert_eq!(&original, writer.snapshot());
+        assert!(!directory.join("b.snapshot").exists());
+        // Simulate a cache written by a previous deployment with a higher limit.
+        writer.set_node_inventory(4, BTreeSet::new());
+        assert!(matches!(
+            writer.refresh(&b).await,
+            RefreshOutcome::Published { .. }
+        ));
+        let mut reader = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new([])),
+            &directory,
+            BTreeSet::from(["http".into()]),
+        );
+        reader.set_node_inventory(2, BTreeSet::from([TransitProxyId::new("static")]));
+        assert_eq!(
+            reader.load_cache(&b).await,
+            Err(SubscriptionError::NodeInventoryLimit)
+        );
+        assert!(reader.snapshot().nodes.is_empty());
+        assert!(matches!(
+            reader.load_cache(&a).await,
+            Ok(CacheLoadOutcome::Loaded { .. })
+        ));
+        assert_eq!(reader.snapshot().nodes.len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]

@@ -10,12 +10,17 @@ use pathchord_core::{
     UdpOpen, UdpOpenErr, UdpOpenOk,
 };
 use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::{Id, JoinHandle};
 use tokio::time::Instant;
 
 const MAX_RECENT_DATAGRAM_SEQUENCES: usize = 256;
 /// Time allowed for outstanding UDP exchanges when the peer closes an Association.
 pub const DEFAULT_UDP_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_UDP_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound target setup and datagram writes so a UDP operation cannot pin the
+/// Session actor indefinitely.
+pub const UDP_TARGET_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 #[error("UDP target failed with {error:?}")]
@@ -306,14 +311,6 @@ where
                 })]);
             }
         };
-        if payload.len() > self.limits.max_frame_payload() {
-            return Err(UdpRuntimeError::PayloadTooLarge);
-        }
-        if self.queued_bytes.saturating_add(payload.len()) > self.max_queued_bytes {
-            return Err(UdpRuntimeError::QueueFull {
-                capacity: self.max_queued_bytes,
-            });
-        }
         let association = self
             .associations
             .get_mut(&association_id)
@@ -321,6 +318,15 @@ where
         let datagram_seq = association.next_egress_sequence;
         if datagram_seq > MAX_VARINT {
             return Err(UdpRuntimeError::SequenceExhausted);
+        }
+        if !udp_datagram_fits(
+            association_id,
+            datagram_seq,
+            payload.len(),
+            self.limits.max_frame_payload(),
+        ) || self.queued_bytes.saturating_add(payload.len()) > self.max_queued_bytes
+        {
+            return Ok(Vec::new());
         }
         association.next_egress_sequence = datagram_seq
             .checked_add(1)
@@ -398,9 +404,21 @@ where
                 reason: b"UDP Association capacity is exhausted".to_vec(),
             }));
         }
-        let socket = match self.factory.open(open.target.clone()).await {
-            Ok(socket) => socket,
-            Err(mut error) => {
+        let socket = match tokio::time::timeout(
+            UDP_TARGET_OPERATION_TIMEOUT,
+            self.factory.open(open.target.clone()),
+        )
+        .await
+        {
+            Err(_) => {
+                return Ok(Message::UdpOpenErr(UdpOpenErr {
+                    association_id: open.association_id,
+                    error: ErrorClass::TargetFailure,
+                    reason: b"UDP target open timed out".to_vec(),
+                }));
+            }
+            Ok(Ok(socket)) => socket,
+            Ok(Err(mut error)) => {
                 error.reason.truncate(self.limits.max_control_payload());
                 return Ok(Message::UdpOpenErr(UdpOpenErr {
                     association_id: open.association_id,
@@ -456,7 +474,19 @@ where
         {
             return Ok(Vec::new());
         }
-        if let Err(mut error) = association.socket.send_datagram(&datagram.payload).await {
+        let result = tokio::time::timeout(
+            UDP_TARGET_OPERATION_TIMEOUT,
+            association.socket.send_datagram(&datagram.payload),
+        )
+        .await;
+        let send_result = match result {
+            Ok(result) => result,
+            Err(_) => Err(UdpTargetError::new(
+                ErrorClass::TargetFailure,
+                b"UDP target send timed out".to_vec(),
+            )),
+        };
+        if let Err(mut error) = send_result {
             error.reason.truncate(self.limits.max_control_payload());
             let close = Message::UdpClose(UdpClose {
                 association_id: datagram.association_id,
@@ -473,6 +503,149 @@ where
             association.recent_ingress_sequences.pop_first();
         }
         Ok(Vec::new())
+    }
+}
+
+pub(crate) fn udp_datagram_fits(
+    id: u64,
+    sequence: u64,
+    payload_len: usize,
+    maximum: usize,
+) -> bool {
+    if payload_len > maximum {
+        return false;
+    }
+    let mut remaining = maximum - payload_len;
+    for value in [id, sequence, payload_len as u64] {
+        let Some(bytes) = pathchord_core::encoded_varint_len(value)
+            .ok()
+            .and_then(|n| remaining.checked_sub(n))
+        else {
+            return false;
+        };
+        remaining = bytes;
+    }
+    true
+}
+
+pub(crate) struct UdpTargetEvent {
+    pub worker: Id,
+    pub association_id: u64,
+    pub outcome: UdpTargetOutcome,
+}
+
+pub(crate) enum UdpTargetOutcome {
+    Response(Message),
+    Datagram(UdpDatagram, OwnedSemaphorePermit),
+    Drained,
+}
+
+pub(crate) struct UdpTargetWorker {
+    pub target: TargetEndpoint,
+    pub visible_port: Option<u16>,
+    pub drain_deadline: Option<Instant>,
+    pub task: JoinHandle<()>,
+    commands: Option<mpsc::Sender<(UdpDatagram, OwnedSemaphorePermit)>>,
+}
+
+impl Drop for UdpTargetWorker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl UdpTargetWorker {
+    pub fn start(
+        open: UdpOpen,
+        mut runtime: UdpAssociationRuntime<Arc<dyn UdpTargetFactory>>,
+        events: mpsc::Sender<UdpTargetEvent>,
+        send_budget: Arc<Semaphore>,
+        queue_capacity: usize,
+    ) -> Self {
+        let (commands, mut incoming) = mpsc::channel(queue_capacity);
+        let target = open.target.clone();
+        let association_id = open.association_id;
+        let task = tokio::spawn(async move {
+            let event = |outcome| UdpTargetEvent {
+                worker: tokio::task::id(),
+                association_id,
+                outcome,
+            };
+            let opened = runtime.open(open).await.unwrap_or_else(|_| {
+                Message::UdpOpenErr(UdpOpenErr {
+                    association_id,
+                    error: ErrorClass::TargetFailure,
+                    reason: b"UDP target open failed".to_vec(),
+                })
+            });
+            let ready = matches!(opened, Message::UdpOpenOk(_));
+            if events
+                .send(event(UdpTargetOutcome::Response(opened)))
+                .await
+                .is_err()
+                || !ready
+            {
+                return;
+            }
+            loop {
+                // A pending target read yields to newly queued sends. Only this
+                // worker waits for the target socket or for its write deadline.
+                let result = tokio::select! {
+                    command = incoming.recv() => {
+                        let Some((datagram, _permit)) = command else {
+                            let _ = events.send(event(UdpTargetOutcome::Drained)).await;
+                            return;
+                        };
+                        runtime.send(datagram).await
+                    }
+                    response = runtime.receive_from_target(association_id) => response,
+                };
+                let responses = match result {
+                    Ok(responses) => responses,
+                    Err(_) => vec![Message::UdpClose(UdpClose {
+                        association_id,
+                        error: ErrorClass::TargetFailure,
+                        reason: b"UDP target I/O failed".to_vec(),
+                    })],
+                };
+                if let Some(response) = responses.into_iter().next() {
+                    let _ = events
+                        .send(event(UdpTargetOutcome::Response(response)))
+                        .await;
+                    return;
+                }
+                if let Ok(Some(Message::UdpDatagram(datagram))) = runtime.dequeue(association_id)
+                    && let Ok(permit) = Arc::clone(&send_budget)
+                        .try_acquire_many_owned(datagram.payload.len().max(1) as u32)
+                {
+                    // A datagram may be dropped at either the wire-byte budget or
+                    // the bounded event queue. Required control uses send above.
+                    let _ = events.try_send(event(UdpTargetOutcome::Datagram(datagram, permit)));
+                }
+            }
+        });
+        Self {
+            target,
+            visible_port: None,
+            drain_deadline: None,
+            commands: Some(commands),
+            task,
+        }
+    }
+
+    pub fn send(&self, datagram: UdpDatagram, budget: &Arc<Semaphore>) {
+        if let Some(commands) = &self.commands
+            && let Ok(permit) =
+                Arc::clone(budget).try_acquire_many_owned(datagram.payload.len().max(1) as u32)
+        {
+            let _ = commands.try_send((datagram, permit));
+        }
+    }
+
+    pub fn drain(&mut self) {
+        if self.commands.take().is_some() {
+            self.drain_deadline = Some(Instant::now() + DEFAULT_UDP_DRAIN_TIMEOUT);
+        }
     }
 }
 
@@ -534,6 +707,23 @@ mod tests {
             Ok(Box::new(FakeSocket {
                 state: Arc::clone(&self.state),
             }))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct SlowFactory;
+
+    #[async_trait]
+    impl UdpTargetFactory for SlowFactory {
+        async fn open(
+            &self,
+            _target: TargetEndpoint,
+        ) -> Result<BoxedUdpTargetSocket, UdpTargetError> {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(UdpTargetError::new(
+                ErrorClass::TargetFailure,
+                b"slow factory".to_vec(),
+            ))
         }
     }
 
@@ -629,6 +819,62 @@ mod tests {
         assert!(runtime.is_draining(7));
         assert_eq!(runtime.reap_draining(), vec![7]);
         assert_eq!(runtime.snapshot().active_associations, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn target_open_timeout_returns_association_error_without_hanging() {
+        let mut runtime =
+            UdpAssociationRuntime::new(SlowFactory, ProtocolLimits::default(), 1, 1024).unwrap();
+        let task = tokio::spawn(async move {
+            runtime
+                .handle(Message::UdpOpen(UdpOpen {
+                    association_id: 9,
+                    target_flags: 3,
+                    target: target(),
+                }))
+                .await
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(UDP_TARGET_OPERATION_TIMEOUT).await;
+        let response = task.await.unwrap().unwrap();
+        assert_eq!(
+            response,
+            vec![Message::UdpOpenErr(UdpOpenErr {
+                association_id: 9,
+                error: ErrorClass::TargetFailure,
+                reason: b"UDP target open timed out".to_vec(),
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_target_datagram_is_dropped_without_failing_association() {
+        let state = Arc::new(Mutex::new(FakeSocketState::default()));
+        let mut runtime = UdpAssociationRuntime::new(
+            FakeFactory {
+                state: Arc::clone(&state),
+            },
+            ProtocolLimits::try_new(4, 4, 255, 4096, 65536).unwrap(),
+            1,
+            4,
+        )
+        .unwrap();
+        runtime
+            .handle(Message::UdpOpen(UdpOpen {
+                association_id: 11,
+                target_flags: 3,
+                target: target(),
+            }))
+            .await
+            .unwrap();
+        state
+            .lock()
+            .unwrap()
+            .incoming
+            .push_back(b"too-large".to_vec());
+        runtime.receive_from_target(11).await.unwrap();
+        assert_eq!(runtime.snapshot().queued_datagrams, 0);
+        assert_eq!(runtime.snapshot().active_associations, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -766,10 +1012,8 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert_eq!(
-            runtime.receive_from_target(1).await,
-            Err(UdpRuntimeError::QueueFull { capacity: 4 })
-        );
+        assert_eq!(runtime.receive_from_target(1).await, Ok(Vec::new()));
         assert_eq!(runtime.snapshot().queued_bytes, 0);
+        assert_eq!(runtime.snapshot().active_associations, 1);
     }
 }

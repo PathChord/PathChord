@@ -37,8 +37,8 @@ pub use reliability::{
 };
 pub use state::{
     EgressRelationshipState, EgressRuntime, EgressServiceState, LifecycleEntity, LifecycleState,
-    LifecycleTransitionEvent, PathState, SessionPathLifecycle, SessionState, StateTransitionError,
-    StreamState,
+    LifecycleTransitionEvent, PathLifecycleObservation, PathState, SessionPathLifecycle,
+    SessionState, StateTransitionError, StreamState,
 };
 pub use varint::{
     MAX_VARINT, VarIntError, decode_varint, decode_varint_exact, encode_varint, encoded_varint_len,

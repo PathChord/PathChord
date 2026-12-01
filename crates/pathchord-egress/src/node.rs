@@ -1515,6 +1515,7 @@ fn session_end_reason(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::Task(_) => "task",
         SessionRuntimeError::Multipath(_) => "multipath",
         SessionRuntimeError::Udp(_) => "udp",
+        SessionRuntimeError::ShutdownTimeout => "shutdown_timeout",
     }
 }
 
@@ -1814,15 +1815,26 @@ impl UdpTargetSocket for TokioUdpTargetSocket {
     }
 
     async fn receive_datagram(&mut self, maximum: usize) -> Result<Vec<u8>, UdpTargetError> {
-        let mut payload = vec![0_u8; maximum];
-        let received = self.socket.recv(&mut payload).await.map_err(|_| {
-            UdpTargetError::new(
-                ErrorClass::TargetFailure,
-                b"UDP target receive failed".to_vec(),
-            )
-        })?;
-        payload.truncate(received);
-        Ok(payload)
+        // Unix can return a truncated prefix. Windows can report WSAEMSGSIZE
+        // instead. In both cases consume oversized datagrams as whole drops.
+        let capacity = if cfg!(windows) {
+            usize::from(u16::MAX)
+        } else {
+            maximum.saturating_add(1).min(usize::from(u16::MAX))
+        };
+        let mut payload = vec![0; capacity];
+        loop {
+            let received = self.socket.recv(&mut payload).await.map_err(|_| {
+                UdpTargetError::new(
+                    ErrorClass::TargetFailure,
+                    b"UDP target receive failed".to_vec(),
+                )
+            })?;
+            if received <= maximum {
+                payload.truncate(received);
+                return Ok(payload);
+            }
+        }
     }
 }
 
@@ -2362,6 +2374,34 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&data[..length], b"candidate");
+    }
+
+    #[tokio::test]
+    async fn udp_target_discards_an_oversized_reply_and_preserves_the_next_datagram() {
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = target.local_addr().unwrap();
+        let factory = TokioUdpTargetFactory {
+            remote_dns_only: false,
+            target_slots: Arc::new(Semaphore::new(1)),
+            session_targets: Arc::new(AtomicU64::new(0)),
+            global_targets: Arc::new(AtomicU64::new(0)),
+        };
+        let mut socket = factory
+            .open(TargetEndpoint {
+                hostname: Vec::new(),
+                port: address.port(),
+                resolved_addresses: vec![address.ip()],
+            })
+            .await
+            .unwrap();
+        let peer = SocketAddr::new(address.ip(), socket.target_visible_port());
+        target.send_to(b"oversized", peer).await.unwrap();
+        target.send_to(b"okay", peer).await.unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(2), socket.receive_datagram(4))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, b"okay");
     }
 
     #[tokio::test]

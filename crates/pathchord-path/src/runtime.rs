@@ -30,6 +30,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+use crate::udp::{UdpTargetEvent, UdpTargetOutcome, UdpTargetWorker, udp_datagram_fits};
+
 use crate::diagnostics::{
     DiagnosticDetail, DiagnosticHistory, DiagnosticIds, DiagnosticLevel, DiagnosticOutcome,
     DiagnosticReason, PathAttribution, PathTerminationReason,
@@ -68,6 +70,9 @@ const PATH_DEGRADED_AFTER: Duration = Duration::from_secs(3);
 const PATH_FAILED_AFTER: Duration = Duration::from_secs(6);
 const STATUS_REPORT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_EGRESS_REQUEST_CACHE: usize = 256;
+const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const TARGET_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+const TARGET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub trait SessionStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
@@ -334,6 +339,10 @@ pub struct SessionSnapshot {
     pub ready_paths: usize,
     pub ready_path_ids: Vec<PathId>,
     pub path_states: BTreeMap<PathId, pathchord_core::PathState>,
+    pub path_lifecycles: BTreeMap<PathId, pathchord_core::PathLifecycleObservation>,
+    pub state: pathchord_core::SessionState,
+    pub created_at_ms: Option<u64>,
+    pub last_change_at_ms: Option<u64>,
     pub degraded_paths: usize,
     pub effective_capacity_bps: u64,
     pub egress_aggregate_capacity_bps: u64,
@@ -351,6 +360,39 @@ pub struct SessionSnapshot {
     pub bytes_received: u64,
     pub closed: bool,
     pub trust_failure: bool,
+}
+
+impl SessionSnapshot {
+    fn initial(session_id: SessionId, path_id: PathId) -> Self {
+        Self {
+            session_id,
+            path_id,
+            ready_paths: 1,
+            ready_path_ids: vec![path_id],
+            path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
+            path_lifecycles: BTreeMap::new(),
+            state: pathchord_core::SessionState::Active,
+            created_at_ms: None,
+            last_change_at_ms: None,
+            degraded_paths: 0,
+            effective_capacity_bps: 0,
+            egress_aggregate_capacity_bps: 0,
+            target_path_count: 1,
+            path_quality: BTreeMap::new(),
+            demand: BTreeMap::new(),
+            active_streams: 0,
+            active_udp_associations: 0,
+            pending_session_controls: 0,
+            egress_status: None,
+            streams: BTreeMap::new(),
+            pending_stream_opens: 0,
+            retained_outbound_bytes: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            closed: false,
+            trust_failure: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,6 +494,8 @@ pub enum SessionRuntimeError {
     WrongSession,
     #[error("Session UDP runtime failed: {0}")]
     Udp(#[from] crate::UdpRuntimeError),
+    #[error("Session shutdown timed out")]
+    ShutdownTimeout,
 }
 
 impl SessionRuntimeError {
@@ -538,30 +582,7 @@ impl IngressSessionHandle {
         let buffer_limit = runtime_buffer_limit(&ready)?;
         let stream_capacity = buffer_limit.clamp(1, 64 * 1024);
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
-        let initial = SessionSnapshot {
-            session_id,
-            path_id,
-            ready_paths: 1,
-            ready_path_ids: vec![path_id],
-            path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
-            degraded_paths: 0,
-            effective_capacity_bps: 0,
-            egress_aggregate_capacity_bps: 0,
-            target_path_count: 1,
-            path_quality: BTreeMap::new(),
-            demand: BTreeMap::new(),
-            active_streams: 0,
-            active_udp_associations: 0,
-            pending_session_controls: 0,
-            egress_status: None,
-            streams: BTreeMap::new(),
-            pending_stream_opens: 0,
-            retained_outbound_bytes: 0,
-            bytes_sent: 0,
-            bytes_received: 0,
-            closed: false,
-            trust_failure: false,
-        };
+        let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshot_tx, snapshots) = watch::channel(initial);
         let actor = SessionActor::new(
             records,
@@ -581,6 +602,7 @@ impl IngressSessionHandle {
                 target_open_slots: None,
             },
         )?;
+        actor.publish_snapshot(false);
         let attached_paths = actor.attached_paths.subscribe();
         let task = tokio::spawn(actor.run());
         Ok(Self {
@@ -868,13 +890,7 @@ impl IngressSessionHandle {
     }
 
     pub async fn shutdown(mut self) -> Result<SessionSnapshot, SessionRuntimeError> {
-        self.commands
-            .send(IngressCommand::Shutdown)
-            .await
-            .map_err(|_| SessionRuntimeError::PathClosed)?;
-        let task = self.task.take().ok_or(SessionRuntimeError::PathClosed)?;
-        task.await
-            .map_err(|error| SessionRuntimeError::Task(error.to_string()))?
+        shutdown_session(&self.commands, self.task.as_mut()).await
     }
 }
 
@@ -1205,30 +1221,7 @@ impl EgressSessionHandle {
         let capabilities = path.negotiated_capabilities();
         let session_replication_budget_bytes = path.replication_budget_bytes_per_second();
         let records = path.into_transport();
-        let initial = SessionSnapshot {
-            session_id,
-            path_id,
-            ready_paths: 1,
-            ready_path_ids: vec![path_id],
-            path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
-            degraded_paths: 0,
-            effective_capacity_bps: 0,
-            egress_aggregate_capacity_bps: 0,
-            target_path_count: 1,
-            path_quality: BTreeMap::new(),
-            demand: BTreeMap::new(),
-            active_streams: 0,
-            active_udp_associations: 0,
-            pending_session_controls: 0,
-            egress_status: None,
-            streams: BTreeMap::new(),
-            pending_stream_opens: 0,
-            retained_outbound_bytes: 0,
-            bytes_sent: 0,
-            bytes_received: 0,
-            closed: false,
-            trust_failure: false,
-        };
+        let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshot_tx, snapshots) = watch::channel(initial);
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let actor = SessionActor::new(
@@ -1251,6 +1244,7 @@ impl EgressSessionHandle {
                 target_open_slots,
             },
         )?;
+        actor.publish_snapshot(false);
         let attached_paths = actor.attached_paths.subscribe();
         let task = tokio::spawn(actor.run());
         Ok(Self {
@@ -1275,14 +1269,7 @@ impl EgressSessionHandle {
     }
 
     pub async fn shutdown(mut self) -> Result<SessionSnapshot, SessionRuntimeError> {
-        self.controller
-            .commands
-            .send(IngressCommand::Shutdown)
-            .await
-            .map_err(|_| SessionRuntimeError::PathClosed)?;
-        let task = self.task.take().ok_or(SessionRuntimeError::PathClosed)?;
-        task.await
-            .map_err(|error| SessionRuntimeError::Task(error.to_string()))?
+        shutdown_session(&self.controller.commands, self.task.as_mut()).await
     }
 }
 
@@ -1750,7 +1737,7 @@ struct SessionActor<W> {
     extra_paths: HashMap<PathId, ExtraPath>,
     multipath: MultipathSession,
     path_health: HashMap<PathId, PathHealth>,
-    retired_path_states: BTreeMap<PathId, pathchord_core::PathState>,
+    retired_path_states: BTreeMap<PathId, pathchord_core::PathLifecycleObservation>,
     retired_path_order: VecDeque<PathId>,
     next_status_report_seq: u64,
     status_provider: Arc<dyn EgressStatusProvider>,
@@ -1771,12 +1758,15 @@ struct SessionActor<W> {
     egress_streams: HashMap<StreamId, RequestId>,
     pending_ingress_udp: HashMap<u64, PendingIngressUdp>,
     ingress_udp: HashMap<u64, IngressUdpAssociation>,
-    egress_udp_paths: HashMap<u64, BTreeMap<PathId, u32>>,
-    unrestricted_udp_paths: BTreeSet<u64>,
+    udp_workers: HashMap<u64, UdpTargetWorker>,
+    udp_events: mpsc::Receiver<UdpTargetEvent>,
+    udp_event_tx: mpsc::Sender<UdpTargetEvent>,
+    udp_target_queue_budget: Arc<Semaphore>,
     retired_udp_associations: BTreeSet<u64>,
     next_udp_association_id: u64,
     udp_send_sequences: HashMap<u64, u64>,
-    udp_runtime: Option<UdpAssociationRuntime<Arc<dyn UdpTargetFactory>>>,
+    udp_factory: Option<Arc<dyn UdpTargetFactory>>,
+    udp_limits: ProtocolLimits,
     session_id: SessionId,
     path_id: PathId,
     limits: ProtocolLimits,
@@ -1788,6 +1778,7 @@ struct SessionActor<W> {
     inbound_budget: Arc<Semaphore>,
     remote_session_limit: u64,
     local_session_limit: u64,
+    released_session_credit: bool,
     session_sent_total: u64,
     session_received_total: u64,
     bytes_sent: u64,
@@ -1827,6 +1818,14 @@ where
         let chunk_limit = usize::try_from(ready.max_frame_payload)
             .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?
             .min(limits.max_frame_payload());
+        let udp_limits = ProtocolLimits::try_new(
+            chunk_limit,
+            limits.max_control_payload().min(chunk_limit),
+            limits.max_target_name(),
+            limits.max_stream_reordering(),
+            limits.max_session_buffering(),
+        )
+        .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
         let chunk_size = chunk_limit
             .saturating_sub(FRAME_OVERHEAD_RESERVE)
             .min(MAX_DATA_CHUNK)
@@ -1868,11 +1867,7 @@ where
             },
         )?;
         multipath.add_path(path_id, MultipathPathObservation::default())?;
-        let udp_runtime = udp_factory
-            .map(|factory| {
-                UdpAssociationRuntime::new(factory, limits, MAX_SESSION_STREAMS, buffer_limit)
-            })
-            .transpose()?;
+        let (udp_event_tx, udp_events) = mpsc::channel(STREAM_EVENT_QUEUE_CAPACITY);
         let now = Instant::now();
         let path_health = HashMap::from([(path_id, PathHealth::new(now)?)]);
         let status_provider: Arc<dyn EgressStatusProvider> =
@@ -1922,12 +1917,15 @@ where
             egress_streams: HashMap::new(),
             pending_ingress_udp: HashMap::new(),
             ingress_udp: HashMap::new(),
-            egress_udp_paths: HashMap::new(),
-            unrestricted_udp_paths: BTreeSet::new(),
+            udp_workers: HashMap::new(),
+            udp_events,
+            udp_event_tx,
+            udp_target_queue_budget: Arc::new(Semaphore::new(buffer_limit)),
             retired_udp_associations: BTreeSet::new(),
             next_udp_association_id: 1,
             udp_send_sequences: HashMap::new(),
-            udp_runtime,
+            udp_factory,
+            udp_limits,
             session_id,
             path_id,
             limits,
@@ -1939,6 +1937,7 @@ where
             inbound_budget: Arc::new(Semaphore::new(buffer_limit)),
             remote_session_limit: buffer_limit as u64,
             local_session_limit: buffer_limit as u64,
+            released_session_credit: false,
             session_sent_total: 0,
             session_received_total: 0,
             bytes_sent: 0,
@@ -2095,6 +2094,13 @@ where
                         self.handle_runtime_error(error, None).await?;
                     }
                 }
+                event = self.udp_events.recv() => {
+                    if let Some(event) = event
+                        && let Err(error) = self.handle_udp_target_event(event).await
+                    {
+                        self.handle_runtime_error(error, None).await?;
+                    }
+                }
                 completion = self.factory_results.recv() => {
                     if let Some(completion) = completion
                         && let Err(error) = self.handle_factory_completion(completion).await
@@ -2109,9 +2115,7 @@ where
                     if let Err(error) = self.handle_retransmission_timeouts().await {
                         self.handle_runtime_error(error, None).await?;
                     }
-                    if let Err(error) = self.poll_udp_targets().await {
-                        self.handle_runtime_error(error, None).await?;
-                    }
+                    self.reap_abandoned_udp();
                     if self.handle_path_health().await? {
                         return Err(SessionRuntimeError::PathClosed);
                     }
@@ -2127,6 +2131,12 @@ where
                 if let Err(error) = self.handle_stream_event(event).await {
                     self.handle_runtime_error(error, None).await?;
                 }
+            }
+            if self.released_session_credit
+                && let Some(id) = self.streams.keys().next().copied()
+                && let Err(error) = self.send_window(id).await
+            {
+                self.handle_runtime_error(error, None).await?;
             }
             if let Err(error) = self.flush_business().await {
                 self.handle_runtime_error(error, None).await?;
@@ -2307,13 +2317,21 @@ where
             } => {
                 if !self.ingress_udp.contains_key(&association_id)
                     || self.closing_udp.contains_key(&association_id)
-                    || payload.len() > self.limits.max_frame_payload()
                 {
                     let _ = reply.send(Err(OpenUdpError::SessionClosed));
                     return Ok(false);
                 }
                 let sequence = self.udp_send_sequences.entry(association_id).or_insert(0);
                 let datagram_seq = *sequence;
+                if !udp_datagram_fits(
+                    association_id,
+                    datagram_seq,
+                    payload.len(),
+                    self.udp_limits.max_frame_payload(),
+                ) {
+                    let _ = reply.send(Err(OpenUdpError::ResourceLimit));
+                    return Ok(false);
+                }
                 *sequence = sequence
                     .checked_add(1)
                     .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
@@ -2434,6 +2452,18 @@ where
                     .map_err(Into::into);
                 if let Some(health) = self.path_health.get_mut(&path_id) {
                     health.exclusion_reason = reason;
+                }
+                if result.is_ok() && reason.is_some() {
+                    let closed = self
+                        .retire_path(
+                            path_id,
+                            false,
+                            PathTerminationReason::AdministrativeClose,
+                            None,
+                        )
+                        .await?;
+                    let _ = reply.send(Ok(()));
+                    return Ok(closed);
                 }
                 let _ = reply.send(result);
                 Ok(false)
@@ -2585,6 +2615,8 @@ where
         }
         if path.records.limits() != self.limits
             || path.ready.max_frame_payload < (self.chunk_size + FRAME_OVERHEAD_RESERVE) as u64
+            || (self.capabilities & CAPABILITY_UDP_SESSION != 0
+                && path.ready.max_frame_payload < self.udp_limits.max_frame_payload() as u64)
             || path.ready.max_session_buffering < self.buffer_limit as u64
         {
             return Err(SessionRuntimeError::InvalidRuntimeLimit);
@@ -2652,13 +2684,6 @@ where
             {
                 eligible.entry(path_id).or_insert(100);
             }
-        }
-        for id in &self.unrestricted_udp_paths {
-            self.egress_udp_paths
-                .entry(*id)
-                .or_default()
-                .entry(path_id)
-                .or_insert(100);
         }
         Ok(())
     }
@@ -2766,14 +2791,9 @@ where
         self.attached_paths.send_modify(|paths| {
             paths.remove(&path_id);
         });
-        self.retired_path_states.insert(
-            path_id,
-            if drained {
-                pathchord_core::PathState::Closed
-            } else {
-                pathchord_core::PathState::Failed
-            },
-        );
+        if let Some(path) = self.multipath.lifecycle().path_observations().get(&path_id) {
+            self.retired_path_states.insert(path_id, *path);
+        }
         self.retired_path_order.push_back(path_id);
         while self.retired_path_order.len() > 128 {
             if let Some(oldest) = self.retired_path_order.pop_front() {
@@ -3039,52 +3059,9 @@ where
         Ok(())
     }
 
-    async fn handle_udp_message(
-        &mut self,
-        path_id: PathId,
-        message: Message,
-    ) -> Result<(), SessionRuntimeError> {
+    async fn handle_udp_message(&mut self, message: Message) -> Result<(), SessionRuntimeError> {
         if matches!(self.role, ActorRole::Egress { .. }) {
-            if let Message::UdpOpen(open) = &message {
-                if self.capabilities & CAPABILITY_UDP_SESSION == 0 {
-                    self.udp_classes.remove(&open.association_id);
-                    return self
-                        .send_udp_message(
-                            open.association_id,
-                            Message::UdpOpenErr(UdpOpenErr {
-                                association_id: open.association_id,
-                                error: ErrorClass::EgressFailure,
-                                reason: b"UDP capability was not negotiated".to_vec(),
-                            }),
-                        )
-                        .await;
-                }
-                self.egress_udp_paths
-                    .entry(open.association_id)
-                    .or_default()
-                    .entry(path_id)
-                    .or_insert(100);
-            }
-            let responses = if let Some(runtime) = self.udp_runtime.as_mut() {
-                runtime.handle(message).await?
-            } else {
-                match message {
-                    Message::UdpOpen(open) => vec![Message::UdpOpenErr(UdpOpenErr {
-                        association_id: open.association_id,
-                        error: ErrorClass::EgressFailure,
-                        reason: b"UDP is unavailable on this Egress".to_vec(),
-                    })],
-                    _ => Vec::new(),
-                }
-            };
-            for response in responses {
-                if let Message::UdpOpenErr(error) = &response {
-                    self.udp_classes.remove(&error.association_id);
-                }
-                self.send_udp_message(udp_association_id(&response), response)
-                    .await?;
-            }
-            return Ok(());
+            return self.handle_egress_udp(message).await;
         }
 
         match message {
@@ -3113,14 +3090,14 @@ where
                         reason: response.reason,
                     }));
                 }
+                self.clear_udp_metadata(response.association_id);
             }
             Message::UdpDatagram(datagram) => {
                 if let Some(delivery) = self.ingress_udp.get(&datagram.association_id)
                     && delivery.datagrams.try_send(datagram.payload).is_err()
                 {
                     let association_id = datagram.association_id;
-                    self.ingress_udp.remove(&association_id);
-                    self.udp_send_sequences.remove(&association_id);
+                    self.clear_udp_metadata(association_id);
                     self.send_udp_message(
                         association_id,
                         Message::UdpClose(UdpClose {
@@ -3133,77 +3110,202 @@ where
                 }
             }
             Message::UdpClose(close) => {
-                self.pending_ingress_udp.remove(&close.association_id);
-                self.ingress_udp.remove(&close.association_id);
-                self.egress_udp_paths.remove(&close.association_id);
-                self.pending_udp.remove(&close.association_id);
-                if let Some(waiters) = self.closing_udp.remove(&close.association_id) {
-                    for waiter in waiters {
-                        let _ = waiter.send(Ok(()));
-                    }
-                }
-                self.udp_classes.remove(&close.association_id);
-                self.udp_send_sequences.remove(&close.association_id);
+                self.clear_udp_metadata(close.association_id);
             }
             _ => return Err(SessionRuntimeError::UnexpectedFrame(message.frame_type())),
         }
         Ok(())
     }
 
-    async fn poll_udp_targets(&mut self) -> Result<(), SessionRuntimeError> {
-        let Some(runtime) = self.udp_runtime.as_ref() else {
-            return Ok(());
-        };
-        let association_ids = runtime.association_ids();
-        for association_id in association_ids {
-            let received = {
-                let runtime = self
-                    .udp_runtime
-                    .as_mut()
-                    .expect("UDP runtime was checked above");
-                tokio::time::timeout(
-                    Duration::from_millis(1),
-                    runtime.receive_from_target(association_id),
+    async fn handle_egress_udp(&mut self, message: Message) -> Result<(), SessionRuntimeError> {
+        match message {
+            Message::UdpOpen(open) => {
+                let id = open.association_id;
+                let rejection = if self.capabilities & CAPABILITY_UDP_SESSION == 0 {
+                    (
+                        ErrorClass::EgressFailure,
+                        "UDP capability was not negotiated",
+                    )
+                } else if let Some(worker) = self.udp_workers.get(&id) {
+                    if worker.target == open.target && worker.drain_deadline.is_none() {
+                        if let Some(target_visible_port) = worker.visible_port {
+                            self.send_udp_message(
+                                id,
+                                Message::UdpOpenOk(pathchord_core::UdpOpenOk {
+                                    association_id: id,
+                                    target_visible_port,
+                                }),
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
+                    (
+                        ErrorClass::EgressFailure,
+                        "UDP Association target conflicts or is draining",
+                    )
+                } else if self.udp_workers.len() >= MAX_SESSION_STREAMS {
+                    (
+                        ErrorClass::ResourceLimit,
+                        "UDP Association capacity is exhausted",
+                    )
+                } else if let Some(factory) = &self.udp_factory {
+                    let runtime = UdpAssociationRuntime::new(
+                        Arc::clone(factory),
+                        self.udp_limits,
+                        1,
+                        self.buffer_limit,
+                    )?;
+                    self.udp_workers.insert(
+                        id,
+                        UdpTargetWorker::start(
+                            open,
+                            runtime,
+                            self.udp_event_tx.clone(),
+                            Arc::clone(&self.send_budget),
+                            STREAM_COMMAND_QUEUE_CAPACITY,
+                        ),
+                    );
+                    return Ok(());
+                } else {
+                    (
+                        ErrorClass::EgressFailure,
+                        "UDP is unavailable on this Egress",
+                    )
+                };
+                self.send_udp_message(
+                    id,
+                    Message::UdpOpenErr(UdpOpenErr {
+                        association_id: id,
+                        error: rejection.0,
+                        reason: rejection.1.as_bytes().to_vec(),
+                    }),
                 )
                 .await
-            };
-            let mut messages = match received {
-                Ok(Ok(messages)) => messages,
-                Ok(Err(crate::UdpRuntimeError::UnknownAssociation(_))) | Err(_) => Vec::new(),
-                Ok(Err(error)) => return Err(error.into()),
-            };
-            if let Some(runtime) = self.udp_runtime.as_mut() {
-                while let Ok(Some(message)) = runtime.dequeue(association_id) {
-                    messages.push(message);
+            }
+            Message::UdpDatagram(datagram) => {
+                if let Some(worker) = self.udp_workers.get(&datagram.association_id) {
+                    worker.send(datagram, &self.udp_target_queue_budget);
+                    return Ok(());
                 }
+                let association_id = datagram.association_id;
+                self.send_udp_message(
+                    association_id,
+                    Message::UdpClose(UdpClose {
+                        association_id,
+                        error: ErrorClass::PathFailure,
+                        reason: b"UDP Association is not open".to_vec(),
+                    }),
+                )
+                .await
             }
-            for message in messages {
-                self.send_udp_message(association_id, message).await?;
+            Message::UdpClose(close) => {
+                if let Some(worker) = self.udp_workers.get_mut(&close.association_id) {
+                    if worker.visible_port.is_some() {
+                        worker.drain();
+                    } else {
+                        self.clear_udp_metadata(close.association_id);
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(SessionRuntimeError::UnexpectedFrame(message.frame_type())),
+        }
+    }
+
+    async fn handle_udp_target_event(
+        &mut self,
+        event: UdpTargetEvent,
+    ) -> Result<(), SessionRuntimeError> {
+        let id = event.association_id;
+        let Some(worker) = self.udp_workers.get_mut(&id) else {
+            return Ok(());
+        };
+        if worker.task.id() != event.worker {
+            return Ok(());
+        }
+        match event.outcome {
+            UdpTargetOutcome::Response(message) => {
+                if let Message::UdpOpenOk(opened) = &message {
+                    worker.visible_port = Some(opened.target_visible_port);
+                } else {
+                    self.clear_udp_metadata(id);
+                }
+                self.send_udp_message(id, message).await
+            }
+            UdpTargetOutcome::Datagram(datagram, permit) => {
+                let queue = self.pending_udp.entry(id).or_default();
+                if queue.len() < STREAM_COMMAND_QUEUE_CAPACITY {
+                    queue.push_back(PendingUdpSend {
+                        datagram,
+                        reply: None,
+                        _permit: permit,
+                    });
+                }
+                Ok(())
+            }
+            UdpTargetOutcome::Drained => {
+                self.retired_udp_associations.insert(id);
+                Ok(())
             }
         }
-        if let Some(runtime) = self.udp_runtime.as_mut() {
-            self.retired_udp_associations
-                .extend(runtime.reap_draining());
+    }
+
+    fn reap_abandoned_udp(&mut self) {
+        // The receiver is owned by the open future and then by its handle.
+        // This also observes cancellation when Drop cannot enqueue CloseUdp.
+        for (id, pending) in &self.pending_ingress_udp {
+            if pending.datagrams.is_closed() {
+                self.closing_udp.entry(*id).or_default();
+            }
         }
-        Ok(())
+        for (id, active) in &self.ingress_udp {
+            if active.datagrams.is_closed() {
+                self.closing_udp.entry(*id).or_default();
+            }
+        }
+
+        let now = Instant::now();
+        let expired: Vec<_> = self
+            .udp_workers
+            .iter()
+            .filter_map(|(id, worker)| {
+                worker
+                    .drain_deadline
+                    .is_some_and(|deadline| now >= deadline)
+                    .then_some(*id)
+            })
+            .collect();
+        for id in expired {
+            self.clear_udp_metadata(id)
+        }
     }
 
     fn retire_drained_udp(&mut self) {
-        self.retired_udp_associations.retain(|id| {
-            if self
-                .pending_udp
-                .get(id)
-                .is_some_and(|queue| !queue.is_empty())
-            {
-                return true;
+        let drained: Vec<_> = self
+            .retired_udp_associations
+            .iter()
+            .copied()
+            .filter(|id| self.pending_udp.get(id).is_none_or(VecDeque::is_empty))
+            .collect();
+        for id in drained {
+            self.clear_udp_metadata(id)
+        }
+    }
+
+    fn clear_udp_metadata(&mut self, association_id: u64) {
+        self.pending_ingress_udp.remove(&association_id);
+        if let Some(waiters) = self.closing_udp.remove(&association_id) {
+            for waiter in waiters {
+                let _ = waiter.send(Ok(()));
             }
-            self.pending_udp.remove(id);
-            self.egress_udp_paths.remove(id);
-            self.unrestricted_udp_paths.remove(id);
-            self.udp_classes.remove(id);
-            self.udp_send_sequences.remove(id);
-            false
-        });
+        }
+        self.ingress_udp.remove(&association_id);
+        self.udp_workers.remove(&association_id);
+        self.retired_udp_associations.remove(&association_id);
+        self.pending_udp.remove(&association_id);
+        self.udp_classes.remove(&association_id);
+        self.udp_send_sequences.remove(&association_id);
     }
 
     async fn finish_pending_udp_closes(&mut self) -> Result<(), SessionRuntimeError> {
@@ -3223,15 +3325,7 @@ where
                 }),
             )
             .await?;
-            self.ingress_udp.remove(&id);
-            self.pending_udp.remove(&id);
-            self.udp_classes.remove(&id);
-            self.udp_send_sequences.remove(&id);
-            if let Some(waiters) = self.closing_udp.remove(&id) {
-                for waiter in waiters {
-                    let _ = waiter.send(Ok(()));
-                }
-            }
+            self.clear_udp_metadata(id);
         }
         Ok(())
     }
@@ -3822,11 +3916,6 @@ where
                     cached.unrestricted_paths = unrestricted;
                 }
             }
-            Message::UdpOpen(open) => {
-                if unrestricted {
-                    self.unrestricted_udp_paths.insert(open.association_id);
-                }
-            }
             _ => return Ok(()),
         }
         for path in paths {
@@ -3856,15 +3945,6 @@ where
             {
                 eligible.entry(path_id).or_insert(100);
             }
-        }
-        let association_id = match message {
-            Message::UdpOpen(open) => Some(open.association_id),
-            _ => None,
-        };
-        if let Some(id) = association_id
-            && let Some(paths) = self.egress_udp_paths.get_mut(&id)
-        {
-            paths.entry(path_id).or_insert(100);
         }
         Ok(())
     }
@@ -3951,7 +4031,7 @@ where
             | Message::UdpOpenOk(_)
             | Message::UdpOpenErr(_)
             | Message::UdpDatagram(_)
-            | Message::UdpClose(_)) => self.handle_udp_message(path_id, message).await?,
+            | Message::UdpClose(_)) => self.handle_udp_message(message).await?,
             Message::Heartbeat(heartbeat) => self.handle_heartbeat(path_id, heartbeat).await?,
             Message::ControlAck(ack) => self.handle_control_ack(path_id, ack),
             other => return Err(SessionRuntimeError::UnexpectedFrame(other.frame_type())),
@@ -4014,12 +4094,24 @@ where
                 }
             }
         }
-        if self.egress_streams.contains_key(&request.stream_id) {
+        if self.egress_streams.contains_key(&request.stream_id)
+            || self.streams.contains_key(&request.stream_id)
+            || self.opening_tasks.contains_key(&request.stream_id)
+        {
             return self
                 .send_open_error(
                     request.stream_id,
                     ErrorClass::EgressFailure,
                     b"StreamID or Session capacity is unavailable".to_vec(),
+                )
+                .await;
+        }
+        if self.streams.len() + self.opening_tasks.len() >= MAX_SESSION_STREAMS {
+            return self
+                .send_open_error(
+                    request.stream_id,
+                    ErrorClass::ResourceLimit,
+                    b"Egress Stream capacity is exhausted".to_vec(),
                 )
                 .await;
         }
@@ -4070,7 +4162,18 @@ where
         let target = request.target;
         let task = tokio::spawn(async move {
             let started = Instant::now();
-            let result = factory.open_with_permit(target, target_permit).await;
+            let result = match tokio::time::timeout(
+                TARGET_OPEN_TIMEOUT,
+                factory.open_with_permit(target, target_permit),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(EgressStreamOpenError::new(
+                    ErrorClass::TargetFailure,
+                    b"target open timed out".to_vec(),
+                )),
+            };
             let _ = result_tx
                 .send(FactoryCompletion {
                     stream_id,
@@ -4093,7 +4196,12 @@ where
                 .egress_requests
                 .iter()
                 .find_map(|(request_id, cached)| {
-                    (!matches!(cached.result, CachedOpenResult::Pending)).then_some(*request_id)
+                    if matches!(cached.result, CachedOpenResult::Pending) {
+                        return None;
+                    }
+                    let active = self.streams.contains_key(&cached.request.stream_id)
+                        || self.opening_tasks.contains_key(&cached.request.stream_id);
+                    (!active).then_some(*request_id)
                 })
             else {
                 return false;
@@ -4106,8 +4214,24 @@ where
     }
 
     fn remove_egress_request_for_stream(&mut self, stream_id: StreamId) {
-        if let Some(request_id) = self.egress_streams.remove(&stream_id) {
-            self.egress_requests.remove(&request_id);
+        if let Some(task) = self.opening_tasks.remove(&stream_id) {
+            task.abort();
+        }
+        if let Some(request_id) = self.egress_streams.get(&stream_id).copied() {
+            // Keep a bounded completed tombstone so a delayed duplicate
+            // STREAM_OPEN remains idempotent after the target Stream closes.
+            // The cache eviction path removes inactive tombstones when space
+            // is needed.
+            if let Some(cached) = self.egress_requests.get_mut(&request_id) {
+                if matches!(cached.result, CachedOpenResult::Pending) {
+                    cached.result = CachedOpenResult::Rejected {
+                        error: ErrorClass::PathFailure,
+                        reason: b"Stream closed before target admission".to_vec(),
+                    };
+                }
+                cached.eligible_paths.clear();
+                cached.unrestricted_paths = true;
+            }
         }
     }
 
@@ -4115,6 +4239,11 @@ where
         &mut self,
         completion: FactoryCompletion,
     ) -> Result<(), SessionRuntimeError> {
+        // RST or cancellation can retire the request after the factory has
+        // queued its completion. Drop its target (and permit) in that case.
+        if self.egress_streams.get(&completion.stream_id) != Some(&completion.request_id) {
+            return Ok(());
+        }
         if let Some(task) = self.opening_tasks.remove(&completion.stream_id) {
             task.await
                 .map_err(|error| SessionRuntimeError::Task(error.to_string()))?;
@@ -4122,7 +4251,9 @@ where
         let Some(cached) = self.egress_requests.get(&completion.request_id) else {
             return Ok(());
         };
-        if cached.request.stream_id != completion.stream_id {
+        if cached.request.stream_id != completion.stream_id
+            || !matches!(cached.result, CachedOpenResult::Pending)
+        {
             return Ok(());
         }
         let eligible_paths = (!cached.unrestricted_paths).then(|| cached.eligible_paths.clone());
@@ -4243,7 +4374,13 @@ where
         let budget = Arc::clone(&self.send_budget);
         let chunk_size = self.chunk_size;
         let task = tokio::spawn(run_stream_io(
-            stream_id, io, command_rx, events, budget, chunk_size,
+            stream_id,
+            io,
+            command_rx,
+            events,
+            budget,
+            chunk_size,
+            matches!(self.role, ActorRole::Egress { .. }),
         ));
         self.streams.insert(
             stream_id,
@@ -4632,11 +4769,7 @@ where
                         reason: b"no eligible Path remains".to_vec(),
                     };
                 }
-                if let Some(stream) = self.streams.remove(&id) {
-                    let _ = stream.commands.try_send(StreamIoCommand::Reset);
-                    stream.task.abort();
-                    let _ = stream.task.await;
-                }
+                self.discard_stream_io(id).await?;
                 self.remove_egress_request_for_stream(id);
             }
             SessionControlFlow::Udp(id) => {
@@ -4646,21 +4779,12 @@ where
                         reason: b"no eligible Path remains".to_vec(),
                     }));
                 }
-                if let Some(runtime) = self.udp_runtime.as_mut() {
-                    runtime.close(id)?;
-                }
-                self.ingress_udp.remove(&id);
-                self.egress_udp_paths.remove(&id);
-                self.unrestricted_udp_paths.remove(&id);
-                self.retired_udp_associations.remove(&id);
-                self.pending_udp.remove(&id);
-                self.udp_classes.remove(&id);
-                self.udp_send_sequences.remove(&id);
                 if let Some(waiters) = self.closing_udp.remove(&id) {
                     for waiter in waiters {
                         let _ = waiter.send(Err(OpenUdpError::SessionClosed));
                     }
                 }
+                self.clear_udp_metadata(id);
             }
         }
         Ok(())
@@ -4702,17 +4826,6 @@ where
                 .eligible_paths
                 .as_ref()
                 .is_some_and(&unavailable)
-            {
-                flows.insert(SessionControlFlow::Udp(*id));
-            }
-        }
-        for (id, paths) in &self.egress_udp_paths {
-            if !self.unrestricted_udp_paths.contains(id)
-                && unavailable(paths)
-                && self
-                    .udp_runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.target(*id).is_some())
             {
                 flows.insert(SessionControlFlow::Udp(*id));
             }
@@ -4924,6 +5037,7 @@ where
                     .await
                     .map_err(|error| SessionRuntimeError::Task(error.to_string()))?;
             }
+            self.multipath.discard_stream(id);
             self.remove_egress_request_for_stream(id);
         }
         Ok(())
@@ -5169,6 +5283,7 @@ where
         window: StreamWindow,
     ) -> Result<(), SessionRuntimeError> {
         let Some(stream) = self.streams.get_mut(&window.stream_id) else {
+            self.remote_session_limit = self.remote_session_limit.max(window.session_limit);
             return Ok(());
         };
         if window.stream_limit < stream.remote_receive_limit
@@ -5319,12 +5434,35 @@ where
         if let Some(pending) = self.pending_ingress.remove(&stream_id) {
             let _ = pending.reply.send(Err(OpenStreamError::SessionClosed));
         }
+        self.discard_stream_io(stream_id).await?;
+        self.remove_egress_request_for_stream(stream_id);
+        Ok(())
+    }
+
+    async fn discard_stream_io(&mut self, stream_id: StreamId) -> Result<(), SessionRuntimeError> {
+        self.multipath.discard_stream(stream_id);
         if let Some(stream) = self.streams.remove(&stream_id) {
-            let _ = stream.commands.try_send(StreamIoCommand::Reset);
+            // Every unique byte is either behind next_offset or in the reorder
+            // buffer. Delivered events already applied to the window are the only
+            // credit previously returned. Late Delivered events find no Stream.
+            let received = stream.receive.next_offset() + stream.receive.buffered_bytes() as u64;
+            let credited = stream.local_receive_limit - self.buffer_limit as u64;
+            let discarded = received
+                .checked_sub(credited)
+                .ok_or(SessionRuntimeError::InvalidRuntimeLimit)?;
             stream.task.abort();
             let _ = stream.task.await;
+            if discarded != 0 {
+                self.local_session_limit = self
+                    .local_session_limit
+                    .checked_add(discarded)
+                    .filter(|limit| *limit <= MAX_VARINT)
+                    .ok_or(SessionRuntimeError::InvalidRuntimeLimit)?;
+                // Any surviving Stream may advertise the absolute Session limit.
+                // If this was the last Stream, the next OPEN sends a WINDOW.
+                self.released_session_credit = true;
+            }
         }
-        self.remove_egress_request_for_stream(stream_id);
         Ok(())
     }
 
@@ -5340,7 +5478,9 @@ where
                 session_limit: self.local_session_limit,
             }),
         )
-        .await
+        .await?;
+        self.released_session_credit = false;
+        Ok(())
     }
 
     async fn send_open_error(
@@ -5420,13 +5560,9 @@ where
             .get(&association_id)
             .map(|association| association.replication_budget);
         let eligible = self.active_control_eligible.clone().unwrap_or_else(|| {
-            if self.unrestricted_udp_paths.contains(&association_id) {
-                return None;
-            }
             self.ingress_udp
                 .get(&association_id)
                 .and_then(|association| association.eligible_paths.clone())
-                .or_else(|| self.egress_udp_paths.get(&association_id).cloned())
         });
         if message.frame_type().is_session_control() {
             self.send_session_control(message, eligible).await?;
@@ -5745,14 +5881,24 @@ where
                 )
             })
             .collect();
-        let mut path_states = self.retired_path_states.clone();
-        path_states.extend(self.multipath.path_states());
+        let lifecycle = self.multipath.lifecycle();
+        let mut path_lifecycles = self.retired_path_states.clone();
+        path_lifecycles.extend(lifecycle.path_observations());
+        let path_states = path_lifecycles
+            .iter()
+            .map(|(id, path)| (*id, path.state))
+            .collect();
+        let (created_at_ms, last_change_at_ms) = lifecycle.session_timestamps();
         SessionSnapshot {
             session_id: self.session_id,
             path_id: self.path_id,
             ready_paths: self.multipath.ready_path_count(),
             ready_path_ids: self.multipath.ready_path_ids(),
             path_states,
+            path_lifecycles,
+            state: lifecycle.session_state(),
+            created_at_ms,
+            last_change_at_ms,
             degraded_paths: self.multipath.degraded_path_count(),
             effective_capacity_bps: self.multipath.effective_capacity_bps(),
             egress_aggregate_capacity_bps: self.egress_aggregate_capacity_bps,
@@ -5799,9 +5945,10 @@ where
             active_udp_associations: if matches!(self.role, ActorRole::Ingress) {
                 self.ingress_udp.len()
             } else {
-                self.udp_runtime
-                    .as_ref()
-                    .map_or(0, |runtime| runtime.snapshot().active_associations)
+                self.udp_workers
+                    .values()
+                    .filter(|worker| worker.visible_port.is_some())
+                    .count()
             },
             pending_session_controls: self.session_control_sender.pending_len(),
             egress_status: self
@@ -5925,9 +6072,7 @@ where
             let _ = pending.reply.send(Err(OpenUdpError::SessionClosed));
         }
         self.ingress_udp.clear();
-        if let Some(runtime) = self.udp_runtime.as_mut() {
-            runtime.close_all();
-        }
+        self.udp_workers.clear();
         for (_, task) in self.opening_tasks.drain() {
             task.abort();
             let _ = task.await;
@@ -5982,6 +6127,30 @@ async fn receive_command(
     match commands {
         Some(commands) => commands.recv().await,
         None => pending().await,
+    }
+}
+
+async fn shutdown_session(
+    commands: &mpsc::Sender<IngressCommand>,
+    task: Option<&mut JoinHandle<Result<SessionSnapshot, SessionRuntimeError>>>,
+) -> Result<SessionSnapshot, SessionRuntimeError> {
+    let task = task.ok_or(SessionRuntimeError::PathClosed)?;
+    let graceful = async {
+        commands
+            .send(IngressCommand::Shutdown)
+            .await
+            .map_err(|_| SessionRuntimeError::PathClosed)?;
+        (&mut *task)
+            .await
+            .map_err(|error| SessionRuntimeError::Task(error.to_string()))?
+    };
+    match tokio::time::timeout(SESSION_SHUTDOWN_TIMEOUT, graceful).await {
+        Ok(result) => result,
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            Err(SessionRuntimeError::ShutdownTimeout)
+        }
     }
 }
 
@@ -6047,17 +6216,6 @@ fn session_control_flow(
         Message::UdpClose(value) => Some(SessionControlFlow::Udp(value.association_id)),
         _ => None,
     })
-}
-
-fn udp_association_id(message: &Message) -> u64 {
-    match message {
-        Message::UdpOpen(value) => value.association_id,
-        Message::UdpOpenOk(value) => value.association_id,
-        Message::UdpOpenErr(value) => value.association_id,
-        Message::UdpDatagram(value) => value.association_id,
-        Message::UdpClose(value) => value.association_id,
-        _ => 0,
-    }
 }
 
 fn runtime_buffer_limit(ready: &pathchord_core::PathReady) -> Result<usize, SessionRuntimeError> {
@@ -6224,6 +6382,7 @@ async fn run_stream_io(
     events: mpsc::Sender<StreamEvent>,
     send_budget: Arc<Semaphore>,
     chunk_size: usize,
+    egress_target: bool,
 ) {
     let (read, mut write) = split(io);
     let mut read_future = Box::pin(stream_read_loop(
@@ -6246,7 +6405,12 @@ async fn run_stream_io(
             command = commands.recv() => {
                 match command {
                     Some(StreamIoCommand::Data { bytes, permits }) => {
-                        if let Err(error) = write.write_all(&bytes).await {
+                        let result = if egress_target {
+                            write_with_idle_timeout(&mut write, &bytes).await
+                        } else {
+                            write.write_all(&bytes).await
+                        };
+                        if let Err(error) = result {
                             drop(permits);
                             let _ = events.send(StreamEvent::IoFailed {
                                 stream_id,
@@ -6266,7 +6430,13 @@ async fn run_stream_io(
                         }
                     }
                     Some(StreamIoCommand::Fin) => {
-                        if let Err(error) = write.shutdown().await {
+                        let shutdown_result = if egress_target {
+                            tokio::time::timeout(TARGET_WRITE_TIMEOUT, write.shutdown()).await
+                                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "target shutdown timed out")))
+                        } else {
+                            write.shutdown().await
+                        };
+                        if let Err(error) = shutdown_result {
                             let _ = events.send(StreamEvent::IoFailed {
                                 stream_id,
                                 operation: "shutdown",
@@ -6286,6 +6456,24 @@ async fn run_stream_io(
         }
     }
     let _ = events.send(StreamEvent::Finished { stream_id }).await;
+}
+
+async fn write_with_idle_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut bytes: &[u8],
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let written = tokio::time::timeout(TARGET_WRITE_TIMEOUT, writer.write(bytes))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "target write timed out")
+            })??;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+    }
+    Ok(())
 }
 
 async fn stream_read_loop(
@@ -6473,30 +6661,7 @@ mod tests {
         let session_id = path.session_id();
         let path_id = path.path_id();
         let ready = path.limits().clone();
-        let initial = SessionSnapshot {
-            session_id,
-            path_id,
-            ready_paths: 1,
-            ready_path_ids: vec![path_id],
-            path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
-            degraded_paths: 0,
-            effective_capacity_bps: 0,
-            egress_aggregate_capacity_bps: 0,
-            target_path_count: 1,
-            path_quality: BTreeMap::new(),
-            demand: BTreeMap::new(),
-            active_streams: 0,
-            active_udp_associations: 0,
-            pending_session_controls: 0,
-            egress_status: None,
-            streams: BTreeMap::new(),
-            pending_stream_opens: 0,
-            retained_outbound_bytes: 0,
-            bytes_sent: 0,
-            bytes_received: 0,
-            closed: false,
-            trust_failure: false,
-        };
+        let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshots, _) = watch::channel(initial);
         let mut actor = SessionActor::new(
             path.into_transport(),
@@ -6573,30 +6738,7 @@ mod tests {
         let session_id = path.session_id();
         let path_id = path.path_id();
         let ready = path.limits().clone();
-        let initial = SessionSnapshot {
-            session_id,
-            path_id,
-            ready_paths: 1,
-            ready_path_ids: vec![path_id],
-            path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
-            degraded_paths: 0,
-            effective_capacity_bps: 0,
-            egress_aggregate_capacity_bps: 0,
-            target_path_count: 1,
-            path_quality: BTreeMap::new(),
-            demand: BTreeMap::new(),
-            active_streams: 0,
-            active_udp_associations: 0,
-            pending_session_controls: 0,
-            egress_status: None,
-            streams: BTreeMap::new(),
-            pending_stream_opens: 0,
-            retained_outbound_bytes: 0,
-            bytes_sent: 0,
-            bytes_received: 0,
-            closed: false,
-            trust_failure: false,
-        };
+        let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshots, _) = watch::channel(initial);
         let mut actor = SessionActor::new(
             path.into_transport(),
@@ -6667,30 +6809,7 @@ mod tests {
         let path_id = ingress_path.path_id();
         let ready = ingress_path.limits().clone();
         let (mut peer_io, mut peer_noise) = egress_path.into_transport().into_parts();
-        let initial = SessionSnapshot {
-            session_id,
-            path_id,
-            ready_paths: 1,
-            ready_path_ids: vec![path_id],
-            path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
-            degraded_paths: 0,
-            effective_capacity_bps: 0,
-            egress_aggregate_capacity_bps: 0,
-            target_path_count: 1,
-            path_quality: BTreeMap::new(),
-            demand: BTreeMap::new(),
-            active_streams: 0,
-            active_udp_associations: 0,
-            pending_session_controls: 0,
-            egress_status: None,
-            streams: BTreeMap::new(),
-            pending_stream_opens: 0,
-            retained_outbound_bytes: 0,
-            bytes_sent: 0,
-            bytes_received: 0,
-            closed: false,
-            trust_failure: false,
-        };
+        let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshots, _snapshot_rx) = watch::channel(initial);
         let mut actor = SessionActor::new(
             ingress_path.into_transport(),
@@ -6800,30 +6919,7 @@ mod tests {
         let session_id = path.session_id();
         let path_id = path.path_id();
         let ready = path.limits().clone();
-        let initial = SessionSnapshot {
-            session_id,
-            path_id,
-            ready_paths: 1,
-            ready_path_ids: vec![path_id],
-            path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
-            degraded_paths: 0,
-            effective_capacity_bps: 0,
-            egress_aggregate_capacity_bps: 0,
-            target_path_count: 1,
-            path_quality: BTreeMap::new(),
-            demand: BTreeMap::new(),
-            active_streams: 0,
-            active_udp_associations: 0,
-            pending_session_controls: 0,
-            egress_status: None,
-            streams: BTreeMap::new(),
-            pending_stream_opens: 0,
-            retained_outbound_bytes: 0,
-            bytes_sent: 0,
-            bytes_received: 0,
-            closed: false,
-            trust_failure: false,
-        };
+        let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshots, _) = watch::channel(initial);
         let mut actor = SessionActor::new(
             path.into_transport(),
@@ -6926,6 +7022,10 @@ mod tests {
                 ready_paths: 1,
                 ready_path_ids: vec![path_id],
                 path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
+                path_lifecycles: BTreeMap::new(),
+                state: pathchord_core::SessionState::Active,
+                created_at_ms: None,
+                last_change_at_ms: None,
                 degraded_paths: 0,
                 effective_capacity_bps: 0,
                 egress_aggregate_capacity_bps: 0,
@@ -7775,6 +7875,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hard_unavailable_path_is_retired_and_closes_single_path_session() {
+        let (ingress_path, egress_path) = admitted_pair().await;
+        let path_id = ingress_path.path_id();
+        let egress =
+            tokio::spawn(
+                async move { run_egress_session(egress_path, EchoFactory::default()).await },
+            );
+        let ingress = IngressSessionHandle::start(ingress_path).expect("Ingress runtime");
+
+        ingress
+            .update_path_economic_status(
+                path_id,
+                PathEconomicStatus {
+                    hard_available: false,
+                    ..PathEconomicStatus::default()
+                },
+            )
+            .await
+            .expect("hard-unavailable update");
+
+        let snapshot = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let snapshot = ingress.snapshot();
+                if snapshot.closed {
+                    break snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("single Path Session should close");
+        assert!(snapshot.ready_path_ids.is_empty());
+        assert_eq!(
+            snapshot.path_states.get(&path_id),
+            Some(&pathchord_core::PathState::Failed)
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(1), egress).await;
+    }
+
+    #[tokio::test]
     async fn dynamic_second_path_drains_and_fails_without_closing_tcp_stream() {
         let (ingress_key, egress_key) = keys();
         let (ingress_primary, egress_primary) =
@@ -7803,7 +7943,12 @@ mod tests {
             .add_path(ingress_secondary, fast_path)
             .await
             .expect("add Ingress Path");
-        assert_eq!(ingress.snapshot().ready_paths, 2);
+        let added = ingress.snapshot();
+        assert_eq!(added.ready_paths, 2);
+        assert!(added.created_at_ms.is_some());
+        assert!(added.last_change_at_ms >= added.created_at_ms);
+        let added_path = added.path_lifecycles[&PathId::new(2)];
+        assert!(added_path.ready_since_ms.is_some());
         assert_eq!(egress_controller.snapshot().ready_paths, 2);
 
         let mut stream = ingress
@@ -7825,6 +7970,12 @@ mod tests {
             .is_err(),
             "a draining Path still owns its carrier"
         );
+        let drained = ingress.snapshot();
+        assert_eq!(drained.created_at_ms, added.created_at_ms);
+        let draining_path = drained.path_lifecycles[&PathId::new(2)];
+        assert_eq!(draining_path.state, pathchord_core::PathState::Draining);
+        assert_eq!(draining_path.ready_since_ms, added_path.ready_since_ms);
+        assert!(draining_path.last_change_at_ms >= added_path.last_change_at_ms);
         stream.write_all(b"after-drain").await.unwrap();
         let mut second = [0_u8; 11];
         stream.read_exact(&mut second).await.unwrap();
@@ -9122,6 +9273,10 @@ mod tests {
                 ready_paths: 1,
                 ready_path_ids: vec![path],
                 path_states: BTreeMap::from([(path, pathchord_core::PathState::Active)]),
+                path_lifecycles: BTreeMap::new(),
+                state: pathchord_core::SessionState::Active,
+                created_at_ms: None,
+                last_change_at_ms: None,
                 degraded_paths: 0,
                 effective_capacity_bps: 0,
                 egress_aggregate_capacity_bps: 0,
@@ -9260,6 +9415,602 @@ mod tests {
         ) -> Result<crate::BoxedUdpTargetSocket, crate::UdpTargetError> {
             Ok(Box::new(CountingUdpSocket(self.0.clone())))
         }
+    }
+
+    #[tokio::test]
+    async fn egress_cache_preserves_active_opens_and_retires_pending_targets_on_reset() {
+        let (_i, e) = admitted_pair().await;
+        let session_id = e.session_id();
+        let path_id = e.path_id();
+        let ready = e.limits().clone();
+        let factory = EchoFactory::default();
+        let (snapshots, _) = watch::channel(SessionSnapshot::initial(session_id, path_id));
+        let slots = Arc::new(Semaphore::new(2));
+        let mut actor = SessionActor::new(
+            e.into_transport(),
+            SessionActorInit {
+                diagnostics: None,
+                role: ActorRole::Egress {
+                    factory: Arc::new(factory.clone()),
+                },
+                udp_factory: None,
+                session_id,
+                path_id,
+                ready,
+                commands: None,
+                snapshots,
+                egress_status: Default::default(),
+                status_provider: None,
+                capabilities: CAPABILITY_TCP_STREAM,
+                session_replication_budget_bytes: 0,
+                target_open_slots: Some(slots.clone()),
+            },
+        )
+        .unwrap();
+        let open = |id| StreamOpen {
+            stream_id: StreamId::new(id).unwrap(),
+            request_id: RequestId::new(u128::from(id)),
+            target: target("cache.test"),
+        };
+        let live = open(1);
+        actor
+            .handle_egress_open(path_id, live.clone(), None)
+            .await
+            .unwrap();
+        let first = actor.factory_results.recv().await.unwrap();
+        actor.handle_factory_completion(first).await.unwrap();
+        for id in 2..=MAX_EGRESS_REQUEST_CACHE as u64 {
+            let request = open(id);
+            actor.egress_requests.insert(
+                request.request_id,
+                CachedEgressOpen {
+                    traffic_class: None,
+                    request,
+                    result: CachedOpenResult::Pending,
+                    eligible_paths: BTreeMap::new(),
+                    unrestricted_paths: true,
+                },
+            );
+        }
+        assert!(!actor.reserve_egress_request_slot());
+        actor
+            .handle_egress_open(path_id, live.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(factory.opened_count(), 1);
+        actor
+            .reset_stream(live.stream_id, false, Vec::new())
+            .await
+            .unwrap();
+        actor
+            .handle_egress_open(path_id, live.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            factory.opened_count(),
+            1,
+            "replay after close must not redial"
+        );
+        assert!(actor.reserve_egress_request_slot());
+        assert!(!actor.egress_requests.contains_key(&live.request_id));
+        let reset = open(MAX_EGRESS_REQUEST_CACHE as u64 + 1);
+        actor
+            .handle_egress_open(path_id, reset.clone(), None)
+            .await
+            .unwrap();
+        let completed = actor.factory_results.recv().await.unwrap();
+        actor
+            .reset_stream(reset.stream_id, false, Vec::new())
+            .await
+            .unwrap();
+        actor.handle_factory_completion(completed).await.unwrap();
+        assert!(actor.streams.is_empty());
+        assert!(actor.opening_tasks.is_empty());
+        assert_eq!(slots.available_permits(), 2);
+        assert!(actor.reserve_egress_request_slot());
+        actor.cleanup().await;
+        factory.join().await;
+    }
+
+    #[tokio::test]
+    async fn reset_releases_undelivered_and_reordered_bytes_once_and_forgets_retransmissions() {
+        let (i, _peer) = admitted_pair().await;
+        let path_id = i.path_id();
+        let session_id = i.session_id();
+        let ready = i.limits().clone();
+        let (snapshots, _) = watch::channel(SessionSnapshot::initial(session_id, path_id));
+        let mut actor = SessionActor::new(
+            i.into_transport(),
+            SessionActorInit {
+                diagnostics: None,
+                role: ActorRole::Ingress,
+                udp_factory: None,
+                session_id,
+                path_id,
+                ready,
+                commands: None,
+                snapshots,
+                egress_status: Default::default(),
+                status_provider: None,
+                capabilities: CAPABILITY_TCP_STREAM,
+                session_replication_budget_bytes: 0,
+                target_open_slots: None,
+            },
+        )
+        .unwrap();
+        let initial_limit = actor.local_session_limit;
+        let stream_id = StreamId::new(1).unwrap();
+        let (io, _app) = duplex(128);
+        actor
+            .spawn_active_stream(
+                stream_id,
+                Box::new(io),
+                None,
+                None,
+                FlowReplicationBudget::unlimited(0),
+            )
+            .unwrap();
+        let data = |offset, bytes: &[u8]| StreamData {
+            stream_id,
+            offset,
+            flags: 0,
+            data: bytes.to_vec(),
+        };
+        actor
+            .handle_stream_data(path_id, data(0, b"abc"))
+            .await
+            .unwrap();
+        let delivered = actor.stream_events.recv().await.unwrap();
+        actor.handle_stream_event(delivered).await.unwrap();
+        actor
+            .handle_stream_data(path_id, data(3, b"de"))
+            .await
+            .unwrap();
+        let late_delivered = actor.stream_events.recv().await.unwrap();
+        actor
+            .handle_stream_data(path_id, data(8, b"xy"))
+            .await
+            .unwrap();
+        let outbound = data(0, b"unacknowledged");
+        actor
+            .multipath
+            .retain_stream_data(outbound, "default", path_id)
+            .unwrap();
+
+        actor
+            .reset_stream(stream_id, false, Vec::new())
+            .await
+            .unwrap();
+        // Three credited bytes plus two with their Delivered event in flight
+        // and two held beyond the gap. No other Stream can publish a WINDOW yet.
+        assert_eq!(actor.local_session_limit, initial_limit + 7);
+        actor.handle_stream_event(late_delivered).await.unwrap();
+        assert_eq!(actor.local_session_limit, initial_limit + 7);
+        assert_eq!(actor.inbound_budget.available_permits(), actor.buffer_limit);
+        assert!(actor.released_session_credit);
+        assert!(matches!(
+            actor
+                .multipath
+                .retransmit_range(stream_id, 0, None, ScheduleDirection::Upstream, None),
+            Err(MultipathError::ConflictingRetainedRange)
+        ));
+        let (io, _new_app) = duplex(128);
+        let next_id = StreamId::new(2).unwrap();
+        actor
+            .spawn_active_stream(
+                next_id,
+                Box::new(io),
+                None,
+                None,
+                FlowReplicationBudget::unlimited(0),
+            )
+            .unwrap();
+        actor.send_window(next_id).await.unwrap();
+        assert!(!actor.released_session_credit);
+        assert!(actor.session_control_sender.pending().any(|(_, pending)| {
+            matches!(&pending.message, SessionControlEntry::Control(control)
+                if matches!(Message::decode(control.frame_type, &control.payload,actor.limits),
+                    Ok(Message::StreamWindow(window)) if window.stream_id == next_id && window.session_limit == initial_limit + 7))
+        }));
+    }
+
+    #[tokio::test]
+    async fn udp_terminal_controls_and_receive_overflow_release_all_association_state() {
+        let (i, _peer) = admitted_pair().await;
+        let path_id = i.path_id();
+        let session_id = i.session_id();
+        let ready = i.limits().clone();
+        let (snapshots, _) = watch::channel(SessionSnapshot::initial(session_id, path_id));
+        let mut actor = SessionActor::new(
+            i.into_transport(),
+            SessionActorInit {
+                diagnostics: None,
+                role: ActorRole::Ingress,
+                udp_factory: None,
+                session_id,
+                path_id,
+                ready,
+                commands: None,
+                snapshots,
+                egress_status: Default::default(),
+                status_provider: None,
+                capabilities: CAPABILITY_UDP_SESSION,
+                session_replication_budget_bytes: 0,
+                target_open_slots: None,
+            },
+        )
+        .unwrap();
+
+        for action in ["open_failed", "overflow", "peer_close", "local_close"] {
+            let id = actor.next_udp_association_id;
+            let (datagrams, _consumer) = mpsc::channel(1);
+            let (reply, opened) = oneshot::channel();
+            actor
+                .handle_command(IngressCommand::OpenUdp {
+                    target: target("cleanup.test"),
+                    datagrams,
+                    eligible_paths: None,
+                    multipath_config: Some(MultipathConfig {
+                        traffic_class: Some(class("dns", 1, 1)),
+                        ..Default::default()
+                    }),
+                    reply,
+                })
+                .await
+                .unwrap();
+            if action == "open_failed" {
+                actor
+                    .handle_udp_message(Message::UdpOpenErr(UdpOpenErr {
+                        association_id: id,
+                        error: ErrorClass::TargetFailure,
+                        reason: Vec::new(),
+                    }))
+                    .await
+                    .unwrap();
+                assert!(opened.await.unwrap().is_err());
+            } else {
+                actor
+                    .handle_udp_message(Message::UdpOpenOk(pathchord_core::UdpOpenOk {
+                        association_id: id,
+                        target_visible_port: 53,
+                    }))
+                    .await
+                    .unwrap();
+                assert_eq!(opened.await.unwrap(), Ok(id));
+                let datagram = UdpDatagram {
+                    association_id: id,
+                    datagram_seq: 0,
+                    payload: vec![7],
+                };
+                actor.queue_udp(datagram.clone(), None);
+                match action {
+                    "overflow" => {
+                        actor
+                            .handle_udp_message(Message::UdpDatagram(datagram.clone()))
+                            .await
+                            .unwrap();
+                        actor
+                            .handle_udp_message(Message::UdpDatagram(datagram))
+                            .await
+                            .unwrap();
+                    }
+                    "peer_close" => actor
+                        .handle_udp_message(Message::UdpClose(UdpClose {
+                            association_id: id,
+                            error: ErrorClass::PathFailure,
+                            reason: Vec::new(),
+                        }))
+                        .await
+                        .unwrap(),
+                    "local_close" => {
+                        let (reply, closed) = oneshot::channel();
+                        actor
+                            .handle_command(IngressCommand::CloseUdp {
+                                association_id: id,
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                        actor.flush_business().await.unwrap();
+                        actor.finish_pending_udp_closes().await.unwrap();
+                        assert_eq!(closed.await.unwrap(), Ok(()));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert!(actor.pending_ingress_udp.is_empty() && actor.ingress_udp.is_empty());
+            assert!(actor.udp_send_sequences.is_empty() && actor.udp_classes.is_empty());
+            assert!(actor.pending_udp.is_empty() && actor.closing_udp.is_empty());
+            assert_eq!(actor.send_budget.available_permits(), actor.buffer_limit);
+        }
+    }
+
+    #[tokio::test]
+    async fn datagram_framing_at_negotiated_limit_keeps_session_open() {
+        let (i, e) = admitted_pair().await;
+        let max = i.limits().max_frame_payload as usize;
+        let egress =
+            EgressSessionHandle::start_with_udp(e, EchoFactory::default(), EchoUdpFactory).unwrap();
+        let ingress = IngressSessionHandle::start(i).unwrap();
+        let mut udp = ingress.open_udp(target("boundary.test")).await.unwrap();
+        assert_eq!(
+            udp.send(vec![1; max - 3]).await,
+            Err(OpenUdpError::ResourceLimit)
+        );
+        let payload = vec![2; max - 4]; // one-byte ID and sequence, two-byte length
+        udp.send(payload.clone()).await.unwrap();
+        assert_eq!(udp.receive().await.unwrap(), payload);
+        udp.close().await.unwrap();
+        ingress.shutdown().await.unwrap();
+        egress.wait().await.unwrap();
+    }
+
+    #[derive(Clone, Default)]
+    struct StalledUdpTarget {
+        open_started: Arc<tokio::sync::Notify>,
+        send_started: Arc<tokio::sync::Notify>,
+        read_started: Arc<tokio::sync::Notify>,
+        release_open: Arc<tokio::sync::Notify>,
+        release_send: Arc<tokio::sync::Notify>,
+        socket_dropped: Arc<tokio::sync::Notify>,
+    }
+
+    struct StalledSocket(StalledUdpTarget);
+
+    impl Drop for StalledSocket {
+        fn drop(&mut self) {
+            self.0.socket_dropped.notify_one();
+        }
+    }
+
+    #[async_trait]
+    impl UdpTargetFactory for StalledUdpTarget {
+        async fn open(
+            &self,
+            _: TargetEndpoint,
+        ) -> Result<crate::BoxedUdpTargetSocket, crate::UdpTargetError> {
+            self.open_started.notify_one();
+            self.release_open.notified().await;
+            Ok(Box::new(StalledSocket(self.clone())))
+        }
+    }
+
+    #[async_trait]
+    impl crate::UdpTargetSocket for StalledSocket {
+        fn target_visible_port(&self) -> u16 {
+            53
+        }
+        async fn send_datagram(&mut self, _: &[u8]) -> Result<(), crate::UdpTargetError> {
+            self.0.send_started.notify_one();
+            self.0.release_send.notified().await;
+            Ok(())
+        }
+        async fn receive_datagram(&mut self, _: usize) -> Result<Vec<u8>, crate::UdpTargetError> {
+            self.0.read_started.notify_one();
+            pending().await
+        }
+    }
+
+    async fn tcp_round_trip(stream: &mut BoxedSessionStream) {
+        stream.write_all(b"t").await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b't');
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_udp_target_io_allows_tcp_and_heartbeat_on_the_same_session() {
+        let (i, e) = admitted_pair().await;
+        let factory = StalledUdpTarget::default();
+        let egress =
+            EgressSessionHandle::start_with_udp(e, EchoFactory::default(), factory.clone())
+                .unwrap();
+        let ingress = IngressSessionHandle::start(i).unwrap();
+        let mut stream = ingress.open_tcp(target("tcp.test")).await.unwrap();
+        let open = ingress.open_udp(target("udp.test"));
+        let check_open = async {
+            factory.open_started.notified().await;
+            tcp_round_trip(&mut stream).await;
+            // A fresh STATUS_REPORT is also sent by the actor while UDP is pending.
+            let initial_report = ingress
+                .snapshot()
+                .egress_status
+                .map(|s| s.report.report_seqno);
+            tokio::time::sleep(STATUS_REPORT_INTERVAL + MIN_RETRANSMISSION_TIMEOUT).await;
+            let latest = ingress
+                .snapshot()
+                .egress_status
+                .unwrap()
+                .report
+                .report_seqno;
+            assert!(initial_report.is_none_or(|seq| latest > seq));
+            factory.release_open.notify_one();
+        };
+        let (opened, ()) = tokio::join!(open, check_open);
+        let udp = opened.unwrap();
+        factory.read_started.notified().await;
+        tokio::time::timeout(Duration::from_secs(1), tcp_round_trip(&mut stream))
+            .await
+            .unwrap();
+        udp.send(vec![1]).await.unwrap();
+        factory.send_started.notified().await;
+        tokio::time::timeout(Duration::from_secs(1), tcp_round_trip(&mut stream))
+            .await
+            .unwrap();
+        factory.release_send.notify_one();
+        udp.close().await.unwrap();
+        factory.socket_dropped.notified().await;
+        ingress.shutdown().await.unwrap();
+        egress.wait().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_handle_drop_releases_the_socket_after_full_command_queue() {
+        let (i, e) = admitted_pair().await;
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let egress = EgressSessionHandle::start_with_udp(
+            e,
+            EchoFactory::default(),
+            CountingUdpFactory(Arc::clone(&closed)),
+        )
+        .unwrap();
+        let ingress = IngressSessionHandle::start(i).unwrap();
+        let udp = ingress.open_udp(target("udp.test")).await.unwrap();
+        // Reserve every channel slot to exercise the unsuccessful try_send in Drop.
+        let reservations = ingress
+            .commands
+            .reserve_many(COMMAND_QUEUE_CAPACITY)
+            .await
+            .unwrap();
+        drop(udp);
+        tokio::time::sleep(3 * MIN_RETRANSMISSION_TIMEOUT).await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(ingress.snapshot().active_udp_associations, 0);
+        drop(reservations);
+        ingress.shutdown().await.unwrap();
+        egress.wait().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_udp_open_cancels_pending_factory_before_its_deadline() {
+        let (i, e) = admitted_pair().await;
+        let factory = StalledUdpTarget::default();
+        let egress =
+            EgressSessionHandle::start_with_udp(e, EchoFactory::default(), factory.clone())
+                .unwrap();
+        let ingress = IngressSessionHandle::start(i).unwrap();
+        let mut open = Box::pin(ingress.open_udp(target("udp.test")));
+        tokio::select! {
+            _ = &mut open => panic!("UDP target open should remain pending"),
+            _ = factory.open_started.notified() => {}
+        }
+        drop(open);
+        tokio::time::sleep(3 * MIN_RETRANSMISSION_TIMEOUT).await;
+        // The first open must expire before its factory could produce a socket.
+        // Notify releases exactly the next factory waiter (or stores the permit).
+        factory.release_open.notify_one();
+        let new =
+            tokio::time::timeout(Duration::from_secs(1), ingress.open_udp(target("udp.test")))
+                .await
+                .unwrap()
+                .unwrap();
+        new.close().await.unwrap();
+        factory.socket_dropped.notified().await;
+        ingress.shutdown().await.unwrap();
+        egress.wait().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn target_deadlines_release_permits_and_preserve_another_stream() {
+        struct Factory {
+            stalled_peer: Mutex<Option<DuplexStream>>,
+            echo: EchoFactory,
+        }
+        #[async_trait]
+        impl EgressStreamFactory for Factory {
+            async fn open(
+                &self,
+                target: TargetEndpoint,
+            ) -> Result<BoxedSessionStream, EgressStreamOpenError> {
+                match target.hostname.as_slice() {
+                    b"pending.test" => pending().await,
+                    b"stalled.test" => {
+                        let (io, peer) = duplex(1);
+                        *self.stalled_peer.lock().unwrap() = Some(peer);
+                        Ok(Box::new(io))
+                    }
+                    _ => self.echo.open(target).await,
+                }
+            }
+        }
+        let (i, e) = admitted_pair().await;
+        let window = i.limits().max_session_buffering;
+        let slots = Arc::new(Semaphore::new(2));
+        let egress = EgressSessionHandle::start_inner(
+            e,
+            Factory {
+                stalled_peer: Mutex::new(None),
+                echo: EchoFactory::default(),
+            },
+            None,
+            EgressStatusConfig::default(),
+            None,
+            Some(slots.clone()),
+            None,
+        )
+        .unwrap();
+        let ingress = IngressSessionHandle::start(i).unwrap();
+        let mut echo = ingress.open_tcp(target("echo.test")).await.unwrap();
+        assert!(matches!(
+            ingress.open_tcp(target("pending.test")).await,
+            Err(OpenStreamError::Rejected {
+                error: ErrorClass::TargetFailure,
+                ..
+            })
+        ));
+        assert_eq!(slots.available_permits(), 1);
+        let mut stalled = ingress.open_tcp(target("stalled.test")).await.unwrap();
+        stalled.write_all(&vec![7; window as usize]).await.unwrap();
+        let mut observations = ingress.snapshots.clone();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            observations.wait_for(|snapshot| {
+                snapshot
+                    .streams
+                    .values()
+                    .any(|s| s.target.hostname == b"stalled.test" && s.bytes_acked == window)
+            }),
+        )
+        .await
+        .expect("stalled Stream consumes the entire negotiated Session window")
+        .unwrap();
+        tokio::time::timeout(
+            TARGET_WRITE_TIMEOUT + Duration::from_secs(2),
+            observations.wait_for(|snapshot| {
+                snapshot.streams.values().any(|s| {
+                    s.target.hostname == b"stalled.test"
+                        && s.close_reason.as_deref() == Some("target_failure")
+                })
+            }),
+        )
+        .await
+        .expect("stalled Stream should time out")
+        .unwrap();
+        assert_eq!(slots.available_permits(), 1);
+        tokio::time::timeout(Duration::from_secs(1), tcp_round_trip(&mut echo))
+            .await
+            .expect("surviving Stream regains Session credit");
+        ingress.shutdown().await.unwrap();
+        egress.wait().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_target_write_timeout_tracks_idle_time_and_releases_stalled_writes() {
+        let (mut writer, mut reader) = duplex(1);
+        let task = tokio::spawn(async move { write_with_idle_timeout(&mut writer, b"1234").await });
+        for byte in b"123" {
+            tokio::time::sleep(TARGET_WRITE_TIMEOUT / 2).await;
+            assert_eq!(reader.read_u8().await.unwrap(), *byte);
+        }
+        task.await.unwrap().unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), b'4');
+        let (mut stalled, _reader) = duplex(1);
+        let error = write_with_idle_timeout(&mut stalled, b"12")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_deadline_includes_a_full_command_queue() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.send(IngressCommand::Shutdown).await.unwrap();
+        let mut task = tokio::spawn(pending());
+        let start = Instant::now();
+        assert!(matches!(
+            shutdown_session(&tx, Some(&mut task)).await,
+            Err(SessionRuntimeError::ShutdownTimeout)
+        ));
+        assert_eq!(start.elapsed(), SESSION_SHUTDOWN_TIMEOUT);
+        assert!(task.is_finished());
     }
 
     #[tokio::test]

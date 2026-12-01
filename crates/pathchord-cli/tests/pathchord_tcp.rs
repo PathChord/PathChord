@@ -636,6 +636,10 @@ async fn http_connect_through_egress(namespace: &str, egress_bind: &str, target_
         .into_iter()
         .next()
         .expect("Egress session snapshot");
+    assert_eq!(
+        session_snapshot.admission_generation,
+        data_plane.policy_generation()
+    );
     assert_eq!(session_snapshot.minimum_usable_paths, 3);
     assert_eq!(
         session_snapshot.requested_target_usable_paths,

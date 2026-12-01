@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-11-28.
+Status snapshot: 2026-12-01.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -29,6 +29,30 @@ TCP/UDP loopback fixture, and interrupted adoption recovery. Windows GNU
 cross-checks for the CLI and Egress compile their platform-specific paths.
 Native package lifecycle and deployed interoperability evidence are recorded
 separately.
+
+## Runtime data-flow fixes
+
+The [runtime data-flow change](changes/runtime-data-flow-hardening/proposal.md)
+moves UDP target setup, reads and writes into bounded per-Association workers.
+Pending opens, abandoned handles and terminal events release socket ownership.
+Egress retains RequestID records for active Streams at cache capacity. A stalled
+target write resets its Stream after 30 seconds without progress. Independent
+opens have deadlines of 10 seconds for TCP and 5 seconds for UDP.
+
+The Ingress checks aggregate node inventory before committing a subscription
+refresh or loading a disk cache. The transparent bypass set combines configured
+destinations, subscriptions, dynamic adapters and the bound Web Gateway. A
+watcher overflow schedules a full configuration read. Runtime observations
+publish Session, Path, Stream and Egress data and their totals in one generation.
+Listener lifecycle delivery uses bounded backpressure.
+
+Local Linux validation on 2026-12-01 passed the locked workspace suite
+(1,185 passed, 118 ignored), formatting and all-target Clippy. Regression
+coverage includes concurrent TCP and heartbeat progress during stalled UDP
+I/O, full-window recovery after a target write timeout, cache restoration at
+the aggregate node limit, wildcard Web protection and watcher overflow.
+The 128-Path loopback test and the separate-daemon TCP/UDP smoke test passed.
+The native-platform and deployed evidence below belongs to earlier builds.
 
 ## Runtime and platform overview
 
@@ -116,14 +140,11 @@ reservation pool; local control saturation returns a typed resource-limit
 response. Relative truststore sources are resolved from the selected config
 source and all TLS-capable adapters consume the resolved truststore.
 
-The typed observation slice now publishes Session creation/change timestamps,
-UDP and pending-control counts, Path Egress/Transit identity, directional Path
-throughput, available capacity, and control retransmission fields where the
-runtime owns those facts. Admission-generation and Path-ready timestamps remain
-explicitly null because no authoritative producer owns those values yet. SSE
-recovery retries bounded resource snapshots when their observation generations
-do not match; the resource queries are still not one cross-resource atomic
-transaction.
+Ingress publishes the Egress, Session, Path and Stream views of one sampling
+pass together. Session and Path timestamps come from lifecycle transitions.
+Each Session retains the Ingress configuration generation that admitted it.
+Listener lifecycle events own the independent connection counts. SSE recovery
+retries bounded resource queries if the observation generation changes.
 
 The Egress-scoped Path selection change is implemented in the local runtime.
 Ingress configuration now requires an Egress-owned Transit binding and one
@@ -574,9 +595,6 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
 - Congestion-window, incremental-capacity, and scheduling-overhead measurements
   are optional scheduler inputs. No platform source supplies them by default;
   they remain unknown rather than being inferred from idle throughput.
-- Session admission generation and Path ready and last-change timestamps lack
-  runtime producers and appear as null in local queries. Ingress publishes
-  the selected Transit Proxy ID for each Path when its attribution is available.
 - Subscription enable/disable/delete and source replacement use a control/data
   plane visibility barrier. Successful mutations block new selection before the
   worker drains old imported nodes; stale refreshes and publications are

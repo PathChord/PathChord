@@ -2371,6 +2371,7 @@ dependencies = [
  "async-trait",
  "base64",
  "clap",
+ "getifaddrs",
  "getrandom 0.4.3",
  "nix 0.32.0",
  "pathchord-config",

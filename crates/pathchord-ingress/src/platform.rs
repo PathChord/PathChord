@@ -16,30 +16,65 @@ use crate::ListenerId;
 /// feed back into transparent interception.
 #[derive(Debug, Clone, Default)]
 pub struct ProtectedEndpointSet {
-    endpoints: Arc<RwLock<BTreeSet<SocketAddr>>>,
+    state: Arc<RwLock<ProtectedEndpointState>>,
+}
+
+#[derive(Debug, Default)]
+struct ProtectedEndpointState {
+    endpoints: BTreeSet<SocketAddr>,
+    resolution_pending: bool,
+    ipv4_wildcard_port: Option<u16>,
 }
 
 impl ProtectedEndpointSet {
     pub fn replace(&self, endpoints: impl IntoIterator<Item = SocketAddr>) {
+        self.publish(endpoints.into_iter().collect(), false, None);
+    }
+
+    /// Publish one capture decision for all transparent adapters. Until every
+    /// required endpoint can be excluded, reject intercepted destinations.
+    pub fn publish(
+        &self,
+        endpoints: BTreeSet<SocketAddr>,
+        resolution_pending: bool,
+        ipv4_wildcard_port: Option<u16>,
+    ) {
         *self
-            .endpoints
+            .state
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = endpoints.into_iter().collect();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ProtectedEndpointState {
+            endpoints,
+            resolution_pending,
+            ipv4_wildcard_port,
+        };
+    }
+
+    #[must_use]
+    pub fn resolution_pending(&self) -> bool {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .resolution_pending
     }
 
     #[must_use]
     pub fn contains(&self, endpoint: &SocketAddr) -> bool {
-        self.endpoints
+        let state = self
+            .state
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(endpoint)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.resolution_pending
+            || state.endpoints.contains(endpoint)
+            || (state.ipv4_wildcard_port == Some(endpoint.port())
+                && matches!(endpoint.ip().to_canonical(), std::net::IpAddr::V4(ip) if ip.is_loopback() || ip.is_unspecified()))
     }
 
     #[must_use]
     pub fn snapshot(&self) -> BTreeSet<SocketAddr> {
-        self.endpoints
+        self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .endpoints
             .clone()
     }
 }
@@ -559,5 +594,12 @@ mod tests {
         protected.replace([second]);
         assert!(!protected.contains(&first));
         assert_eq!(protected.snapshot(), BTreeSet::from([second]));
+
+        protected.publish(BTreeSet::from([first]), true, None);
+        assert!(protected.resolution_pending());
+        assert!(protected.contains(&second));
+        protected.replace([first]);
+        assert!(!protected.resolution_pending());
+        assert!(!protected.contains(&second));
     }
 }

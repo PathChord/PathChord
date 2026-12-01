@@ -438,6 +438,7 @@ async fn unchanged_refresh_keeps_verified_siblings_selectable_before_republicati
         &ControlSubscriptionId::new("provider").unwrap(),
         &plane,
         &registry,
+        &EndpointProtection::new(&PolicyConfig::default()),
     )
     .await
     .unwrap();
@@ -571,6 +572,7 @@ async fn rejected_refresh_restores_the_previous_verified_adapter() {
         &ControlSubscriptionId::new("provider").unwrap(),
         &plane,
         &registry,
+        &EndpointProtection::new(&PolicyConfig::default()),
     )
     .await;
     assert!(result.is_err());

@@ -1,0 +1,4 @@
+schema: spec-driven
+created: 2026-11-30
+goal: Prevent local failures from escalating into Session or daemon failures and
+  preserve bounded lifecycle cleanup

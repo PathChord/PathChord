@@ -43,12 +43,22 @@
 
 ### Requirement: Stream and association resource ownership
 
-打开中的 TCP Stream SHALL 使用一个幂等 RequestID，并最多创建一条目标连接；FIN SHALL 排在前置字节之后，RST SHALL 丢弃待处理字节。已打开的 UDP Association SHALL 恰好拥有一个 Egress 端套接字上下文，保留数据报边界，并在规定的关闭转换中释放套接字。
+打开中的 TCP Stream SHALL 使用一个幂等 RequestID，并最多创建一条目标连接；FIN SHALL 排在前置字节之后，RST SHALL 丢弃待处理字节。已打开的 UDP Association SHALL 恰好拥有一个 Egress 端套接字上下文，保留数据报边界，并在规定的关闭转换中释放套接字。 Egress 目标写入在有界时限内未取得进展时 SHALL 重置该 Stream。
 
 #### Scenario: UDP drain deadline is reached
 
 - **WHEN** 排空中的 UDP Association 到达截止时间
 - **THEN** 在截止时间关闭套接字，不等待尚未完成的排队数据报，且不再准入新数据报
+
+#### Scenario: Target stops consuming an active write
+
+- **WHEN** Egress 的目标写入超过无进展时限
+- **THEN** Egress 为该 Stream 报告目标失败并释放目标连接，其他 Stream 继续工作
+
+#### Scenario: Slow target continues consuming data
+
+- **WHEN** 目标在每个无进展时限内都接受了部分待写数据
+- **THEN** 写入持续到完整字节序列被交付或目标返回错误
 
 ### Requirement: Atomic subscription refresh and failure retention
 
@@ -331,6 +341,8 @@ OPEN → RESET
 Egress 或目标失败进入带规范化错误的 `RESET` 或 `CLOSED`。FIN 在方向上的前置字节之后有序
 到达，只改变该方向；RST 丢弃待处理字节并关闭目标连接。Stream 在整个生命周期内绑定其
 Egress 和 Session，但数据MAY 在符合要求的 Path 之间迁移。
+
+Egress 在目标写入挂起时开始计时，每次成功写入部分数据都重新计时。等待关闭目标连接的写端也有时限。超时后，Egress 重置受影响的 Stream，释放目标连接配额，并归还丢弃字节占用的 Session 接收窗口额度。
 
 ### UDP Association
 

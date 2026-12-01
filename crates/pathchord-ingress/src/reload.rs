@@ -407,6 +407,7 @@ pub struct ConfigHotReloader {
     handle: ConfigReloadHandle,
     events: mpsc::Receiver<Result<Event, notify::Error>>,
     watcher: RecommendedWatcher,
+    event_overflow: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for ConfigHotReloader {
@@ -422,8 +423,10 @@ impl ConfigHotReloader {
     pub async fn bind(path: impl Into<PathBuf>, generation: u64) -> Result<Self, ReloadError> {
         let source = ConfigurationSource::bind(path.into()).await?;
         let (sender, events) = mpsc::channel(MAX_WATCH_EVENTS);
+        let event_overflow = Arc::new(tokio::sync::Notify::new());
+        let event_overflow_for_watcher = Arc::clone(&event_overflow);
         let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = sender.try_send(event);
+            queue_watch_event(&sender, &event_overflow_for_watcher, event);
         })
         .map_err(|_| ReloadError::Notify)?;
         // Watching the containing directory survives atomic file replacement.
@@ -495,6 +498,7 @@ impl ConfigHotReloader {
             handle,
             events,
             watcher,
+            event_overflow,
         })
     }
 
@@ -511,7 +515,13 @@ impl ConfigHotReloader {
         loop {
             tokio::select! {
                 () = shutdown.as_mut() => return Ok(()),
-                event = self.events.recv() => {
+                event = async {
+                    tokio::select! {
+                        value = self.events.recv() => value,
+                        () = self.event_overflow.notified() =>
+                            Some(Ok(Event::new(EventKind::Any).set_flag(notify::event::Flag::Rescan))),
+                    }
+                } => {
                     let Some(event) = event else {
                         return Err(ReloadError::Notify);
                     };
@@ -530,7 +540,7 @@ impl ConfigHotReloader {
                             continue;
                         }
                     };
-                    if !self.reload_event(&event) {
+                    if !event.need_rescan() && !self.reload_event(&event) {
                         continue;
                     }
                     // Coalesce editor rename/write bursts before reading the
@@ -732,6 +742,18 @@ impl ConfigHotReloader {
                     .symlink_metadata()
                     .is_ok_and(|metadata| metadata.is_dir() || metadata.file_type().is_symlink())
         })
+    }
+}
+
+fn queue_watch_event(
+    sender: &mpsc::Sender<Result<Event, notify::Error>>,
+    overflow: &tokio::sync::Notify,
+    event: Result<Event, notify::Error>,
+) {
+    if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(event) {
+        // A retained permit wakes the consumer even if every queued event
+        // names an unrelated sibling and no further filesystem event arrives.
+        overflow.notify_one();
     }
 }
 
@@ -1516,6 +1538,38 @@ items:
             .expect("bounded watcher shutdown")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropped_resource_event_after_unrelated_burst_rescans_once_idle() {
+        let path = config_path();
+        std::fs::write(&path, VALID).unwrap();
+        let mut reloader = ConfigHotReloader::bind(&path, 1).await.unwrap();
+        let handle = reloader.handle();
+        let (sender, receiver) = mpsc::channel(MAX_WATCH_EVENTS);
+        reloader.events = receiver;
+        // Disconnect the OS callback from the synthetic queue to make the
+        // lost relevant event (and absence of subsequent events) deterministic.
+        reloader.event_overflow = Arc::new(tokio::sync::Notify::new());
+        std::fs::write(&path, VALID.replace("action: reject", "action: direct")).unwrap();
+        for _ in 0..MAX_WATCH_EVENTS {
+            queue_watch_event(
+                &sender,
+                &reloader.event_overflow,
+                Ok(Event::new(EventKind::Access(
+                    notify::event::AccessKind::Any,
+                ))),
+            );
+        }
+        queue_watch_event(
+            &sender,
+            &reloader.event_overflow,
+            Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.clone())),
+        );
+        let (shutdown, task) = start(reloader);
+        wait_until(&handle, 2, ReloadState::Applied).await;
+        stop(shutdown, task).await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

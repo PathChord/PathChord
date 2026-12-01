@@ -92,7 +92,7 @@ pub enum ListenerRuntimeEvent {
     },
 }
 
-pub type ListenerRuntimeEventSender = mpsc::UnboundedSender<ListenerRuntimeEvent>;
+pub type ListenerRuntimeEventSender = mpsc::Sender<ListenerRuntimeEvent>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeReport {
@@ -421,7 +421,8 @@ where
                     address,
                     mtu,
                 },
-            );
+            )
+            .await;
             supervisors.spawn(run_listener(
                 listener,
                 Arc::clone(&self.dialer),
@@ -581,7 +582,8 @@ where
                             listener_id: listener_id.clone(),
                             reason: "source address is not allowed".to_owned(),
                         },
-                    );
+                    )
+                    .await;
                     continue;
                 }
                 let metadata_request = listener.descriptor().process_metadata;
@@ -627,7 +629,8 @@ where
                         connection_id: connection_id.clone(),
                         target_display,
                     },
-                );
+                )
+                .await;
                 let flow_listener_id = listener_id.clone();
                 let flow_dialer = Arc::clone(&dialer);
                 let flow_counters = Arc::clone(&counters);
@@ -654,7 +657,8 @@ where
                                     connection_id: flow_connection_id.clone(),
                                     stats: *stats,
                                 },
-                            );
+                            )
+                            .await;
                         }
                         Err(error) => {
                             flow_counters
@@ -667,7 +671,8 @@ where
                                     connection_id: Some(flow_connection_id.clone()),
                                     error: error.to_string(),
                                 },
-                            );
+                            )
+                            .await;
                         }
                     }
                     drop(permit);
@@ -683,7 +688,8 @@ where
                         listener_id: listener_id.clone(),
                         reason,
                     },
-                );
+                )
+                .await;
             }
             Err(ListenerError::Protocol(reason)) => {
                 drop(permit);
@@ -694,7 +700,8 @@ where
                         listener_id: listener_id.clone(),
                         reason,
                     },
-                );
+                )
+                .await;
             }
             Err(error) => {
                 drop(permit);
@@ -704,7 +711,8 @@ where
                         listener_id: listener_id.clone(),
                         error: error.to_string(),
                     },
-                );
+                )
+                .await;
                 cancellation.cancel();
                 flows.abort_all();
                 while flows.join_next().await.is_some() {}
@@ -721,7 +729,8 @@ where
     emit(
         &events,
         ListenerRuntimeEvent::ListenerStopped { listener_id },
-    );
+    )
+    .await;
     Ok(())
 }
 
@@ -741,7 +750,8 @@ async fn drain_completed_flows(
                     connection_id: None,
                     error: error.to_string(),
                 },
-            );
+            )
+            .await;
         }
     }
 }
@@ -789,9 +799,9 @@ async fn join_supervisors(
     first_error.map_or(Ok(()), Err)
 }
 
-fn emit(events: &Option<ListenerRuntimeEventSender>, event: ListenerRuntimeEvent) {
+async fn emit(events: &Option<ListenerRuntimeEventSender>, event: ListenerRuntimeEvent) {
     if let Some(sender) = events {
-        let _ = sender.send(event);
+        let _ = sender.send(event).await;
     }
 }
 
@@ -1063,7 +1073,7 @@ mod tests {
             "http",
             [Err(ListenerError::Protocol("bad request".to_owned()))],
         );
-        let (events, mut receiver) = mpsc::unbounded_channel();
+        let (events, mut receiver) = mpsc::channel(64);
         let mut runtime = ListenerRuntime::new(FixedTargetDialer::new(|_| {
             Err::<DuplexStream, _>(FlowBridgeError::Dial("unused".to_owned()))
         }));
@@ -1098,7 +1108,7 @@ mod tests {
                 "authentication failed".to_owned(),
             ))],
         );
-        let (events, mut receiver) = mpsc::unbounded_channel();
+        let (events, mut receiver) = mpsc::channel(64);
         let mut runtime = ListenerRuntime::new(FixedTargetDialer::new(|_| {
             Err::<DuplexStream, _>(FlowBridgeError::Dial("unused".to_owned()))
         }));
@@ -1138,7 +1148,7 @@ mod tests {
             dial_calls_for_dialer.fetch_add(1, AtomicOrdering::Relaxed);
             Err::<DuplexStream, _>(FlowBridgeError::Dial("must not dial".to_owned()))
         }));
-        let (events, mut receiver) = mpsc::unbounded_channel();
+        let (events, mut receiver) = mpsc::channel(64);
         runtime.set_event_sender(events);
         runtime.add_listener(listener).expect("listener");
         let (shutdown, signal) = oneshot::channel();
@@ -1211,7 +1221,7 @@ mod tests {
         let (mut target_peer, target_stream) = duplex(128);
         let target_slot = Arc::new(Mutex::new(Some(target_stream)));
         let listener = ScriptedListener::new("http", [Ok(accepted(local_stream))]);
-        let (events, mut receiver) = mpsc::unbounded_channel();
+        let (events, mut receiver) = mpsc::channel(1);
         let mut runtime = ListenerRuntime::new(dialer_for(Arc::clone(&target_slot)));
         runtime.set_event_sender(events);
         runtime.add_listener(listener).expect("listener");
@@ -1224,6 +1234,14 @@ mod tests {
                 .await
         });
         local_peer.write_all(b"hello").await.expect("write local");
+        assert!(matches!(
+            receiver.recv().await,
+            Some(ListenerRuntimeEvent::ListenerStarted { .. })
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(ListenerRuntimeEvent::ConnectionAccepted { .. })
+        ));
         let mut received = [0_u8; 5];
         target_peer
             .read_exact(&mut received)
@@ -1244,6 +1262,11 @@ mod tests {
         }
         shutdown.send(()).expect("shutdown receiver");
         let report = task.await.expect("runtime task").expect("runtime result");
+        assert!(matches!(
+            receiver.recv().await,
+            Some(ListenerRuntimeEvent::ListenerStopped { .. })
+        ));
+        assert!(receiver.recv().await.is_none());
         assert_eq!(report.accepted_connections, 1);
         assert_eq!(report.completed_connections, 1);
         assert_eq!(report.local_to_target_bytes, 5);

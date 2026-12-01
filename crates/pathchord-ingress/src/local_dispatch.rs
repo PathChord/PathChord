@@ -25,6 +25,7 @@ pub struct LocalControlDispatcher {
     service: IngressControlService,
     platform: SystemProxyPlatform,
     subscription_data_plane: Option<Arc<crate::IngressDataPlane>>,
+    protected_endpoints: crate::ProtectedEndpointSet,
 }
 
 impl LocalControlDispatcher {
@@ -34,6 +35,7 @@ impl LocalControlDispatcher {
             service: IngressControlService::with_platform_proxy(default_platform_adapter(platform)),
             platform,
             subscription_data_plane: None,
+            protected_endpoints: crate::ProtectedEndpointSet::default(),
         }
     }
 
@@ -46,6 +48,7 @@ impl LocalControlDispatcher {
             service: IngressControlService::with_platform_proxy(adapter),
             platform,
             subscription_data_plane: None,
+            protected_endpoints: crate::ProtectedEndpointSet::default(),
         }
     }
 
@@ -55,7 +58,12 @@ impl LocalControlDispatcher {
             service,
             platform,
             subscription_data_plane: None,
+            protected_endpoints: crate::ProtectedEndpointSet::default(),
         }
+    }
+
+    pub fn set_protected_endpoints(&mut self, endpoints: crate::ProtectedEndpointSet) {
+        self.protected_endpoints = endpoints;
     }
 
     pub fn set_subscription_data_plane(&mut self, data_plane: Arc<crate::IngressDataPlane>) {
@@ -374,16 +382,31 @@ impl LocalControlDispatcher {
             }
         };
         let observations = self.service.observation_snapshot();
+        let resolution_pending = self.protected_endpoints.resolution_pending();
         let items: Vec<_> = self
             .service
             .listeners()
             .into_values()
             .map(|descriptor| {
-                listener_value(
-                    &descriptor,
-                    generation,
-                    observations.listener_states.get(&descriptor.id),
-                )
+                let observation = observations.listener_states.get(&descriptor.id);
+                let protection_degraded = crate::control::ListenerObservation {
+                    state: "degraded",
+                    reason: Some("protected_endpoint_resolution_pending"),
+                };
+                let observation = if resolution_pending
+                    && matches!(
+                        descriptor.kind,
+                        crate::ListenerKind::Tproxy
+                            | crate::ListenerKind::Redirect
+                            | crate::ListenerKind::Tun
+                    )
+                    && observation.is_some_and(|state| state.state == "available")
+                {
+                    Some(&protection_degraded)
+                } else {
+                    observation
+                };
+                listener_value(&descriptor, generation, observation)
             })
             .collect();
         let (items, next_page_token) = query.page(items);
@@ -1558,23 +1581,40 @@ impl LocalControlDispatcher {
         };
         let reset_required = self.service.event_replay_gap(last_event_id);
         let latest_event_id = self.service.latest_event_id();
-        let events: Vec<_> = self
-            .service
-            .events_since(last_event_id)
-            .into_iter()
-            .map(|event| {
-                json!({
-                    "id": event.id,
-                    "generation": {"scope": event_generation_scope(event.kind), "value": event.generation},
-                    "type": event_type(event.kind),
-                    "emitted_at": event.emitted_at_ms.and_then(rfc3339_utc),
-                    "resource_type": event_type(event.kind).split('.').next().unwrap_or("runtime"),
-                    "resource_id": event.resource_id,
-                    "payload": event.payload,
-                })
-            })
-            .collect();
-        self.success(request.request_id, json!({"items": events, "reset_required": reset_required, "latest_event_id": latest_event_id}))
+        let mut response = self.success(
+            request.request_id,
+            json!({
+                "items": [], "reset_required": reset_required, "latest_event_id": latest_event_id
+            }),
+        );
+        if reset_required {
+            return response;
+        }
+        let limit = pathchord_core::management::MAX_ENVELOPE_BYTES;
+        let mut encoded_len = serde_json::to_vec(&response).expect("JSON envelope").len();
+        let result = response.result.as_mut().expect("success response");
+        let mut items = Vec::new();
+        for event in self.service.retained_events_since(last_event_id) {
+            let event_type = event_type(event.kind);
+            let item = json!({
+                "id": event.id,
+                "generation": {"scope": event_generation_scope(event.kind), "value": event.generation},
+                "type": event_type,
+                "emitted_at": event.emitted_at_ms.and_then(rfc3339_utc),
+                "resource_type": event_type.split('.').next().unwrap_or("runtime"),
+                "resource_id": event.resource_id,
+                "payload": event.payload,
+            });
+            encoded_len += serde_json::to_vec(&item).expect("JSON event").len()
+                + usize::from(!items.is_empty());
+            if encoded_len > limit {
+                result["reset_required"] = Value::Bool(true);
+                return response;
+            }
+            items.push(item);
+        }
+        result["items"] = Value::Array(items);
+        response
     }
 
     fn dispatch_system_proxy_get(&self, request: RequestEnvelope) -> ResponseEnvelope {
@@ -3225,6 +3265,51 @@ mod tests {
     }
 
     #[test]
+    fn protection_resolution_only_degrades_running_transparent_listeners() {
+        let mut dispatcher = dispatcher(SystemProxyPlatform::Linux);
+        let protection = crate::ProtectedEndpointSet::default();
+        dispatcher.set_protected_endpoints(protection.clone());
+        let handle = dispatcher.service().observation_handle();
+        for id in ["local-http", "lan-tun"] {
+            handle
+                .apply_listener_event(crate::ListenerRuntimeEvent::ListenerStarted {
+                    listener_id: ListenerId::new(id),
+                    bind: None,
+                    interface: None,
+                    address: None,
+                    mtu: None,
+                })
+                .unwrap();
+        }
+        let lookup = |dispatcher: &mut LocalControlDispatcher, kind| {
+            dispatcher
+                .dispatch(request(
+                    "listeners.list",
+                    &["listeners:read"],
+                    json!({"filter":{"kind":kind}}),
+                ))
+                .result
+                .unwrap()["items"][0]
+                .clone()
+        };
+        protection.publish(BTreeSet::new(), true, None);
+        assert_eq!(
+            lookup(&mut dispatcher, "tun")["status"]["reason"],
+            "protected_endpoint_resolution_pending"
+        );
+        assert_eq!(lookup(&mut dispatcher, "http")["state"], "available");
+        protection.publish(BTreeSet::new(), false, None);
+        assert_eq!(lookup(&mut dispatcher, "tun")["state"], "available");
+        protection.publish(BTreeSet::new(), true, None);
+        handle
+            .apply_listener_event(crate::ListenerRuntimeEvent::ListenerStopped {
+                listener_id: ListenerId::new("lan-tun"),
+            })
+            .unwrap();
+        assert_eq!(lookup(&mut dispatcher, "tun")["state"], "stopped");
+    }
+
+    #[test]
     fn utc_timestamps_are_rfc3339_and_keep_milliseconds() {
         assert_eq!(rfc3339_utc(0).as_deref(), Some("1970-01-01T00:00:00.000Z"));
         assert_eq!(
@@ -3365,6 +3450,47 @@ mod tests {
         assert_eq!(changed["payload"]["target_path_count"], 2);
         assert_eq!(changed["payload"]["target_shortfall"], 2);
         assert_eq!(changed["payload"]["target_shortfall_reason"], "recovering");
+    }
+
+    #[test]
+    fn large_replay_returns_a_snapshot_boundary_within_the_envelope_limit() {
+        let mut dispatcher = dispatcher(SystemProxyPlatform::Linux);
+        let node = crate::NodeId::new("test").unwrap();
+        let service = dispatcher.service_mut();
+        service.add_node(node.clone()).unwrap();
+        let labels: BTreeMap<_, _> = (0..256)
+            .map(|n| (format!("admin.label{n}"), "a".repeat(256)))
+            .collect();
+        for n in 0..20 {
+            let patch = NodeAdminPatch {
+                set_labels: labels.clone(),
+                ..Default::default()
+            };
+            service
+                .patch_node(
+                    "operator",
+                    RequestId::new(n),
+                    node.clone(),
+                    service.snapshot().generation,
+                    patch,
+                )
+                .unwrap();
+        }
+        let last = service.latest_event_id();
+        let replay = dispatcher.dispatch(request("events.subscribe", &["metrics:read"], json!({})));
+        pathchord_core::management::encode_object(&replay).unwrap();
+        let body = replay.result.unwrap();
+        assert_eq!(body["reset_required"], true);
+        assert_eq!(body["items"], json!([]));
+        assert_eq!(body["latest_event_id"], last);
+        let tail = dispatcher.dispatch(request(
+            "events.subscribe",
+            &["metrics:read"],
+            json!({"last_event_id": last - 1}),
+        ));
+        let body = tail.result.unwrap();
+        assert_eq!(body["reset_required"], false);
+        assert_eq!(body["items"][0]["id"], last);
     }
 
     #[test]

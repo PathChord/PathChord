@@ -31,6 +31,15 @@ was never reached. Prometheus exposes `pathchord_path_terminations_total` and
 `pathchord_diagnostic_records_dropped_total` when the authenticated Web
 Gateway is enabled.
 
+## Target timeouts
+
+When one connection stops transferring, compare its Stream ID with other
+Streams on the same Session. Egress allows 10 seconds for a TCP target open
+and 5 seconds for a UDP target open or send. A pending TCP write that makes
+no progress for 30 seconds resets that Stream. Each successful partial write
+renews the deadline. An idle TCP connection with no queued write can remain
+open. Look for `stream_local_io_error` on Egress for a target write timeout.
+
 ## Detailed service logs
 
 The service reads `PATHCHORD_LOG_LEVEL` at startup. It defaults to `info`.

@@ -27,6 +27,13 @@ Egress 的记录位于 `response.result.path_diagnostics.records`。
 Gateway 后，Prometheus 暴露 `pathchord_path_terminations_total` 和
 `pathchord_diagnostic_records_dropped_total`。
 
+## 目标连接超时
+
+如果某个连接停止传输，可以用 Stream ID 对比同一 Session 上其他 Stream 的状态。
+Egress 建立目标 TCP 连接的时限为 10 秒，打开目标 UDP 套接字或发送单个数据报的时限为 5 秒。
+TCP 写操作连续 30 秒没有进展时，该 Stream 会被重置。每次成功写入部分数据都会重新计时。
+没有待写数据的空闲 TCP 连接可以保持打开。目标写入超时可在 Egress 日志中查看 `stream_local_io_error`。
+
 ## 详细服务日志
 
 服务启动时读取 `PATHCHORD_LOG_LEVEL`，默认值为 `info`。
