@@ -32,6 +32,7 @@ url.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true

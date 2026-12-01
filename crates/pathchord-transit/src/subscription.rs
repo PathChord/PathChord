@@ -1323,7 +1323,7 @@ impl SubscriptionManager {
                 return Err(SubscriptionError::InvalidCache);
             }
         }
-        let nodes = cached
+        let nodes: Vec<_> = cached
             .nodes
             .into_iter()
             .map(|node| {

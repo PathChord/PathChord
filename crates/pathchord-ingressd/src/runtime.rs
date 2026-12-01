@@ -929,13 +929,9 @@ impl SubscriptionWorker {
                         }
                     }
                     let now = tokio::time::Instant::now();
-                    while let Some(requested) = {
-                        control
-                            .lock()
-                            .await
-                            .service()
-                            .next_queued_subscription_refresh()
-                    } {
+                    loop {
+                        let requested = control.lock().await.service().next_queued_subscription_refresh();
+                        let Some(requested) = requested else { break; };
                         let config = configs
                             .iter()
                             .find(|config| config.id.as_str() == requested.as_str());
@@ -955,6 +951,7 @@ impl SubscriptionWorker {
                             &mut manager, candidate, observed_generation, &mut dispatcher, &requested, &data_plane, &registry, &protection,
                         ).await;
                         let Some(outcome) = refresh_result(result, config, &mut storage_backoff)? else {
+                            refreshed = true;
                             break;
                         };
                         observed_generation = dispatcher.service().snapshot().generation;
@@ -991,6 +988,7 @@ impl SubscriptionWorker {
                             &mut manager, candidate, observed_generation, &mut dispatcher, &control_id, &data_plane, &registry, &protection,
                         ).await;
                         let Some(outcome) = refresh_result(result, config, &mut storage_backoff)? else {
+                            refreshed = true;
                             break;
                         };
                         observed_generation = dispatcher.service().snapshot().generation;

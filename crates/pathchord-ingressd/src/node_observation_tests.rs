@@ -556,6 +556,183 @@ async fn changed_connection_fences_only_its_node_and_routing_weight_reuses_the_a
 }
 
 #[tokio::test]
+async fn queued_refresh_preserves_last_good_nodes_and_backs_off_until_sqlite_recovers() {
+    struct Fetcher {
+        requests: tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>,
+        call: std::sync::atomic::AtomicUsize,
+        resume: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl pathchord_transit::SubscriptionFetcher for Fetcher {
+        async fn fetch(
+            &self,
+            _: pathchord_transit::SubscriptionFetchRequest,
+        ) -> Result<Vec<u8>, pathchord_transit::SubscriptionError> {
+            let call = self.call.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.requests.send(tokio::time::Instant::now()).unwrap();
+            if call == 2 {
+                self.resume.notified().await;
+            }
+            let port = if call == 0 { 8080 } else { 8081 };
+            Ok(
+                format!("proxies: [{{name: node, type: http, server: 127.0.0.1, port: {port}}}]")
+                    .into_bytes(),
+            )
+        }
+    }
+
+    let directory = std::env::temp_dir().join(format!(
+        "pathchord-storage-retry-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("control.db");
+    let store = Arc::new(IngressControlStore::open(&path).unwrap());
+    let control = Arc::new(tokio::sync::Mutex::new(
+        LocalControlDispatcher::with_service(
+            SystemProxyPlatform::current(),
+            IngressControlService::open(store).unwrap(),
+        ),
+    ));
+    let (mut source, _) = observation_test_subscription().await;
+    source.refresh.backoff_seconds = 1;
+    source.cache = Some(pathchord_policy::SubscriptionCache {
+        path: "provider.snapshot".into(),
+        max_age_seconds: 3600,
+    });
+    declare_subscription(&control, &source).await;
+    let id = ControlSubscriptionId::new(source.id.as_str()).unwrap();
+    let (requests, mut fetches) = tokio::sync::mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let mut manager = SubscriptionManager::new(
+        Arc::new(Fetcher {
+            requests,
+            resume: resume.clone(),
+            call: Default::default(),
+        }),
+        &directory,
+        BTreeSet::from(["http".to_owned()]),
+    );
+    assert!(matches!(
+        manager.refresh(&source).await,
+        RefreshOutcome::Published { .. }
+    ));
+    fetches.recv().await.unwrap();
+    {
+        let mut dispatcher = control.lock().await;
+        dispatcher
+            .service_mut()
+            .complete_subscription_refresh(&id, true, None)
+            .unwrap();
+        dispatcher
+            .service_mut()
+            .request_subscription_refresh("admin", pathchord_core::RequestId::new(1), &id)
+            .unwrap();
+    }
+    let revision = control.lock().await.service().snapshot().subscriptions[&id].revision;
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_refresh BEFORE UPDATE OF revision ON subscriptions
+        WHEN NEW.revision > OLD.revision BEGIN SELECT RAISE(FAIL, 'injected store failure'); END;",
+    )
+    .unwrap();
+    let registry = Arc::new(
+        AdapterRegistry::for_configs(
+            Arc::new(FileTransitCredentialProvider::new(&directory).unwrap()),
+            Duration::from_secs(1),
+            manager.snapshot().nodes.values().map(|node| &node.config),
+        )
+        .unwrap(),
+    );
+    manager
+        .commit_prepared_adapters(manager.snapshot().prepare_adapters(&registry).await)
+        .unwrap();
+    let plane = observation_test_plane();
+    publish_dynamic_transit(&plane, &mut manager).await;
+    let published = Arc::new(tokio::sync::RwLock::new(manager.snapshot().clone()));
+    let (shutdown, stopping) = tokio::sync::watch::channel(false);
+    let worker = SubscriptionWorker {
+        manager,
+        configs: vec![source],
+        registry,
+        data_plane: plane,
+        control: control.clone(),
+        adapter_diagnostics: BTreeMap::new(),
+        reload: ConfigReloadHandle::from_yaml(
+            include_str!("../../../examples/ingress-direct.yaml"),
+            1,
+        )
+        .unwrap(),
+        protection: EndpointProtection::new(&PolicyConfig::default()),
+        dynamic_snapshot: published.clone(),
+    };
+    let verify = async {
+        let first = fetches.recv().await.unwrap();
+        let retry = fetches.recv().await.unwrap();
+        assert!(retry.duration_since(first) >= Duration::from_secs(1));
+        {
+            let dispatcher = control.lock().await;
+            assert_eq!(
+                dispatcher.service().next_queued_subscription_refresh(),
+                Some(id.clone())
+            );
+            assert_eq!(
+                dispatcher.service().snapshot().subscriptions[&id].revision,
+                revision
+            );
+        }
+        assert_eq!(
+            published
+                .read()
+                .await
+                .selectable_nodes()
+                .next()
+                .unwrap()
+                .config
+                .endpoint
+                .port,
+            8080
+        );
+        db.execute_batch("DROP TRIGGER reject_refresh").unwrap();
+        resume.notify_one();
+        loop {
+            let dispatcher = control.lock().await;
+            if dispatcher.service().snapshot().subscriptions[&id].revision > revision
+                && published
+                    .read()
+                    .await
+                    .selectable_nodes()
+                    .any(|node| node.config.endpoint.port == 8081)
+            {
+                assert!(
+                    dispatcher
+                        .service()
+                        .next_queued_subscription_refresh()
+                        .is_none()
+                );
+                break;
+            }
+            drop(dispatcher);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        shutdown.send(true).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (result, ()) = tokio::join!(worker.run(stopping), verify);
+        result.unwrap();
+    })
+    .await
+    .expect("bounded retry and recovery");
+    drop(db);
+    drop(control);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn rejected_refresh_restores_the_previous_verified_adapter() {
     use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

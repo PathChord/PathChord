@@ -2531,6 +2531,7 @@ dependencies = [
  "pathchord-path",
  "pathchord-policy",
  "pathchord-transit",
+ "rusqlite",
  "thiserror",
  "tokio",
  "url",
