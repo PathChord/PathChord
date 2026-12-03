@@ -25,7 +25,7 @@ jobs:
           node-version: 26
 
       - name: Validate OpenSpec
-        run: npx --yes --package=@fission-ai/openspec@2.2.0 -- openspec validate --all --strict --no-interactive
+        run: npx --yes --package=@fission-ai/openspec@2.3.0 -- openspec validate --all --strict --no-interactive
 
       - name: Compare bilingual contracts
         run: python3 scripts/check-doc-contracts.py

@@ -695,6 +695,15 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
 
 ## Validation evidence
 
+The 2026-12-03 dependency refresh passed the Cargo advisory check, the
+Windows GNU cross-check, and all 13 strict OpenSpec validations with
+OpenSpec 2.3.0. Linux Clippy and role binary builds passed. The workspace
+suite passed 1,197 tests with 118 ignored, and its one CLI startup timeout
+passed on an isolated rerun. The Prometheus 3.16.0 monitoring smoke passed,
+including Grafana provisioning and the metrics-missing alert. A disposable
+3.13.5 Prometheus volume retained historical samples and continued scraping
+after upgrade to 3.16.0.
+
 The 2026-12-02 dependency refresh moved Noise and Transit to one
 `x25519-dalek` 3.0.0 and `curve25519-dalek` 5.1.0 chain, removing the
 versions flagged by RUSTSEC-2026-0620. Cargo deny reported no advisory or
