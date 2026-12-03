@@ -15,20 +15,57 @@ use std::fmt;
 
 use clatter::bytearray::{ByteArray, SensitiveByteArray};
 use clatter::cipherstate::{CipherState, CipherStates};
-use clatter::crypto::{cipher::ChaChaPoly, dh::X25519};
-use clatter::error::{CipherError, DhError, HandshakeError};
+use clatter::crypto::cipher::ChaChaPoly;
+use clatter::error::{CipherError, DhError, DhResult, HandshakeError};
 use clatter::handshakepattern::noise_ik;
-use clatter::traits::{CryptoComponent, Dh, Handshaker, Hash};
+use clatter::traits::{CryptoComponent, Dh, Handshaker, Hash, Rng};
 use clatter::{KeyPair, NqHandshake};
 use orion::hazardous::hash::sha2::sha256::Sha256 as OrionSha256;
 use orion::hazardous::mac::hmac::sha256::{HmacSha256, SecretKey as HmacSecretKey};
 use pathchord_core::{FrameCodecError, MAX_VARINT, PathFrame, ProtocolLimits};
 use thiserror::Error;
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 type DhKeyPair = KeyPair<[u8; STATIC_KEY_LEN], SensitiveByteArray<[u8; STATIC_KEY_LEN]>>;
 type HandshakeState = NqHandshake<X25519, ChaChaPoly, ZeroizingSha256>;
 type TrafficCipher = CipherState<ChaChaPoly>;
+
+// Keep Noise on the workspace's x25519-dalek version while Clatter's
+// built-in adapter depends on the older 2.x line.
+#[derive(Clone)]
+struct X25519;
+
+impl CryptoComponent for X25519 {
+    fn name() -> &'static str {
+        "25519"
+    }
+}
+
+impl Dh for X25519 {
+    type PrivateKey = SensitiveByteArray<[u8; STATIC_KEY_LEN]>;
+    type PubKey = [u8; STATIC_KEY_LEN];
+    type Output = SensitiveByteArray<[u8; STATIC_KEY_LEN]>;
+
+    fn genkey_rng<R: Rng>(rng: &mut R) -> DhResult<DhKeyPair> {
+        let mut secret = Self::PrivateKey::new_zero();
+        rng.fill_bytes(&mut *secret);
+        Ok(KeyPair {
+            public: Self::pubkey(&secret),
+            secret,
+        })
+    }
+
+    fn pubkey(key: &Self::PrivateKey) -> Self::PubKey {
+        PublicKey::from(&StaticSecret::from(**key)).to_bytes()
+    }
+
+    fn dh(key: &Self::PrivateKey, peer: &Self::PubKey) -> DhResult<Self::Output> {
+        let secret = StaticSecret::from(**key);
+        let shared = secret.diffie_hellman(&PublicKey::from(*peer));
+        Ok(Self::Output::from_slice(shared.as_bytes()))
+    }
+}
 
 /// SHA-256/HMAC-SHA256 adapter whose digest, block, and output storage all have
 /// explicit zeroize-on-drop implementations.

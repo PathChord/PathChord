@@ -695,6 +695,20 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
 
 ## Validation evidence
 
+The 2026-12-02 dependency refresh moved Noise and Transit to one
+`x25519-dalek` 3.0.0 and `curve25519-dalek` 5.1.0 chain, removing the
+versions flagged by RUSTSEC-2026-0620. Cargo deny reported no advisory or
+yanked-version findings. All 19 Noise tests passed, including the frozen
+handshake vector. The rustls 0.23.47 refresh and Quinn integration passed
+seven OpenSSL 4.1.0 interoperability tests for ECH, ALPS, and record limits.
+Clippy and role binary builds passed on Linux, and the full workspace rerun
+passed 1,198 tests with 118 ignored. Cross-checks passed for x86_64 Windows GNU,
+FreeBSD, and Linux musl. The sing-box 1.14.7 matrix passed all 70 cases on rerun,
+and the Mihomo, Xray, and V2Fly suites passed. The three Go fixtures passed
+`govulncheck`, and seven normalized uTLS ClientHellos matched the captured
+fixtures. OpenSpec 2.2.0 passed strict validation under Node.js 26. The
+configuration examples and the Prometheus and Grafana Docker smoke passed.
+
 The 2026-11-28 documentation and CLI verification on Linux passed 1,163
 workspace tests with 118 ignored. A local Ingress and Egress completed
 enrollment, returned JSON status and produced separate diagnostic exports for

@@ -11,6 +11,7 @@ clatter.workspace = true
 orion.workspace = true
 pathchord-core = { path = "../pathchord-core" }
 thiserror.workspace = true
+x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [lints]

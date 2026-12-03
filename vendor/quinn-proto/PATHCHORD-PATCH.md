@@ -2,8 +2,9 @@
 
 This directory is based on the crates.io `quinn-proto` 0.11.19 release,
 SHA-256 `0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe`.
-The original MIT and Apache-2.0 license files are retained. `Cargo.toml` is the
-published, normalized manifest. The workspace patches this exact crate version.
+The original MIT and Apache-2.0 license files are retained. `Cargo.toml` is based
+on the published, normalized manifest. The workspace patches this exact crate
+version.
 
 The following default-off extension points let the Hysteria2 adapter implement
 the Brutal controller without changing the selected controller for other users:
@@ -27,3 +28,7 @@ upstream source comparison and test scope are recorded in the change research
 Reassess this patch whenever upgrading Quinn; prefer upstream equivalents if
 they become available. The independent-pacer hook is not enabled for TUIC or
 other Quinn users.
+
+Pass the incoming QUIC packet number space to rustls 0.23.47 so it checks
+that TLS handshake messages stay within one encryption level. This applies to
+all Quinn users of the rustls session implementation.

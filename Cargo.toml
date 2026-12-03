@@ -28,7 +28,6 @@ bytes = "1.12.1"
 clap = { version = "4.6.10", features = ["derive"] }
 clatter = { version = "2.3.0", default-features = false, features = [
     "std",
-    "use-25519",
     "use-chacha20poly1305",
 ] }
 getifaddrs = "0.6.2"
@@ -37,7 +36,7 @@ hickory-proto = { version = "0.26.4", default-features = false, features = ["std
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", default-features = false, features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
-interprocess = { version = "2.4.10", default-features = false, features = ["tokio"] }
+interprocess = { version = "2.4.11", default-features = false, features = ["tokio"] }
 nix = { version = "0.32.0", default-features = false, features = ["net", "socket", "uio"] }
 netsock = "0.9.0"
 orion = { version = "0.18.1", default-features = false, features = ["zeroize"] }
@@ -57,10 +56,11 @@ socket2 = { version = "0.6.5", features = ["all"] }
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false }
-tun-rs = { version = "2.8.18", default-features = false, features = ["async"] }
+tun-rs = { version = "2.8.20", default-features = false, features = ["async"] }
 url = "2.5.8"
-windows-registry = "0.100.0"
+windows-registry = "0.101.0"
 widestring = "1.2.1"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 zeroize = { version = "1.9.1", features = ["zeroize_derive"] }
 
 [workspace.lints.rust]

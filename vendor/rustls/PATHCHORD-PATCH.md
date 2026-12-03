@@ -1,8 +1,8 @@
 # PathChord rustls patch
 
-This directory vendors rustls 0.23.46 from crates.io. The original registry
+This directory vendors rustls 0.23.47 from crates.io. The original registry
 archive SHA-256 is
-`48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf`.
+`4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c`.
 The upstream licenses remain in this directory.
 
 PathChord adds a narrow REALITY ClientHello callback and key-exchange hook,

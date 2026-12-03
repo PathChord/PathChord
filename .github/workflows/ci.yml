@@ -20,12 +20,12 @@ jobs:
         uses: DavidAnson/markdownlint-cli2-action@v25
 
       - name: Set up Node.js for OpenSpec
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: 26
 
       - name: Validate OpenSpec
-        run: npx --yes --package=@fission-ai/openspec@2.0.0 -- openspec validate --all --strict --no-interactive
+        run: npx --yes --package=@fission-ai/openspec@2.2.0 -- openspec validate --all --strict --no-interactive
 
       - name: Compare bilingual contracts
         run: python3 scripts/check-doc-contracts.py
@@ -101,7 +101,7 @@ jobs:
       - name: Download test-only sing-box peer
         run: |
           curl --fail --silent --show-error --location \
-            https://github.com/SagerNet/sing-box/releases/download/v1.14.6/sing-box-1.14.6-linux-amd64.tar.gz \
+            https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-amd64.tar.gz \
             --output /tmp/sing-box.tar.gz
           mkdir -p /tmp/sing-box
           tar -xzf /tmp/sing-box.tar.gz --strip-components=1 -C /tmp/sing-box

@@ -176,7 +176,7 @@ For Hysteria2 Gecko, optional private credential fields
 `gecko_min_packet_size` and `gecko_max_packet_size` select the long-header
 fragment padding range; omitted or zero values use 512 and 1200 bytes. The
 peer must accept the chosen wire size. On Linux loopback, PathChord exchanged
-TCP and UDP traffic with sing-box 1.14.6 using fixed 1452-byte Gecko datagrams.
+TCP and UDP traffic with sing-box 1.14.7 using fixed 1452-byte Gecko datagrams.
 With both endpoints set to 2048 bytes, the direct QUIC handshake timed out.
 An independent sing-quic relay accepted fixed 2048-byte Gecko datagrams.
 The chosen size must also fit the network path. On Linux, PathChord's QUIC

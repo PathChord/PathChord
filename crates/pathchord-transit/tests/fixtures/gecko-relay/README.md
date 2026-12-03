@@ -1,6 +1,6 @@
 # Gecko relay interoperability fixture
 
-This test-only relay uses the sing-quic version pinned by sing-box 1.14.6 to
+This test-only relay uses the sing-quic version pinned by sing-box 1.14.7 to
 decode and encode Gecko packets around a plain Hysteria2 server. Its UDP
 receive buffer lets the loopback test exchange 2048-byte Gecko datagrams.
 
