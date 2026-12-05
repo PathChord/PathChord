@@ -352,6 +352,7 @@ pub enum Message {
     PathClose(PathClose),
     StatusReport(StatusReport),
     Heartbeat(Heartbeat),
+    TicketRefill,
     ControlAck(ControlAck),
     SessionClose(SessionClose),
     StreamOpen(StreamOpen),
@@ -386,6 +387,7 @@ impl Message {
             Self::PathClose(_) => FrameType::PathClose,
             Self::StatusReport(_) => FrameType::StatusReport,
             Self::Heartbeat(_) => FrameType::Heartbeat,
+            Self::TicketRefill => FrameType::TicketRefill,
             Self::ControlAck(_) => FrameType::ControlAck,
             Self::SessionClose(_) => FrameType::SessionClose,
             Self::StreamOpen(_) => FrameType::StreamOpen,
@@ -468,6 +470,7 @@ impl Message {
             FrameType::PathClose => Self::PathClose(PathClose::decode(&mut reader, limits)?),
             FrameType::StatusReport => Self::StatusReport(StatusReport::decode(&mut reader)?),
             FrameType::Heartbeat => Self::Heartbeat(Heartbeat::decode(&mut reader)?),
+            FrameType::TicketRefill => Self::TicketRefill,
             FrameType::ControlAck => Self::ControlAck(ControlAck::decode(&mut reader)?),
             FrameType::SessionClose => {
                 Self::SessionClose(SessionClose::decode(&mut reader, limits)?)
@@ -513,6 +516,7 @@ impl Message {
             Self::PathClose(value) => value.encode(output, limits),
             Self::StatusReport(value) => value.encode(output),
             Self::Heartbeat(value) => value.encode(output),
+            Self::TicketRefill => Ok(()),
             Self::ControlAck(value) => value.encode(output),
             Self::SessionClose(value) => value.encode(output, limits),
             Self::StreamOpen(value) => value.encode(output, limits),
@@ -976,7 +980,10 @@ impl PathHello {
         output: &mut Vec<u8>,
         limits: ProtocolLimits,
     ) -> Result<(), MessageCodecError> {
-        if self.version != crate::frame::WIRE_PROFILE_V1_VERSION {
+        if !matches!(
+            self.version,
+            crate::frame::WIRE_PROFILE_V1_VERSION | crate::frame::WIRE_PROFILE_V2_VERSION
+        ) {
             return Err(MessageCodecError::InvalidField { field: "version" });
         }
         put_varint(self.version.get(), output)?;
@@ -993,7 +1000,10 @@ impl PathHello {
     fn decode(reader: &mut Reader<'_>, limits: ProtocolLimits) -> Result<Self, MessageCodecError> {
         let version = ProtocolVersion::try_new(reader.varint("version")?)
             .map_err(MessageCodecError::VarInt)?;
-        if version != crate::frame::WIRE_PROFILE_V1_VERSION {
+        if !matches!(
+            version,
+            crate::frame::WIRE_PROFILE_V1_VERSION | crate::frame::WIRE_PROFILE_V2_VERSION
+        ) {
             return Err(MessageCodecError::InvalidField { field: "version" });
         }
         let capabilities = reader.varint("capabilities")?;

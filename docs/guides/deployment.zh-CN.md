@@ -188,6 +188,10 @@ Shadowsocks Transit 时，只改变传输，端到端 Noise 和显式登记契�
 经由 Egress 的 UDP flow 要求 Egress 具有 UDP 能力，并具有 TCP Transit Path；普通第三方 UDP
 路由还要求所选节点自身支持原生 UDP。
 
+### TLS 1.3 v2 登记
+
+在各自的主机上生成一份自签名 ML-DSA-65 证书及其 PKCS#8 私钥。将 `PATHCHORD-IDENTITY-V2`、PEM 证书和 PEM 私钥按顺序写入身份文件，首行以换行结束。在 Unix 上将文件权限设为 `0600`，然后沿用上面的 `--identity` 启动参数。Ingress 的 Egress `publicKey` 和 Egress 登记的 Ingress 公钥都填写对应公钥的 SHA-256 指纹。指纹对 1,952 字节的原始公钥计算，再用无填充 base64url 编码。两端应同时切换到 v2 身份。 [配置契约](../../openspec/changes/session-authenticated-path-rotation/specs/configuration/spec.md)
+
 ## 凭据、管理与关停
 
 监听器和节点秘密存储在 `--credentials-dir` 指定目录的私有 JSON 文件中，文件以不透明的

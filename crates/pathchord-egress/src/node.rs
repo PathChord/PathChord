@@ -21,8 +21,9 @@ use pathchord_path::{
     EgressPathAdmissionConfig, EgressSessionController, EgressSessionHandle, EgressStatusConfig,
     EgressStatusProvider, EgressStatusSample, EgressStreamFactory, EgressStreamOpenError,
     MultipathPathObservation, PathAdmissionOutcome, PathAuthorization, PathAuthorizer,
-    SessionDiagnostics, SessionRuntimeError, UdpTargetError, UdpTargetFactory, UdpTargetSocket,
-    WireBudget, WirePriority, accept_path,
+    PathTlsCredentials, PathTlsMode, PathTlsPins, SessionDiagnostics, SessionRuntimeError,
+    SessionTicketStore, TlsAttach, TlsPathAdmission, TlsRecordStream, UdpTargetError,
+    UdpTargetFactory, UdpTargetSocket, WireBudget, WirePriority, accept_path, accept_path_tls,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -40,10 +41,16 @@ const DEFAULT_PATH_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PATH_ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
+pub enum EgressPathIdentity {
+    Noise(Arc<StaticKeypair>),
+    Tls(Arc<PathTlsCredentials>),
+}
+
+#[derive(Debug, Clone)]
 pub struct EgressNodeConfig {
     pub binds: Vec<SocketAddr>,
     pub egress_id: String,
-    pub keypair: Arc<StaticKeypair>,
+    pub identity: EgressPathIdentity,
     pub authorizations: Arc<AuthorizationStore>,
     pub protocol_limits: ProtocolLimits,
     pub ready_limits: PathReady,
@@ -132,6 +139,7 @@ pub struct EgressNode<C> {
     config: EgressNodeConfig,
     admission: EgressPathAdmissionConfig,
     admission_timeout: Duration,
+    tickets: Arc<SessionTicketStore>,
     connector: Arc<C>,
     runtime: Arc<Mutex<NodeRuntimeState>>,
     observations: Arc<NodeObservations>,
@@ -159,8 +167,14 @@ where
     pub async fn bind(config: EgressNodeConfig, connector: C) -> Result<Self, EgressNodeError> {
         validate_config(&config)?;
         let snapshot = config.authorizations.snapshot()?;
+        let public_key = match &config.identity {
+            EgressPathIdentity::Noise(keypair) => *keypair.public(),
+            EgressPathIdentity::Tls(credentials) => credentials
+                .fingerprint()
+                .map_err(|_| EgressNodeError::InvalidConfig("invalid TLS identity"))?,
+        };
         if snapshot.egress_id().as_str() != config.egress_id
-            || snapshot.egress_public_key() != config.keypair.public()
+            || *snapshot.egress_public_key() != public_key
         {
             return Err(EgressNodeError::InvalidConfig(
                 "authorization store identity does not match the node key",
@@ -222,6 +236,7 @@ where
             wire_budget,
             estimator: Mutex::new(CapacityEstimator::new(now)),
         });
+        let tickets = Arc::new(SessionTicketStore::new(config.max_concurrent_paths));
         Ok(Self {
             listeners,
             local_addr,
@@ -230,6 +245,7 @@ where
             config,
             admission,
             admission_timeout: DEFAULT_PATH_ADMISSION_TIMEOUT,
+            tickets,
             connector: Arc::new(connector),
             runtime,
             observations,
@@ -507,6 +523,9 @@ where
             if !matches!(decision, AuthorizationDecision::Authorized { .. }) {
                 cleanup.paths += 1;
                 if cleaned_sessions.insert((metadata.ingress_id.clone(), metadata.session_id)) {
+                    if matches!(self.config.identity, EgressPathIdentity::Tls(_)) {
+                        self.tickets.retire_session(metadata.session_id);
+                    }
                     cleanup.sessions += 1;
                     let target_count = metadata
                         .controller
@@ -638,7 +657,8 @@ where
                         guard,
                         endpoint_index,
                         stream,
-                        Arc::clone(&self.config.keypair),
+                        self.config.identity.clone(),
+                        Arc::clone(&self.tickets),
                         self.admission.clone(),
                         self.admission_timeout,
                         Arc::clone(&self.config.authorizations),
@@ -716,6 +736,7 @@ where
                 session_id,
                 path_id,
                 active_targets,
+                mode,
                 reply,
             } => {
                 let mut runtime = self
@@ -739,6 +760,13 @@ where
                     .and_then(|session| session.controller.clone());
                 if runtime.sessions.contains_key(&key) && existing.is_none() {
                     self.observations.duplicates.fetch_add(1, Ordering::Relaxed);
+                    self.observations.rejected.fetch_add(1, Ordering::Relaxed);
+                    let _ = reply.send(ClaimDecision::Reject);
+                    return Ok(());
+                }
+                if matches!(mode, Some(PathTlsMode::Bootstrap)) && existing.is_some()
+                    || matches!(mode, Some(PathTlsMode::Join)) && existing.is_none()
+                {
                     self.observations.rejected.fetch_add(1, Ordering::Relaxed);
                     let _ = reply.send(ClaimDecision::Reject);
                     return Ok(());
@@ -1271,6 +1299,7 @@ enum NodeEvent {
         session_id: SessionId,
         path_id: pathchord_core::PathId,
         active_targets: Arc<AtomicU64>,
+        mode: Option<PathTlsMode>,
         reply: oneshot::Sender<ClaimDecision>,
     },
     RegisterController {
@@ -1332,12 +1361,157 @@ impl Drop for RunGuard<'_> {
     }
 }
 
+type EgressTlsStream = tokio_rustls::server::TlsStream<BoxedSessionStream>;
+
+struct TlsCandidate {
+    records: TlsRecordStream<EgressTlsStream>,
+    request: TlsAttach,
+    admission: TlsPathAdmission,
+    fingerprint: [u8; 32],
+    generation: u64,
+    mode: PathTlsMode,
+}
+
+impl TlsCandidate {
+    fn prepare_confirmation(&self) -> Result<Vec<u8>, pathchord_path::PathAdmissionError> {
+        self.request.encode_ready(&self.admission, self.generation)
+    }
+}
+
+enum Candidate {
+    Noise(Box<pathchord_path::EgressAdmittedPath<TcpStream>>),
+    Tls(Box<TlsCandidate>),
+}
+
+impl Candidate {
+    fn ingress_id(&self) -> &[u8] {
+        match self {
+            Self::Noise(path) => path.ingress_id(),
+            Self::Tls(path) => &path.request.ingress_id,
+        }
+    }
+
+    fn session_id(&self) -> SessionId {
+        match self {
+            Self::Noise(path) => path.session_id(),
+            Self::Tls(path) => path.request.session_id,
+        }
+    }
+
+    fn path_id(&self) -> pathchord_core::PathId {
+        match self {
+            Self::Noise(path) => path.path_id(),
+            Self::Tls(path) => path.request.path_id,
+        }
+    }
+
+    fn public_key(&self) -> [u8; 32] {
+        match self {
+            Self::Noise(path) => *path.authenticated_remote_key(),
+            Self::Tls(path) => path.fingerprint,
+        }
+    }
+
+    fn mode(&self) -> Option<PathTlsMode> {
+        match self {
+            Self::Noise(_) => None,
+            Self::Tls(path) => Some(path.mode),
+        }
+    }
+}
+
+async fn accept_tls_candidate(
+    stream: TcpStream,
+    credentials: &PathTlsCredentials,
+    tickets: Arc<SessionTicketStore>,
+    authorizations: &AuthorizationStore,
+    config: &EgressPathAdmissionConfig,
+) -> Result<Candidate, pathchord_path::PathAdmissionError> {
+    use pathchord_path::PathAdmissionError;
+
+    let snapshot = authorizations.snapshot().map_err(std::io::Error::other)?;
+    let pins = Arc::new(PathTlsPins::from_fingerprints(
+        snapshot
+            .records()
+            .filter(|record| record.state == AuthorizationState::Enabled)
+            .map(|record| record.ingress_public_key),
+    ));
+    let server_config = |mode| {
+        credentials
+            .server_config(Arc::clone(&pins), Arc::clone(&tickets), false, mode)
+            .map(Arc::new)
+            .map_err(std::io::Error::other)
+    };
+    let (mode, stream) = accept_path_tls(
+        Box::new(stream) as BoxedSessionStream,
+        server_config(PathTlsMode::Bootstrap)?,
+        server_config(PathTlsMode::Join)?,
+    )
+    .await?;
+    let tls = stream.get_ref().1;
+    let certificate = tls
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .ok_or(PathAdmissionError::MissingResolvedAuthorization)?;
+    let fingerprint =
+        PathTlsCredentials::peer_fingerprint(certificate).map_err(std::io::Error::other)?;
+    let ticket_session = if mode == PathTlsMode::Join {
+        let bytes = tls
+            .received_resumption_data()
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(PathAdmissionError::InvalidSessionAttach)?;
+        Some(SessionId::from_be_bytes(bytes))
+    } else {
+        None
+    };
+    let mut records = TlsRecordStream::new(stream, config.local_limits);
+    let request = TlsAttach::receive(&mut records, config.local_limits, ticket_session).await?;
+    let capabilities = request.capabilities & config.supported_capabilities;
+    if request.egress_id != config.egress_id {
+        return Err(PathAdmissionError::InvalidSessionAttach);
+    }
+    if capabilities & config.required_capabilities != config.required_capabilities {
+        return Err(PathAdmissionError::InvalidCapabilities);
+    }
+    let admission = TlsPathAdmission {
+        session_id: request.session_id,
+        path_id: request.path_id,
+        ready: config.ready_limits.clone(),
+        capabilities,
+        replication_budget_bytes_per_second: request
+            .replication_budget_bytes_per_second
+            .min(config.max_replication_budget_bytes_per_second),
+        limits: config.local_limits,
+        next_frame_seq: 2,
+    };
+    Ok(Candidate::Tls(Box::new(TlsCandidate {
+        records,
+        request,
+        admission,
+        fingerprint,
+        generation: snapshot.generation(),
+        mode,
+    })))
+}
+
+struct TicketRegistration<'a> {
+    store: &'a SessionTicketStore,
+    session_id: SessionId,
+}
+
+impl Drop for TicketRegistration<'_> {
+    fn drop(&mut self) {
+        self.store.retire_session(self.session_id);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_path_task<C>(
     guard: PathTaskGuard,
     endpoint_index: usize,
     stream: TcpStream,
-    keypair: Arc<StaticKeypair>,
+    identity: EgressPathIdentity,
+    tickets: Arc<SessionTicketStore>,
     admission: EgressPathAdmissionConfig,
     admission_timeout: Duration,
     authorizations: Arc<AuthorizationStore>,
@@ -1357,30 +1531,51 @@ async fn run_path_task<C>(
         store: Arc::clone(&authorizations),
     };
     let started = Instant::now();
-    let result = tokio::time::timeout(
-        admission_timeout,
-        accept_path(stream, keypair.private(), &admission, &authorizer),
-    )
+    let result = tokio::time::timeout(admission_timeout, async {
+        match &identity {
+            EgressPathIdentity::Noise(keypair) => {
+                match accept_path(stream, keypair.private(), &admission, &authorizer).await? {
+                    PathAdmissionOutcome::Ready(path) => Ok(Some(Candidate::Noise(Box::new(path)))),
+                    PathAdmissionOutcome::Rejected { .. } => Ok(None),
+                }
+            }
+            EgressPathIdentity::Tls(credentials) => accept_tls_candidate(
+                stream,
+                credentials,
+                Arc::clone(&tickets),
+                &authorizations,
+                &admission,
+            )
+            .await
+            .map(Some),
+        }
+    })
     .await;
-    if let Some(history) = &observations.diagnostics {
-        history.log(if matches!(&result, Ok(Ok(PathAdmissionOutcome::Ready(_)))) { DiagnosticLevel::Debug } else { DiagnosticLevel::Warn }, "path_admission", || {
-            let (outcome, session_id, path_id) = match &result {
-                Ok(Ok(PathAdmissionOutcome::Ready(path))) => ("success", Some(path.session_id().to_string()), Some(path.path_id().to_string())),
-                Ok(Ok(PathAdmissionOutcome::Rejected { .. })) => ("rejected", None, None),
-                Ok(Err(_)) => ("error", None, None),
-                Err(_) => ("timeout", None, None),
-            };
-            serde_json::json!({"outcome":outcome,"attempt_id":token,"session_id":session_id,"path_id":path_id,
-                "egress_endpoint_index":endpoint_index,"elapsed_ms":started.elapsed().as_millis() as u64})
-        });
-    }
     let attribution = PathAttribution {
         egress_endpoint_index: Some(endpoint_index),
         ..PathAttribution::default()
     };
+    if let Some(history) = &observations.diagnostics {
+        let level = if matches!(&result, Ok(Ok(Some(_)))) {
+            DiagnosticLevel::Debug
+        } else {
+            DiagnosticLevel::Warn
+        };
+        history.log(level, "path_admission", || {
+            let (outcome, session, path) = match &result {
+                Ok(Ok(Some(path))) => ("success", Some(path.session_id().to_string()), Some(path.path_id().to_string())),
+                Ok(Ok(None)) => ("rejected", None, None),
+                Ok(Err(_)) => ("error", None, None),
+                Err(_) => ("timeout", None, None),
+            };
+            serde_json::json!({"outcome":outcome,"attempt_id":token,
+                "session_id":session,"path_id":path,
+                "egress_endpoint_index":endpoint_index,"elapsed_ms":started.elapsed().as_millis() as u64})
+        });
+    }
     let path = match result {
-        Ok(Ok(PathAdmissionOutcome::Ready(path))) => path,
-        Ok(Ok(PathAdmissionOutcome::Rejected { .. })) => {
+        Ok(Ok(Some(path))) => path,
+        Ok(Ok(None)) => {
             let _ = events.send(NodeEvent::Rejected);
             return;
         }
@@ -1393,9 +1588,10 @@ async fn run_path_task<C>(
         let _ = events.send(NodeEvent::Failed);
         return;
     };
-    let ingress_public_key = *path.authenticated_remote_key();
+    let ingress_public_key = path.public_key();
     let session_id = path.session_id();
     let path_id = path.path_id();
+    let mode = path.mode();
     let (claim, claimed) = oneshot::channel();
     if events
         .send(NodeEvent::Claim {
@@ -1405,6 +1601,7 @@ async fn run_path_task<C>(
             session_id,
             path_id,
             active_targets: Arc::clone(&active_targets),
+            mode,
             reply: claim,
         })
         .is_err()
@@ -1422,32 +1619,64 @@ async fn run_path_task<C>(
     };
     match claimed.await.unwrap_or(ClaimDecision::Reject) {
         ClaimDecision::New => {
-            let handle = match EgressSessionHandle::start_observed(
-                path,
-                factory,
-                TokioUdpTargetFactory {
-                    remote_dns_only,
-                    target_slots: Arc::clone(&target_slots),
-                    session_targets: Arc::clone(&active_targets),
-                    global_targets: Arc::clone(&observations.active_targets),
-                },
-                session_status,
-                status_provider,
-                target_slots,
-                observations
-                    .diagnostics
-                    .as_ref()
-                    .map(|history| SessionDiagnostics {
-                        history: Arc::clone(history),
-                        egress_id: String::from_utf8_lossy(&admission.egress_id).into_owned(),
-                        attribution: Some(attribution),
-                    }),
-            ) {
-                Ok(handle) => handle,
-                Err(_) => {
-                    let _ = events.send(NodeEvent::Failed);
+            let udp_factory = TokioUdpTargetFactory {
+                remote_dns_only,
+                target_slots: Arc::clone(&target_slots),
+                session_targets: Arc::clone(&active_targets),
+                global_targets: Arc::clone(&observations.active_targets),
+            };
+            let diagnostics = observations
+                .diagnostics
+                .as_ref()
+                .map(|history| SessionDiagnostics {
+                    history: Arc::clone(history),
+                    egress_id: String::from_utf8_lossy(&admission.egress_id).into_owned(),
+                    attribution: Some(attribution),
+                });
+            let _ticket_registration = if mode.is_some() {
+                if !tickets.open_session(session_id) {
+                    let _ = events.send(NodeEvent::Rejected);
                     return;
                 }
+                Some(TicketRegistration {
+                    store: &tickets,
+                    session_id,
+                })
+            } else {
+                None
+            };
+            let handle = match path {
+                Candidate::Noise(path) => EgressSessionHandle::start_observed(
+                    *path,
+                    factory,
+                    udp_factory,
+                    session_status,
+                    status_provider,
+                    target_slots,
+                    diagnostics,
+                ),
+                Candidate::Tls(path) => {
+                    let Ok(confirmation) = path.prepare_confirmation() else {
+                        let _ = events.send(NodeEvent::Failed);
+                        return;
+                    };
+                    EgressSessionHandle::start_tls(
+                        path.records.into_inner(),
+                        path.admission,
+                        confirmation,
+                        Arc::clone(&tickets),
+                        factory,
+                        Some(Arc::new(udp_factory)),
+                        session_status,
+                        Some(status_provider),
+                        Some(target_slots),
+                        diagnostics,
+                    )
+                }
+            };
+            let Ok(handle) = handle else {
+                let _ = events.send(NodeEvent::Failed);
+                return;
             };
             let controller = handle.controller();
             if events
@@ -1477,11 +1706,34 @@ async fn run_path_task<C>(
             }
         }
         ClaimDecision::Existing(controller) => {
-            if controller
-                .add_path_observed(path, MultipathPathObservation::default(), Some(attribution))
-                .await
-                .is_err()
-            {
+            let attached = match path {
+                Candidate::Noise(path) => {
+                    controller
+                        .add_path_observed(
+                            *path,
+                            MultipathPathObservation::default(),
+                            Some(attribution),
+                        )
+                        .await
+                }
+                Candidate::Tls(path) => {
+                    let Ok(confirmation) = path.prepare_confirmation() else {
+                        let _ = events.send(NodeEvent::Failed);
+                        return;
+                    };
+                    controller
+                        .add_tls_path(
+                            path.records.into_inner(),
+                            path.admission,
+                            confirmation,
+                            Arc::clone(&tickets),
+                            MultipathPathObservation::default(),
+                            Some(attribution),
+                        )
+                        .await
+                }
+            };
+            if attached.is_err() {
                 let _ = events.send(NodeEvent::Failed);
                 return;
             }
@@ -1501,6 +1753,7 @@ fn session_end_reason(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::Io(_) => "io",
         SessionRuntimeError::PathWriteTimeout { .. } => "write_timeout",
         SessionRuntimeError::Noise(_) => "noise",
+        SessionRuntimeError::Tls(_) => "tls_record_error",
         SessionRuntimeError::Frame(_) => "frame",
         SessionRuntimeError::Message(_) => "message",
         SessionRuntimeError::Reliability(_) => "reliability",
@@ -1902,7 +2155,7 @@ mod tests {
         EgressNodeConfig {
             binds: vec!["127.0.0.1:0".parse().expect("bind address")],
             egress_id: "runtime-egress".to_owned(),
-            keypair,
+            identity: EgressPathIdentity::Noise(keypair),
             authorizations: store,
             protocol_limits: ProtocolLimits::default(),
             ready_limits: PathReady {
@@ -2463,6 +2716,7 @@ mod tests {
             session_id: SessionId::new(1),
             path_id: pathchord_core::PathId::new(1),
             active_targets: Arc::new(AtomicU64::new(0)),
+            mode: None,
             reply,
         })
         .unwrap();

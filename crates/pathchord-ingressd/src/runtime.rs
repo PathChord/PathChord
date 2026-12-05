@@ -236,7 +236,7 @@ pub async fn run_ingress_service(
         None if layout.identity.try_exists()? || !policy_config.egresses.is_empty() => {
             load_identity(&layout.identity)?
         }
-        None => generate_static_keypair()?,
+        None => generate_static_keypair()?.into(),
     };
     let ingress_id = settings
         .and_then(|spec| spec.ingress_id.clone())
@@ -1824,18 +1824,28 @@ fn parse_bind(host: &str, port: u16) -> Option<std::net::SocketAddr> {
     value.parse().ok()
 }
 
-fn load_identity(path: &std::path::Path) -> Result<StaticKeypair, ServiceError> {
-    pathchord_config::read_identity_key(path)
-        .map(|key| StaticKeypair::from_private(*key))
-        .map_err(|error| match error {
-            pathchord_config::PrivateFileError::Invalid
-            | pathchord_config::PrivateFileError::TooLarge
-            | pathchord_config::PrivateFileError::InvalidUtf8 => ServiceError::InvalidIdentity,
-            pathchord_config::PrivateFileError::InsecurePermissions => {
-                ServiceError::InsecureIdentityPermissions
-            }
-            pathchord_config::PrivateFileError::Io(err) => ServiceError::IdentityIo(err),
-        })
+fn load_identity(
+    path: &std::path::Path,
+) -> Result<pathchord_ingress::IngressPathIdentity, ServiceError> {
+    use pathchord_config::PathIdentityFile;
+
+    let identity = pathchord_config::read_path_identity(path).map_err(|error| match error {
+        pathchord_config::PrivateFileError::Invalid
+        | pathchord_config::PrivateFileError::TooLarge
+        | pathchord_config::PrivateFileError::InvalidUtf8 => ServiceError::InvalidIdentity,
+        pathchord_config::PrivateFileError::InsecurePermissions => {
+            ServiceError::InsecureIdentityPermissions
+        }
+        pathchord_config::PrivateFileError::Io(err) => ServiceError::IdentityIo(err),
+    })?;
+    match identity {
+        PathIdentityFile::Noise(key) => Ok(pathchord_ingress::IngressPathIdentity::Noise(
+            StaticKeypair::from_private(*key),
+        )),
+        PathIdentityFile::Tls(pem) => pathchord_path::PathTlsCredentials::from_pem(&pem)
+            .map(pathchord_ingress::IngressPathIdentity::Tls)
+            .map_err(|_| ServiceError::InvalidIdentity),
+    }
 }
 
 fn load_web_token(path: &std::path::Path) -> Result<WebBearerToken, ServiceError> {

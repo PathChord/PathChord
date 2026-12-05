@@ -230,6 +230,10 @@ contracts. UDP flows through an Egress require its UDP capability and a TCP
 Transit Path; ordinary third-party UDP routing additionally requires native
 UDP support from the selected node.
 
+### TLS 1.3 v2 enrollment
+
+Generate a self-signed ML-DSA-65 certificate and its PKCS#8 private key on each role's host. Write `PATHCHORD-IDENTITY-V2` on the first line of the identity file, followed by the PEM certificate and PEM private key. Set Unix permissions to `0600` and use the same `--identity` option shown above. Use the corresponding public-key fingerprint for Ingress's Egress `publicKey` and the Ingress key enrolled on Egress. Calculate SHA-256 over the 1,952 raw public-key bytes and encode it as unpadded base64url. Switch both roles to v2 identities together. [Configuration contract](../../openspec/changes/session-authenticated-path-rotation/specs/configuration/spec.md)
+
 ## Credentials, management, and shutdown
 
 Listener and node secrets are stored in private JSON files named by opaque

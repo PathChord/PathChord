@@ -14,11 +14,12 @@ use pathchord_path::diagnostics::{
     DiagnosticHistory, DiagnosticLevel, DiagnosticRole, DiagnosticSnapshot, PathAttribution,
 };
 use pathchord_path::{
-    AutoscaleDecision, AutoscaleInput, DEFAULT_MAX_SESSION_PATHS, IngressPathAdmissionConfig,
-    IngressSessionHandle, MultipathConfig, MultipathPathObservation, OpenStreamError, OpenUdpError,
-    PathAdmissionError, PathAdmissionOutcome, PathAutoscaler, PathAutoscalerConfig,
-    PathEconomicStatus, PathQualitySnapshot, SessionDiagnostics, SessionRuntimeError,
-    SessionSnapshot, dial_path,
+    AutoscaleDecision, AutoscaleInput, BoxedSessionStream, DEFAULT_MAX_SESSION_PATHS,
+    IngressPathAdmissionConfig, IngressSessionHandle, MultipathConfig, MultipathPathObservation,
+    OpenStreamError, OpenUdpError, PathAdmissionError, PathAdmissionOutcome, PathAutoscaler,
+    PathAutoscalerConfig, PathEconomicStatus, PathQualitySnapshot, PathTlsCredentials, PathTlsMode,
+    PathTlsPins, SessionDiagnostics, SessionRuntimeError, SessionSnapshot, TlsAttach,
+    TlsPathAdmission, TlsRecordStream, connect_path_tls, dial_path,
 };
 use pathchord_policy::{
     CompiledPolicy, EgressConfig, EgressId, EgressRouteCandidate, EgressRuntimeStatus, Evaluation,
@@ -84,9 +85,15 @@ impl std::fmt::Debug for PreparedStaticReload {
 }
 
 #[derive(Debug)]
+pub enum IngressPathIdentity {
+    Noise(StaticKeypair),
+    Tls(PathTlsCredentials),
+}
+
+#[derive(Debug)]
 pub struct IngressDataPlaneConfig {
     pub ingress_id: String,
-    pub identity: StaticKeypair,
+    pub identity: IngressPathIdentity,
     pub policy: ValidatedPolicySnapshot,
     pub path_connect_timeout: Duration,
 }
@@ -94,14 +101,37 @@ pub struct IngressDataPlaneConfig {
 impl IngressDataPlaneConfig {
     pub fn new(
         ingress_id: impl Into<String>,
-        identity: StaticKeypair,
+        identity: impl Into<IngressPathIdentity>,
         policy: ValidatedPolicySnapshot,
     ) -> Self {
         Self {
             ingress_id: ingress_id.into(),
-            identity,
+            identity: identity.into(),
             policy,
             path_connect_timeout: DEFAULT_PATH_CONNECT_TIMEOUT,
+        }
+    }
+}
+
+impl From<StaticKeypair> for IngressPathIdentity {
+    fn from(identity: StaticKeypair) -> Self {
+        Self::Noise(identity)
+    }
+}
+
+enum DialedPath {
+    Noise(Box<pathchord_path::IngressAdmittedPath<pathchord_transit::BoxedTransitConnection>>),
+    Tls(
+        Box<tokio_rustls::client::TlsStream<BoxedSessionStream>>,
+        TlsPathAdmission,
+    ),
+}
+
+impl DialedPath {
+    fn path_id(&self) -> PathId {
+        match self {
+            Self::Noise(path) => path.path_id(),
+            Self::Tls(_, admission) => admission.path_id,
         }
     }
 }
@@ -222,6 +252,7 @@ struct SessionSlot {
     egress: EgressConfig,
     session: Mutex<Option<AdmittedSession>>,
     dial_gate: Mutex<()>,
+    tls_session: Mutex<Option<(SessionId, rustls::ClientConfig)>>,
     transit_paths: Mutex<BTreeMap<TransitProxyId, BTreeSet<PathId>>>,
     draining_paths: Mutex<BTreeMap<PathId, (TransitProxyId, Instant)>>,
     autoscaler: Mutex<PathAutoscaler>,
@@ -273,6 +304,7 @@ impl SessionSlot {
             egress,
             session: Mutex::new(None),
             dial_gate: Mutex::new(()),
+            tls_session: Mutex::new(None),
             transit_paths: Mutex::new(BTreeMap::new()),
             draining_paths: Mutex::new(BTreeMap::new()),
             autoscaler: Mutex::new(
@@ -452,7 +484,7 @@ impl AdmissionChanges {
 pub struct IngressDataPlane {
     diagnostics: Arc<DiagnosticHistory>,
     ingress_id: String,
-    identity: Arc<StaticKeypair>,
+    identity: IngressPathIdentity,
     compiled: RwLock<CompiledPolicy>,
     generation: std::sync::atomic::AtomicU64,
     egresses: BTreeMap<EgressId, EgressConfig>,
@@ -584,7 +616,7 @@ impl IngressDataPlane {
         )?);
         Ok(Self {
             ingress_id: config.ingress_id,
-            identity: Arc::new(config.identity),
+            identity: config.identity,
             compiled: RwLock::new(compiled),
             generation: std::sync::atomic::AtomicU64::new(generation.get()),
             egresses,
@@ -2744,6 +2776,7 @@ impl IngressDataPlane {
             return Ok((Arc::clone(session), path_id));
         }
         slot.session.lock().await.take();
+        slot.tls_session.lock().await.take();
         self.admission_changes.mark(egress_id);
         slot.transit_paths.lock().await.clear();
         slot.draining_paths.lock().await.clear();
@@ -2772,15 +2805,21 @@ impl IngressDataPlane {
         let endpoint = attribution.egress_endpoint_index;
         let changes = Arc::clone(&self.admission_changes);
         let changed_egress = egress_id.clone();
-        let session = Arc::new(IngressSessionHandle::start_with_admission_observer(
-            path,
-            Some(SessionDiagnostics {
-                history: Arc::clone(&self.diagnostics),
-                egress_id: egress_id.as_str().to_owned(),
-                attribution: Some(attribution),
-            }),
-            Some(Box::new(move || changes.mark(&changed_egress))),
-        )?);
+        let diagnostics = Some(SessionDiagnostics {
+            history: Arc::clone(&self.diagnostics),
+            egress_id: egress_id.as_str().to_owned(),
+            attribution: Some(attribution),
+        });
+        let observer =
+            Some(Box::new(move || changes.mark(&changed_egress)) as Box<dyn Fn() + Send + Sync>);
+        let session = Arc::new(match path {
+            DialedPath::Noise(path) => {
+                IngressSessionHandle::start_with_admission_observer(*path, diagnostics, observer)
+            }
+            DialedPath::Tls(stream, admission) => {
+                IngressSessionHandle::start_tls(*stream, admission, diagnostics, observer)
+            }
+        }?);
         let weight = slot
             .eligible_transits
             .lock()
@@ -2882,7 +2921,7 @@ impl IngressDataPlane {
         slot: &SessionSlot,
         session: &IngressSessionHandle,
         transit: &TransitProxyId,
-        path: pathchord_path::IngressAdmittedPath<pathchord_transit::BoxedTransitConnection>,
+        path: DialedPath,
         attribution: PathAttribution,
     ) -> Result<(), DataPlaneError> {
         let path_id = path.path_id();
@@ -2895,16 +2934,22 @@ impl IngressDataPlane {
             .copied()
             .unwrap_or(10_000)
             .clamp(1, 10_000) as u16;
-        session
-            .add_path_observed(
-                path,
-                MultipathPathObservation {
-                    weight_basis_points: weight,
-                    ..MultipathPathObservation::default()
-                },
-                Some(attribution),
-            )
-            .await?;
+        let observation = MultipathPathObservation {
+            weight_basis_points: weight,
+            ..MultipathPathObservation::default()
+        };
+        match path {
+            DialedPath::Noise(path) => {
+                session
+                    .add_path_observed(*path, observation, Some(attribution))
+                    .await?
+            }
+            DialedPath::Tls(stream, admission) => {
+                session
+                    .add_tls_path(*stream, admission, observation, Some(attribution))
+                    .await?
+            }
+        }
         slot.transit_paths
             .lock()
             .await
@@ -2930,13 +2975,7 @@ impl IngressDataPlane {
         session_id: SessionId,
         path_id: PathId,
         dial_timeout: Duration,
-    ) -> Result<
-        (
-            pathchord_path::IngressAdmittedPath<pathchord_transit::BoxedTransitConnection>,
-            PathAttribution,
-        ),
-        DataPlaneError,
-    > {
+    ) -> Result<(DialedPath, PathAttribution), DataPlaneError> {
         let (adapter, mut attribution) = {
             let configs = self.transit_configs.read().await;
             let dynamic = self.dynamic_transit_configs.read().await;
@@ -3042,7 +3081,7 @@ impl IngressDataPlane {
             let started = Instant::now();
             let outcome = match timeout(
                 remaining,
-                dial_path(io, self.identity.private(), &responder_key, &admission),
+                self.dial_admitted_path(io, slot, &responder_key, &admission),
             )
             .await
             {
@@ -3078,6 +3117,91 @@ impl IngressDataPlane {
         Err(last_error.unwrap_or_else(|| {
             DataPlaneError::TransitUnavailable(slot.egress.id.as_str().to_owned())
         }))
+    }
+
+    async fn dial_admitted_path(
+        &self,
+        io: pathchord_transit::BoxedTransitConnection,
+        slot: &SessionSlot,
+        responder_key: &[u8; 32],
+        config: &IngressPathAdmissionConfig,
+    ) -> Result<PathAdmissionOutcome<DialedPath>, PathAdmissionError> {
+        let credentials = match &self.identity {
+            IngressPathIdentity::Noise(identity) => {
+                return Ok(
+                    match dial_path(io, identity.private(), responder_key, config).await? {
+                        PathAdmissionOutcome::Ready(path) => {
+                            PathAdmissionOutcome::Ready(DialedPath::Noise(Box::new(path)))
+                        }
+                        PathAdmissionOutcome::Rejected { error, reason } => {
+                            PathAdmissionOutcome::Rejected { error, reason }
+                        }
+                    },
+                );
+            }
+            IngressPathIdentity::Tls(credentials) => credentials,
+        };
+        let existing = slot
+            .tls_session
+            .lock()
+            .await
+            .as_ref()
+            .filter(|(id, _)| *id == config.session_id)
+            .map(|(_, client)| client.clone());
+        let (mode, client) = if let Some(client) = existing {
+            (PathTlsMode::Join, client)
+        } else {
+            let pins = Arc::new(PathTlsPins::from_fingerprints([*responder_key]));
+            (
+                PathTlsMode::Bootstrap,
+                credentials
+                    .client_config(pins, false)
+                    .map_err(std::io::Error::other)?,
+            )
+        };
+        let result = connect_path_tls(Box::new(io) as BoxedSessionStream, &client, mode).await;
+        if result.is_err()
+            && mode == PathTlsMode::Join
+            && let Some(session) = slot.session_handle().await
+            && session.admission_summary().session_id == config.session_id
+        {
+            session.request_tls_tickets();
+        }
+        let stream = result?;
+        let mut records = TlsRecordStream::new(stream, config.local_limits);
+        let attach = TlsAttach {
+            ingress_id: config.ingress_id.clone(),
+            egress_id: config.egress_id.clone(),
+            session_id: config.session_id,
+            path_id: config.path_id,
+            capabilities: config.offered_capabilities,
+            replication_budget_bytes_per_second: config.replication_budget_bytes_per_second,
+        };
+        attach.send(&mut records, config.local_limits).await?;
+        Ok(
+            match attach
+                .receive_ready(
+                    &mut records,
+                    config.local_limits,
+                    config.required_capabilities,
+                    2,
+                )
+                .await?
+            {
+                PathAdmissionOutcome::Ready(admission) => {
+                    if mode == PathTlsMode::Bootstrap {
+                        *slot.tls_session.lock().await = Some((config.session_id, client));
+                    }
+                    PathAdmissionOutcome::Ready(DialedPath::Tls(
+                        Box::new(records.into_inner()),
+                        admission,
+                    ))
+                }
+                PathAdmissionOutcome::Rejected { error, reason } => {
+                    PathAdmissionOutcome::Rejected { error, reason }
+                }
+            },
+        )
     }
 
     async fn refresh_runtime(&self) {

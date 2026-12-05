@@ -3,7 +3,9 @@
 mod layout;
 mod private_file;
 mod transaction;
-pub use private_file::{PrivateFileError, read_identity_key, read_web_token};
+pub use private_file::{
+    PathIdentityFile, PrivateFileError, read_identity_key, read_path_identity, read_web_token,
+};
 pub use transaction::{ResourceChange, SourceTransaction};
 
 pub use layout::{Role, RoleLayout, SelectedSource, SourceOrigin};

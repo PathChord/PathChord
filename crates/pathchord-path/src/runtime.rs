@@ -30,8 +30,8 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 mod path_io;
 use path_io::{
-    PathEvent, PathIo, PathWrite, PathWriteProgress, RecordEmission, StreamEmission, UdpWrite,
-    WriteCredits,
+    PathEvent, PathIo, PathRecords, PathWrite, PathWriteProgress, RecordEmission, StreamEmission,
+    UdpWrite, WriteCredits,
 };
 #[cfg(test)]
 use path_io::{RecordReader, record_reader_loop};
@@ -475,6 +475,8 @@ pub enum SessionRuntimeError {
     Io(#[from] std::io::Error),
     #[error("Session Noise record failed: {0}")]
     Noise(#[from] NoiseError),
+    #[error("Session TLS record failed: {0}")]
+    Tls(#[from] crate::TlsRecordStreamError),
     #[error("Session frame failed: {0}")]
     Frame(#[from] FrameCodecError),
     #[error("Session message failed: {0}")]
@@ -617,12 +619,41 @@ impl IngressSessionHandle {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        let session_id = path.session_id();
-        let path_id = path.path_id();
-        let ready = path.limits().clone();
-        let capabilities = path.negotiated_capabilities();
-        let session_replication_budget_bytes = path.replication_budget_bytes_per_second();
-        let records = path.into_transport();
+        Self::start_inner(
+            ErasedAdmittedPath::from_ingress(path),
+            diagnostics,
+            observer,
+        )
+    }
+
+    /// Start ownership of the first authorized TLS Path of a v2 Session.
+    pub fn start_tls(
+        io: tokio_rustls::client::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        diagnostics: Option<SessionDiagnostics>,
+        observer: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, SessionRuntimeError> {
+        Self::start_inner(
+            ErasedAdmittedPath::from_tls(Box::new(io), admission, None, Vec::new()),
+            diagnostics,
+            observer,
+        )
+    }
+
+    fn start_inner(
+        path: ErasedAdmittedPath,
+        diagnostics: Option<SessionDiagnostics>,
+        observer: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, SessionRuntimeError> {
+        let ErasedAdmittedPath {
+            session_id,
+            path_id,
+            ready,
+            capabilities,
+            records,
+            replication_budget_bytes_per_second: session_replication_budget_bytes,
+            ..
+        } = path;
         let buffer_limit = runtime_buffer_limit(&ready)?;
         let stream_capacity = buffer_limit.clamp(1, 64 * 1024);
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
@@ -840,16 +871,23 @@ impl IngressSessionHandle {
     {
         let mut path = ErasedAdmittedPath::from_ingress(path);
         path.attribution = attribution;
-        let (reply, result) = oneshot::channel();
-        self.commands
-            .send(IngressCommand::AddPath {
-                path: Box::new(path),
-                observation,
-                reply,
-            })
-            .await
-            .map_err(|_| SessionRuntimeError::PathClosed)?;
-        result.await.map_err(|_| SessionRuntimeError::PathClosed)?
+        enqueue_path(&self.commands, path, observation).await
+    }
+
+    pub fn request_tls_tickets(&self) {
+        let _ = self.commands.try_send(IngressCommand::RequestTickets);
+    }
+
+    /// Install an authorized replacement within the existing v2 Session.
+    pub async fn add_tls_path(
+        &self,
+        io: tokio_rustls::client::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        observation: MultipathPathObservation,
+        attribution: Option<PathAttribution>,
+    ) -> Result<(), SessionRuntimeError> {
+        let path = ErasedAdmittedPath::from_tls(Box::new(io), admission, attribution, Vec::new());
+        enqueue_path(&self.commands, path, observation).await
     }
 
     pub async fn add_replacement_path<S>(
@@ -1040,16 +1078,22 @@ impl EgressSessionController {
     {
         let mut path = ErasedAdmittedPath::from_egress(path);
         path.attribution = attribution;
-        let (reply, result) = oneshot::channel();
-        self.commands
-            .send(IngressCommand::AddPath {
-                path: Box::new(path),
-                observation,
-                reply,
-            })
-            .await
-            .map_err(|_| SessionRuntimeError::PathClosed)?;
-        result.await.map_err(|_| SessionRuntimeError::PathClosed)?
+        enqueue_path(&self.commands, path, observation).await
+    }
+
+    /// Install an authorized replacement within the existing v2 Session.
+    pub async fn add_tls_path(
+        &self,
+        io: tokio_rustls::server::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        confirmation: Vec<u8>,
+        tickets: Arc<crate::SessionTicketStore>,
+        observation: MultipathPathObservation,
+        attribution: Option<PathAttribution>,
+    ) -> Result<(), SessionRuntimeError> {
+        let path =
+            ErasedAdmittedPath::from_egress_tls(io, admission, attribution, confirmation, tickets);
+        enqueue_path(&self.commands, path, observation).await
     }
 
     pub async fn drain_path(&self, path_id: PathId) -> Result<(), SessionRuntimeError> {
@@ -1259,6 +1303,51 @@ impl EgressSessionHandle {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
         F: EgressStreamFactory,
     {
+        Self::start_records(
+            ErasedAdmittedPath::from_egress(path),
+            factory,
+            udp_factory,
+            egress_status,
+            status_provider,
+            target_open_slots,
+            diagnostics,
+        )
+    }
+
+    /// Start ownership of the first authorized TLS Path of a v2 Session.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_tls<F: EgressStreamFactory>(
+        io: tokio_rustls::server::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        confirmation: Vec<u8>,
+        tickets: Arc<crate::SessionTicketStore>,
+        factory: F,
+        udp_factory: Option<Arc<dyn UdpTargetFactory>>,
+        status: EgressStatusConfig,
+        provider: Option<Arc<dyn EgressStatusProvider>>,
+        target_slots: Option<Arc<Semaphore>>,
+        diagnostics: Option<SessionDiagnostics>,
+    ) -> Result<Self, SessionRuntimeError> {
+        Self::start_records(
+            ErasedAdmittedPath::from_egress_tls(io, admission, None, confirmation, tickets),
+            factory,
+            udp_factory,
+            status,
+            provider,
+            target_slots,
+            diagnostics,
+        )
+    }
+
+    fn start_records<F: EgressStreamFactory>(
+        path: ErasedAdmittedPath,
+        factory: F,
+        udp_factory: Option<Arc<dyn UdpTargetFactory>>,
+        egress_status: EgressStatusConfig,
+        status_provider: Option<Arc<dyn EgressStatusProvider>>,
+        target_open_slots: Option<Arc<Semaphore>>,
+        diagnostics: Option<SessionDiagnostics>,
+    ) -> Result<Self, SessionRuntimeError> {
         if egress_status.capacity_bps == 0
             || egress_status.max_inbound_target_connections == 0
             || egress_status.traffic_multiplier_basis_points == 0
@@ -1270,12 +1359,15 @@ impl EgressSessionHandle {
                 egress_status.max_inbound_target_connections,
             )))
         });
-        let session_id = path.session_id();
-        let path_id = path.path_id();
-        let ready = path.limits().clone();
-        let capabilities = path.negotiated_capabilities();
-        let session_replication_budget_bytes = path.replication_budget_bytes_per_second();
-        let records = path.into_transport();
+        let ErasedAdmittedPath {
+            session_id,
+            path_id,
+            ready,
+            capabilities,
+            records,
+            replication_budget_bytes_per_second: session_replication_budget_bytes,
+            ..
+        } = path;
         let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshot_tx, snapshots) = watch::channel(initial);
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
@@ -1360,6 +1452,7 @@ struct SessionActorInit {
 }
 
 enum IngressCommand {
+    RequestTickets,
     OpenTcp {
         target: TargetEndpoint,
         io: BoxedSessionStream,
@@ -1406,6 +1499,19 @@ enum IngressCommand {
     Shutdown,
 }
 
+/// Metadata for an authorized Path immediately after v2 admission.
+#[derive(Clone, Debug)]
+pub struct TlsPathAdmission {
+    pub session_id: SessionId,
+    pub path_id: PathId,
+    pub ready: pathchord_core::PathReady,
+    pub capabilities: u64,
+    pub replication_budget_bytes_per_second: u64,
+    pub limits: ProtocolLimits,
+    /// First outbound frame number after the admission frames on this Path.
+    pub next_frame_seq: u64,
+}
+
 struct ErasedAdmittedPath {
     attribution: Option<PathAttribution>,
     capabilities: u64,
@@ -1413,10 +1519,54 @@ struct ErasedAdmittedPath {
     session_id: SessionId,
     path_id: PathId,
     ready: pathchord_core::PathReady,
-    records: NoiseRecordStream<BoxedSessionStream>,
+    records: PathRecords<BoxedSessionStream>,
 }
 
 impl ErasedAdmittedPath {
+    fn from_tls(
+        io: BoxedSessionStream,
+        admission: TlsPathAdmission,
+        attribution: Option<PathAttribution>,
+        preface: Vec<u8>,
+    ) -> Self {
+        Self {
+            attribution,
+            capabilities: admission.capabilities,
+            replication_budget_bytes_per_second: admission.replication_budget_bytes_per_second,
+            session_id: admission.session_id,
+            path_id: admission.path_id,
+            ready: admission.ready,
+            records: PathRecords::Tls {
+                io,
+                limits: admission.limits,
+                next_frame_seq: admission.next_frame_seq,
+                preface,
+                ticket_refill: None,
+            },
+        }
+    }
+
+    fn from_egress_tls(
+        io: tokio_rustls::server::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        attribution: Option<PathAttribution>,
+        confirmation: Vec<u8>,
+        tickets: Arc<crate::SessionTicketStore>,
+    ) -> Self {
+        let refill = Arc::new(crate::tls_records::TicketRefill::default());
+        let io = crate::tls_records::TicketIssuer::new(
+            io,
+            admission.session_id,
+            Arc::clone(&refill),
+            tickets,
+        );
+        let mut path = Self::from_tls(Box::new(io), admission, attribution, confirmation);
+        if let PathRecords::Tls { ticket_refill, .. } = &mut path.records {
+            *ticket_refill = Some(refill);
+        }
+        path
+    }
+
     fn from_ingress<S>(path: IngressAdmittedPath<S>) -> Self
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -1436,7 +1586,7 @@ impl ErasedAdmittedPath {
             session_id,
             path_id,
             ready,
-            records: NoiseRecordStream::new(Box::new(io), noise, limits),
+            records: PathRecords::Noise(NoiseRecordStream::new(Box::new(io), noise, limits)),
         }
     }
 
@@ -1459,9 +1609,26 @@ impl ErasedAdmittedPath {
             session_id,
             path_id,
             ready,
-            records: NoiseRecordStream::new(Box::new(io), noise, limits),
+            records: PathRecords::Noise(NoiseRecordStream::new(Box::new(io), noise, limits)),
         }
     }
+}
+
+async fn enqueue_path(
+    commands: &mpsc::Sender<IngressCommand>,
+    path: ErasedAdmittedPath,
+    observation: MultipathPathObservation,
+) -> Result<(), SessionRuntimeError> {
+    let (reply, result) = oneshot::channel();
+    commands
+        .send(IngressCommand::AddPath {
+            path: Box::new(path),
+            observation,
+            reply,
+        })
+        .await
+        .map_err(|_| SessionRuntimeError::PathClosed)?;
+    result.await.map_err(|_| SessionRuntimeError::PathClosed)?
 }
 
 struct PendingIngressOpen {
@@ -1806,6 +1973,7 @@ struct SessionActor {
     next_udp_association_id: u64,
     udp_send_sequences: HashMap<u64, u64>,
     udp_factory: Option<Arc<dyn UdpTargetFactory>>,
+    uses_tls: bool,
     udp_limits: ProtocolLimits,
     session_id: SessionId,
     path_id: PathId,
@@ -1831,7 +1999,7 @@ struct SessionActor {
 
 impl SessionActor {
     fn new<S>(
-        records: NoiseRecordStream<S>,
+        records: impl Into<PathRecords<S>>,
         init: SessionActorInit,
     ) -> Result<Self, SessionRuntimeError>
     where
@@ -1853,6 +2021,8 @@ impl SessionActor {
             target_open_slots,
         } = init;
         let buffer_limit = runtime_buffer_limit(&ready)?;
+        let records = records.into();
+        let uses_tls = matches!(&records, PathRecords::Tls { .. });
         let limits = records.limits();
         let chunk_limit = usize::try_from(ready.max_frame_payload)
             .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?
@@ -1966,6 +2136,7 @@ impl SessionActor {
             next_udp_association_id: 1,
             udp_send_sequences: HashMap::new(),
             udp_factory,
+            uses_tls,
             udp_limits,
             session_id,
             path_id,
@@ -2243,6 +2414,12 @@ impl SessionActor {
         command: IngressCommand,
     ) -> Result<bool, SessionRuntimeError> {
         match command {
+            IngressCommand::RequestTickets => {
+                if self.uses_tls && !self.is_closing() {
+                    self.send_message(Message::TicketRefill).await?;
+                }
+                Ok(false)
+            }
             IngressCommand::Shutdown => {
                 self.send_session_control(
                     Message::SessionClose(SessionClose {
@@ -2678,7 +2855,8 @@ impl SessionActor {
         if path.session_id != self.session_id {
             return Err(SessionRuntimeError::WrongSession);
         }
-        if path.records.limits() != self.limits
+        if matches!(&path.records, PathRecords::Tls { .. }) != self.uses_tls
+            || path.records.limits() != self.limits
             || path.ready.max_frame_payload < (self.chunk_size + FRAME_OVERHEAD_RESERVE) as u64
             || (self.capabilities & CAPABILITY_UDP_SESSION != 0
                 && path.ready.max_frame_payload < self.udp_limits.max_frame_payload() as u64)
@@ -3818,6 +3996,19 @@ impl SessionActor {
             None,
         );
         match message {
+            Message::TicketRefill => {
+                let Some(refill) = self
+                    .path_io
+                    .get(&path_id)
+                    .and_then(|io| io.ticket_refill.as_ref())
+                else {
+                    return Err(SessionRuntimeError::UnexpectedFrame(
+                        FrameType::TicketRefill,
+                    ));
+                };
+                refill.request();
+                Ok(false)
+            }
             Message::SessionControl(control) => self.handle_session_control(path_id, control).await,
             Message::SessionControlCancel(cancel) => {
                 self.queue_session_control(path_id, SessionControlEntry::Cancel(cancel))
@@ -6675,7 +6866,7 @@ mod tests {
             path_id,
             RecordReader {
                 io: egress_io,
-                noise: Arc::new(Mutex::new(receive_noise)),
+                noise: Some(Arc::new(Mutex::new(receive_noise))),
                 limits,
             },
             events_tx,

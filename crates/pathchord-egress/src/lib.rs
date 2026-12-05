@@ -20,7 +20,9 @@ pub use authorization_store::{
     AuthorizationMutationResult, AuthorizationStore, AuthorizationStoreError,
 };
 pub use control::AuthorizationControlDispatcher;
-pub use node::{EgressNode, EgressNodeConfig, EgressNodeError, EgressNodeSnapshot};
+pub use node::{
+    EgressNode, EgressNodeConfig, EgressNodeError, EgressNodeSnapshot, EgressPathIdentity,
+};
 
 /// Default bound for target connection establishment when callers do not
 /// provide an explicit policy timeout.

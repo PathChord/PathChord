@@ -368,6 +368,13 @@ mod client_hello {
                 };
             }
 
+            if self.config.require_tls13_resumption && resumedata.is_none() {
+                return Err(cx.common.send_fatal_alert(
+                    AlertDescription::UnknownPSKIdentity,
+                    Error::General("TLS 1.3 resumption required".into()),
+                ));
+            }
+
             if let Some(resume) = &resumedata {
                 cx.data.received_resumption_data = Some(resume.application_data.0.clone());
                 cx.common
@@ -1349,13 +1356,14 @@ impl ExpectFinished {
             (ticket, config.ticketer.lifetime())
         } else {
             let id = rand::random_vec(secure_random, 32)?;
-            let stored = config.session_storage.put(id.clone(), plain);
-            if !stored {
+            let Some(lifetime) = config
+                .session_storage
+                .put_tls13(id.clone(), plain, &cx.data.resumption_data)
+            else {
                 trace!("resumption not available; not issuing ticket");
                 return Ok(None);
-            }
-            let stateful_lifetime = 24 * 60 * 60; // this is a bit of a punt
-            (id, stateful_lifetime)
+            };
+            (id, lifetime)
         };
 
         let mut payload = NewSessionTicketPayloadTls13::new(lifetime, age_add, nonce, ticket);

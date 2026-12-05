@@ -65,6 +65,14 @@ pub trait StoresServerSessions: Debug + Send + Sync {
     /// if the value was stored.
     fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool;
 
+    /// Store a TLS 1.3 ticket with its application binding.
+    ///
+    /// An accepting store returns the number of seconds advertised to the client.
+    /// The store is also responsible for enforcing expiry on lookup.
+    fn put_tls13(&self, key: Vec<u8>, value: Vec<u8>, _application_data: &[u8]) -> Option<u32> {
+        self.put(key, value).then_some(24 * 60 * 60)
+    }
+
     /// Find a value with the given `key`.  Return it, or None
     /// if it doesn't exist.
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
@@ -398,6 +406,12 @@ pub struct ServerConfig {
     /// do any resumption.
     pub send_tls13_tickets: usize,
 
+    /// Require TLS 1.3 resumption using a PSK and a fresh key share.
+    ///
+    /// A missing or unusable ticket aborts the handshake before the server
+    /// sends any certificate flight. Disabled by default.
+    pub require_tls13_resumption: bool,
+
     /// Upper bound on the number of TLS 1.3 tickets sent in response to a
     /// client [RFC 9149] `ticket_request` extension.
     ///
@@ -705,13 +719,13 @@ mod connection {
 
         /// Retain the TLS 1.3 resumption secret to issue stateful tickets after admission.
         ///
-        /// Call before processing handshake input. Configure a stateful session store,
+        /// Call before the TLS handshake completes. Configure a stateful session store,
         /// disable early data and stateless tickets, and set `send_tls13_tickets` to zero
         /// to postpone all issuance until the application authorizes the connection.
         pub fn enable_tls13_ticket_refill(&mut self) -> Result<(), Error> {
-            if self.protocol_version().is_some() {
+            if !self.is_handshaking() {
                 return Err(Error::General(
-                    "ticket refill must be enabled before TLS negotiation".into(),
+                    "ticket refill must be enabled before TLS completes".into(),
                 ));
             }
             self.inner.core.data.enable_ticket_refill = true;

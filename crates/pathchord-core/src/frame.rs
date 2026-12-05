@@ -8,6 +8,9 @@ use crate::varint::{MAX_VARINT, VarIntError, decode_varint, encode_varint};
 /// The wire value assigned to `wire-profile-v1`.
 pub const WIRE_PROFILE_V1_VERSION: ProtocolVersion = ProtocolVersion(1);
 
+/// The wire value assigned to `wire-profile-v2`.
+pub const WIRE_PROFILE_V2_VERSION: ProtocolVersion = ProtocolVersion(2);
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ProtocolVersion(u64);
 
@@ -66,6 +69,7 @@ pub enum FrameType {
     SessionControl = 13,
     SessionControlAck = 14,
     SessionControlCancel = 15,
+    TicketRefill = 16,
 
     StreamOpen = 32,
     StreamOpenOk = 33,
@@ -172,6 +176,7 @@ impl TryFrom<u64> for FrameType {
             13 => Self::SessionControl,
             14 => Self::SessionControlAck,
             15 => Self::SessionControlCancel,
+            16 => Self::TicketRefill,
             32 => Self::StreamOpen,
             33 => Self::StreamOpenOk,
             34 => Self::StreamOpenErr,
@@ -285,34 +290,58 @@ impl PathFrame {
     }
 
     pub fn encode(&self, limits: ProtocolLimits) -> Result<Vec<u8>, FrameCodecError> {
-        validate_payload(self.header.frame_type, self.payload.len(), limits)?;
-
         let mut output = Vec::new();
-        append_varint(self.header.version.get(), "version", &mut output)?;
-        append_varint(self.header.frame_type.code(), "type", &mut output)?;
-        append_varint(self.header.flags.bits(), "flags", &mut output)?;
-        output.extend_from_slice(&self.header.session_id.to_be_bytes());
-        output.extend_from_slice(&self.header.path_id.to_be_bytes());
-        append_varint(self.header.frame_seq, "frame_seq", &mut output)?;
-        append_varint(self.payload.len() as u64, "payload_len", &mut output)?;
-        output.extend_from_slice(&self.payload);
+        self.encode_into(self.header.version, limits, &mut output)?;
         Ok(output)
     }
 
+    /// Encode a frame using the version negotiated for the carrying Path.
+    pub fn encode_into(
+        &self,
+        version: ProtocolVersion,
+        limits: ProtocolLimits,
+        output: &mut Vec<u8>,
+    ) -> Result<(), FrameCodecError> {
+        validate_payload(self.header.frame_type, self.payload.len(), limits)?;
+
+        append_varint(version.get(), "version", output)?;
+        append_varint(self.header.frame_type.code(), "type", output)?;
+        append_varint(self.header.flags.bits(), "flags", output)?;
+        output.extend_from_slice(&self.header.session_id.to_be_bytes());
+        output.extend_from_slice(&self.header.path_id.to_be_bytes());
+        append_varint(self.header.frame_seq, "frame_seq", output)?;
+        append_varint(self.payload.len() as u64, "payload_len", output)?;
+        output.extend_from_slice(&self.payload);
+        Ok(())
+    }
+
     pub fn decode(input: &[u8], limits: ProtocolLimits) -> Result<Self, FrameCodecError> {
+        Self::decode_version(input, limits, WIRE_PROFILE_V1_VERSION)
+    }
+
+    pub fn decode_version(
+        input: &[u8],
+        limits: ProtocolLimits,
+        expected_version: ProtocolVersion,
+    ) -> Result<Self, FrameCodecError> {
         let mut cursor = 0;
 
         let version = read_varint(input, &mut cursor, "version")?;
-        if version != WIRE_PROFILE_V1_VERSION.get() {
+        if version != expected_version.get() {
             return Err(FrameCodecError::UnsupportedVersion {
                 found: version,
-                supported: WIRE_PROFILE_V1_VERSION.get(),
+                supported: expected_version.get(),
             });
         }
 
         // Resolve the type before reading or allocating any payload.
         let frame_type_code = read_varint(input, &mut cursor, "type")?;
         let frame_type = FrameType::try_from(frame_type_code)?;
+        if frame_type == FrameType::TicketRefill && expected_version != WIRE_PROFILE_V2_VERSION {
+            return Err(FrameCodecError::UnknownFrameType {
+                code: frame_type_code,
+            });
+        }
         let flags =
             FrameFlags::try_new(read_varint(input, &mut cursor, "flags")?).map_err(|source| {
                 FrameCodecError::VarInt {
@@ -356,7 +385,7 @@ impl PathFrame {
         let payload = input[cursor..].to_vec();
         Ok(Self {
             header: PathFrameHeader {
-                version: WIRE_PROFILE_V1_VERSION,
+                version: expected_version,
                 frame_type,
                 flags,
                 session_id,

@@ -21,7 +21,7 @@ pub enum PrivateFileError {
     Io(#[from] std::io::Error),
 }
 
-fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>, PrivateFileError> {
+fn read_private_bounded(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>, PrivateFileError> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.file_type().is_file() {
         return Err(PrivateFileError::Invalid);
@@ -35,16 +35,20 @@ fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>, PrivateFileError> {
     }
     let mut bytes = Zeroizing::new(Vec::new());
     std::fs::File::open(path)?
-        .take(4097)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > 4096 {
+    if bytes.len() > limit {
         return Err(PrivateFileError::TooLarge);
     }
     Ok(bytes)
 }
 
 pub fn read_identity_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, PrivateFileError> {
-    let file = read_private(path)?;
+    let file = read_private_bounded(path, 4096)?;
+    decode_noise_identity(&file)
+}
+
+fn decode_noise_identity(file: &[u8]) -> Result<Zeroizing<[u8; 32]>, PrivateFileError> {
     let body = file
         .strip_prefix(b"PATHCHORD-IDENTITY-V1\n")
         .ok_or(PrivateFileError::Invalid)?;
@@ -64,8 +68,24 @@ pub fn read_identity_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, PrivateFile
     ))
 }
 
+pub enum PathIdentityFile {
+    Noise(Zeroizing<[u8; 32]>),
+    Tls(Zeroizing<Vec<u8>>),
+}
+
+pub fn read_path_identity(path: &Path) -> Result<PathIdentityFile, PrivateFileError> {
+    let file = read_private_bounded(path, 32 * 1024)?;
+    if let Some(pem) = file.strip_prefix(b"PATHCHORD-IDENTITY-V2\n") {
+        return Ok(PathIdentityFile::Tls(Zeroizing::new(pem.to_vec())));
+    }
+    if file.len() > 4096 {
+        return Err(PrivateFileError::TooLarge);
+    }
+    decode_noise_identity(&file).map(PathIdentityFile::Noise)
+}
+
 pub fn read_web_token(path: &Path) -> Result<Zeroizing<String>, PrivateFileError> {
-    let mut bytes = read_private(path)?;
+    let mut bytes = read_private_bounded(path, 4096)?;
     while matches!(bytes.last(), Some(b'\n' | b'\r')) {
         bytes.pop();
     }

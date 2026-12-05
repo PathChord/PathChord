@@ -90,6 +90,9 @@ fn issues_multiple_batches_on_full_and_resumed_connections() {
         )
         .unwrap();
     server_config.send_tls13_tickets = 0;
+    let mut join_config = server_config.clone();
+    join_config.require_tls13_resumption = true;
+    let join_config = Arc::new(join_config);
     let server_config = Arc::new(server_config);
 
     let (mut client, mut server) = start(&client_config, &server_config);
@@ -107,21 +110,33 @@ fn issues_multiple_batches_on_full_and_resumed_connections() {
     }
 
     for _ in 0..4 {
-        let (mut client, mut server) = start(&client_config, &server_config);
+        let (mut client, mut server) = start(&client_config, &join_config);
         exchange(&mut client, &mut server);
         assert_resumed(&client, &server, session);
 
         server.set_resumption_data(session);
         assert!(server.issue_tls13_ticket().unwrap());
         exchange(&mut client, &mut server);
-        let (mut next_client, mut next_server) = start(&client_config, &server_config);
+        let (mut next_client, mut next_server) = start(&client_config, &join_config);
         exchange(&mut next_client, &mut next_server);
         assert_resumed(&next_client, &next_server, session);
     }
 
-    let (mut client, mut server) = start(&client_config, &server_config);
-    exchange(&mut client, &mut server);
-    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+    let (mut client, mut server) = start(&client_config, &join_config);
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    server.read_tls(&mut hello.as_slice()).unwrap();
+    assert!(server.process_new_packets().is_err());
+    let mut alert = Vec::new();
+    server.write_tls(&mut alert).unwrap();
+    client.read_tls(&mut alert.as_slice()).unwrap();
+    assert!(matches!(
+        client.process_new_packets(),
+        Err(rustls::Error::AlertReceived(
+            rustls::AlertDescription::UnknownPSKIdentity
+        ))
+    ));
+    assert!(client.peer_certificates().is_none());
 
     server.send_close_notify();
     assert!(server.issue_tls13_ticket().is_err());

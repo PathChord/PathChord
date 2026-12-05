@@ -8,6 +8,8 @@ publish.workspace = true
 build = "build.rs"
 
 [dependencies]
+rustls = "0.23.47"
+tokio-rustls = "0.26.6"
 atomic-write-file.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true

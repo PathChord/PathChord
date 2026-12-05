@@ -18,7 +18,7 @@ mod varint;
 pub use error::{ErrorClass, UnknownErrorClass};
 pub use frame::{
     FrameCodecError, FrameFlags, FrameType, PathFrame, PathFrameHeader, ProtocolVersion,
-    WIRE_PROFILE_V1_VERSION,
+    WIRE_PROFILE_V1_VERSION, WIRE_PROFILE_V2_VERSION,
 };
 pub use id::{IdError, PathId, RequestId, SessionId, StreamId};
 pub use limits::{LimitsError, ProtocolLimits};

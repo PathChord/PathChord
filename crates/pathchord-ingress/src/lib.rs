@@ -83,7 +83,7 @@ pub use credentials::{
 };
 pub use data_plane::{
     DEFAULT_PATH_CONNECT_TIMEOUT, DataPlaneError, DataPlaneSessionSnapshot, DataPlaneSnapshot,
-    DynamicTransitRegistration, IngressDataPlane, IngressDataPlaneConfig,
+    DynamicTransitRegistration, IngressDataPlane, IngressDataPlaneConfig, IngressPathIdentity,
     PathTargetShortfallReason, StaticReloadOutcome,
 };
 pub use dns::{

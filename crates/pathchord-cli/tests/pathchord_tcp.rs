@@ -130,7 +130,7 @@ async fn revoked_session_does_not_fail_ingress_shutdown() {
                 EgressNodeConfig {
                     binds: vec!["127.0.0.1:0".parse().unwrap()],
                     egress_id: "egress-a".into(),
-                    keypair: Arc::clone(&egress_key),
+                    identity: pathchord_egress::EgressPathIdentity::Noise(Arc::clone(&egress_key)),
                     authorizations: Arc::clone(&store),
                     protocol_limits: ProtocolLimits::default(),
                     ready_limits: PathReady {
@@ -250,7 +250,7 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
                 EgressNodeConfig {
                     binds: vec!["127.0.0.1:0".parse().unwrap()],
                     egress_id: "egress-a".into(),
-                    keypair: Arc::clone(&egress_key),
+                    identity: pathchord_egress::EgressPathIdentity::Noise(Arc::clone(&egress_key)),
                     authorizations: store,
                     protocol_limits: ProtocolLimits::default(),
                     ready_limits: PathReady {
@@ -486,7 +486,7 @@ async fn http_connect_through_egress(namespace: &str, egress_bind: &str, target_
             EgressNodeConfig {
                 binds: vec![egress_bind.parse().unwrap()],
                 egress_id: "egress-a".into(),
-                keypair: Arc::clone(&egress_key),
+                identity: pathchord_egress::EgressPathIdentity::Noise(Arc::clone(&egress_key)),
                 authorizations: Arc::clone(&store),
                 protocol_limits: ProtocolLimits::default(),
                 ready_limits: PathReady {

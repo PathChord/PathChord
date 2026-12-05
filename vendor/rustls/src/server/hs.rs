@@ -355,7 +355,8 @@ impl ExpectClientHello {
         let tls12_enabled = self
             .config
             .supports_version(ProtocolVersion::TLSv1_2, cx.common.protocol)
-            && !self.previous_hello.is_some();
+            && !self.previous_hello.is_some()
+            && !self.config.require_tls13_resumption;
 
         // Are we doing TLS1.3?
         let version = if let Some(versions) = &client_hello.supported_versions {
@@ -392,6 +393,13 @@ impl ExpectClientHello {
         } else {
             ProtocolVersion::TLSv1_2
         };
+
+        if self.config.require_tls13_resumption && version != ProtocolVersion::TLSv1_3 {
+            return Err(cx.common.send_fatal_alert(
+                AlertDescription::ProtocolVersion,
+                Error::General("TLS 1.3 resumption required".into()),
+            ));
+        }
 
         cx.common.negotiated_version = Some(version);
 

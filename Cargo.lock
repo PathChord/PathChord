@@ -2428,6 +2428,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2478,6 +2479,7 @@ dependencies = [
  "pathchord-transit",
  "reqwest",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "smoltcp",
@@ -2485,6 +2487,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tun-rs",
  "url",
  "widestring",
@@ -2535,9 +2538,14 @@ dependencies = [
  "pathchord-core",
  "pathchord-egress",
  "pathchord-noise",
+ "rcgen",
+ "rustls",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -2945,6 +2953,7 @@ version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8774e05a7d0de114588e6a28fe7e71694b82614ed569d86d8b389dfbc98b8ad8"
 dependencies = [
+ "aws-lc-rs",
  "pem",
  "ring",
  "rustls-pki-types",
@@ -4525,6 +4534,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",

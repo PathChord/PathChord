@@ -167,18 +167,24 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
     let restart_required = Arc::new(AtomicBool::new(false));
     let (watcher_stop, watcher_task) =
         start_restart_watcher(args.source_path.clone(), Arc::clone(&restart_required));
-    let identity = Arc::new(load_identity(&args.identity)?);
+    let identity = load_identity(&args.identity)?;
+    let fingerprint = match &identity {
+        pathchord_egress::EgressPathIdentity::Noise(keypair) => *keypair.public(),
+        pathchord_egress::EgressPathIdentity::Tls(credentials) => credentials
+            .fingerprint()
+            .map_err(|_| ServiceError::InvalidIdentity)?,
+    };
     let authorizations = Arc::new(AuthorizationStore::open(
         &args.authorization_db,
         EgressId::new(args.egress_id.clone()),
-        *identity.public(),
+        fingerprint,
     )?);
     let node = Arc::new(
         EgressNode::bind(
             EgressNodeConfig {
                 binds: args.binds,
                 egress_id: args.egress_id,
-                keypair: identity,
+                identity,
                 authorizations: Arc::clone(&authorizations),
                 protocol_limits: ProtocolLimits::default(),
                 ready_limits: PathReady {
@@ -515,16 +521,26 @@ fn start_restart_watcher(
     (stop, task)
 }
 
-fn load_identity(path: &Path) -> Result<StaticKeypair, ServiceError> {
-    pathchord_config::read_identity_key(path)
-        .map(|key| StaticKeypair::from_private(*key))
-        .map_err(|error| match error {
-            pathchord_config::PrivateFileError::InsecurePermissions => {
-                ServiceError::InsecureIdentityPermissions
-            }
-            pathchord_config::PrivateFileError::Io(err) => ServiceError::IdentityIo(err),
-            _ => ServiceError::InvalidIdentity,
-        })
+fn load_identity(
+    path: &std::path::Path,
+) -> Result<pathchord_egress::EgressPathIdentity, ServiceError> {
+    use pathchord_config::PathIdentityFile;
+
+    let identity = pathchord_config::read_path_identity(path).map_err(|error| match error {
+        pathchord_config::PrivateFileError::InsecurePermissions => {
+            ServiceError::InsecureIdentityPermissions
+        }
+        pathchord_config::PrivateFileError::Io(err) => ServiceError::IdentityIo(err),
+        _ => ServiceError::InvalidIdentity,
+    })?;
+    match identity {
+        PathIdentityFile::Noise(key) => Ok(pathchord_egress::EgressPathIdentity::Noise(Arc::new(
+            StaticKeypair::from_private(*key),
+        ))),
+        PathIdentityFile::Tls(pem) => pathchord_path::PathTlsCredentials::from_pem(&pem)
+            .map(|credentials| pathchord_egress::EgressPathIdentity::Tls(Arc::new(credentials)))
+            .map_err(|_| ServiceError::InvalidIdentity),
+    }
 }
 
 fn load_web_token(path: &Path) -> Result<WebBearerToken, ServiceError> {

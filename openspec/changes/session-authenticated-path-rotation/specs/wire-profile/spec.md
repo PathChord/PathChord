@@ -34,6 +34,19 @@ Peers SHALL use protocol version 2, authenticated role and enrolled peer identif
 
 Each ordered Path SHALL use TLS 1.3 records directly with independent directional keys and TLS sequence state. Frame boundaries SHALL survive TLS record fragmentation and coalescing. Cross-Path duplicate suppression SHALL use Session control sequences and Stream offsets.
 
+The ordered TLS plaintext stream carries consecutive frames. Each frame starts with an unsigned 16-bit big-endian length of the following PathChord frame. The length excludes the two-byte prefix. The following frame uses the common frame header and payload encoding with header version 2. A receiver rejects a length below 37 or above the negotiated maximum frame payload plus 72 before allocating the frame body. It validates the canonical header, exact payload length and applicable per-type limits before dispatch. EOF in the prefix or body is a truncated frame.
+
+The following complete record plaintext carries a heartbeat with control sequence 7, a SessionID of 91, a PathID of 92 and frame sequence 2. It is identical under both v2 TLS cipher suites.
+
+~~~text
+00 26 02 0a 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5b
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
+02 01 07
+~~~
+
+A length prefix of `00 24` is rejected before reading the body. Changing the version byte from `02` to `01` yields an unsupported-version error.
+
 #### Scenario: Authenticated record is duplicated
 
 - **WHEN** ciphertext previously accepted on a Path is repeated at a later TLS sequence position
@@ -92,3 +105,49 @@ Egress SHALL issue independent opaque random ticket identities using TLS NewSess
 
 - **WHEN** successive replacements join before their predecessors close
 - **THEN** each handshake exposes a fresh ticket identity and establishes independent keys without repeating long-term credential authentication
+
+### Requirement: Bounded ticket lifetime and inventory
+
+Each Egress Session SHALL hold at most eight unspent tickets. Each ticket SHALL use a 32-byte random identity. Egress SHALL advertise a 120-second lifetime in NewSessionTicket and enforce it with a monotonic clock.
+
+#### Scenario: Ticket issuance exceeds inventory
+
+- **WHEN** a committed Session already holds eight unspent tickets
+- **THEN** ordinary replenishment waits for a vacant slot. An explicit recovery request can replace the full inventory.
+
+#### Scenario: Ticket lifetime ends
+
+- **WHEN** Egress receives a ticket at or after its 120-second expiry
+- **THEN** it rejects the ticket and releases its inventory slot
+
+### Requirement: ALPN distinguishes bootstrap and join
+
+Ingress SHALL offer one ALPN value per connection. Egress SHALL select `pathchord/2/bootstrap` or `pathchord/2/join` from ClientHello and require that value in the handshake. Ingress SHALL disable SNI and scope its ticket store to one Session.
+
+#### Scenario: Carrier offers an unknown or ambiguous mode
+
+- **WHEN** the ClientHello omits ALPN, offers an unknown mode or offers more than one mode
+- **THEN** Egress rejects the carrier before Path admission
+
+### Requirement: Ticket refill uses a surviving encrypted Path
+
+Ingress SHALL send TICKET_REFILL as v2 frame type 16 with an empty payload. Egress SHALL answer with standard TLS NewSessionTicket messages on the carrying Path. Egress SHALL coalesce pending refill work and cap full inventory replacement at once per second per Session.
+
+#### Scenario: Transport failures strand all previously issued tickets
+
+- **WHEN** Ingress requests refill on a ready Path and the server inventory is still full
+- **THEN** Egress can discard the stranded tickets and issue a fresh bounded batch while business on the ready Path continues
+
+### Requirement: Protected attach layout
+
+Use the existing payload field orders. PATH_HELLO SHALL use sequence 0, payload version 2, a matching PathID and empty metadata. SESSION_ATTACH SHALL use sequence 1, matching frame IDs and control sequence zero. Egress SHALL verify the identity and ticket scope before admission.
+
+#### Scenario: Candidate commits
+
+- **WHEN** Egress commits the authorized Path
+- **THEN** it sends SESSION_ATTACH_OK and PATH_READY_CAPABILITIES at outbound sequences 0 and 1
+
+#### Scenario: Ticket Session differs from the protected request
+
+- **WHEN** a resumed carrier supplies a PATH_HELLO for a different SessionID
+- **THEN** Egress closes the candidate before processing the attach or business data

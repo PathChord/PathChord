@@ -699,9 +699,24 @@ The 2026-12-05 local v2 prototype exercised application-triggered stateful TLS
 ticket issuance in vendored Rustls. In-memory Rustls peers consumed tickets
 from repeated batches and issued new tickets after resumption. An OpenSSL
 4.1.0 client resumed against Rustls over loopback with X25519MLKEM768 using a
-ticket sent after the first handshake. These fixtures cover the provider
-interface with a test certificate. Role admission, ML-DSA enrollment and
-deployment validation remain pending.
+ticket sent after the first handshake. The fixtures cover the
+provider interface with a test certificate. Additional local tests cover
+v2 framing with fragmentation, coalescing and truncation, resumption-only
+handshake rejection, and Egress ticket inventory expiry, atomic consumption
+and invalidation. In-memory Rustls tests cover mutual ML-DSA-65 public-key
+pinning, rejection of an unenrolled key in either role and ticket resumption
+under both v2 cipher suites. An in-memory harness exchanges the protected
+attach frames, installs the resumed Path in both Session actors, closes the
+original Path and exchanges TCP data on the surviving Path. Both daemons
+load tagged ML-DSA-65 identities and apply the existing authorization check
+to public-key fingerprints. A local process run with two independent HTTP
+Transit Proxy fixtures replaced all three original Paths while preserving
+the SessionID and TCP Stream. Ten successive rotation steps exposed one
+bootstrap ClientHello and 22 distinct join ticket identities. The same run exercised authorization
+withdrawal, final Path loss and endpoint restart. A separate in-memory test
+dropped all client-side tickets and verified replenishment while a Stream
+remained live. Pipelined dispatch and production deployment validation
+remain pending.
 
 The 2026-12-03 dependency refresh passed the Cargo advisory check, the
 Windows GNU cross-check, and all 13 strict OpenSpec validations with

@@ -7,6 +7,7 @@ are needed. JSON output contains measurements and check names, never credentials
 """
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import json
@@ -161,11 +162,52 @@ class Echo(socketserver.BaseRequestHandler):
             pass
 
 
+def tls_client_hello_identity(data):
+    """Return an ALPN mode and the first PSK identity from a complete ClientHello."""
+    if not data or data[0] != 22:
+        return None
+    handshake = bytearray()
+    offset = 0
+    while offset + 5 <= len(data):
+        size = int.from_bytes(data[offset + 3:offset + 5], "big")
+        end = offset + 5 + size
+        if end > len(data):
+            return None
+        handshake.extend(data[offset + 5:end])
+        offset = end
+        if len(handshake) >= 4 and len(handshake) >= 4 + int.from_bytes(handshake[1:4], "big"):
+            break
+    if len(handshake) < 4 or handshake[0] != 1:
+        return None
+    end = 4 + int.from_bytes(handshake[1:4], "big")
+    if len(handshake) < end:
+        return None
+    offset = 38
+    offset += 1 + handshake[offset]
+    offset += 2 + int.from_bytes(handshake[offset:offset + 2], "big")
+    offset += 1 + handshake[offset]
+    offset += 2
+    mode, identity = None, None
+    while offset + 4 <= end:
+        extension = int.from_bytes(handshake[offset:offset + 2], "big")
+        length = int.from_bytes(handshake[offset + 2:offset + 4], "big")
+        body = handshake[offset + 4:offset + 4 + length]
+        if extension == 16 and len(body) >= 3:
+            mode = bytes(body[3:3 + body[2]])
+        if extension == 41 and len(body) >= 4:
+            length_psk = int.from_bytes(body[2:4], "big")
+            identity = hashlib.sha256(body[4:4 + length_psk]).digest()
+        offset += 4 + length
+    return mode, identity
+
+
 class Relay(FixtureServer):
-    def __init__(self):
+    def __init__(self, capture_tls=False):
         self.lock = threading.Lock()
         self.streams = set()
         self.accepted = 0
+        self.capture_tls = capture_tls
+        self.client_hellos = []
         super().__init__(RelayHandler)
 
     def cut(self):
@@ -192,12 +234,22 @@ class RelayHandler(socketserver.BaseRequestHandler):
                     fixture.accepted += 1
                 try:
                     client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    capture = bytearray() if fixture.capture_tls else None
                     while True:
                         ready, _, _ = select.select((client, remote), (), (), 2)
                         for peer in ready:
                             packet = peer.recv(16384)
                             if not packet:
                                 return
+                            if peer is client and capture is not None:
+                                capture.extend(packet)
+                                hello = tls_client_hello_identity(capture)
+                                if hello is not None:
+                                    with fixture.lock:
+                                        fixture.client_hellos.append(hello)
+                                    capture = None
+                                elif len(capture) > 65536:
+                                    capture = None
                             (remote if peer is client else client).sendall(packet)
                 finally:
                     with fixture.lock:
@@ -457,6 +509,24 @@ def keygen(binary, output):
     return json.loads(result.stdout)["public_key"]
 
 
+def tls_keygen(output):
+    with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
+        certificate = Path(temporary) / "certificate.pem"
+        key = Path(temporary) / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ML-DSA-65",
+                        "-noenc", "-keyout", str(key), "-out", str(certificate),
+                        "-subj", "/CN=PathChord test", "-days", "1"],
+                       capture_output=True, check=True, timeout=8)
+        public = subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout",
+                                 "-outform", "DER"], capture_output=True, check=True, timeout=8).stdout
+        prefix = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+        check(public.startswith(prefix) and len(public) == len(prefix) + 1952, "mldsa65_fixture_spki")
+        descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "wb") as identity:
+            identity.write(b"PATHCHORD-IDENTITY-V2\n" + certificate.read_bytes() + key.read_bytes())
+        return base64.urlsafe_b64encode(hashlib.sha256(public[len(prefix):]).digest()).decode().rstrip("=")
+
+
 def file_hash(path):
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -478,6 +548,62 @@ def authorizations(management, operation, ingress_id, ok=True):
                               scope="authorization", ok=ok)
 
 
+def check_tls_rotation(binary, directory, config, ingress_id, echo):
+    first = Relay(capture_tls=True)
+    second = Relay(capture_tls=True)
+    listener_port = port()
+    overlap_config = [
+        document for document in config if document["kind"] not in {"TransitProxy", "Listener"}
+    ]
+    overlap_config.extend([
+        resource("TransitProxy", "first", {"protocol": "http", "host": "127.0.0.1",
+                                          "port": first.address[1]}),
+        resource("TransitProxy", "second", {"protocol": "http", "host": "127.0.0.1",
+                                           "port": second.address[1]}),
+        resource("Listener", "rotation", {"type": "mixed", "bind": f"127.0.0.1:{listener_port}",
+                                          "protocols": ["tcp"]}),
+    ])
+    config_path = directory / "rotation.json"
+    write_config(config_path, overlap_config)
+    ingress = Service(binary, ["--socket", directory / "rotation.sock",
+                               "--ingress-id", ingress_id, "--identity", directory / "ingress.key",
+                               "--config", config_path, "--data-dir", directory / "rotation-data"],
+                      directory, "rotation.sock")
+
+    def changed(previous):
+        sessions, paths = identities(ingress.management)
+        if len(paths) >= 2 and paths != previous and len(sessions) == 1:
+            return sessions, paths
+        return None
+
+    try:
+        ingress.start()
+        sessions, paths = wait_for(
+            lambda: changed(set()) if first.accepted and second.accepted else None,
+            "tls_two_distinct_relays_ready")
+        original = paths
+        with tunnel(("127.0.0.1", listener_port), echo.address) as stream:
+            exchange(stream)
+            for relay in (first, second) * 5:
+                relay.cut()
+                observed, paths = wait_for(lambda: changed(paths), "tls_replacement_ready")
+                check(observed == sessions, "tls_overlapping_paths_preserve_session")
+                exchange(stream)
+            check(original.isdisjoint(paths), "tls_all_original_paths_replaced")
+        hellos = first.client_hellos + second.client_hellos
+        bootstrap_count = sum(mode == b"pathchord/2/bootstrap" for mode, _ in hellos)
+        join_ids = [identity for mode, identity in hellos if mode == b"pathchord/2/join" and identity]
+        check(bootstrap_count == 1, "tls_single_bootstrap")
+        check(len(join_ids) > 8 and len(join_ids) == len(set(join_ids)),
+              "tls_replenishes_unique_tickets")
+        emit(event="tls_rotation", result="passed", original_paths=len(original),
+             bootstrap=bootstrap_count, distinct_joins=len(join_ids))
+    finally:
+        ingress.stop()
+        first.close()
+        second.close()
+
+
 def run(args):
     binaries = {name: (args.binary_dir / name).resolve() for name in
                 ("pathchord-ingressd", "pathchord-egressd", "pathchordctl")}
@@ -496,6 +622,11 @@ def run(args):
         binary_hashes = {name: file_hash(path) for name, path in binaries.items()}
         emit(event="started", cycles=args.cycles, minimum_soak_seconds=args.duration_seconds,
              binary_sha256=binary_hashes, script_sha256=file_hash(Path(__file__)))
+        def generate_identity(output):
+            if args.wire_v2:
+                return tls_keygen(output)
+            return keygen(binaries["pathchordctl"], output)
+
         services, fixtures, traffic = [], [], []
         dns = None
         try:
@@ -508,8 +639,8 @@ def run(args):
             dns_thread = threading.Thread(target=dns.serve_forever, daemon=True)
             dns_thread.start()
             egress_port, path_port, ordinary_port = port(), port(), port()
-            egress_public = keygen(binaries["pathchordctl"], directory / "egress.key")
-            key = keygen(binaries["pathchordctl"], directory / "ingress.key")
+            egress_public = generate_identity(directory / "egress.key")
+            key = generate_identity(directory / "ingress.key")
             ingress_id = "entry-0"
             egress = Service(binaries["pathchord-egressd"], ["--egress-id", "exit", "--identity", directory / "egress.key",
                              "--bind", f"127.0.0.1:{egress_port}", "--authorization-db", directory / "authorization.db",
@@ -528,6 +659,9 @@ def run(args):
                 resource("EgressRule", "all", {"order": 10, "catchAll": True, "egressRef": "exit"}),
                 resource("Listener", "explicit", {"type": "mixed", "bind": f"127.0.0.1:{path_port}", "protocols": ["tcp", "udp"]}),
                 resource("DNSPolicy", "dns", dns_spec), resource("FallbackPolicy", "fallback", {"action": "reject"})]
+            if args.wire_v2:
+                check_tls_rotation(binaries["pathchord-ingressd"], directory, path_config,
+                                   ingress_id, echo)
             write_config(directory / "path.json", path_config)
             ingress = Service(binaries["pathchord-ingressd"], ["--socket", directory / "i.sock", "--ingress-id", ingress_id,
                               "--identity", directory / "ingress.key", "--config", directory / "path.json",
@@ -696,7 +830,7 @@ def run(args):
                 authorizations(egress.management, "authorizations.delete", ingress_id)
                 ingress_id = f"entry-{cycle + 1}"
                 (directory / "ingress.key").unlink()
-                key = keygen(binaries["pathchordctl"], directory / "ingress.key")
+                key = generate_identity(directory / "ingress.key")
                 enroll(egress.management, ingress_id, key)
                 ingress.arguments[3] = ingress_id
                 ingress.start()
@@ -761,6 +895,7 @@ def main():
     parser.add_argument("--binary-dir", type=Path, default=Path("target/debug"))
     parser.add_argument("--duration-seconds", type=float, default=300)
     parser.add_argument("--cycles", type=int, default=12)
+    parser.add_argument("--wire-v2", action="store_true", help="use OpenSSL-generated ML-DSA-65 identities")
     args = parser.parse_args()
     if args.cycles < 1 or args.duration_seconds < 0:
         parser.error("cycles must be positive and duration must be nonnegative")

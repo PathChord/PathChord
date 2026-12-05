@@ -218,6 +218,8 @@ pub enum PathAdmissionError {
     Noise(#[from] NoiseError),
     #[error("Path admission record exchange failed: {0}")]
     Record(#[from] NoiseRecordStreamError),
+    #[error("Path admission TLS record exchange failed: {0}")]
+    TlsRecord(#[from] crate::TlsRecordStreamError),
     #[error("Path admission frame failed: {0}")]
     Frame(#[from] FrameCodecError),
     #[error("Path admission message failed: {0}")]
@@ -551,8 +553,8 @@ where
     Ok(message)
 }
 
-async fn send_message<S>(
-    records: &mut NoiseRecordStream<S>,
+pub(crate) async fn send_message<T>(
+    records: &mut T,
     message: Message,
     session_id: SessionId,
     path_id: PathId,
@@ -560,7 +562,8 @@ async fn send_message<S>(
     limits: ProtocolLimits,
 ) -> Result<(), PathAdmissionError>
 where
-    S: AsyncRead + AsyncWrite + Send + Unpin,
+    T: CompleteFrameTransport,
+    PathAdmissionError: From<T::Error>,
 {
     let frame_type = message.frame_type();
     let payload = message.encode(limits)?;
@@ -577,12 +580,13 @@ where
     Ok(())
 }
 
-async fn receive_required<S>(
-    records: &mut NoiseRecordStream<S>,
+pub(crate) async fn receive_required<T>(
+    records: &mut T,
     stage: &'static str,
 ) -> Result<PathFrame, PathAdmissionError>
 where
-    S: AsyncRead + AsyncWrite + Send + Unpin,
+    T: CompleteFrameTransport,
+    PathAdmissionError: From<T::Error>,
 {
     records
         .receive_frame()
@@ -590,7 +594,7 @@ where
         .ok_or(PathAdmissionError::PeerClosed { stage })
 }
 
-fn decode_message(
+pub(crate) fn decode_message(
     frame: &PathFrame,
     limits: ProtocolLimits,
 ) -> Result<Message, PathAdmissionError> {
@@ -601,7 +605,7 @@ fn decode_message(
     )?)
 }
 
-fn validate_frame_ids(
+pub(crate) fn validate_frame_ids(
     frame: &PathFrame,
     session_id: SessionId,
     path_id: PathId,
@@ -640,7 +644,7 @@ fn validate_identity(egress_identity: &[u8], egress_id: &[u8]) -> Result<(), Pat
     Ok(())
 }
 
-fn valid_identifier(value: &[u8]) -> bool {
+pub(crate) fn valid_identifier(value: &[u8]) -> bool {
     value.len() <= ProtocolLimits::HARD_MAX_TARGET_NAME
         && value.first().is_some_and(u8::is_ascii_alphanumeric)
         && value
@@ -649,7 +653,7 @@ fn valid_identifier(value: &[u8]) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-'))
 }
 
-fn validate_ready_limits(
+pub(crate) fn validate_ready_limits(
     ready: &PathReady,
     local_limits: ProtocolLimits,
 ) -> Result<(), PathAdmissionError> {

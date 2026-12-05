@@ -15,3 +15,12 @@ Each role SHALL explicitly associate the expected peer role and logical ID with 
 
 - **WHEN** the withdrawal takes effect while a matching Session holds unused tickets
 - **THEN** the Session closes and the outstanding tickets cannot admit another Path
+
+### Requirement: Versioned TLS identity file
+
+A v2 identity file SHALL begin with the ASCII line PATHCHORD-IDENTITY-V2 followed by a single PEM CERTIFICATE and a single unencrypted PKCS#8 PEM PRIVATE KEY. It SHALL use ML-DSA-65 and fit within 32 KiB. On Unix the private file SHALL deny group and other access. Enrollment and Egress publicKey SHALL represent the SHA-256 digest of the 1,952 raw public-key bytes as unpadded base64url.
+
+#### Scenario: Identity key does not match its certificate
+
+- **WHEN** a daemon loads a v2 identity whose private key belongs to another certificate
+- **THEN** startup rejects the file before accepting or dialing a Path

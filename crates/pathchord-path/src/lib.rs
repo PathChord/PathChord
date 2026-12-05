@@ -22,6 +22,10 @@ mod multipath;
 mod runtime;
 mod session;
 mod single_path;
+mod tls_admission;
+mod tls_profile;
+mod tls_records;
+mod tls_tickets;
 mod traffic_queue;
 mod udp;
 mod wire_budget;
@@ -43,13 +47,19 @@ pub use runtime::{
     EgressStreamFactory, EgressStreamOpenError, IngressSessionHandle, IngressUdpHandle,
     OpenStreamError, OpenUdpError, PathExclusionReason, PathQualitySnapshot,
     SessionAdmissionSummary, SessionDiagnostics, SessionRuntimeError, SessionSnapshot,
-    SessionStream, StreamSnapshot, run_egress_session,
+    SessionStream, StreamSnapshot, TlsPathAdmission, run_egress_session,
 };
 pub use session::{EgressPathSession, IngressPathSession, PathSessionConfig, PathSessionError};
 pub use single_path::{
     AuthorizationState, PathAuthorization, SinglePathError, SinglePathHandshakeConfig,
     SinglePathOutcome, SinglePathReady, StreamOpenDecision, StreamOpener, establish_single_path,
 };
+pub use tls_admission::TlsAttach;
+pub use tls_profile::{
+    PathTlsCredentials, PathTlsMode, PathTlsPins, accept_path_tls, connect_path_tls,
+};
+pub use tls_records::{TlsRecordStream, TlsRecordStreamError};
+pub use tls_tickets::SessionTicketStore;
 pub use udp::{
     BoxedUdpTargetSocket, SessionUdpError, SessionUdpHandle, UdpAssociationRuntime,
     UdpAssociationSnapshot, UdpRuntimeError, UdpTargetError, UdpTargetFactory, UdpTargetSocket,

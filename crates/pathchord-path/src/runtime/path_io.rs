@@ -22,6 +22,7 @@ use super::{
 };
 use crate::NoiseRecordStream;
 use crate::diagnostics::{DiagnosticHistory, DiagnosticLevel, PathTerminationReason};
+use crate::tls_records::TicketRefill;
 
 pub(super) enum PathEvent {
     LocalCloseWritten {
@@ -200,11 +201,38 @@ pub(super) struct PathWriteProgress {
     pub(super) failure: OnceLock<(PathTerminationReason, Option<u64>)>,
 }
 
+pub(super) enum PathRecords<S> {
+    Noise(NoiseRecordStream<S>),
+    Tls {
+        io: S,
+        limits: ProtocolLimits,
+        next_frame_seq: u64,
+        preface: Vec<u8>,
+        ticket_refill: Option<Arc<TicketRefill>>,
+    },
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin> PathRecords<S> {
+    pub(super) fn limits(&self) -> ProtocolLimits {
+        match self {
+            Self::Noise(records) => records.limits(),
+            Self::Tls { limits, .. } => *limits,
+        }
+    }
+}
+
+impl<S> From<NoiseRecordStream<S>> for PathRecords<S> {
+    fn from(records: NoiseRecordStream<S>) -> Self {
+        Self::Noise(records)
+    }
+}
+
 pub(super) struct PathIo {
     pub(super) queue_budget: Arc<Semaphore>,
     pub(super) progress: Arc<PathWriteProgress>,
     pub(super) next_frame_seq: u64,
     pub(super) sender: mpsc::Sender<PathWrite>,
+    pub(super) ticket_refill: Option<Arc<TicketRefill>>,
     writer_task: JoinHandle<()>,
     reader_task: JoinHandle<()>,
 }
@@ -212,7 +240,7 @@ pub(super) struct PathIo {
 impl PathIo {
     pub(super) fn start<S>(
         path_id: PathId,
-        records: NoiseRecordStream<S>,
+        records: PathRecords<S>,
         queue_limit: usize,
         diagnostics: Option<&SessionDiagnostics>,
         events: &mpsc::Sender<PathEvent>,
@@ -221,16 +249,33 @@ impl PathIo {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let limits = records.limits();
-        let (io, noise) = records.into_parts();
-        let next_frame_seq = noise
-            .next_send_nonce()
-            .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
-        let noise = Arc::new(Mutex::new(noise));
+        let (io, noise, next_frame_seq, preface, ticket_refill) = match records {
+            PathRecords::Noise(records) => {
+                let (io, noise) = records.into_parts();
+                let next_frame_seq = noise
+                    .next_send_nonce()
+                    .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
+                (
+                    io,
+                    Some(Arc::new(Mutex::new(noise))),
+                    next_frame_seq,
+                    Vec::new(),
+                    None,
+                )
+            }
+            PathRecords::Tls {
+                io,
+                next_frame_seq,
+                preface,
+                ticket_refill,
+                ..
+            } => (io, None, next_frame_seq, preface, ticket_refill),
+        };
         let (read, write) = split(io);
         let writer = RecordWriter {
             diagnostics: diagnostics.map(|context| Arc::clone(&context.history)),
             io: write,
-            noise: Arc::clone(&noise),
+            noise: noise.clone(),
             limits,
         };
         let reader = RecordReader {
@@ -253,10 +298,13 @@ impl PathIo {
                 path_id,
                 writer,
                 writes,
+                preface,
+                ticket_refill.clone(),
                 events.clone(),
                 Arc::clone(&progress),
             )),
             progress,
+            ticket_refill,
         })
     }
 
@@ -278,7 +326,7 @@ impl Drop for PathIo {
 struct RecordWriter<W> {
     diagnostics: Option<Arc<DiagnosticHistory>>,
     io: W,
-    noise: Arc<Mutex<NoiseTransport>>,
+    noise: Option<Arc<Mutex<NoiseTransport>>>,
     limits: ProtocolLimits,
 }
 
@@ -291,12 +339,13 @@ where
         frame: PathFrame,
         emission: Option<RecordEmission>,
     ) -> Result<(), SessionRuntimeError> {
-        let encoded = {
-            let mut noise = self
-                .noise
+        let encoded = if let Some(noise) = &self.noise {
+            let mut noise = noise
                 .lock()
                 .map_err(|_| SessionRuntimeError::NoiseStatePoisoned)?;
             noise.seal_frame(&frame, self.limits)?.encode()
+        } else {
+            crate::tls_records::encode_frame(&frame, self.limits)?
         };
         let started = Instant::now();
         let result = tokio::time::timeout(PATH_WRITE_TIMEOUT, async {
@@ -335,7 +384,7 @@ where
 
 pub(super) struct RecordReader<R> {
     pub(super) io: R,
-    pub(super) noise: Arc<Mutex<NoiseTransport>>,
+    pub(super) noise: Option<Arc<Mutex<NoiseTransport>>>,
     pub(super) limits: ProtocolLimits,
 }
 
@@ -344,6 +393,11 @@ where
     R: AsyncRead + Unpin,
 {
     async fn receive(&mut self) -> Result<Option<RecordRead>, SessionRuntimeError> {
+        let Some(noise) = &self.noise else {
+            return Ok(crate::tls_records::read_frame(&mut self.io, self.limits)
+                .await?
+                .map(RecordRead::Frame));
+        };
         let mut header = [0_u8; RECORD_ENVELOPE_HEADER_LEN];
         let first = self.io.read(&mut header[..1]).await?;
         if first == 0 {
@@ -363,8 +417,7 @@ where
         let mut ciphertext = vec![0_u8; ciphertext_len];
         self.io.read_exact(&mut ciphertext).await?;
         encoded.extend_from_slice(&ciphertext);
-        let mut noise = self
-            .noise
+        let mut noise = noise
             .lock()
             .map_err(|_| SessionRuntimeError::NoiseStatePoisoned)?;
         match noise.open_encoded_frame_replay_aware(&encoded, self.limits)? {
@@ -399,12 +452,56 @@ async fn path_writer_loop<W>(
     path_id: PathId,
     mut writer: RecordWriter<W>,
     mut writes: mpsc::Receiver<PathWrite>,
+    preface: Vec<u8>,
+    ticket_refill: Option<Arc<TicketRefill>>,
     events: mpsc::Sender<PathEvent>,
     progress: Arc<PathWriteProgress>,
 ) where
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    while let Some(write) = writes.recv().await {
+    if !preface.is_empty() {
+        let result = tokio::time::timeout(PATH_WRITE_TIMEOUT, async {
+            writer.io.write_all(&preface).await?;
+            writer.io.flush().await
+        })
+        .await;
+        let failure = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(SessionRuntimeError::Io(error)),
+            Err(_) => Some(SessionRuntimeError::PathWriteTimeout {
+                elapsed_ms: PATH_WRITE_TIMEOUT.as_millis() as u64,
+            }),
+        };
+        if let Some(error) = failure {
+            let _ = events.send(PathEvent::WriteFailed { path_id, error }).await;
+            return;
+        }
+    }
+    loop {
+        let write = tokio::select! {
+            write = writes.recv() => match write {
+                Some(write) => write,
+                None => return,
+            },
+            _ = async {
+                if let Some(refill) = &ticket_refill {
+                    refill.ready.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let result = tokio::time::timeout(PATH_WRITE_TIMEOUT, writer.io.flush()).await;
+                let failure = match result {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => SessionRuntimeError::Io(error),
+                    Err(_) => SessionRuntimeError::PathWriteTimeout {
+                        elapsed_ms: PATH_WRITE_TIMEOUT.as_millis() as u64,
+                    },
+                };
+                let _ = events.send(PathEvent::WriteFailed { path_id, error: failure }).await;
+                return;
+            }
+        };
         let seq = write.frame.header().frame_seq();
         let closing = write.frame.header().frame_type() == FrameType::PathClose;
         let result = writer.send(write.frame, write.emission).await;

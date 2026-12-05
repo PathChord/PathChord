@@ -697,7 +697,7 @@ async fn run_egress(args: EgressArgs) -> Result<(), CliError> {
             EgressNodeConfig {
                 binds: args.binds,
                 egress_id: args.egress_id,
-                keypair: identity,
+                identity: pathchord_egress::EgressPathIdentity::Noise(identity),
                 authorizations: Arc::clone(&authorizations),
                 protocol_limits: ProtocolLimits::default(),
                 ready_limits: PathReady {
