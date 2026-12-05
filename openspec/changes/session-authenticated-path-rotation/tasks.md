@@ -1,24 +1,20 @@
 # Implementation tasks
 
-## 1. Freeze the v2 profile
+## 1. Freeze the profile
 
-- [ ] 1.1 Select a reviewed construction for establishment and Session-secret join. Record its source, assumptions, exporter and transcript bindings, credential rotation semantics, Rust provider support and per-Path forward-secrecy properties.
-- [ ] 1.2 Specify canonical bytes, failure responses, limits, provisional-state budgets and deterministic vectors for establishment, join, first record and rejection. Verify independent decoding and key derivation before freezing the profile.
-- [ ] 1.3 Define the v2 enrollment schema, bounded credential overlap and algorithm-tagged credential references. Validate positive and revoked examples for both roles.
+- [ ] 1.1 Specify enrollment/key formats, protected bootstrap, join and refill layouts, profile identification before fallback, ticket limits and expiry. Publish positive and rejection vectors for both suites.
+- [ ] 1.2 Prototype the vendored Rustls issuer on a ready full or resumed connection. Interoperate with an independent TLS provider, test multiple refills and concurrent tickets, verify nonce uniqueness and confirm first-flight hybrid shares.
+- [ ] 1.3 Verify pin mismatch, credential overlap and revocation for both roles. Check key provisioning and provider availability across supported release targets.
 
-## 2. Establish and join
+## 2. Admit and rotate Paths
 
-- [ ] 2.1 Implement Session establishment and exporter-backed per-Path contexts. Verify version rejection, no TOFU, role separation, key erasure and independent nonce/replay windows.
-- [ ] 2.2 Implement joining on an unrelated transport. Test simultaneous joins, duplicate PathIDs, wrong roles, replay, unknown Sessions, bounded pending state and loss of final confirmation. Verify no unauthenticated candidate can retire a live Session.
-- [ ] 2.3 Exercise both role daemons through process entry points. Count long-term credential operations across bootstrap and repeated complete Path turnover.
+- [ ] 2.1 Implement stateful single-use ticket stores and atomic consumption. Test exhaustion, refill loss, invalid and expired tickets, no full-handshake fallback, concurrent presentations and cleartext handshake identifier uniqueness.
+- [ ] 2.2 Replace v1 record protection on ordered carriers. Test fragmentation, coalescing, truncation, both AEADs and independent keys with TLS early data disabled.
+- [ ] 2.3 Pipeline join and business after Finished. Verify that rejection creates no target or business effects, and losing confirmation after successful dispatch preserves idempotent control, TCP offsets and UDP semantics.
 
-## 3. Retain and retire
+## 3. Validate lifecycle and performance
 
-- [ ] 3.1 Update the Session owner and both role runtimes. Use deterministic clocks to test recovery just before expiry, expiry at the boundary, stale timeout callbacks, pool minima, drain and revocation racing join.
-- [ ] 3.2 Run a process test with two Transit Proxy routes and a period with no ready Path. Verify original SessionID, exactly-once TCP delivery, control deduplication, one target socket per flow, UDP loss semantics and bounded backpressure.
-- [ ] 3.3 Test restart of either role during suspension, peer disagreement about expiry and authorization withdrawal. Verify terminal cleanup and fresh enrollment checks for a new Session.
-
-## 4. Reconcile contracts and evidence
-
-- [ ] 4.1 Reconcile detailed contracts, lifecycle tables, observability and configuration examples, including v1 prologues, static-key shapes and implicit last-Path teardown. Synchronize bilingual main specs, architecture and guides.
-- [ ] 4.2 Run workspace quality gates, document checks, local links, bilingual structure, strict OpenSpec validation and whitespace checks. Record local, native and deployed evidence separately.
+- [ ] 3.1 Exercise both orderings of final Path loss racing join, plus revocation and restart with tickets outstanding. Check SessionID retirement, cleanup and fresh mutual authentication.
+- [ ] 3.2 Rotate all original Paths with overlap across two Transit Proxy routes in role process tests. Verify one bootstrap, uninterrupted Streams, unique ticket presentations and refill while existing business continues.
+- [ ] 3.3 Compare v1 and v2 for p50/p95 first admitted byte on local and WAN-delay fixtures, concurrent join CPU, steady-state throughput and CPU per GiB. Record native and deployed evidence separately.
+- [ ] 3.4 Reconcile bilingual detailed contracts, configuration schemas, design and guides, then run all workspace and documentation quality gates before archiving.

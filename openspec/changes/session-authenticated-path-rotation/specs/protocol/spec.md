@@ -9,7 +9,7 @@ Implementations claiming protocol conformance SHALL satisfy the complete detaile
 #### Scenario: Last ready Path is lost
 
 - **WHEN** a Session loses its last `PATH_READY` Path
-- **THEN** the Session suspends for bounded recovery and retains existing business resources subject to their own deadlines
+- **THEN** both roles retire the Session on observing the loss, release its business resources and require fresh mutual authentication for its replacement
 
 ### Requirement: Explicit trust and independent Path admission
 
@@ -32,7 +32,7 @@ Session control SHALL use its Session-wide sequence space, duplicate suppression
 #### Scenario: Flow loses all eligible Paths
 
 - **WHEN** the last ready Path in a flow's common Session pool is lost
-- **THEN** reliable work remains bounded in the suspended Session, and an admitted replacement Path continues outstanding operations with their original identifiers
+- **THEN** the Session closes and its pending work cannot migrate into a fresh Session
 
 #### Scenario: One flow is cancelled while the Session remains live
 
@@ -41,9 +41,25 @@ Session control SHALL use its Session-wide sequence space, duplicate suppression
 
 ### Requirement: Egress hard failure closes the Session
 
-An authenticated Egress hard-down report, authorization failure, or expiry of the zero-ready-Path retention deadline SHALL close the related Session and business resources. A replacement connection SHALL use a new SessionID; `degraded` and stale status SHALL retain existing work unless a separate hard failure occurs.
+An authenticated Egress hard-down report, authorization failure, or loss of the last ready Path SHALL close the related Session and business resources. A replacement connection SHALL use a new SessionID; `degraded` and stale status SHALL retain existing work unless a separate hard failure occurs.
 
 #### Scenario: Egress reports down
 
 - **WHEN** a fresh authenticated Egress report says `connected=0` and `service_state=down`
 - **THEN** Ingress closes the related Paths, Session, Streams, UDP Associations, local connections, and target connections, then retires the SessionID
+
+## ADDED Requirements
+
+### Requirement: Pipelined join preserves business semantics
+
+Ingress MAY send an encrypted join request followed immediately by business frames after its TLS Finished. Egress SHALL verify Finished and commit admission before dispatching any such frame. When join confirmation is lost while the Session remains live, retries SHALL preserve RequestID, control sequence and Stream offsets. Ordinary UDP datagrams SHALL NOT be automatically retransmitted.
+
+#### Scenario: Confirmation is lost after an open executes
+
+- **WHEN** Egress dispatches a Stream open on a newly admitted Path and the confirmation is lost
+- **THEN** retrying the open on a surviving eligible Path creates at most one target connection
+
+#### Scenario: Rejected join carries business data
+
+- **WHEN** buffered business frames follow a rejected join
+- **THEN** Egress discards them without opening a target or changing business state
