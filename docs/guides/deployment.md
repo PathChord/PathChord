@@ -234,6 +234,8 @@ UDP support from the selected node.
 
 Generate a self-signed ML-DSA-65 certificate and its PKCS#8 private key on each role's host. Write `PATHCHORD-IDENTITY-V2` on the first line of the identity file, followed by the PEM certificate and PEM private key. Set Unix permissions to `0600` and use the same `--identity` option shown above. Use the corresponding public-key fingerprint for Ingress's Egress `publicKey` and the Ingress key enrolled on Egress. Calculate SHA-256 over the 1,952 raw public-key bytes and encode it as unpadded base64url. Switch both roles to v2 identities together. [Configuration contract](../../openspec/changes/session-authenticated-path-rotation/specs/configuration/spec.md)
 
+To rotate an Ingress credential, stage the new fingerprint on Egress with `pathchordctl enroll stage-key --ingress-id entry --public-key NEXT_FINGERPRINT`. Switch the Ingress identity and verify connectivity, then run `pathchordctl enroll promote-key --ingress-id entry`. Promotion withdraws the old fingerprint and terminates the Sessions it authenticated. To rotate an Egress credential, add `nextPublicKey` to the Ingress Egress resource, then restart Egress with the new identity and `--previous-identity-fingerprint OLD_FINGERPRINT`. After verifying connectivity, move the new fingerprint to `publicKey` and remove `nextPublicKey`.
+
 ## Credentials, management, and shutdown
 
 Listener and node secrets are stored in private JSON files named by opaque

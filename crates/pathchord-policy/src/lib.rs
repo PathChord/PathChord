@@ -179,6 +179,8 @@ pub struct EgressConfig {
     pub id: EgressId,
     pub endpoints: Vec<Endpoint>,
     pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_public_key: Option<String>,
     pub labels: BTreeMap<String, String>,
     pub capabilities: Capabilities,
     pub path_pool: EgressPathPoolConfig,
@@ -1280,6 +1282,7 @@ mod tests {
                     port: 443,
                 }],
                 public_key: "test-key".into(),
+                next_public_key: None,
                 labels: BTreeMap::new(),
                 capabilities: Capabilities {
                     tcp: true,

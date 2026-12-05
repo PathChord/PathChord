@@ -604,6 +604,74 @@ def check_tls_rotation(binary, directory, config, ingress_id, echo):
         second.close()
 
 
+def check_tls_credential_rotation(binary, directory, config, ingress_id, echo, egress):
+    """Exercise both enrolled fingerprints and the cleanup on promotion."""
+    next_identity = directory / "ingress-replacement.key"
+    next_pin = tls_keygen(next_identity)
+    generation = egress.management.status()["authorization_generation"]
+    egress.management.request("authorizations.stage_key", {
+        "ingress_id": ingress_id, "egress_id": "exit", "public_key": next_pin,
+    }, generation=generation, scope="authorization")
+
+    def ingress_for(name, identity):
+        listen_port = port()
+        path = directory / f"{name}.json"
+        write_config(path, [document for document in config if document["kind"] != "Listener"] + [
+            resource("Listener", name, {"type": "mixed", "bind": f"127.0.0.1:{listen_port}",
+                                       "protocols": ["tcp"]}),
+        ])
+        service = Service(binary, ["--socket", directory / f"{name}.sock",
+                                   "--ingress-id", ingress_id, "--identity", identity,
+                                   "--config", path, "--data-dir", directory / f"{name}-data"],
+                          directory, f"{name}.sock")
+        return service, ("127.0.0.1", listen_port)
+
+    original, old_address = ingress_for("rotation-old", directory / "ingress.key")
+    replacement, next_address = ingress_for("rotation-next", next_identity)
+    try:
+        original.start()
+        replacement.start()
+        with tunnel(old_address, echo.address) as old_stream, tunnel(next_address, echo.address) as new_stream:
+            exchange(old_stream)
+            exchange(new_stream)
+            generation = egress.management.status()["authorization_generation"]
+            egress.management.request("authorizations.promote_key", {"ingress_id": ingress_id},
+                                      generation=generation, scope="authorization")
+            wait_for(lambda: not identities(original.management)[0], "rotated_credential_retired")
+            exchange(new_stream)
+        next_identity.replace(directory / "ingress.key")
+        emit(event="tls_credential_rotation", result="passed")
+    finally:
+        replacement.stop()
+        original.stop()
+
+
+def check_steady_transfer(ingress, egress, proxy, echo, wire_v2, mib):
+    """Compare steady-state round-trip payload and role CPU on loopback."""
+    def cpu_seconds(service):
+        stat = (Path("/proc") / str(service.process.pid) / "stat").read_text()
+        fields = stat.rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+    # Count payload bytes received back from the target. Both roles forward
+    # the same number of additional bytes in the outbound direction.
+    payload = bytes(range(256)) * 256
+    iterations = mib * 1024 * 1024 // len(payload)
+    with tunnel(proxy, echo.address, timeout=20) as stream:
+        exchange(stream)
+        cpu_start = cpu_seconds(ingress) + cpu_seconds(egress)
+        started = time.monotonic()
+        for _ in range(iterations):
+            stream.sendall(payload)
+            check(exact(stream, len(payload)) == payload, "benchmark_echo_payload")
+        elapsed = time.monotonic() - started
+        cpu = cpu_seconds(ingress) + cpu_seconds(egress) - cpu_start
+    emit(event="steady_transfer", evidence="local_process_loopback",
+         wire_version=2 if wire_v2 else 1, returned_mib=mib,
+         elapsed_seconds=round(elapsed, 4), returned_mib_per_second=round(mib / elapsed, 2),
+         cpu_seconds_per_returned_gib=round(cpu * 1024 / mib, 2))
+
+
 def run(args):
     binaries = {name: (args.binary_dir / name).resolve() for name in
                 ("pathchord-ingressd", "pathchord-egressd", "pathchordctl")}
@@ -659,15 +727,34 @@ def run(args):
                 resource("EgressRule", "all", {"order": 10, "catchAll": True, "egressRef": "exit"}),
                 resource("Listener", "explicit", {"type": "mixed", "bind": f"127.0.0.1:{path_port}", "protocols": ["tcp", "udp"]}),
                 resource("DNSPolicy", "dns", dns_spec), resource("FallbackPolicy", "fallback", {"action": "reject"})]
-            if args.wire_v2:
+            if args.wire_v2 and not args.transfer_benchmark_mib:
                 check_tls_rotation(binaries["pathchord-ingressd"], directory, path_config,
                                    ingress_id, echo)
+                check_tls_credential_rotation(binaries["pathchord-ingressd"], directory,
+                                              path_config, ingress_id, echo, egress)
+                next_identity = directory / "egress-replacement.key"
+                next_pin = tls_keygen(next_identity)
+                egress_spec = next(document["spec"] for document in path_config
+                                   if document["kind"] == "Egress")
+                egress_spec["nextPublicKey"] = next_pin
+                egress.stop()
+                next_identity.replace(directory / "egress.key")
+                egress.arguments.extend(["--previous-identity-fingerprint", egress_public])
+                egress.start()
+                check(egress.management.status()["authorization_generation"] > 0,
+                      "egress_identity_rotation_preserves_authorization_generation")
             write_config(directory / "path.json", path_config)
             ingress = Service(binaries["pathchord-ingressd"], ["--socket", directory / "i.sock", "--ingress-id", ingress_id,
                               "--identity", directory / "ingress.key", "--config", directory / "path.json",
                               "--data-dir", directory / "path-data"], directory, "i.sock")
             services.append(ingress)
             ingress.start()
+            if args.transfer_benchmark_mib:
+                wait_for(lambda: ingress.management.status()["ready_paths"] >= 1,
+                         "benchmark_path_ready")
+                check_steady_transfer(ingress, egress, ("127.0.0.1", path_port), echo,
+                                      args.wire_v2, args.transfer_benchmark_mib)
+                return
             ordinary_config = [
                 resource("Subscription", "provider", {"source": {"type": "clash", "url": f"http://127.0.0.1:{provider.address[1]}/?token={SENTINEL}"},
                          "refresh": {"intervalSeconds": 3600, "timeoutSeconds": 1, "maxAttempts": 1, "backoffSeconds": 1},
@@ -896,7 +983,11 @@ def main():
     parser.add_argument("--duration-seconds", type=float, default=300)
     parser.add_argument("--cycles", type=int, default=12)
     parser.add_argument("--wire-v2", action="store_true", help="use OpenSSL-generated ML-DSA-65 identities")
+    parser.add_argument("--transfer-benchmark-mib", type=int, default=0,
+                        help="measure a steady-state echo transfer instead of fault injection")
     args = parser.parse_args()
+    if args.transfer_benchmark_mib < 0:
+        parser.error("transfer benchmark size must be nonnegative")
     if args.cycles < 1 or args.duration_seconds < 0:
         parser.error("cycles must be positive and duration must be nonnegative")
     try:

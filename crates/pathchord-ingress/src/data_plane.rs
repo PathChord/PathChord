@@ -566,6 +566,13 @@ impl IngressDataPlane {
             .cloned()
             .map(|policy| (policy.id.clone(), policy))
             .collect();
+        if matches!(&config.identity, IngressPathIdentity::Noise(_))
+            && egresses
+                .values()
+                .any(|egress| egress.next_public_key.is_some())
+        {
+            return Err(DataPlaneError::InvalidEgressKey);
+        }
         let sessions = egresses
             .iter()
             .map(|(id, egress)| (id.clone(), Arc::new(SessionSlot::new(egress.clone()))))
@@ -3151,7 +3158,11 @@ impl IngressDataPlane {
         let (mode, client) = if let Some(client) = existing {
             (PathTlsMode::Join, client)
         } else {
-            let pins = Arc::new(PathTlsPins::from_fingerprints([*responder_key]));
+            let mut pins = vec![*responder_key];
+            if let Some(next) = &slot.egress.next_public_key {
+                pins.push(decode_key(next).map_err(std::io::Error::other)?);
+            }
+            let pins = Arc::new(PathTlsPins::from_fingerprints(pins));
             (
                 PathTlsMode::Bootstrap,
                 credentials
@@ -3177,14 +3188,24 @@ impl IngressDataPlane {
             capabilities: config.offered_capabilities,
             replication_budget_bytes_per_second: config.replication_budget_bytes_per_second,
         };
-        attach.send(&mut records, config.local_limits).await?;
+        let retries = if mode == PathTlsMode::Join
+            && let Some(session) = slot.session_handle().await
+            && session.admission_summary().session_id == config.session_id
+        {
+            session.tls_join_retries().await
+        } else {
+            Vec::new()
+        };
+        let next_frame_seq = attach
+            .send_with_retries(&mut records, config.local_limits, retries)
+            .await?;
         Ok(
             match attach
                 .receive_ready(
                     &mut records,
                     config.local_limits,
                     config.required_capabilities,
-                    2,
+                    next_frame_seq,
                 )
                 .await?
             {
@@ -3837,6 +3858,7 @@ mod tests {
                 port: 7443,
             }],
             public_key: "key".into(),
+            next_public_key: None,
             labels: BTreeMap::new(),
             capabilities: pathchord_policy::Capabilities {
                 tcp: true,
@@ -3930,6 +3952,7 @@ mod tests {
                 },
             ],
             public_key: "key".into(),
+            next_public_key: None,
             labels: BTreeMap::new(),
             capabilities: pathchord_policy::Capabilities {
                 tcp: true,
@@ -3977,6 +4000,7 @@ mod tests {
             id: EgressId::new("edge"),
             endpoints: vec![],
             public_key: "key".into(),
+            next_public_key: None,
             labels: BTreeMap::new(),
             capabilities: pathchord_policy::Capabilities {
                 tcp: true,
@@ -4120,6 +4144,7 @@ mod tests {
                 }],
                 public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .encode(identity.public()),
+                next_public_key: None,
                 labels: BTreeMap::from([("region".into(), "jp".into())]),
                 capabilities: pathchord_policy::Capabilities {
                     tcp: true,
@@ -4302,6 +4327,7 @@ mod tests {
                             port: 9,
                         }],
                         public_key: URL_SAFE_NO_PAD.encode(egress_key.public()),
+                        next_public_key: None,
                         labels: BTreeMap::new(),
                         capabilities: pathchord_policy::Capabilities {
                             tcp: true,

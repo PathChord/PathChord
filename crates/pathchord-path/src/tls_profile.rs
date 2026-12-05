@@ -586,16 +586,22 @@ mod tests {
                 .unwrap();
             assert_eq!(received.ingress_id, b"ingress");
             assert_eq!(received.egress_id, b"egress");
-            assert!(tickets.open_session(session));
-            let mut server = server_records.into_inner();
-            let tls = server.get_mut().1;
-            tls.set_resumption_data(&session.to_be_bytes());
-            assert!(tls.issue_tls13_ticket().unwrap());
-            let mut server_records = TlsRecordStream::new(server, limits);
-            received
-                .send_ready(&mut server_records, &admission(original), 1)
-                .await
-                .unwrap();
+            let mut server_admission = admission(original);
+            server_admission.next_frame_seq = 2;
+            let confirmation = received.encode_ready(&server_admission, 1).unwrap();
+            let egress_handle = EgressSessionHandle::start_tls(
+                server_records.into_inner(),
+                server_admission,
+                confirmation,
+                Arc::clone(&tickets),
+                Echo,
+                None,
+                Default::default(),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
             let PathAdmissionOutcome::Ready(client_admission) = pending
                 .receive_ready(&mut client_records, limits, CAPABILITY_TCP_STREAM, 2)
                 .await
@@ -603,21 +609,9 @@ mod tests {
             else {
                 panic!("bootstrap was rejected")
             };
-            let mut server_admission = admission(original);
-            server_admission.next_frame_seq = 2;
-            let client = client_records.into_inner();
-            let server = server_records.into_inner();
-            let ingress_handle =
-                IngressSessionHandle::start_tls(client, client_admission, None, None).unwrap();
-            let egress_handle = EgressSessionHandle::start_tls(
-                server,
-                server_admission,
-                Vec::new(),
-                Arc::clone(&tickets),
-                Echo,
-                None,
-                Default::default(),
-                None,
+            let ingress_handle = IngressSessionHandle::start_tls(
+                client_records.into_inner(),
+                client_admission,
                 None,
                 None,
             )
@@ -754,6 +748,28 @@ mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(&response, b"alive");
+            ingress_handle.close_path(replacement).await.unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                egress_owner.wait_path_closed(replacement),
+            )
+            .await
+            .unwrap();
+            let (left, right) = duplex(64 * 1024);
+            let (late_client, late_server) = tokio::join!(
+                connect_path_tls(left, &config, PathTlsMode::Join),
+                accept_path_tls(right, Arc::clone(&bootstrap), Arc::clone(&join)),
+            );
+            assert!(late_client.is_err());
+            assert!(late_server.is_err());
+            let fresh_config = ingress.client_config(pins(&egress), prefer_chacha).unwrap();
+            let (left, right) = duplex(64 * 1024);
+            let (fresh_client, fresh_server) = tokio::join!(
+                connect_path_tls(left, &fresh_config, PathTlsMode::Bootstrap),
+                accept_path_tls(right, bootstrap, join),
+            );
+            assert!(fresh_client.is_ok());
+            assert_eq!(fresh_server.unwrap().0, PathTlsMode::Bootstrap);
         }
     }
 

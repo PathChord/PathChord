@@ -516,10 +516,12 @@ where
                 control.abort.abort();
                 continue;
             };
-            let decision = snapshot.authorize(
-                &IngressId::new(metadata.ingress_id.clone()),
-                &metadata.ingress_public_key,
-            );
+            let ingress = IngressId::new(metadata.ingress_id.clone());
+            let decision = if matches!(self.config.identity, EgressPathIdentity::Tls(_)) {
+                snapshot.authorize_tls(&ingress, &metadata.ingress_public_key)
+            } else {
+                snapshot.authorize(&ingress, &metadata.ingress_public_key)
+            };
             if !matches!(decision, AuthorizationDecision::Authorized { .. }) {
                 cleanup.paths += 1;
                 if cleaned_sessions.insert((metadata.ingress_id.clone(), metadata.session_id)) {
@@ -744,11 +746,13 @@ where
                     .lock()
                     .map_err(|_| EgressNodeError::RuntimeStateLock)?;
                 let authorization = self.config.authorizations.snapshot()?;
-                if !matches!(
-                    authorization
-                        .authorize(&IngressId::new(ingress_id.clone()), &ingress_public_key),
-                    AuthorizationDecision::Authorized { .. }
-                ) {
+                let ingress = IngressId::new(ingress_id.clone());
+                let decision = if mode.is_some() {
+                    authorization.authorize_tls(&ingress, &ingress_public_key)
+                } else {
+                    authorization.authorize(&ingress, &ingress_public_key)
+                };
+                if !matches!(decision, AuthorizationDecision::Authorized { .. }) {
                     self.observations.rejected.fetch_add(1, Ordering::Relaxed);
                     let _ = reply.send(ClaimDecision::Reject);
                     return Ok(());
@@ -1430,12 +1434,7 @@ async fn accept_tls_candidate(
     use pathchord_path::PathAdmissionError;
 
     let snapshot = authorizations.snapshot().map_err(std::io::Error::other)?;
-    let pins = Arc::new(PathTlsPins::from_fingerprints(
-        snapshot
-            .records()
-            .filter(|record| record.state == AuthorizationState::Enabled)
-            .map(|record| record.ingress_public_key),
-    ));
+    let pins = Arc::new(PathTlsPins::from_fingerprints(snapshot.tls_keys()));
     let server_config = |mode| {
         credentials
             .server_config(Arc::clone(&pins), Arc::clone(&tickets), false, mode)
@@ -1492,17 +1491,6 @@ async fn accept_tls_candidate(
         generation: snapshot.generation(),
         mode,
     })))
-}
-
-struct TicketRegistration<'a> {
-    store: &'a SessionTicketStore,
-    session_id: SessionId,
-}
-
-impl Drop for TicketRegistration<'_> {
-    fn drop(&mut self) {
-        self.store.retire_session(self.session_id);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1633,18 +1621,6 @@ async fn run_path_task<C>(
                     egress_id: String::from_utf8_lossy(&admission.egress_id).into_owned(),
                     attribution: Some(attribution),
                 });
-            let _ticket_registration = if mode.is_some() {
-                if !tickets.open_session(session_id) {
-                    let _ = events.send(NodeEvent::Rejected);
-                    return;
-                }
-                Some(TicketRegistration {
-                    store: &tickets,
-                    session_id,
-                })
-            } else {
-                None
-            };
             let handle = match path {
                 Candidate::Noise(path) => EgressSessionHandle::start_observed(
                     *path,

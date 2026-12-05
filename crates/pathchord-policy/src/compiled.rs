@@ -1093,6 +1093,7 @@ mod tests {
                 port: 443,
             }],
             public_key: "test-key".into(),
+            next_public_key: None,
             labels: labels
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))

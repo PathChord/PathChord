@@ -111,6 +111,8 @@ enum EnrollmentCommand {
     List,
     Get(EnrollmentGetArgs),
     Add(EnrollmentAddArgs),
+    StageKey(EnrollmentStageKeyArgs),
+    PromoteKey(EnrollmentMutationArgs),
     Enable(EnrollmentMutationArgs),
     Disable(EnrollmentMutationArgs),
     Revoke(EnrollmentMutationArgs),
@@ -135,6 +137,18 @@ struct EnrollmentAddArgs {
     expected_generation: Option<u64>,
     #[arg(long = "label", value_name = "KEY=VALUE")]
     labels: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+struct EnrollmentStageKeyArgs {
+    #[arg(long)]
+    ingress_id: String,
+    #[arg(long)]
+    egress_id: Option<String>,
+    #[arg(long, allow_hyphen_values = true)]
+    public_key: String,
+    #[arg(long)]
+    expected_generation: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -338,6 +352,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 EnrollmentCommand::Add(args) => {
                     args.egress_id.is_none() || args.expected_generation.is_none()
                 }
+                EnrollmentCommand::StageKey(args) => {
+                    args.egress_id.is_none() || args.expected_generation.is_none()
+                }
+                EnrollmentCommand::PromoteKey(args) => args.expected_generation.is_none(),
                 EnrollmentCommand::Enable(args)
                 | EnrollmentCommand::Disable(args)
                 | EnrollmentCommand::Revoke(args)
@@ -362,6 +380,17 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                             return Err(CliError::MissingMetadata);
                         }
                     }
+                    EnrollmentCommand::StageKey(args) => {
+                        args.expected_generation = args.expected_generation.or(generation);
+                        args.egress_id = args.egress_id.clone().or_else(|| {
+                            field(&status, "egress_id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        });
+                    }
+                    EnrollmentCommand::PromoteKey(args) => {
+                        args.expected_generation = args.expected_generation.or(generation);
+                    }
                     EnrollmentCommand::Enable(args)
                     | EnrollmentCommand::Disable(args)
                     | EnrollmentCommand::Revoke(args)
@@ -372,6 +401,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
             }
             match &command {
+                EnrollmentCommand::PromoteKey(args) => confirm("Promote staged key for", args)?,
                 EnrollmentCommand::Revoke(args) => confirm("Revoke", args)?,
                 EnrollmentCommand::Delete(args) => confirm("Delete", args)?,
                 _ => {}
@@ -551,6 +581,20 @@ fn run_enrollment_request(
             vec!["authorization:write"],
             args.expected_generation.ok_or(CliError::MissingMetadata)?,
         ),
+        EnrollmentCommand::StageKey(args) => request_with_generation(
+            "authorizations.stage_key",
+            actor,
+            serde_json::json!({
+                "ingress_id": args.ingress_id,
+                "egress_id": args.egress_id.ok_or(CliError::MissingMetadata)?,
+                "public_key": args.public_key,
+            }),
+            vec!["authorization:write"],
+            args.expected_generation.ok_or(CliError::MissingMetadata)?,
+        ),
+        EnrollmentCommand::PromoteKey(args) => {
+            authorization_mutation("authorizations.promote_key", actor, args)?
+        }
         EnrollmentCommand::Enable(args) => {
             authorization_mutation("authorizations.enable", actor, args)?
         }

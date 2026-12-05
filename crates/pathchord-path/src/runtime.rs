@@ -874,6 +874,19 @@ impl IngressSessionHandle {
         enqueue_path(&self.commands, path, observation).await
     }
 
+    /// Snapshot already-emitted reliable work that can be retried on a joining Path.
+    pub async fn tls_join_retries(&self) -> Vec<Message> {
+        let (reply, result) = oneshot::channel();
+        if self
+            .commands
+            .try_send(IngressCommand::JoinRetries(reply))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        result.await.unwrap_or_default()
+    }
+
     pub fn request_tls_tickets(&self) {
         let _ = self.commands.try_send(IngressCommand::RequestTickets);
     }
@@ -1311,6 +1324,7 @@ impl EgressSessionHandle {
             status_provider,
             target_open_slots,
             diagnostics,
+            None,
         )
     }
 
@@ -1328,6 +1342,7 @@ impl EgressSessionHandle {
         target_slots: Option<Arc<Semaphore>>,
         diagnostics: Option<SessionDiagnostics>,
     ) -> Result<Self, SessionRuntimeError> {
+        let registration = SessionTicketRegistration::new(tickets.clone(), admission.session_id)?;
         Self::start_records(
             ErasedAdmittedPath::from_egress_tls(io, admission, None, confirmation, tickets),
             factory,
@@ -1336,9 +1351,11 @@ impl EgressSessionHandle {
             provider,
             target_slots,
             diagnostics,
+            Some(registration),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_records<F: EgressStreamFactory>(
         path: ErasedAdmittedPath,
         factory: F,
@@ -1347,6 +1364,7 @@ impl EgressSessionHandle {
         status_provider: Option<Arc<dyn EgressStatusProvider>>,
         target_open_slots: Option<Arc<Semaphore>>,
         diagnostics: Option<SessionDiagnostics>,
+        ticket_registration: Option<SessionTicketRegistration>,
     ) -> Result<Self, SessionRuntimeError> {
         if egress_status.capacity_bps == 0
             || egress_status.max_inbound_target_connections == 0
@@ -1391,6 +1409,7 @@ impl EgressSessionHandle {
                 target_open_slots,
             },
         )?;
+        actor.ticket_registration = ticket_registration;
         actor.publish_snapshot(false);
         let attached_paths = actor.attached_paths.subscribe();
         let task = tokio::spawn(actor.run());
@@ -1453,6 +1472,7 @@ struct SessionActorInit {
 
 enum IngressCommand {
     RequestTickets,
+    JoinRetries(oneshot::Sender<Vec<Message>>),
     OpenTcp {
         target: TargetEndpoint,
         io: BoxedSessionStream,
@@ -1910,7 +1930,31 @@ struct PendingUdpSend {
     _permit: OwnedSemaphorePermit,
 }
 
+struct SessionTicketRegistration {
+    store: Arc<crate::SessionTicketStore>,
+    session_id: SessionId,
+}
+
+impl SessionTicketRegistration {
+    fn new(
+        store: Arc<crate::SessionTicketStore>,
+        session_id: SessionId,
+    ) -> Result<Self, SessionRuntimeError> {
+        if !store.open_session(session_id) {
+            return Err(SessionRuntimeError::InvalidRuntimeLimit);
+        }
+        Ok(Self { store, session_id })
+    }
+}
+
+impl Drop for SessionTicketRegistration {
+    fn drop(&mut self) {
+        self.store.retire_session(self.session_id);
+    }
+}
+
 struct SessionActor {
+    ticket_registration: Option<SessionTicketRegistration>,
     admission_observer: Option<Box<dyn Fn() + Send + Sync>>,
     attached_paths: watch::Sender<BTreeSet<PathId>>,
     diagnostics: Option<SessionDiagnostics>,
@@ -2072,6 +2116,7 @@ impl SessionActor {
         let status_provider: Arc<dyn EgressStatusProvider> =
             status_provider.unwrap_or_else(|| Arc::new(StaticEgressStatusProvider(egress_status)));
         Ok(Self {
+            ticket_registration: None,
             admission_observer: None,
             diagnostics,
             session_control_sender: ControlSender::new(MAX_SESSION_CONTROL_MESSAGES)?,
@@ -2193,6 +2238,7 @@ impl SessionActor {
     async fn run(mut self) -> Result<SessionSnapshot, SessionRuntimeError> {
         self.publish_snapshot(false);
         let result = self.run_loop().await;
+        self.ticket_registration.take();
         if matches!(result, Err(SessionRuntimeError::SessionTrustFailure)) {
             self.trust_failure = true;
         }
@@ -2414,6 +2460,10 @@ impl SessionActor {
         command: IngressCommand,
     ) -> Result<bool, SessionRuntimeError> {
         match command {
+            IngressCommand::JoinRetries(reply) => {
+                let _ = reply.send(self.join_retries());
+                Ok(false)
+            }
             IngressCommand::RequestTickets => {
                 if self.uses_tls && !self.is_closing() {
                     self.send_message(Message::TicketRefill).await?;
@@ -3008,6 +3058,9 @@ impl SessionActor {
         } else {
             self.multipath.mark_path_failed(path_id)?
         };
+        if outcome.session_closed {
+            self.ticket_registration.take();
+        }
         self.record_path_termination(path_id, &health, drained, reason, write_elapsed_ms);
         if let Some(path) = self.path_io.remove(&path_id) {
             path.stop().await;
@@ -3113,6 +3166,50 @@ impl SessionActor {
         }
         self.forget_unreferenced_terminal_paths()?;
         Ok(outcome.session_closed)
+    }
+
+    fn join_retries(&self) -> Vec<Message> {
+        if !self.uses_tls || self.is_closing() || self.multipath.ready_path_count() == 0 {
+            return Vec::new();
+        }
+        // ACK validation uses the original emission. A candidate owns no
+        // outstanding work until it enters the ready pool.
+        let mut retries = self
+            .session_control_sender
+            .pending()
+            .filter(|(_, control)| {
+                control.last_sent_at.elapsed() >= MIN_RETRANSMISSION_TIMEOUT
+                    && control.emitted.lock().is_ok_and(|emitted| *emitted)
+            })
+            .take(3)
+            .map(|(_, control)| control.message.message())
+            .collect::<Vec<_>>();
+        let data = self.streams.iter().find_map(|(stream_id, stream)| {
+            let emitted = stream.emitted.lock().ok()?;
+            stream.retained.iter().find_map(|(offset, retained)| {
+                if retained.data.is_empty()
+                    || retained.attempts >= MAX_RETRANSMISSION_ATTEMPTS
+                    || retained.last_sent_at.elapsed() < MIN_RETRANSMISSION_TIMEOUT
+                    || !Self::ack_range_is_emitted(
+                        &emitted,
+                        AckRange {
+                            start: *offset,
+                            end: *offset + retained.data.len() as u64 - 1,
+                        },
+                    )
+                {
+                    return None;
+                }
+                Some(Message::StreamData(StreamData {
+                    stream_id: *stream_id,
+                    offset: *offset,
+                    flags: 0,
+                    data: retained.data.clone(),
+                }))
+            })
+        });
+        retries.extend(data);
+        retries
     }
 
     async fn handle_retransmission_timeouts(&mut self) -> Result<(), SessionRuntimeError> {
@@ -9604,6 +9701,249 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    fn v2_actor_and_carrier() -> (SessionActor, DuplexStream, TlsPathAdmission, EchoFactory) {
+        let limits = ProtocolLimits::default();
+        let admission = TlsPathAdmission {
+            session_id: SessionId::new(123),
+            path_id: PathId::new(1),
+            ready: PathReady {
+                max_frame_payload: limits.max_frame_payload() as u64,
+                max_control_payload: limits.max_control_payload() as u64,
+                max_session_buffering: limits.max_session_buffering() as u64,
+            },
+            limits,
+            next_frame_seq: 2,
+            capabilities: CAPABILITY_TCP_STREAM | CAPABILITY_UDP_SESSION,
+            replication_budget_bytes_per_second: 0,
+        };
+        let (peer, carrier) = duplex(64 * 1024);
+        let path =
+            ErasedAdmittedPath::from_tls(Box::new(carrier), admission.clone(), None, Vec::new());
+        let (snapshots, _) = watch::channel(SessionSnapshot::initial(
+            admission.session_id,
+            admission.path_id,
+        ));
+        let factory = EchoFactory::default();
+        let actor = SessionActor::new(
+            path.records,
+            SessionActorInit {
+                diagnostics: None,
+                role: ActorRole::Egress {
+                    factory: Arc::new(factory.clone()),
+                },
+                udp_factory: None,
+                session_id: admission.session_id,
+                path_id: admission.path_id,
+                ready: admission.ready.clone(),
+                commands: None,
+                snapshots,
+                egress_status: Default::default(),
+                status_provider: None,
+                capabilities: admission.capabilities,
+                session_replication_budget_bytes: 0,
+                target_open_slots: None,
+            },
+        )
+        .unwrap();
+        (actor, peer, admission, factory)
+    }
+
+    #[tokio::test]
+    async fn tls_join_and_final_path_loss_follow_owner_order() {
+        for join_first in [false, true] {
+            let (mut actor, _primary, initial, _) = v2_actor_and_carrier();
+            let (_candidate, carrier) = duplex(64);
+            let replacement = PathId::new(2);
+            let pending = ErasedAdmittedPath::from_tls(
+                Box::new(carrier),
+                TlsPathAdmission {
+                    path_id: replacement,
+                    ..initial.clone()
+                },
+                None,
+                Vec::new(),
+            );
+            let mut candidate = Some(pending);
+            if join_first {
+                actor
+                    .add_erased_path(candidate.take().unwrap(), Default::default())
+                    .unwrap();
+            }
+            let closed = actor
+                .retire_path(initial.path_id, false, PathTerminationReason::PeerEof, None)
+                .await
+                .unwrap();
+            assert_eq!(closed, !join_first);
+            if let Some(candidate) = candidate {
+                assert!(matches!(
+                    actor.add_erased_path(candidate, Default::default()),
+                    Err(SessionRuntimeError::Multipath(
+                        MultipathError::SessionClosed
+                    ))
+                ));
+                assert!(actor.attached_paths.borrow().is_empty());
+            } else {
+                assert_eq!(
+                    actor
+                        .attached_paths
+                        .borrow()
+                        .iter()
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    [replacement]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_a_pipelined_open_once_when_the_join_confirmation_is_lost() {
+        let (mut actor, _primary, initial, factory) = v2_actor_and_carrier();
+        let (candidate, carrier) = duplex(64 * 1024);
+        let replacement = PathId::new(2);
+        let attach = crate::TlsAttach {
+            ingress_id: b"ingress".to_vec(),
+            egress_id: b"egress".to_vec(),
+            session_id: initial.session_id,
+            path_id: replacement,
+            capabilities: initial.capabilities,
+            replication_budget_bytes_per_second: 0,
+        };
+        let limits = initial.limits;
+        let mut sender = crate::TlsRecordStream::new(candidate, limits);
+        let mut receiver = crate::TlsRecordStream::new(carrier, limits);
+        let operation = Message::StreamOpen(StreamOpen {
+            stream_id: StreamId::new(1).unwrap(),
+            request_id: RequestId::new(7),
+            target: target("pipeline.test"),
+        });
+        let retry = Message::SessionControl(SessionControl {
+            sequence: 0,
+            depends_on: None,
+            frame_type: operation.frame_type(),
+            eligible_paths: Vec::new(),
+            payload: operation.encode(limits).unwrap(),
+        });
+        assert_eq!(
+            attach
+                .send_with_retries(&mut sender, limits, vec![retry.clone()])
+                .await
+                .unwrap(),
+            3
+        );
+        assert!(matches!(
+            crate::TlsAttach::receive(&mut receiver, limits, Some(SessionId::new(999))).await,
+            Err(crate::PathAdmissionError::WrongPathIdentity)
+        ));
+        assert_eq!(factory.opened_count(), 0);
+        drop(receiver);
+        drop(sender);
+        let (candidate, _) = duplex(64 * 1024);
+        let mut records = crate::TlsRecordStream::new(candidate, limits);
+        let udp = Message::UdpDatagram(UdpDatagram {
+            association_id: 1,
+            datagram_seq: 0,
+            payload: b"unreliable".to_vec(),
+        });
+        assert!(matches!(
+            attach
+                .send_with_retries(&mut records, limits, vec![udp])
+                .await,
+            Err(crate::PathAdmissionError::UnexpectedMessage {
+                actual: FrameType::UdpDatagram,
+                ..
+            })
+        ));
+
+        let (candidate, carrier) = duplex(64 * 1024);
+        let mut sender = crate::TlsRecordStream::new(candidate, limits);
+        let mut receiver = crate::TlsRecordStream::new(carrier, limits);
+        attach
+            .send_with_retries(&mut sender, limits, vec![retry.clone()])
+            .await
+            .unwrap();
+        crate::TlsAttach::receive(&mut receiver, limits, Some(initial.session_id))
+            .await
+            .unwrap();
+        let metadata = TlsPathAdmission {
+            path_id: replacement,
+            ..initial.clone()
+        };
+        let confirmation = attach.encode_ready(&metadata, 1).unwrap();
+        actor
+            .add_erased_path(
+                ErasedAdmittedPath::from_tls(
+                    Box::new(receiver.into_inner()),
+                    metadata,
+                    None,
+                    confirmation,
+                ),
+                Default::default(),
+            )
+            .unwrap();
+        let PathEvent::Frame { path_id, frame } = actor.path_events.recv().await.unwrap() else {
+            panic!("pipelined business frame was not dispatched");
+        };
+        assert_eq!(path_id, replacement);
+        actor.handle_frame(path_id, frame).await.unwrap();
+        let completion = actor.factory_results.recv().await.unwrap();
+        actor.handle_factory_completion(completion).await.unwrap();
+        assert_eq!(factory.opened_count(), 1);
+
+        let stream_id = StreamId::new(1).unwrap();
+        let data = Message::StreamData(StreamData {
+            stream_id,
+            offset: 0,
+            flags: 0,
+            data: b"exactly once".to_vec(),
+        });
+        let data_frame = |path_id| {
+            PathFrame::new(
+                data.frame_type(),
+                FrameFlags::empty(),
+                initial.session_id,
+                path_id,
+                3,
+                data.encode(limits).unwrap(),
+                limits,
+            )
+            .unwrap()
+        };
+        actor
+            .handle_frame(replacement, data_frame(replacement))
+            .await
+            .unwrap();
+        let received = actor.session_received_total;
+        assert_eq!(received, 12);
+        // Drop the candidate without ever reading the readiness confirmation.
+        drop(sender);
+        assert!(
+            !actor
+                .retire_path(replacement, false, PathTerminationReason::PeerEof, None)
+                .await
+                .unwrap()
+        );
+        let original = PathFrame::new(
+            retry.frame_type(),
+            FrameFlags::empty(),
+            initial.session_id,
+            initial.path_id,
+            2,
+            retry.encode(limits).unwrap(),
+            limits,
+        )
+        .unwrap();
+        actor.handle_frame(initial.path_id, original).await.unwrap();
+        assert_eq!(factory.opened_count(), 1);
+        actor
+            .handle_frame(initial.path_id, data_frame(initial.path_id))
+            .await
+            .unwrap();
+        assert_eq!(actor.session_received_total, received);
+        assert_eq!(actor.streams[&stream_id].receive.next_offset(), 12);
+        assert!(actor.factory_results.try_recv().is_err());
     }
 
     #[tokio::test]

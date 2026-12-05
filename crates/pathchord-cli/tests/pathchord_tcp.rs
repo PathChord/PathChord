@@ -882,6 +882,7 @@ fn policy_with_endpoints(
                     })
                     .collect(),
                 public_key: URL_SAFE_NO_PAD.encode(egress_public_key),
+                next_public_key: None,
                 labels: BTreeMap::new(),
                 capabilities: Capabilities {
                     tcp: true,

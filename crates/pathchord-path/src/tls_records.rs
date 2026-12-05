@@ -36,6 +36,13 @@ impl<S> TlsRecordStream<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> TlsRecordStream<S> {
+    pub(crate) async fn write_flight(&mut self, encoded: &[u8]) -> Result<(), std::io::Error> {
+        self.io.write_all(encoded).await?;
+        self.io.flush().await
+    }
+}
+
 #[async_trait]
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> CompleteFrameTransport for TlsRecordStream<S> {
     type Error = TlsRecordStreamError;

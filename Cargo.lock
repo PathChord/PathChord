@@ -2435,6 +2435,7 @@ dependencies = [
 name = "pathchord-egressd"
 version = "0.1.2"
 dependencies = [
+ "base64",
  "clap",
  "notify",
  "pathchord-config",

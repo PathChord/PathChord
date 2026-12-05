@@ -72,6 +72,7 @@ fn egress_policy(generation: u64, budget_bps: u64) -> ValidatedPolicySnapshot {
                     port: 7443,
                 }],
                 public_key: "test-key".into(),
+                next_public_key: None,
                 labels: BTreeMap::new(),
                 capabilities: Capabilities {
                     tcp: true,

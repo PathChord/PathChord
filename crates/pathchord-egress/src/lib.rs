@@ -453,6 +453,7 @@ pub struct AuthorizationSnapshot {
     egress_id: EgressId,
     egress_public_key: [u8; 32],
     records: HashMap<IngressId, AuthorizationRecord>,
+    staged_keys: HashMap<IngressId, [u8; 32]>,
 }
 
 impl AuthorizationSnapshot {
@@ -490,6 +491,7 @@ impl AuthorizationSnapshot {
             egress_id,
             egress_public_key,
             records: indexed,
+            staged_keys: HashMap::new(),
         })
     }
 
@@ -507,6 +509,36 @@ impl AuthorizationSnapshot {
 
     pub fn records(&self) -> impl Iterator<Item = &AuthorizationRecord> {
         self.records.values()
+    }
+
+    pub(crate) fn with_staged_keys(mut self, keys: HashMap<IngressId, [u8; 32]>) -> Self {
+        self.staged_keys = keys;
+        self
+    }
+
+    pub(crate) fn tls_keys(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        self.records()
+            .filter(|record| record.state == AuthorizationState::Enabled)
+            .flat_map(|record| {
+                [
+                    Some(record.ingress_public_key),
+                    self.staged_keys.get(&record.ingress_id).copied(),
+                ]
+            })
+            .flatten()
+    }
+
+    pub(crate) fn authorize_tls(
+        &self,
+        ingress_id: &IngressId,
+        presented_key: &[u8; 32],
+    ) -> AuthorizationDecision {
+        if self.staged_keys.get(ingress_id) == Some(presented_key)
+            && let Some(record) = self.records.get(ingress_id)
+        {
+            return self.authorize(ingress_id, &record.ingress_public_key);
+        }
+        self.authorize(ingress_id, presented_key)
     }
 
     pub fn authorize(

@@ -5,7 +5,7 @@ use pathchord_core::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::admission::{
-    REGISTERED_CAPABILITIES, decode_message, receive_required, send_message, valid_identifier,
+    REGISTERED_CAPABILITIES, decode_message, receive_required, valid_identifier,
     validate_frame_ids, validate_ready_limits,
 };
 use crate::{PathAdmissionError, PathAdmissionOutcome, TlsPathAdmission, TlsRecordStream};
@@ -27,25 +27,27 @@ impl TlsAttach {
         records: &mut TlsRecordStream<S>,
         limits: ProtocolLimits,
     ) -> Result<(), PathAdmissionError> {
+        self.send_with_retries(records, limits, Vec::new()).await?;
+        Ok(())
+    }
+
+    /// Send the protected attach and any retained reliable retries in one flight.
+    pub async fn send_with_retries<S: AsyncRead + AsyncWrite + Send + Unpin>(
+        &self,
+        records: &mut TlsRecordStream<S>,
+        limits: ProtocolLimits,
+        retries: Vec<Message>,
+    ) -> Result<u64, PathAdmissionError> {
         if !valid_identifier(&self.ingress_id) || !valid_identifier(&self.egress_id) {
             return Err(PathAdmissionError::InvalidIdentity);
         }
-        send_message(
-            records,
+        let attach = [
             Message::PathHello(PathHello {
                 version: WIRE_PROFILE_V2_VERSION,
                 capabilities: self.capabilities,
                 path_id: self.path_id,
                 transport_metadata: Vec::new(),
             }),
-            self.session_id,
-            self.path_id,
-            0,
-            limits,
-        )
-        .await?;
-        send_message(
-            records,
             Message::SessionAttach(SessionAttach {
                 ingress_id: self.ingress_id.clone(),
                 session_id: self.session_id,
@@ -53,12 +55,37 @@ impl TlsAttach {
                 control_seq: 0,
                 replication_budget_bytes_per_second: self.replication_budget_bytes_per_second,
             }),
-            self.session_id,
-            self.path_id,
-            1,
-            limits,
-        )
-        .await
+        ];
+        let mut flight = Vec::new();
+        let mut next_sequence = 0;
+        for message in attach.into_iter().chain(retries) {
+            if next_sequence >= 2
+                && !matches!(
+                    message,
+                    Message::SessionControl(_)
+                        | Message::SessionControlCancel(_)
+                        | Message::StreamData(_)
+                )
+            {
+                return Err(PathAdmissionError::UnexpectedMessage {
+                    expected: "reliable retry",
+                    actual: message.frame_type(),
+                });
+            }
+            let frame = pathchord_core::PathFrame::new(
+                message.frame_type(),
+                pathchord_core::FrameFlags::empty(),
+                self.session_id,
+                self.path_id,
+                next_sequence,
+                message.encode(limits)?,
+                limits,
+            )?;
+            flight.extend(crate::tls_records::encode_frame(&frame, limits)?);
+            next_sequence += 1;
+        }
+        records.write_flight(&flight).await?;
+        Ok(next_sequence)
     }
 
     pub async fn receive<S: AsyncRead + AsyncWrite + Send + Unpin>(
@@ -112,31 +139,10 @@ impl TlsAttach {
         admission: &TlsPathAdmission,
         generation: u64,
     ) -> Result<(), PathAdmissionError> {
-        validate_ready_limits(&admission.ready, admission.limits)?;
-        send_message(
-            records,
-            Message::SessionAttachOk(SessionAttachOk {
-                authorization_generation: generation,
-                replication_budget_bytes_per_second: admission.replication_budget_bytes_per_second,
-            }),
-            self.session_id,
-            self.path_id,
-            0,
-            admission.limits,
-        )
-        .await?;
-        send_message(
-            records,
-            Message::PathReadyCapabilities(PathReadyCapabilities {
-                limits: admission.ready.clone(),
-                capabilities: admission.capabilities,
-            }),
-            self.session_id,
-            self.path_id,
-            1,
-            admission.limits,
-        )
-        .await
+        records
+            .write_flight(&self.encode_ready(admission, generation)?)
+            .await?;
+        Ok(())
     }
 
     /// Build the confirmation that the Path writer emits after registration.

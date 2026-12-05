@@ -262,6 +262,12 @@ impl AuthorizationControlDispatcher {
             "authorizations.list" => self.list(request).await,
             "authorizations.get" => self.get(request).await,
             "authorizations.enroll" => self.mutate(request, MutationKind::Enroll, source).await,
+            "authorizations.stage_key" => {
+                self.mutate(request, MutationKind::StageKey, source).await
+            }
+            "authorizations.promote_key" => {
+                self.mutate(request, MutationKind::PromoteKey, source).await
+            }
             "authorizations.enable" => self.mutate(request, MutationKind::Enable, source).await,
             "authorizations.disable" => self.mutate(request, MutationKind::Disable, source).await,
             "authorizations.revoke" => self.mutate(request, MutationKind::Revoke, source).await,
@@ -663,7 +669,10 @@ impl AuthorizationControlDispatcher {
         }
         if matches!(
             kind,
-            MutationKind::Disable | MutationKind::Revoke | MutationKind::Delete
+            MutationKind::Disable
+                | MutationKind::Revoke
+                | MutationKind::Delete
+                | MutationKind::PromoteKey
         ) && !result.cleanup_complete
         {
             let cleanup = match (self.cleanup_hook)(ingress_id.clone()).await {
@@ -744,7 +753,8 @@ impl AuthorizationControlDispatcher {
             MutationKind::Disable => Some(AuthorizationMutation::Disable),
             MutationKind::Revoke => Some(AuthorizationMutation::Revoke),
             MutationKind::Delete => Some(AuthorizationMutation::Delete),
-            MutationKind::Enroll => None,
+            MutationKind::PromoteKey => Some(AuthorizationMutation::PromoteKey),
+            MutationKind::Enroll | MutationKind::StageKey => None,
         };
         if let Some(mutation) = simple {
             return Ok(mutation);
@@ -790,6 +800,9 @@ impl AuthorizationControlDispatcher {
                 Some(json!({"field": "public_key"})),
             ))
         })?;
+        if kind == MutationKind::StageKey {
+            return Ok(AuthorizationMutation::StageKey { public_key });
+        }
         let administrator_labels = labels(&request.body).map_err(|message| {
             Box::new(failure(
                 request.request_id.clone(),
@@ -923,6 +936,8 @@ impl ManagementDispatcher for AuthorizationControlDispatcher {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MutationKind {
     Enroll,
+    StageKey,
+    PromoteKey,
     Enable,
     Disable,
     Revoke,
@@ -963,6 +978,8 @@ fn is_authorization_mutation(operation: &str) -> bool {
     matches!(
         operation,
         "authorizations.enroll"
+            | "authorizations.stage_key"
+            | "authorizations.promote_key"
             | "authorizations.enable"
             | "authorizations.disable"
             | "authorizations.revoke"

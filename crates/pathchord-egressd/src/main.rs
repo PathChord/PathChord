@@ -52,6 +52,8 @@ struct EgressArgs {
     egress_id: Option<String>,
     #[arg(long)]
     identity: Option<PathBuf>,
+    #[arg(long, allow_hyphen_values = true)]
+    previous_identity_fingerprint: Option<String>,
     #[arg(long)]
     authorization_db: Option<PathBuf>,
     #[arg(long)]
@@ -80,6 +82,7 @@ struct EgressConfiguration {
     binds: Vec<SocketAddr>,
     egress_id: String,
     identity: PathBuf,
+    previous_identity_fingerprint: Option<String>,
     authorization_db: PathBuf,
     control_socket: PathBuf,
     max_concurrent_paths: usize,
@@ -174,11 +177,25 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
             .fingerprint()
             .map_err(|_| ServiceError::InvalidIdentity)?,
     };
-    let authorizations = Arc::new(AuthorizationStore::open(
-        &args.authorization_db,
-        EgressId::new(args.egress_id.clone()),
-        fingerprint,
-    )?);
+    let egress_id = EgressId::new(args.egress_id.clone());
+    let authorizations = Arc::new(match args.previous_identity_fingerprint.as_deref() {
+        Some(encoded) if matches!(&identity, pathchord_egress::EgressPathIdentity::Tls(_)) => {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let previous = URL_SAFE_NO_PAD
+                .decode(encoded)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or(ServiceError::InvalidIdentity)?;
+            AuthorizationStore::rotate_egress_identity(
+                &args.authorization_db,
+                egress_id,
+                previous,
+                fingerprint,
+            )?
+        }
+        Some(_) => return Err(ServiceError::InvalidIdentity),
+        None => AuthorizationStore::open(&args.authorization_db, egress_id, fingerprint)?,
+    });
     let node = Arc::new(
         EgressNode::bind(
             EgressNodeConfig {
@@ -402,6 +419,7 @@ fn merge(
         },
         egress_id,
         identity,
+        previous_identity_fingerprint: args.previous_identity_fingerprint,
         authorization_db: path(
             args.authorization_db
                 .filter(|_| spec.authorization_db.is_none()),

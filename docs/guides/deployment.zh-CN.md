@@ -192,6 +192,8 @@ Shadowsocks Transit 时，只改变传输，端到端 Noise 和显式登记契�
 
 在各自的主机上生成一份自签名 ML-DSA-65 证书及其 PKCS#8 私钥。将 `PATHCHORD-IDENTITY-V2`、PEM 证书和 PEM 私钥按顺序写入身份文件，首行以换行结束。在 Unix 上将文件权限设为 `0600`，然后沿用上面的 `--identity` 启动参数。Ingress 的 Egress `publicKey` 和 Egress 登记的 Ingress 公钥都填写对应公钥的 SHA-256 指纹。指纹对 1,952 字节的原始公钥计算，再用无填充 base64url 编码。两端应同时切换到 v2 身份。 [配置契约](../../openspec/changes/session-authenticated-path-rotation/specs/configuration/spec.md)
 
+轮换 Ingress 凭据时，在 Egress 上用 `pathchordctl enroll stage-key --ingress-id entry --public-key NEXT_FINGERPRINT` 登记新指纹。切换 Ingress 身份并确认连通后，用 `pathchordctl enroll promote-key --ingress-id entry` 提升新指纹。提升会撤销旧指纹并关闭用它认证的 Session。轮换 Egress 凭据时，先在 Ingress 的 Egress 资源中加入 `nextPublicKey`，再重启 Egress 并使用新身份及 `--previous-identity-fingerprint OLD_FINGERPRINT`。验证连接后，将新指纹移到 `publicKey` 并删除 `nextPublicKey`。
+
 ## 凭据、管理与关停
 
 监听器和节点秘密存储在 `--credentials-dir` 指定目录的私有 JSON 文件中，文件以不透明的

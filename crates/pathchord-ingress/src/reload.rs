@@ -1059,6 +1059,7 @@ fn spec_error_field(kind: &str, reason: &str) -> &'static str {
         ("mtu", "spec.mtu"),
         ("weight", "spec.weight"),
         ("publicKey", "spec.publicKey"),
+        ("nextPublicKey", "spec.nextPublicKey"),
         ("port is", "spec.port"),
         ("port must", "spec.port"),
         ("address", "spec.address"),

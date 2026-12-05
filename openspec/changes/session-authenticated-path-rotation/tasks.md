@@ -10,11 +10,11 @@
 
 - [x] 2.1 Implement stateful single-use ticket stores and atomic consumption. Test exhaustion, refill loss, invalid and expired tickets, no full-handshake fallback, concurrent presentations and cleartext handshake identifier uniqueness.
 - [x] 2.2 Replace v1 record protection on ordered carriers. Test fragmentation, coalescing, truncation, both AEADs and independent keys with TLS early data disabled.
-- [ ] 2.3 Pipeline join and business after Finished. Verify that rejection creates no target or business effects, and losing confirmation after successful dispatch preserves idempotent control, TCP offsets and UDP semantics.
+- [x] 2.3 Pipeline join and business after Finished. Verify that rejection creates no target or business effects, and losing confirmation after successful dispatch preserves idempotent control, TCP offsets and UDP semantics.
 
 ## 3. Validate lifecycle and performance
 
-- [ ] 3.1 Exercise both orderings of final Path loss racing join, plus revocation and restart with tickets outstanding. Check SessionID retirement, cleanup and fresh mutual authentication.
+- [x] 3.1 Exercise both orderings of final Path loss racing join, plus revocation and restart with tickets outstanding. Check SessionID retirement, cleanup and fresh mutual authentication.
 - [x] 3.2 Rotate all original Paths with overlap across two Transit Proxy routes in role process tests. Verify one bootstrap, uninterrupted Streams, unique ticket presentations and refill while existing business continues.
 - [ ] 3.3 Compare v1 and v2 for p50/p95 first admitted byte on local and WAN-delay fixtures, concurrent join CPU, steady-state throughput and CPU per GiB. Record native and deployed evidence separately.
 - [ ] 3.4 Reconcile bilingual detailed contracts, configuration schemas, design and guides, then run all workspace and documentation quality gates before archiving.

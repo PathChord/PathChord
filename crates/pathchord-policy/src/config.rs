@@ -83,6 +83,7 @@ pub struct EgressSpec {
     #[serde(default)]
     endpoints: Option<Vec<EgressEndpointSpec>>,
     public_key: String,
+    next_public_key: Option<String>,
     #[serde(default)]
     capabilities: Capabilities,
     #[serde(default)]
@@ -845,6 +846,7 @@ impl KubeConfig {
                         id: EgressId::in_namespace(&namespace, &value.metadata.name),
                         endpoints,
                         public_key: value.spec.public_key,
+                        next_public_key: value.spec.next_public_key,
                         labels: value.metadata.labels,
                         capabilities: value.spec.capabilities,
                         path_pool: crate::EgressPathPoolConfig {
@@ -1959,6 +1961,16 @@ fn validate_egress_spec(value: &Resource<EgressSpec>) -> Result<(), ConfigError>
     }
     validate_public_key(&value.spec.public_key)
         .map_err(|reason| invalid_spec(kind, name, reason))?;
+    if let Some(next) = &value.spec.next_public_key {
+        validate_public_key(next).map_err(|reason| invalid_spec(kind, name, reason))?;
+        if next == &value.spec.public_key {
+            return Err(invalid_spec(
+                kind,
+                name,
+                "nextPublicKey must differ from publicKey",
+            ));
+        }
+    }
     if !value.spec.capabilities.tcp && !value.spec.capabilities.udp {
         return Err(invalid_spec(
             kind,

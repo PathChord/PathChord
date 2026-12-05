@@ -715,8 +715,25 @@ the SessionID and TCP Stream. Ten successive rotation steps exposed one
 bootstrap ClientHello and 22 distinct join ticket identities. The same run exercised authorization
 withdrawal, final Path loss and endpoint restart. A separate in-memory test
 dropped all client-side tickets and verified replenishment while a Stream
-remained live. Pipelined dispatch and production deployment validation
-remain pending.
+remained live. Ingress batches protected admission with already-emitted
+reliable retries on joining Paths. Local tests cover rejection before
+dispatch, an unobserved confirmation followed by retry, identical TCP
+offsets, and exclusion of UDP datagrams from the retry batch. Both orders
+of the final Path race were tested, with ticket invalidation owned by
+the Session actor. The local two-daemon run passed rotation, revocation
+and restart. A later local run staged and promoted an Ingress fingerprint
+while both credentials held live Sessions, verified cleanup of the old
+Session and kept traffic flowing on the replacement. It also restarted
+Egress with a replacement identity and confirmed fresh traffic through the
+staged Egress pin and retained authorization database. Release-target and
+production deployment validation remain pending.
+
+A local Linux debug-build smoke comparison returned 32 MiB over a single
+echo Stream per profile. For v1 the sample recorded 0.59 MiB/s and 2,307.84
+combined role CPU seconds per returned GiB. For v2 it recorded 0.84 MiB/s
+and 690.24 CPU seconds per returned GiB. The synchronous echo fixture and
+one sample per profile measure this workload only. Join latency, concurrent
+join CPU and WAN-delay measurements remain pending.
 
 The 2026-12-03 dependency refresh passed the Cargo advisory check, the
 Windows GNU cross-check, and all 13 strict OpenSpec validations with

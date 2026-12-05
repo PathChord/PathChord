@@ -29,6 +29,10 @@ CREATE TABLE IF NOT EXISTS authorizations (
     administrator_labels TEXT NOT NULL,
     record_generation INTEGER NOT NULL CHECK (record_generation >= 0)
 );
+CREATE TABLE IF NOT EXISTS authorization_staged_keys (
+    ingress_id TEXT PRIMARY KEY REFERENCES authorizations(ingress_id) ON DELETE CASCADE,
+    public_key BLOB NOT NULL CHECK (length(public_key) = 32)
+);
 CREATE TABLE IF NOT EXISTS authorization_requests (
     actor_id TEXT NOT NULL,
     request_id TEXT NOT NULL,
@@ -72,6 +76,10 @@ pub enum AuthorizationMutation {
         public_key: [u8; 32],
         administrator_labels: BTreeMap<String, String>,
     },
+    StageKey {
+        public_key: [u8; 32],
+    },
+    PromoteKey,
     Enable,
     Disable,
     Revoke,
@@ -82,6 +90,8 @@ impl AuthorizationMutation {
     fn operation(&self) -> &'static str {
         match self {
             Self::Enroll { .. } => "enroll",
+            Self::StageKey { .. } => "stage-key",
+            Self::PromoteKey => "promote-key",
             Self::Enable => "enable",
             Self::Disable => "disable",
             Self::Revoke => "revoke",
@@ -100,6 +110,9 @@ impl AuthorizationMutation {
                 encode_key(public_key),
                 serde_json::to_string(administrator_labels)?
             ),
+            Self::StageKey { public_key } => {
+                format!("{}:{}", self.operation(), encode_key(public_key))
+            }
             _ => self.operation().to_owned(),
         };
         Ok(fingerprint_digest(&format!(
@@ -188,7 +201,22 @@ impl AuthorizationStore {
         egress_id: EgressId,
         egress_public_key: [u8; 32],
     ) -> Result<Self, AuthorizationStoreError> {
-        Self::from_connection(Connection::open(path)?, egress_id, egress_public_key)
+        Self::from_connection(Connection::open(path)?, egress_id, egress_public_key, None)
+    }
+
+    /// Rebind an existing authorization database during an explicit TLS identity replacement.
+    pub fn rotate_egress_identity(
+        path: impl AsRef<Path>,
+        egress_id: EgressId,
+        previous: [u8; 32],
+        replacement: [u8; 32],
+    ) -> Result<Self, AuthorizationStoreError> {
+        Self::from_connection(
+            Connection::open(path)?,
+            egress_id,
+            replacement,
+            Some(previous),
+        )
     }
 
     #[cfg(test)]
@@ -196,13 +224,19 @@ impl AuthorizationStore {
         egress_id: EgressId,
         egress_public_key: [u8; 32],
     ) -> Result<Self, AuthorizationStoreError> {
-        Self::from_connection(Connection::open_in_memory()?, egress_id, egress_public_key)
+        Self::from_connection(
+            Connection::open_in_memory()?,
+            egress_id,
+            egress_public_key,
+            None,
+        )
     }
 
     fn from_connection(
         mut connection: Connection,
         egress_id: EgressId,
         egress_public_key: [u8; 32],
+        previous: Option<[u8; 32]>,
     ) -> Result<Self, AuthorizationStoreError> {
         if egress_id.as_str().is_empty() {
             return Err(AuthorizationStoreError::InvalidField { field: "egress_id" });
@@ -221,12 +255,22 @@ impl AuthorizationStore {
             )
             .optional()?;
         match existing {
-            Some((stored_id, stored_key))
-                if stored_id != egress_id.as_str() || stored_key != egress_public_key =>
-            {
-                return Err(AuthorizationStoreError::IdentityMismatch);
+            Some((stored_id, stored_key)) if stored_id == egress_id.as_str() => {
+                if stored_key != egress_public_key {
+                    if previous
+                        .as_ref()
+                        .is_none_or(|expected| stored_key != expected.as_slice())
+                    {
+                        return Err(AuthorizationStoreError::IdentityMismatch);
+                    }
+                    transaction.execute(
+                        "UPDATE authorization_metadata SET egress_public_key = ?1, generation = generation + 1 WHERE singleton = 1",
+                        [egress_public_key.as_slice()],
+                    )?;
+                }
             }
-            Some(_) => {}
+            Some(_) => return Err(AuthorizationStoreError::IdentityMismatch),
+            None if previous.is_some() => return Err(AuthorizationStoreError::IdentityMismatch),
             None => {
                 transaction.execute(
                     "INSERT INTO authorization_metadata(singleton, generation, egress_id, egress_public_key) VALUES (1, 0, ?1, ?2)",
@@ -344,12 +388,24 @@ impl AuthorizationStore {
                 })
             })
             .collect::<Result<Vec<_>, AuthorizationStoreError>>()?;
+        let mut statement =
+            connection.prepare("SELECT ingress_id, public_key FROM authorization_staged_keys")?;
+        let staged = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .map(|row| {
+                let (ingress_id, key) = row?;
+                Ok((IngressId::new(ingress_id), decode_key(key)?))
+            })
+            .collect::<Result<_, AuthorizationStoreError>>()?;
         Ok(AuthorizationSnapshot::try_new(
             generation,
             EgressId::new(egress_id),
             decode_key(egress_public_key)?,
             records,
-        )?)
+        )?
+        .with_staged_keys(staged))
     }
 
     pub fn mutate(
@@ -428,6 +484,7 @@ impl AuthorizationStore {
             AuthorizationMutation::Disable
                 | AuthorizationMutation::Revoke
                 | AuthorizationMutation::Delete
+                | AuthorizationMutation::PromoteKey
         );
         transaction.execute(
             "INSERT INTO authorization_requests(actor_id, request_id, fingerprint, applied_generation, state, cleanup_complete) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -781,6 +838,49 @@ fn apply_mutation(
             )?;
             Ok((true, Some(AuthorizationState::Enabled)))
         }
+        AuthorizationMutation::StageKey { public_key } => {
+            if current_state == Some(AuthorizationState::Revoked) {
+                return Err(AuthorizationStoreError::RevokedIsTerminal);
+            }
+            let current = current_state.ok_or(AuthorizationStoreError::NotFound)?;
+            let primary: Vec<u8> = transaction.query_row(
+                "SELECT ingress_public_key FROM authorizations WHERE ingress_id = ?1",
+                [request.ingress_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if primary == public_key.as_slice() || public_key.iter().all(|byte| *byte == 0) {
+                return Err(AuthorizationStoreError::InvalidField {
+                    field: "public_key",
+                });
+            }
+            let added = transaction.execute(
+                "INSERT OR IGNORE INTO authorization_staged_keys VALUES (?1, ?2)",
+                params![request.ingress_id.as_str(), public_key.as_slice()],
+            )?;
+            if added == 0 {
+                return Err(AuthorizationStoreError::AlreadyExists);
+            }
+            Ok((true, Some(current)))
+        }
+        AuthorizationMutation::PromoteKey => {
+            if current_state == Some(AuthorizationState::Revoked) {
+                return Err(AuthorizationStoreError::RevokedIsTerminal);
+            }
+            let current = current_state.ok_or(AuthorizationStoreError::NotFound)?;
+            let updated = transaction.execute(
+                "UPDATE authorizations SET ingress_public_key = (SELECT public_key FROM authorization_staged_keys WHERE ingress_id = ?1)
+                 WHERE ingress_id = ?1 AND EXISTS (SELECT 1 FROM authorization_staged_keys WHERE ingress_id = ?1)",
+                [request.ingress_id.as_str()],
+            )?;
+            if updated == 0 {
+                return Err(AuthorizationStoreError::NotFound);
+            }
+            transaction.execute(
+                "DELETE FROM authorization_staged_keys WHERE ingress_id = ?1",
+                [request.ingress_id.as_str()],
+            )?;
+            Ok((true, Some(current)))
+        }
         AuthorizationMutation::Enable => set_state(
             transaction,
             request,
@@ -881,6 +981,7 @@ fn now_ms() -> Result<u64, AuthorizationStoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AuthorizationDecision;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use pathchord_core::management::{
         Actor, ErrorCode, GenerationExpectation, LOCAL_API_VERSION, RequestEnvelope,
@@ -1222,6 +1323,81 @@ mod tests {
             ingress_id: IngressId::new("ingress-a"),
             mutation,
         }
+    }
+
+    #[test]
+    fn rebinds_egress_tls_identity_and_retains_enrolled_peers() {
+        let id = EgressId::new("egress-a");
+        let store = AuthorizationStore::open_in_memory(id.clone(), [9; 32]).unwrap();
+        store
+            .mutate(request(
+                "enroll",
+                0,
+                AuthorizationMutation::Enroll {
+                    public_key: [1; 32],
+                    administrator_labels: BTreeMap::new(),
+                },
+            ))
+            .unwrap();
+        let connection = store.connection.into_inner().unwrap();
+        let rotated =
+            AuthorizationStore::from_connection(connection, id, [8; 32], Some([9; 32])).unwrap();
+        let snapshot = rotated.snapshot().unwrap();
+        assert_eq!(snapshot.egress_public_key(), &[8; 32]);
+        assert_eq!(
+            snapshot.authorize_tls(&IngressId::new("ingress-a"), &[1; 32]),
+            AuthorizationDecision::Authorized { generation: 2 },
+        );
+    }
+
+    #[test]
+    fn promotes_a_staged_tls_pin_without_reenrolling_the_peer() {
+        let store = AuthorizationStore::open_in_memory(EgressId::new("egress-a"), [9; 32]).unwrap();
+        let ingress = IngressId::new("ingress-a");
+        let old = [1; 32];
+        let next = [2; 32];
+        store
+            .mutate(request(
+                "enroll",
+                0,
+                AuthorizationMutation::Enroll {
+                    public_key: old,
+                    administrator_labels: BTreeMap::new(),
+                },
+            ))
+            .unwrap();
+        store
+            .mutate(request(
+                "stage",
+                1,
+                AuthorizationMutation::StageKey { public_key: next },
+            ))
+            .unwrap();
+        let overlap = store.snapshot().unwrap();
+        for pin in [old, next] {
+            assert_eq!(
+                overlap.authorize_tls(&ingress, &pin),
+                AuthorizationDecision::Authorized { generation: 2 }
+            );
+        }
+        assert!(matches!(
+            overlap.authorize(&ingress, &next),
+            AuthorizationDecision::Denied(_)
+        ));
+        let result = store
+            .mutate(request("promote", 2, AuthorizationMutation::PromoteKey))
+            .unwrap();
+        assert!(!result.cleanup_complete);
+        let promoted = store.snapshot().unwrap();
+        assert_eq!(promoted.tls_keys().collect::<Vec<_>>(), [next]);
+        assert!(matches!(
+            promoted.authorize_tls(&ingress, &old),
+            AuthorizationDecision::Denied(_)
+        ));
+        assert_eq!(
+            promoted.authorize_tls(&ingress, &next),
+            AuthorizationDecision::Authorized { generation: 3 }
+        );
     }
 
     #[test]

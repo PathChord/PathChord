@@ -12,6 +12,7 @@ name = "pathchord-egressd"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 notify = "9.0.0"
 pathchord-config = { path = "../pathchord-config" }
