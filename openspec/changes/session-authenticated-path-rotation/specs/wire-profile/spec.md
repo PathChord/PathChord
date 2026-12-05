@@ -34,19 +34,6 @@ Peers SHALL use protocol version 2, authenticated role and enrolled peer identif
 
 Each ordered Path SHALL use TLS 1.3 records directly with independent directional keys and TLS sequence state. Frame boundaries SHALL survive TLS record fragmentation and coalescing. Cross-Path duplicate suppression SHALL use Session control sequences and Stream offsets.
 
-The ordered TLS plaintext stream carries consecutive frames. Each frame starts with an unsigned 16-bit big-endian length of the following PathChord frame. The length excludes the two-byte prefix. The following frame uses the common frame header and payload encoding with header version 2. A receiver rejects a length below 37 or above the negotiated maximum frame payload plus 72 before allocating the frame body. It validates the canonical header, exact payload length and applicable per-type limits before dispatch. EOF in the prefix or body is a truncated frame.
-
-The following complete record plaintext carries a heartbeat with control sequence 7, a SessionID of 91, a PathID of 92 and frame sequence 2. It is identical under both v2 TLS cipher suites.
-
-~~~text
-00 26 02 0a 00
-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5b
-00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
-02 01 07
-~~~
-
-A length prefix of `00 24` is rejected before reading the body. Changing the version byte from `02` to `01` yields an unsupported-version error.
-
 #### Scenario: Authenticated record is duplicated
 
 - **WHEN** ciphertext previously accepted on a Path is repeated at a later TLS sequence position
@@ -82,6 +69,37 @@ Session control SHALL use the registered envelope, per-sender sequence space, de
 - **THEN** the receiver rejects that open with the operation-specific error and `LOCAL_POLICY`, creates no target connection, and processes the rejection and control acknowledgement idempotently without narrowing the pool
 
 ## ADDED Requirements
+
+### Requirement: Length-delimited frames inside TLS
+
+Each frame SHALL start with a two-byte big-endian length that excludes the prefix, followed by the canonical version 2 header and payload. The decoder SHALL verify canonical encoding, exact payload length and per-type limits before dispatch.
+
+#### Scenario: Length exceeds the frame envelope
+
+- **WHEN** the prefix declares fewer than 37 bytes or more than the negotiated maximum frame payload plus 72 bytes
+- **THEN** the receiver rejects the frame before allocating the body
+
+#### Scenario: Incomplete frame reaches EOF
+
+- **WHEN** EOF occurs partway through a prefix or body
+- **THEN** the receiver rejects the truncated frame
+
+#### Scenario: Heartbeat vector is decoded
+
+- **WHEN** either v2 TLS cipher suite delivers the following plaintext
+- **THEN** the frame decodes as a heartbeat with control sequence 7, SessionID 91, PathID 92 and frame sequence 2
+
+~~~text
+00 26 02 0a 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5b
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
+02 01 07
+~~~
+
+#### Scenario: Heartbeat vector is malformed
+
+- **WHEN** the prefix is replaced with `00 24` or the version byte `02` is replaced with `01`
+- **THEN** the receiver rejects the short length before reading the body or reports an unsupported version, respectively
 
 ### Requirement: TLS profile for establishment and resumed Paths
 
