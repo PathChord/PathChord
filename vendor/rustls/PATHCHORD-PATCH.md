@@ -42,3 +42,12 @@ malformed, duplicate, unsolicited and out-of-range responses. When upgrading
 rustls, rebase and review this patch against the upstream handshake state
 machine, rerun key-share and certificate-proof fixtures, and do not remove the
 patch until an equivalent supported upstream interface exists.
+
+The buffered server connection has an opt-in TLS 1.3 stateful ticket issuer
+for Path admission. Enable it before the handshake and invoke it after
+application authorization. Refills use a per-connection nonce counter in a
+separate nonce length from the automatic handshake tickets. The caller owns
+the ticket store, inventory limits and connection authorization.
+`crates/pathchord-transit/tests/tls_ticket_refill.rs` covers repeated batches
+on full and resumed connections and OpenSSL resumption after post-handshake
+issuance.

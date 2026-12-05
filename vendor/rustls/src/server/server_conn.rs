@@ -703,6 +703,52 @@ mod connection {
             })
         }
 
+        /// Retain the TLS 1.3 resumption secret to issue stateful tickets after admission.
+        ///
+        /// Call before processing handshake input. Configure a stateful session store,
+        /// disable early data and stateless tickets, and set `send_tls13_tickets` to zero
+        /// to postpone all issuance until the application authorizes the connection.
+        pub fn enable_tls13_ticket_refill(&mut self) -> Result<(), Error> {
+            if self.protocol_version().is_some() {
+                return Err(Error::General(
+                    "ticket refill must be enabled before TLS negotiation".into(),
+                ));
+            }
+            self.inner.core.data.enable_ticket_refill = true;
+            Ok(())
+        }
+
+        /// Queue one TLS 1.3 NewSessionTicket after the handshake and application admission.
+        ///
+        /// Returns false when the configured storage declines the ticket. The caller
+        /// controls the number of tickets issued and flushes them through normal TLS I/O.
+        pub fn issue_tls13_ticket(&mut self) -> Result<bool, Error> {
+            let core = &mut self.inner.core;
+            if let Err(error) = &core.state {
+                return Err(error.clone());
+            }
+            if core.common_state.is_handshaking() {
+                return Err(Error::HandshakeNotComplete);
+            }
+            if core.common_state.has_sent_close_notify
+                || core.common_state.has_received_close_notify
+            {
+                return Err(Error::General("the TLS connection is closing".into()));
+            }
+            let mut issuer = core
+                .data
+                .ticket_issuer
+                .take()
+                .ok_or_else(|| Error::General("TLS 1.3 ticket refill is disabled".into()))?;
+            let result = issuer.issue(&mut hs::ServerContext {
+                common: &mut core.common_state,
+                data: &mut core.data,
+                sendable_plaintext: None,
+            });
+            core.data.ticket_issuer = Some(issuer);
+            result
+        }
+
         /// Retrieves the server name, if any, used to select the certificate and
         /// private key.
         ///
@@ -1297,6 +1343,8 @@ pub struct ServerConnectionData {
     pub(super) sni: Option<DnsName<'static>>,
     pub(super) received_resumption_data: Option<Vec<u8>>,
     pub(super) resumption_data: Vec<u8>,
+    pub(super) enable_ticket_refill: bool,
+    pub(super) ticket_issuer: Option<Box<super::tls13::TicketIssuer>>,
     pub(super) early_data: EarlyDataState,
 }
 

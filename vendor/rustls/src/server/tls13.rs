@@ -1326,15 +1326,14 @@ struct ExpectFinished {
 }
 
 impl ExpectFinished {
-    fn emit_ticket(
-        flight: &mut HandshakeFlightTls13<'_>,
+    fn make_ticket(
         suite: &'static Tls13CipherSuite,
         cx: &ServerContext<'_>,
         resumption: &KeyScheduleResumption,
         config: &ServerConfig,
-    ) -> Result<(), Error> {
+        nonce: Vec<u8>,
+    ) -> Result<Option<HandshakeMessagePayload<'static>>, Error> {
         let secure_random = config.provider.secure_random;
-        let nonce = rand::random_vec(secure_random, 32)?;
         let age_add = rand::random_u32(secure_random)?;
 
         let now = config.current_time()?;
@@ -1345,17 +1344,15 @@ impl ExpectFinished {
         let stateless = config.ticketer.enabled();
         let (ticket, lifetime) = if stateless {
             let Some(ticket) = config.ticketer.encrypt(&plain) else {
-                return Ok(());
+                return Ok(None);
             };
             (ticket, config.ticketer.lifetime())
         } else {
             let id = rand::random_vec(secure_random, 32)?;
-            let stored = config
-                .session_storage
-                .put(id.clone(), plain);
+            let stored = config.session_storage.put(id.clone(), plain);
             if !stored {
                 trace!("resumption not available; not issuing ticket");
-                return Ok(());
+                return Ok(None);
             }
             let stateful_lifetime = 24 * 60 * 60; // this is a bit of a punt
             (id, stateful_lifetime)
@@ -1375,9 +1372,7 @@ impl ExpectFinished {
 
         let t = HandshakeMessagePayload(HandshakePayload::NewSessionTicketTls13(payload));
         trace!("sending new ticket {t:?} (stateless: {stateless})");
-        flight.add(t);
-
-        Ok(())
+        Ok(Some(t))
     }
 }
 
@@ -1419,9 +1414,27 @@ impl State<ServerConnectionData> for ExpectFinished {
 
         let mut flight = HandshakeFlightTls13::new(&mut self.transcript);
         for _ in 0..self.send_tickets {
-            Self::emit_ticket(&mut flight, self.suite, cx, &resumption, &self.config)?;
+            let nonce = rand::random_vec(self.config.provider.secure_random, 32)?;
+            if let Some(ticket) =
+                Self::make_ticket(self.suite, cx, &resumption, &self.config, nonce)?
+            {
+                flight.add(ticket);
+            }
         }
         flight.finish(cx.common);
+
+        if cx.data.enable_ticket_refill
+            && !cx.common.is_quic()
+            && !self.config.ticketer.enabled()
+            && self.config.max_early_data_size == 0
+        {
+            cx.data.ticket_issuer = Some(Box::new(TicketIssuer {
+                config: self.config,
+                suite: self.suite,
+                resumption,
+                next_nonce: 0,
+            }));
+        }
 
         // Application data may now flow, even if we have client auth enabled.
         cx.common
@@ -1441,6 +1454,45 @@ impl State<ServerConnectionData> for ExpectFinished {
 
     fn into_owned(self: Box<Self>) -> hs::NextState<'static> {
         self
+    }
+}
+
+// Existing handshake tickets use 32-byte random nonces. Refills use
+// a separate 8-byte nonce space with a counter per resumption secret.
+pub(super) struct TicketIssuer {
+    config: Arc<ServerConfig>,
+    suite: &'static Tls13CipherSuite,
+    resumption: KeyScheduleResumption,
+    next_nonce: u64,
+}
+
+impl core::fmt::Debug for TicketIssuer {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("TicketIssuer")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "std")]
+impl TicketIssuer {
+    pub(super) fn issue(&mut self, cx: &mut ServerContext<'_>) -> Result<bool, Error> {
+        let nonce = self.next_nonce.to_be_bytes().to_vec();
+        self.next_nonce = self.next_nonce.checked_add(1).ok_or(Error::EncryptError)?;
+        let Some(ticket) =
+            ExpectFinished::make_ticket(self.suite, cx, &self.resumption, &self.config, nonce)?
+        else {
+            return Ok(false);
+        };
+        cx.common.perhaps_write_key_update();
+        cx.common.send_msg(
+            Message {
+                version: ProtocolVersion::TLSv1_3,
+                payload: MessagePayload::handshake(ticket),
+            },
+            true,
+        );
+        Ok(true)
     }
 }
 

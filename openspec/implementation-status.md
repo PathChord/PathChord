@@ -695,6 +695,14 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
 
 ## Validation evidence
 
+The 2026-12-05 local v2 prototype exercised application-triggered stateful TLS
+ticket issuance in vendored Rustls. In-memory Rustls peers consumed tickets
+from repeated batches and issued new tickets after resumption. An OpenSSL
+4.1.0 client resumed against Rustls over loopback with X25519MLKEM768 using a
+ticket sent after the first handshake. These fixtures cover the provider
+interface with a test certificate. Role admission, ML-DSA enrollment and
+deployment validation remain pending.
+
 The 2026-12-03 dependency refresh passed the Cargo advisory check, the
 Windows GNU cross-check, and all 13 strict OpenSpec validations with
 OpenSpec 2.3.0. Linux Clippy and role binary builds passed. The workspace
