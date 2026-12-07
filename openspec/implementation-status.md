@@ -758,6 +758,17 @@ The v2 run reused Egress TLS configuration within each authorization
 generation. VM, native release-target and deployed-network measurements
 remain pending.
 
+A subsequent QEMU/KVM acceptance run used independent Alpine 3.24.4
+Ingress and Egress guests with Linux 6.18.66 over private socket-backed
+Ethernet. It staged Linux x86_64 GNU debug binaries with a guest-local
+glibc loader. Four overlapping rotations through two independently
+interruptible HTTP Transit Proxies replaced all three original Paths
+while preserving the Session and the TCP Stream. With both relays blocked,
+the old Stream and Session closed. Restoring the relays established a new
+SessionID and restored traffic. Revoking the Ingress credential closed the
+replacement Stream and retired its Session. This run covered functional
+acceptance.
+
 The 2026-12-03 dependency refresh passed the Cargo advisory check, the
 Windows GNU cross-check, and all 13 strict OpenSpec validations with
 OpenSpec 2.3.0. Linux Clippy and role binary builds passed. The workspace
