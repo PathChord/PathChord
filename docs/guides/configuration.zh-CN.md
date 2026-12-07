@@ -167,9 +167,8 @@ Hysteria2 Gecko 可使用私有凭据中的可选字段 `gecko_min_packet_size` 
 SOCKS5 或 Shadowsocks UDP-over-TCP 可将 `spec.options.udpOverTcpVersion` 设为 `1` 或 `2`；省略时
 使用适配器的普通 UDP 传输。导入的 Clash 节点启用 UDP-over-TCP 但省略版本时使用 v1，
 导入的 sing-box 节点使用 v2；还要确保节点启用了 UDP。VMess 的 `spec.options.vmess.globalPadding` 和 `authenticatedLength` 用于启用
-对应的 AEAD 帧选项。Meek 节点使用 `spec.options.transport.type: meek`，完整 URL 放在凭据
-JSON 的私有 `meek_url` 字段中。HTTP CONNECT 请求路径同样放在私有 `http_path` 凭据字段中。
-不要将这些 URL 和路径放入公开资源文档。
+对应的 AEAD 帧选项。请移除 Meek 节点，或选择服务端支持的其他传输。导入的 Meek 节点不可用。
+HTTP CONNECT 请求路径应放入私有的 `http_path` 凭据字段。
 
 Shadowsocks、VLESS、VMess 或 Trojan 节点可以将 `spec.options.multiplex.enabled` 设为
 `true`，并在 `spec.options.multiplex.protocol` 中选择 `h2mux`、`yamux` 或 `smux`；省略协议时使用

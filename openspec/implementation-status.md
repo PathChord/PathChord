@@ -427,8 +427,7 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
 - SOCKS5 supports UDP-over-TCP v1/v2, including through its configured TLS
   stream. HTTP CONNECT consumes its optional request path from private
   credentials and validates Host overrides. VMess supports AEAD global padding
-  and authenticated length. VLESS/VMess Meek uses a private HTTPS URL; Meek
-  local write shutdown does not signal an end-of-stream to its remote peer.
+  and authenticated length. Meek transports are rejected.
 - Native `h2mux`, `yamux` and `smux` wrap SS, VLESS, VMess and Trojan with bounded
   connection pooling, optional sing-mux padding and TCP/UDP streams. Multiplex
   carries its own UDP frames; explicit packet-encoding or UDP-over-TCP
@@ -1291,19 +1290,7 @@ reassembled in native DATAGRAM mode. Its distinct `udp_over_stream` extension
 also passed TCP and IPv4/IPv6 UDP against sing-box, which accepts up to 16,384
 bytes in this mode and closes the stream on a 16,385-byte packet. A controlled
 QUIC peer verified the protocol's full 65,535-byte limit without truncation.
-The external-core fixture covers native Shadowsocks, VMess, VLESS, and Trojan
-server compatibility with Mihomo 1.19.34, Xray 26.11.9, and V2Fly 5.53.0.
-Mihomo additionally covers AnyTLS, Hysteria2, and TUIC server compatibility;
-those protocols are not registered as Xray/V2Fly server protocols in their
-respective test matrices. Each core is launched as the server and the matching
-PathChord native Transit adapter is the client under test. All matrix entries
-pass when the corresponding `PATHCHORD_TEST_MIHOMO`, `PATHCHORD_TEST_XRAY`, or
-`PATHCHORD_TEST_V2FLY` variable is supplied.
-The external-core cases are ignored in standard workspace runs and execute
-explicitly in the CI core matrix. Mihomo readiness waits for a post-up marker
-written after its tunnel accepts traffic; an open TCP listener alone is not
-sufficient. A non-ignored Unix regression checks that an open port cannot
-bypass that marker.
+The external proxy CI job targets sing-box only. Earlier multi-core results above are historical.
 The portable
 explicit-listener integration
 test binds listeners for the actual host platform and checks HTTP

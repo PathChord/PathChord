@@ -61,15 +61,6 @@ impl NativeProtocolAdapter {
             "trojan" => vec!["password", "trojan_go_ss_method", "trojan_go_ss_password"],
             _ => return Err(unsupported("protocol has no matching native adapter")),
         };
-        if config.protocol == "vless"
-            && config
-                .options
-                .transport
-                .as_ref()
-                .is_some_and(|transport| transport.kind == "meek")
-        {
-            allowed.push("meek_url");
-        }
         allowed.extend(
             config
                 .options

@@ -142,7 +142,7 @@ proxies:
 }
 
 #[test]
-fn meek_share_links_keep_the_full_url_in_private_credentials() {
+fn retired_meek_share_links_are_rejected_without_exposing_the_url() {
     let vmess = base64(
         r#"{"v":"2","ps":"vmess-meek","add":"proxy.test","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","scy":"auto","net":"meek","type":"none","host":"","path":"https://front.test/vmess?token=vmess-secret","tls":"tls"}"#,
     );
@@ -151,16 +151,9 @@ fn meek_share_links_keep_the_full_url_in_private_credentials() {
     );
     let nodes = imports(SubscriptionSourceType::Uri, &source);
     assert_eq!(nodes.len(), 2);
-    for (node, url) in nodes.iter().zip([
-        "https://front.test/vless?token=vless-secret",
-        "https://front.test/vmess?token=vmess-secret",
-    ]) {
-        assert!(node.diagnostic.is_none());
-        let transport = node.config.options.transport.as_ref().unwrap();
-        assert_eq!(transport.kind, "meek");
-        assert!(transport.path.is_none());
-        assert!(transport.host.is_empty());
-        assert_eq!(node.credential.field("meek_url"), Some(url));
+    for node in &nodes {
+        assert!(node.diagnostic.is_some());
+        assert!(node.credential.field("meek_url").is_none());
         let public = serde_json::to_string(&node.config).unwrap();
         assert!(!public.contains("secret"));
         assert!(!format!("{:?}", node.credential).contains("secret"));

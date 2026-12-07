@@ -27,7 +27,6 @@ pub(crate) struct NativeTransport {
     grpc: Option<crate::grpc_transport::GrpcConfig>,
     http: Option<crate::http_transport::HttpTransport>,
     quic: Option<crate::v2ray_quic::QuicTransport>,
-    meek: Option<crate::meek_transport::MeekTransport>,
     require_tls13: bool,
     timeout: Duration,
 }
@@ -90,15 +89,6 @@ impl NativeTransport {
         let mut grpc = None;
         let mut http = None;
         let mut quic = None;
-        let mut meek = None;
-        if credential.field("meek_url").is_some()
-            && options
-                .transport
-                .as_ref()
-                .is_none_or(|transport| transport.kind != "meek")
-        {
-            return Err(unsupported("Meek URL requires Meek transport"));
-        }
         if let Some(transport) = &options.transport {
             match transport.kind.as_str() {
                 "tcp"
@@ -282,40 +272,6 @@ impl NativeTransport {
                         duration,
                     )?);
                 }
-                "meek" => {
-                    if !matches!(config.protocol.as_str(), "vless" | "vmess") {
-                        return Err(unsupported("Meek is unsupported for this protocol"));
-                    }
-                    if transport.path.is_some()
-                        || !transport.host.is_empty()
-                        || !transport.headers.is_empty()
-                        || transport.service_name.is_some()
-                        || transport.max_early_data.is_some()
-                        || transport.early_data_header_name.is_some()
-                    {
-                        return Err(unsupported(
-                            "Meek URL and headers must not use public transport options",
-                        ));
-                    }
-                    if tls_options
-                        .as_ref()
-                        .is_some_and(|value| value.reality.is_some())
-                    {
-                        return Err(unsupported("Meek does not support REALITY"));
-                    }
-                    let (client, name) = tls
-                        .as_ref()
-                        .ok_or_else(|| unsupported("Meek requires TLS"))?;
-                    let private_url = credential
-                        .field("meek_url")
-                        .ok_or_else(|| unsupported("Meek URL is missing"))?;
-                    meek = Some(crate::meek_transport::MeekTransport::new(
-                        private_url,
-                        Arc::clone(client),
-                        name.clone(),
-                        duration,
-                    )?);
-                }
                 _ => {
                     return Err(unsupported(
                         "native protocol transport is not supported by this backend",
@@ -334,7 +290,6 @@ impl NativeTransport {
             grpc,
             http,
             quic,
-            meek,
             require_tls13: false,
             timeout: duration,
         })
@@ -394,12 +349,6 @@ impl NativeTransport {
         tls_override: Option<Arc<ClientConfig>>,
         authenticate: Option<&(dyn Fn() -> Result<(), TransitError> + Send + Sync)>,
     ) -> Result<BoxedTransitConnection, TransitError> {
-        if let Some(meek) = &self.meek {
-            if direct.is_some() || tls_override.is_some() || authenticate.is_some() {
-                return Err(unsupported("Meek does not support Vision or REALITY"));
-            }
-            return meek.connect();
-        }
         if let Some(quic) = &self.quic {
             if direct.is_some() || tls_override.is_some() || authenticate.is_some() {
                 return Err(unsupported("V2Ray QUIC does not support Vision or REALITY"));

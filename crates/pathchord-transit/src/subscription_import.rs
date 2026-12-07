@@ -144,6 +144,16 @@ impl Node {
                 .get_or_insert_with(TransitTls::default)
                 .enabled = true;
         }
+        if self
+            .options
+            .transport
+            .as_ref()
+            .is_some_and(|transport| transport.kind == "meek")
+        {
+            // Older Meek entries can carry a private URL in the public path field.
+            self.options.transport = None;
+            self.unsupported.insert("transport.meek".to_owned());
+        }
         let mut diagnostic = if !self.invalid.is_empty() {
             Some(diagnostic(NodeUnavailableReason::InvalidNode, self.invalid))
         } else if !KNOWN_PROTOCOLS.contains(&self.protocol.as_str()) {
@@ -1710,43 +1720,21 @@ fn apply_uri_query(query: &mut Map<String, Value>, node: &mut Node) {
     if let Some(network) = network
         && !matches!(network.as_str(), "tcp" | "none")
     {
-        if network == "meek" {
-            match text(query, "url", &mut node.invalid) {
-                Some(url) if !url.is_empty() => {
-                    node.credentials.insert("meek_url".to_owned(), url);
-                }
-                _ => {
-                    node.invalid.insert("query.url".to_owned());
-                }
-            }
-            // Meek's complete URL is private. Unsupported aliases must not
-            // publish their potentially secret contents in typed options.
-            for field in ["path", "host", "serviceName", "ed", "eh"] {
-                if query.remove(field).is_some() {
-                    node.unsupported.insert(format!("query.{field}"));
-                }
-            }
-            node.options.transport = Some(TransitTransport {
-                kind: network,
-                ..TransitTransport::default()
-            });
-        } else {
-            let max_early_data = bounded_number::<u32>(query, "ed", &mut node.invalid);
-            let early_data_header_name = text(query, "eh", &mut node.invalid).or_else(|| {
-                (network == "ws" && max_early_data.is_some_and(|value| value > 0))
-                    .then(|| "Sec-WebSocket-Protocol".to_owned())
-            });
-            node.options.transport = Some(TransitTransport {
-                kind: network,
-                path: text(query, "path", &mut node.invalid),
-                host: string_list(query, "host", &mut node.invalid),
-                service_name: text(query, "serviceName", &mut node.invalid)
-                    .filter(|value| !value.is_empty()),
-                max_early_data,
-                early_data_header_name,
-                ..TransitTransport::default()
-            });
-        }
+        let max_early_data = bounded_number::<u32>(query, "ed", &mut node.invalid);
+        let early_data_header_name = text(query, "eh", &mut node.invalid).or_else(|| {
+            (network == "ws" && max_early_data.is_some_and(|value| value > 0))
+                .then(|| "Sec-WebSocket-Protocol".to_owned())
+        });
+        node.options.transport = Some(TransitTransport {
+            kind: network,
+            path: text(query, "path", &mut node.invalid),
+            host: string_list(query, "host", &mut node.invalid),
+            service_name: text(query, "serviceName", &mut node.invalid)
+                .filter(|value| !value.is_empty()),
+            max_early_data,
+            early_data_header_name,
+            ..TransitTransport::default()
+        });
     }
     credentials(
         query,
@@ -1885,22 +1873,8 @@ fn vmess_uri(payload: &str, index: usize) -> Node {
     let network = text(&mut fields, "net", &mut node.invalid).unwrap_or_else(|| "tcp".to_owned());
     let header_type =
         text(&mut fields, "type", &mut node.invalid).unwrap_or_else(|| "none".to_owned());
-    let mut host = string_list(&mut fields, "host", &mut node.invalid);
+    let host = string_list(&mut fields, "host", &mut node.invalid);
     let mut path = text(&mut fields, "path", &mut node.invalid);
-    if network == "meek" {
-        match path.take() {
-            Some(url) if !url.is_empty() => {
-                node.credentials.insert("meek_url".to_owned(), url);
-            }
-            _ => {
-                node.invalid.insert("path".to_owned());
-            }
-        }
-        if !host.is_empty() || header_type != "none" {
-            node.unsupported.insert("meek.options".to_owned());
-        }
-        host.clear();
-    }
     if network != "tcp" && network != "none" {
         let service_name = if network == "grpc" { path.take() } else { None };
         node.options.transport = Some(TransitTransport {

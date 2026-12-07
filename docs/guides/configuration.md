@@ -190,11 +190,10 @@ For SOCKS5 or Shadowsocks UDP-over-TCP, set `spec.options.udpOverTcpVersion` to 
 `2`; omit it for the adapter's ordinary UDP transport. When an imported Clash
 node enables UDP-over-TCP without a version it uses v1; an imported sing-box
 node uses v2. Ensure UDP is enabled on the node. For VMess, `spec.options.vmess.globalPadding` and
-`authenticatedLength` enable the corresponding AEAD framing options. A Meek
-node uses `spec.options.transport.type: meek` and a private `meek_url` field in
-its credential JSON. An HTTP CONNECT request path likewise belongs in the
-private `http_path` credential field. Keep these URLs and paths out of public
-resource documents.
+`authenticatedLength` enable the corresponding AEAD framing options. Remove Meek nodes
+or select another transport supported by the server. Imported Meek nodes are
+unavailable. Store HTTP CONNECT request paths in the private `http_path`
+credential field.
 
 To use native multiplexing for a Shadowsocks, VLESS, VMess, or Trojan node,
 set `spec.options.multiplex.enabled: true` and select `h2mux`, `yamux`, or `smux` in

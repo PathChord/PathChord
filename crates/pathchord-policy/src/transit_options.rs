@@ -325,7 +325,7 @@ impl TransitOptions {
         if let Some(transport) = &self.transport
             && (!matches!(
                 transport.kind.as_str(),
-                "tcp" | "ws" | "grpc" | "http" | "httpupgrade" | "quic" | "xhttp" | "meek"
+                "tcp" | "ws" | "grpc" | "http" | "httpupgrade" | "quic" | "xhttp"
             ) || !headers(&transport.headers)
                 || transport.host.len() > 16
                 || transport

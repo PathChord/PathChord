@@ -26,7 +26,6 @@ mod http_upgrade;
 mod hysteria2_adapter;
 #[allow(dead_code)]
 mod hysteria2_codec;
-mod meek_transport;
 mod native_protocol;
 mod native_transport;
 mod reality_adapter;

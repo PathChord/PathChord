@@ -8,6 +8,17 @@ Define native Transit Proxy eligibility, typed connection parameters, private cr
 
 ## Requirements
 
+### Requirement: Native proxy compatibility baseline
+
+The native Transit adapters SHALL use sing-box as their sole external proxy
+compatibility baseline. Authored Meek transports SHALL fail validation and
+imported Meek nodes SHALL remain unavailable without exposing their URL.
+
+#### Scenario: A subscription requests Meek
+
+- **WHEN** a VLESS or VMess subscription entry selects Meek
+- **THEN** the entry reports an unsupported transport and cannot be selected
+
 ### Requirement: Detailed Transit Proxy contract
 
 Transit adapters and subscription processing SHALL conform to the complete detailed contract below, including protocol matrices, option and credential fields, source aliases, bounds, cache behavior, and UDP semantics. The requirements and scenarios supplement rather than replace those definitions; inbound listener support SHALL NOT imply outbound node support.
@@ -316,8 +327,8 @@ NOT be interpreted as support for the same outbound node protocol.
 | `socks5` | CONNECT, username/password, UDP ASSOCIATE or UDP-over-TCP v1/v2; optional TLS | Supported extended node options |
 | `ss` | TCP/UDP with AEAD, SS2022, selected legacy stream ciphers, explicit `none`/`plain`, UDP-over-TCP v1/v2, and native simple-obfs or v2ray-plugin WebSocket for TCP | Unsupported ciphers, plugins and plugin parameters produce unavailable diagnostics |
 | `socks4`, `socks4a` | No native outbound adapter | CONNECT |
-| `vless` | TCP, TLS, WebSocket/WSS, HTTP, HTTPUpgrade, gRPC, QUIC and Meek byte transports with typed TLS/transport validation | Extended transport and flow options |
-| `vmess` | TCP, TLS, WebSocket/WSS, HTTP, HTTPUpgrade, gRPC, QUIC, Meek, AES-128-GCM, ChaCha20-Poly1305 or AES-128-CFB body records, explicit `none`/`zero` plaintext bodies, single-target UDP, bounded legacy or AEAD `alter_id` headers | Supported multiplex and extended options are validated as described below |
+| `vless` | TCP, TLS, WebSocket/WSS, HTTP, HTTPUpgrade, gRPC and QUIC byte transports with typed TLS/transport validation | Extended transport and flow options |
+| `vmess` | TCP, TLS, WebSocket/WSS, HTTP, HTTPUpgrade, gRPC, QUIC, AES-128-GCM, ChaCha20-Poly1305 or AES-128-CFB body records, explicit `none`/`zero` plaintext bodies, single-target UDP, bounded legacy or AEAD `alter_id` headers | Supported multiplex and extended options are validated as described below |
 | `trojan` | TLS-wrapped TCP, WebSocket/WSS, HTTP, HTTPUpgrade, gRPC and QUIC byte transports, plus supported Trojan-Go share links with original/TCP and WebSocket, gRPC and HTTPUpgrade aliases | Trojan-Go original/TCP with SS encryption is unavailable because the reference server's request sniffing is not reliable for short encrypted streams; unsupported Trojan-Go options produce typed diagnostics |
 | `anytls` | AnyTLS v2 over TLS, negotiated padding, reusable single-Stream Sessions, and bounded UoT v2 UDP datagrams | Concurrent Streams within one Session and other unsupported extended options |
 | `hysteria2` | Native QUIC/TLS + HTTP/3 authentication, TCP/UDP relay to IPv4 or IPv6 targets, bounded UDP fragmentation and reassembly, Salamander, Gecko or un-obfuscated transport, bounded server-port hopping, and negotiated BBR/Brutal rates | TLS fingerprints and other unsupported extended options |
@@ -534,7 +545,7 @@ Reality uses `publicKey` and `shortId`; `clientHelloFingerprint` requires an
 adapter that implements the requested ClientHello profile. `insecure` is an explicit certificate-verification option,
 never a fallback after validation failure.
 
-Transport `type` is `tcp`, `ws`, `grpc`, `http`, `httpupgrade`, `quic`, `meek`,
+Transport `type` is `tcp`, `ws`, `grpc`, `http`, `httpupgrade`, `quic`,
 or `xhttp`; accepting the type in the model does not imply native support. Plain
 TCP cannot carry HTTP transport parameters. The `http` transport supports a
 path, at most one Host and validated headers for VLESS, VMess and Trojan. It
@@ -547,10 +558,6 @@ The V2Ray `quic` transport requires TLS for VLESS, VMess and Trojan; it uses
 `h3` ALPN when no ALPN is configured and preserves explicit ALPN values. It
 rejects REALITY, Vision, ClientHello fingerprints and other unconsumed
 transport parameters rather than silently changing them.
-Meek is available for VLESS and VMess over HTTPS. Its full URL, including any
-query, is stored in private `meek_url` credentials; public path, Host and
-header transport options are rejected. Meek's local write shutdown does not
-signal an end-of-stream to the remote endpoint.
 HTTPUpgrade supports its path, Host and validated headers over TCP or TLS.
 WebSocket early data sends up to
 `maxEarlyDataBytes` bytes from the first write as unpadded Base64URL in the path or
@@ -615,8 +622,8 @@ performs final protocol validation.
 | --- | --- |
 | `http`, `https` | `username`, `password`, optional private `http_path` |
 | `socks5` | `username`, `password` |
-| `vless`, `xtls` | `uuid`, `flow`, `meek_url` when using Meek |
-| `vmess` | `uuid`, `security` or equivalent `cipher`, `alter_id`, `meek_url` when using Meek |
+| `vless`, `xtls` | `uuid`, `flow` |
+| `vmess` | `uuid`, `security` or equivalent `cipher`, `alter_id` |
 | `trojan`, `anytls` | `password`; Trojan-Go SS encryption additionally uses private `trojan_go_ss_method` and `trojan_go_ss_password` fields |
 | `hysteria` | `auth` or `password`, `up_mbps`, `down_mbps`, `obfs`, `server_ports`, `hop_interval` |
 | `hysteria2` | `password` or equivalent `auth`, `obfs`, `obfs_password`, `gecko_min_packet_size`, `gecko_max_packet_size`, `server_ports`, `hop_interval`, `up_mbps`, `down_mbps` |

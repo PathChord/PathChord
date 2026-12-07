@@ -8,6 +8,16 @@
 
 ## Requirements
 
+### Requirement: Native proxy compatibility baseline
+
+原生 Transit 适配器 SHALL 以 sing-box 作为唯一外部代理兼容性基准。显式配置 Meek
+传输 SHALL 校验失败，导入的 Meek 节点 SHALL 保持不可用且不暴露其 URL。
+
+#### Scenario: A subscription requests Meek
+
+- **WHEN** VLESS 或 VMess 订阅条目选择 Meek
+- **THEN** 该条目报告传输不受支持且不能被选用
+
 ### Requirement: Detailed Transit Proxy contract
 
 Transit 适配器和订阅处理 SHALL 遵循下文完整详细契约，包括协议矩阵、选项与凭据字段、来源别名、限制、缓存行为和 UDP 语义。这些要求和场景补充这些定义，而不替代它们；入站监听器支持 SHALL NOT 表示出站节点支持。
@@ -311,8 +321,8 @@ Session 复用行为，每个 Session 同时只允许一个活跃 Stream。
 | `socks5` | CONNECT、用户名密码、UDP ASSOCIATE 或 UDP-over-TCP v1/v2；可选 TLS | 支持的扩展节点选项 |
 | `ss` | 使用 AEAD、SS2022、部分旧 stream 算法及显式 `none`/`plain` 的 TCP/UDP、UDP-over-TCP v1/v2，以及 TCP 的原生 simple-obfs 或 v2ray-plugin WebSocket | 不支持的算法、插件及插件参数产生不可用诊断 |
 | `socks4`、`socks4a` | 无原生出站适配器 | CONNECT |
-| `vless` | 带类型化 TLS/传输校验的 TCP、TLS、WebSocket/WSS、HTTP、HTTPUpgrade、gRPC、QUIC 和 Meek 字节传输 | 扩展传输与 flow 选项 |
-| `vmess` | TCP、TLS、WebSocket/WSS、HTTP、HTTPUpgrade、gRPC、QUIC、Meek、AES-128-GCM、ChaCha20-Poly1305 或 AES-128-CFB 正文记录、显式 `none`/`zero` 明文正文、单目标 UDP、有界 legacy 或 AEAD `alter_id` 握手 | 支持的 multiplex 和扩展选项按下文校验 |
+| `vless` | 带类型化 TLS/传输校验的 TCP、TLS、WebSocket/WSS、HTTP、HTTPUpgrade、gRPC 和 QUIC 字节传输 | 扩展传输与 flow 选项 |
+| `vmess` | TCP、TLS、WebSocket/WSS、HTTP、HTTPUpgrade、gRPC、QUIC、AES-128-GCM、ChaCha20-Poly1305 或 AES-128-CFB 正文记录、显式 `none`/`zero` 明文正文、单目标 UDP、有界 legacy 或 AEAD `alter_id` 握手 | 支持的 multiplex 和扩展选项按下文校验 |
 | `trojan` | TLS 封装的 TCP、WebSocket/WSS、HTTP、HTTPUpgrade、gRPC 和 QUIC 字节传输，以及支持原始/TCP、WebSocket、gRPC 和 HTTPUpgrade 别名的 Trojan-Go 分享链接 | 由于参考服务端对短加密流的请求嗅探不可靠，Trojan-Go 原始/TCP 加 SS 加密不可用；其他不支持的 Trojan-Go 选项产生类型化诊断 |
 | `anytls` | TLS 上的 AnyTLS v2、填充协商、可复用的单 Stream Session 及有界 UoT v2 UDP 数据报 | 单个 Session 内的并发 Stream 及其他不支持的扩展选项 |
 | `hysteria2` | 原生 QUIC/TLS + HTTP/3 认证、到 IPv4 或 IPv6 目标的 TCP/UDP relay、有界 UDP 分片与重组、Salamander、Gecko 或无混淆传输、有界 server-port 跳转及协商的 BBR/Brutal 速率 | TLS 指纹和其他不支持的扩展选项 |
@@ -470,7 +480,7 @@ TLS 布尔值默认 `false`；truststore 默认 `["system"]`，`certificates`、
 pin 仍必须匹配。Reality 使用 `publicKey` 和 `shortId`；`clientHelloFingerprint` 需要实现所请求
 ClientHello profile 的适配器。`insecure` 是显式证书验证选项，不得在验证失败后自动采用。
 
-传输 `type` 为 `tcp`、`ws`、`grpc`、`http`、`httpupgrade`、`quic`、`meek` 或 `xhttp`；模型接受该值
+传输 `type` 为 `tcp`、`ws`、`grpc`、`http`、`httpupgrade`、`quic` 或 `xhttp`；模型接受该值
 不表示原生适配器支持它。普通 TCP 不接受 HTTP 传输参数。`http` 传输支持 VLESS、VMess 和 Trojan，
 可配置 path、最多一个 Host 和经过验证的头。未启用 TLS 时使用 HTTP/1.1 PUT，启用 TLS 时使用
 带 `h2` ALPN 的 HTTP/2 PUT；对端响应状态必须为 200。默认 path 为 `/`；未配置 Host 时，明文
@@ -478,8 +488,6 @@ ClientHello profile 的适配器。`insecure` 是显式证书验证选项，不�
 或 early-data 选项以及由帧控制的头均会被拒绝。Trojan 仍然要求 TLS。V2Ray `quic` 传输用于
 VLESS、VMess 和 Trojan 时要求 TLS；未配置 ALPN 时使用 `h3`，显式配置的 ALPN 保持原样。
 REALITY、Vision、ClientHello 指纹和其他未消费的传输参数会被拒绝，不会静默更改。
-Meek 用于通过 HTTPS 的 VLESS 和 VMess。包含 query 的完整 URL 存储在私有 `meek_url` 凭据中；
-公开的 path、Host 和 header 传输选项会被拒绝。Meek 的本地写端关闭不会向远端发出流结束信号。
 HTTPUpgrade 支持在 TCP
 或 TLS 上使用 path、Host 和经过验证的头。WebSocket early data 将首次写入的最多 `maxEarlyDataBytes` 字节
 以无填充 Base64URL 放入路径或指定的 `earlyDataHeaderName`，其余字节通过二进制帧发送。
@@ -522,8 +530,8 @@ h2mux 为 `2`）、padding 标志 `1`、大端 `u16` padding 长度及相应数�
 | --- | --- |
 | `http`、`https` | `username`、`password`、可选私有 `http_path` |
 | `socks5` | `username`、`password` |
-| `vless`、`xtls` | `uuid`、`flow`、使用 Meek 时的 `meek_url` |
-| `vmess` | `uuid`、`security` 或等价 `cipher`、`alter_id`、使用 Meek 时的 `meek_url` |
+| `vless`、`xtls` | `uuid`、`flow` |
+| `vmess` | `uuid`、`security` 或等价 `cipher`、`alter_id` |
 | `trojan`、`anytls` | `password`；Trojan-Go SS 加密还使用私有 `trojan_go_ss_method` 和 `trojan_go_ss_password` 字段 |
 | `hysteria` | `auth` 或 `password`、`up_mbps`、`down_mbps`、`obfs`、`server_ports`、`hop_interval` |
 | `hysteria2` | `password` 或等价的 `auth`、`obfs`、`obfs_password`、`gecko_min_packet_size`、`gecko_max_packet_size`、`server_ports`、`hop_interval`、`up_mbps`、`down_mbps` |

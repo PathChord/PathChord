@@ -69,14 +69,6 @@ impl VmessAdapter {
         tls: Arc<rustls::ClientConfig>,
     ) -> Result<Self, TransitError> {
         let mut allowed = vec!["uuid", "security", "cipher", "alter_id"];
-        if config
-            .options
-            .transport
-            .as_ref()
-            .is_some_and(|transport| transport.kind == "meek")
-        {
-            allowed.push("meek_url");
-        }
         if let Some(field) = config
             .options
             .tls
@@ -2579,7 +2571,7 @@ mod tests {
     }
 
     #[test]
-    fn meek_private_url_is_consumed_only_by_meek_transport() {
+    fn retired_meek_credentials_are_rejected() {
         let mut config = TransitProxyConfig {
             id: pathchord_policy::TransitProxyId::new("vmess-meek-test"),
             source: None,
@@ -2616,7 +2608,7 @@ mod tests {
                 Duration::from_secs(1),
                 crate::adapter_registry::native_tls_roots()
             )
-            .is_ok()
+            .is_err()
         );
         config.options.transport = None;
         assert!(matches!(
