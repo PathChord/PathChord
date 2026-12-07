@@ -547,3 +547,13 @@ produce a typed failure and a state transition; it MUST NOT leave a half-open
 resource. Retries use bounded exponential backoff with jitter, reset after a
 successful transition, and are suppressed after endpoint restart or terminal
 authorization revocation.
+
+### TLS v2 join and terminal order
+
+The Session owner orders Path commitment and final ready Path loss. If the
+replacement commits first it counts as ready. If the last ready Path is lost
+first, the owner retires the SessionID, invalidates tickets and releases
+business resources. A late completion cannot restore that Session. During
+planned rotation Ingress waits for readiness confirmation before closing the
+last old ready Path. Ticket exhaustion delays joins while a ready Path
+continues business and can carry a refill request.

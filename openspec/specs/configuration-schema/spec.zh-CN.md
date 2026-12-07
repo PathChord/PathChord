@@ -564,7 +564,8 @@ mutation 写入。导入的 source、observed、quota 和 billing 值均由运�
 | `spec.host` | 条件 | 主机名或 IP 字面量；没有 `endpoints` 时必须与 `port` 一起提供 |
 | `spec.port` | 条件 | endpoint 端口；没有 `endpoints` 时必须与 `host` 一起提供 |
 | `spec.endpoints` | 条件 | 1..=32 个有序 `{host, port}` 候选；与 `host`/`port` 互斥 |
-| `spec.publicKey` | 是 | 32 字节无填充 base64url Curve25519 公钥 |
+| `spec.publicKey` | 是 | 无填充 base64url 的 32 字节值。v1 为 Curve25519 公钥，v2 为 ML-DSA-65 公钥指纹。 |
+| `spec.nextPublicKey` | 否 | v2 轮换期间额外允许的一个不同指纹，编码与 `publicKey` 相同。 |
 | `spec.capabilities` | 否 | `tcp`/`udp` 布尔映射，默认均为 false |
 | `spec.pathPool` | 否 | `minUsablePaths` 和 `targetUsablePaths`；默认 minimum 为 1，请求基线为 2 |
 | `spec.admission` | 否 | `requiredCapabilities`；默认没有额外公共能力要求 |

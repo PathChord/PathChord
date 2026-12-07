@@ -16,5 +16,5 @@
 
 - [x] 3.1 Exercise both orderings of final Path loss racing join, plus revocation and restart with tickets outstanding. Check SessionID retirement, cleanup and fresh mutual authentication.
 - [x] 3.2 Rotate all original Paths with overlap across two Transit Proxy routes in role process tests. Verify one bootstrap, uninterrupted Streams, unique ticket presentations and refill while existing business continues.
-- [ ] 3.3 Compare v1 and v2 for p50/p95 first admitted byte on local and WAN-delay fixtures, concurrent join CPU, steady-state throughput and CPU per GiB. Record native and deployed evidence separately.
-- [ ] 3.4 Reconcile bilingual detailed contracts, configuration schemas, design and guides, then run all workspace and documentation quality gates before archiving.
+- [x] 3.3 Compare v1 and v2 for p50/p95 first admitted byte on local and WAN-delay fixtures, concurrent join CPU, steady-state throughput and CPU per GiB. Record native and deployed evidence separately.
+- [x] 3.4 Reconcile bilingual detailed contracts, configuration schemas, design and guides, then run all workspace and documentation quality gates before archiving.

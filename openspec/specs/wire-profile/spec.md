@@ -8,6 +8,8 @@ Define the byte-exact `wire-profile-v1` record and frame envelopes, payload regi
 
 ## Requirements
 
+The Noise-specific requirements below apply to v1. The TLS 1.3 wire profile v2 in the detailed contract supplies the v2 record and admission rules.
+
 ### Requirement: Complete canonical wire contract
 
 A v1 implementation SHALL satisfy every layout, registry, limit, failure rule, and conformance-vector obligation in the detailed contract. The unreleased v1 registry SHALL use the finalized Session budget, status, and admission layouts and SHALL NOT expose provisional PathRebind or TrafficClass extensions.
@@ -666,3 +668,49 @@ per Path, and MUST reject a prologue or authorization mismatch before
 This document has no IANA actions. The PathChord maintainer owns the private
 registries in this profile; new assignments require a new versioned profile and
 an explicit update to the conformance vectors.
+
+### TLS 1.3 wire profile v2
+
+A local v2 identity selects TLS 1.3 on a reliable ordered Path carrier. Ingress
+offers one ALPN, either `pathchord/2/bootstrap` for Session establishment or
+`pathchord/2/join` for replacement. Egress selects the mode before its TLS
+handshake proceeds. Ingress disables SNI. Each handshake uses a fresh
+X25519MLKEM768 exchange and either TLS_AES_128_GCM_SHA256 or
+TLS_CHACHA20_POLY1305_SHA256. Bootstrap authenticates both enrolled ML-DSA-65
+credentials. Join requires an unspent stateful TLS ticket and never falls
+back to certificate authentication. TLS early data is disabled.
+
+The TLS plaintext stream carries the frame envelope and payload registry
+above, with header version 2. Every frame is prefixed by a two-byte
+big-endian unsigned length covering the frame alone. An implementation
+rejects lengths below 37 or above the negotiated maximum frame payload plus
+72 before allocation. It validates the canonical header, the exact payload
+length and the per-type limit. Partial prefixes and partial frames at EOF
+fail the Path. The TLS record layer owns per-Path record sequencing and
+authentication.
+
+PATH_HELLO is the first Ingress frame, uses payload version 2 and empty
+transport metadata, and binds the same PathID as its frame. SESSION_ATTACH
+is the second frame. It binds both peer IDs, the SessionID and the same
+PathID and precedes any eligible reliable retry. Its control sequence is
+zero. Egress commits the Path before dispatch and sends SESSION_ATTACH_OK
+and PATH_READY_CAPABILITIES as its first two frames. Their fields retain the
+existing payload encodings. Ordinary UDP datagrams are never part of the
+reliable retry batch.
+
+Egress issues standard TLS NewSessionTicket messages for committed Sessions.
+A ticket has a random 32-byte identity, a 120-second lifetime and one atomic
+take. Egress stores at most eight outstanding tickets per Session. Ingress
+sends the empty TICKET_REFILL frame, v2 type 16, on a surviving ready Path.
+Egress can replace a full inventory after an explicit refill request at most
+once per second per Session. Final Path loss or credential withdrawal
+invalidates the corresponding tickets.
+
+The following heartbeat vector is the same plaintext under both supported TLS cipher suites. The prefix declares 38 bytes.
+
+~~~text
+00 26 02 0a 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5b
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
+02 01 07
+~~~

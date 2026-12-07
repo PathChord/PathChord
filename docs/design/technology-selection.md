@@ -119,7 +119,21 @@ snapshots and consumed by scheduling without converting it into a hard limit.
 The [Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md) owns node and import
 semantics, including native UDP and optional engine lifecycle.
 
-## Noise and record handling
+## v2 TLS and record handling
+
+The v2 Path profile uses TLS 1.3 from the vendored Rustls library with its
+AWS-LC provider. Session bootstrap uses mutual ML-DSA-65 authentication and
+X25519MLKEM768 key exchange. Each replacement Path resumes with a single-use
+stateful ticket and performs its own X25519MLKEM768 key exchange. TLS records
+protect the length-delimited PathChord frames directly. Session control
+sequences and Stream offsets handle duplicates across Paths.
+
+Egress associates each ticket with the authorized Session. A Session's last
+ready Path loss retires its tickets. A surviving Path can carry a refill
+request. New application frames become eligible for dispatch only after the
+Session owner commits the Path.
+
+## v1 Noise and record handling
 
 Each Path owns an independent Noise session and transport cipher state. The record layer must:
 

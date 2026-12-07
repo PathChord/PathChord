@@ -630,7 +630,8 @@ operator labels are carried by `metadata`:
 | `host` | conditional | hostname or IP literal; required together with `port` when `endpoints` is absent |
 | `port` | conditional | endpoint port; required together with `host` when `endpoints` is absent |
 | `endpoints` | conditional | ordered list of 1..=32 `{host, port}` candidates; mutually exclusive with `host`/`port` |
-| `publicKey` | yes | 32-byte unpadded base64url Curve25519 public key |
+| `publicKey` | yes | Unpadded base64url 32-byte Curve25519 public key for v1 or ML-DSA-65 public-key fingerprint for v2 |
+| `nextPublicKey` | no | One distinct additional v2 fingerprint during credential rotation, encoded like `publicKey` |
 | `capabilities` | no | mapping `tcp`/`udp` to booleans; both default `false` |
 | `pathPool` | no | `minUsablePaths` and `targetUsablePaths`; defaults to minimum 1 and requested baseline 2 |
 | `admission` | no | `requiredCapabilities`; defaults to no additional common capability requirement |

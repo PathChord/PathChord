@@ -140,6 +140,7 @@ pub struct EgressNode<C> {
     admission: EgressPathAdmissionConfig,
     admission_timeout: Duration,
     tickets: Arc<SessionTicketStore>,
+    tls_configs: Arc<TlsConfigCache>,
     connector: Arc<C>,
     runtime: Arc<Mutex<NodeRuntimeState>>,
     observations: Arc<NodeObservations>,
@@ -246,6 +247,7 @@ where
             admission,
             admission_timeout: DEFAULT_PATH_ADMISSION_TIMEOUT,
             tickets,
+            tls_configs: Arc::new(TlsConfigCache::default()),
             connector: Arc::new(connector),
             runtime,
             observations,
@@ -661,6 +663,7 @@ where
                         stream,
                         self.config.identity.clone(),
                         Arc::clone(&self.tickets),
+                        Arc::clone(&self.tls_configs),
                         self.admission.clone(),
                         self.admission_timeout,
                         Arc::clone(&self.config.authorizations),
@@ -1424,27 +1427,61 @@ impl Candidate {
     }
 }
 
+#[derive(Clone)]
+struct TlsConfigs {
+    generation: u64,
+    bootstrap: Arc<tokio_rustls::rustls::ServerConfig>,
+    join: Arc<tokio_rustls::rustls::ServerConfig>,
+}
+
+#[derive(Default)]
+struct TlsConfigCache(Mutex<Option<TlsConfigs>>);
+
+impl TlsConfigCache {
+    fn load(
+        &self,
+        credentials: &PathTlsCredentials,
+        tickets: Arc<SessionTicketStore>,
+        authorizations: &AuthorizationStore,
+    ) -> std::io::Result<TlsConfigs> {
+        let mut cached = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("TLS config lock poisoned"))?;
+        let snapshot = authorizations.snapshot().map_err(std::io::Error::other)?;
+        if let Some(config) = &*cached
+            && config.generation == snapshot.generation()
+        {
+            return Ok(config.clone());
+        }
+        let pins = Arc::new(PathTlsPins::from_fingerprints(snapshot.tls_keys()));
+        let config = |mode| {
+            credentials
+                .server_config(Arc::clone(&pins), Arc::clone(&tickets), false, mode)
+                .map(Arc::new)
+                .map_err(std::io::Error::other)
+        };
+        let configs = TlsConfigs {
+            generation: snapshot.generation(),
+            bootstrap: config(PathTlsMode::Bootstrap)?,
+            join: config(PathTlsMode::Join)?,
+        };
+        *cached = Some(configs.clone());
+        Ok(configs)
+    }
+}
+
 async fn accept_tls_candidate(
     stream: TcpStream,
-    credentials: &PathTlsCredentials,
-    tickets: Arc<SessionTicketStore>,
-    authorizations: &AuthorizationStore,
+    tls_configs: TlsConfigs,
     config: &EgressPathAdmissionConfig,
 ) -> Result<Candidate, pathchord_path::PathAdmissionError> {
     use pathchord_path::PathAdmissionError;
 
-    let snapshot = authorizations.snapshot().map_err(std::io::Error::other)?;
-    let pins = Arc::new(PathTlsPins::from_fingerprints(snapshot.tls_keys()));
-    let server_config = |mode| {
-        credentials
-            .server_config(Arc::clone(&pins), Arc::clone(&tickets), false, mode)
-            .map(Arc::new)
-            .map_err(std::io::Error::other)
-    };
     let (mode, stream) = accept_path_tls(
         Box::new(stream) as BoxedSessionStream,
-        server_config(PathTlsMode::Bootstrap)?,
-        server_config(PathTlsMode::Join)?,
+        tls_configs.bootstrap,
+        tls_configs.join,
     )
     .await?;
     let tls = stream.get_ref().1;
@@ -1488,7 +1525,7 @@ async fn accept_tls_candidate(
         request,
         admission,
         fingerprint,
-        generation: snapshot.generation(),
+        generation: tls_configs.generation,
         mode,
     })))
 }
@@ -1500,6 +1537,7 @@ async fn run_path_task<C>(
     stream: TcpStream,
     identity: EgressPathIdentity,
     tickets: Arc<SessionTicketStore>,
+    tls_configs: Arc<TlsConfigCache>,
     admission: EgressPathAdmissionConfig,
     admission_timeout: Duration,
     authorizations: Arc<AuthorizationStore>,
@@ -1527,15 +1565,13 @@ async fn run_path_task<C>(
                     PathAdmissionOutcome::Rejected { .. } => Ok(None),
                 }
             }
-            EgressPathIdentity::Tls(credentials) => accept_tls_candidate(
-                stream,
-                credentials,
-                Arc::clone(&tickets),
-                &authorizations,
-                &admission,
-            )
-            .await
-            .map(Some),
+            EgressPathIdentity::Tls(credentials) => {
+                let configs =
+                    tls_configs.load(credentials, Arc::clone(&tickets), &authorizations)?;
+                accept_tls_candidate(stream, configs, &admission)
+                    .await
+                    .map(Some)
+            }
         }
     })
     .await;

@@ -557,3 +557,11 @@ Noise 握手成功本身不足以完成授权；Egress MUST 根据启用的授�
 `wire-profile-v1` 拥有帧类型、能力、错误和数值限制注册表。实现 MUST NOT 在本地分配
 未注册值。新增值或载荷字段 MUST 使用新的版本化 profile 或 profile 定义的带长度扩展；
 扩展 MUST 定义协商方式、边界、未知值处理和安全影响。
+
+### TLS v2 Session 认证
+
+v2 建立 Session 时一次性绑定已登记的对端身份。候选 Path 将其 TLS 票据绑定到该 Session，并
+使用独立传输密钥。受保护的加入消息携带逻辑身份和限制，并继续受 Egress 当前授权约束。
+Transit Proxy 转发字节，不参与对端认证。失败的加入请求后排队的可靠操作不会产生业务影响。
+跨 Path 重试保留 RequestID、Session 控制序号和 TCP 偏移。字节格式见
+[线路协议](../wire-profile/spec.zh-CN.md)。

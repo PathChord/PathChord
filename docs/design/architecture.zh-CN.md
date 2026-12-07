@@ -4,7 +4,7 @@
 
 ## 1. 范围
 
-PathChord 支持 Linux、Windows 和 FreeBSD。三个平台都必须支持普通 HTTP 转发、HTTP CONNECT、SOCKS4/4a/5 CONNECT 和 SOCKS5 UDP ASSOCIATE 监听器。Linux 支持 TPROXY、REDIRECT，可以支持 TUN；Windows 通过控制面选择监听器来提供 TUN 和系统代理集成。v1 平台契约禁止 FreeBSD 暴露 TPROXY、REDIRECT 或 TUN 监听器。三个平台共享策略、节点、Noise、Session 和多路径核心。
+PathChord 支持 Linux、Windows 和 FreeBSD。三个平台都必须支持普通 HTTP 转发、HTTP CONNECT、SOCKS4/4a/5 CONNECT 和 SOCKS5 UDP ASSOCIATE 监听器。Linux 支持 TPROXY、REDIRECT，可以支持 TUN；Windows 通过控制面选择监听器来提供 TUN 和系统代理集成。v1 平台契约禁止 FreeBSD 暴露 TPROXY、REDIRECT 或 TUN 监听器。三个平台共享策略、节点、传输安全、Session 和多路径核心。
 
 系统支持 TCP、UDP 和独立 DNS。Fake-IP、通用 ICMP 转发、组播代理和任意 IP 隧道不在协议范围内。
 
@@ -137,12 +137,12 @@ Egress 的有效容量是全局 scheduler/resource 估计值，受配置 wire �
 
 订阅文档规范化独立于节点传输支持。适配器保留类型化连接语义，并在准入前拒绝不支持参数；
 请求 TLS 的 HTTP 节点不能变成明文连接。不支持的协议输入在对应的 PathChord 原生适配器完成前
-保持不可用，且不拥有 PathChord 授权或 Noise 状态。[Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)定义受支持
+保持不可用，且不拥有 PathChord 授权或密码状态。[Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)定义受支持
 文档类型、provider 展开及用量事实。
 
 AnyTLS Transit Proxy 通过节点范围内的池为 TCP 和 UoT v2 UDP 复用健康的 TLS Session，
 每个 AnyTLS Session 同时承载一个活跃 Stream。这些传输状态独立于 PathChord Session
-及其每条 Path 的 Noise 状态。池和失败语义由 Transit Proxy 契约定义。
+及其每条 Path 的密码状态。池和失败语义由 Transit Proxy 契约定义。
 
 ## 9. 元数据
 
@@ -159,7 +159,7 @@ AnyTLS Transit Proxy 通过节点范围内的池为 TCP 和 UoT v2 UDP 复用健
 
 ## 10. 入口与 DNS
 
-多个 HTTP/SOCKS 监听器各自具有唯一 ID，并参与策略评估。`mixed` 监听器在一个 TCP 端点上共用 HTTP 和 SOCKS，两个协议分支保留同一个身份。监听器认证和来源网络限制独立于 Ingress 到 Egress 的 Noise 认证。
+多个 HTTP/SOCKS 监听器各自具有唯一 ID，并参与策略评估。`mixed` 监听器在一个 TCP 端点上共用 HTTP 和 SOCKS，两个协议分支保留同一个身份。监听器认证和来源网络限制独立于 Ingress 到 Egress 的端到端认证。
 
 普通 HTTP 请求分别独立路由，包括同一个客户端持久连接中发往不同目标的请求。代理凭据保留在本地，按 framing 转发以保留消息边界和流式背压。HTTP CONNECT 和 SOCKS 连接只有在目标准入成功后才成为字节流。请求、认证、升级和 SOCKS 兼容性的细节以[平台与 DNS 规范](../../openspec/specs/platform-and-dns/spec.zh-CN.md#http-和-socks-监听器)为准。
 

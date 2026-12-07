@@ -669,3 +669,14 @@ registries. An implementation MUST NOT assign an unregistered value locally.
 New values or payload fields require a new versioned profile or a profile-defined
 length-delimited extension; an extension MUST define its negotiation, bounds,
 unknown-value behavior, and security impact.
+
+### Session authentication with TLS v2
+
+In v2, Bootstrap binds the enrolled peer identities once per Session. A
+candidate Path binds its TLS ticket to that Session and uses independent
+transport keys. The protected attach carries the logical identities and
+limits and remains subject to current Egress authorization. The Transit
+Proxy carries bytes and does not participate in peer authentication.
+Reliable work queued behind a failed attach has no business effects.
+Cross-Path retries preserve RequestID, Session control sequence and TCP
+offsets. The wire formats are defined in the [wire profile](../wire-profile/spec.md).

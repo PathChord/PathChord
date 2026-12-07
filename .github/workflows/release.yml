@@ -6,6 +6,10 @@ name: Release packages
     types: [published]
   workflow_dispatch:
     inputs:
+      verify_only:
+        description: Verify the release target matrix
+        type: boolean
+        default: false
       release_tag:
         description: Existing release tag to receive the built assets
         required: false
@@ -132,7 +136,25 @@ jobs:
           cargo build --locked --release --target "$env:TARGET" `
             --bin pathchord-ingressd --bin pathchord-egressd --bin pathchordctl
 
+      - name: Compile TLS v2 credential and provider tests
+        if: matrix.builder == 'cross' || matrix.target == 'aarch64-pc-windows-msvc'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BUILDER: ${{ matrix.builder }}
+        run: |
+          "$BUILDER" test --locked --release --target "$TARGET" --package pathchord-path --lib --no-run
+
+      - name: Verify TLS v2 credential and provider interoperability
+        if: matrix.builder == 'cargo' && matrix.target != 'aarch64-pc-windows-msvc'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo test --locked --release --target "$TARGET" --package pathchord-path --lib tls_profile::tests
+
       - name: Assemble role packages
+        if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -154,6 +176,7 @@ jobs:
           done
 
       - name: Upload role packages
+        if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
         uses: actions/upload-artifact@v7
         with:
           name: pathchord-${{ matrix.target }}
@@ -164,6 +187,7 @@ jobs:
           retention-days: 14
 
   package-debian:
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Debian packages
     needs: [source, build]
     runs-on: ubuntu-24.04
@@ -207,6 +231,7 @@ jobs:
           retention-days: 14
 
   package-alpine:
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Alpine packages
     needs: [source, build]
     runs-on: ubuntu-24.04
@@ -269,6 +294,7 @@ jobs:
           retention-days: 14
 
   package-arch:
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Arch Linux packages
     needs: [source, build]
     runs-on: ubuntu-24.04
@@ -323,6 +349,7 @@ jobs:
           retention-days: 14
 
   package-freebsd:
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: FreeBSD packages
     needs: [source, build]
     runs-on: ubuntu-24.04
@@ -372,6 +399,7 @@ jobs:
           retention-days: 14
 
   package-windows:
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Windows installers
     needs: [source, build]
     runs-on: ubuntu-24.04
@@ -423,6 +451,7 @@ jobs:
           retention-days: 14
 
   publish:
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Publish release assets
     needs: [build, package-debian, package-alpine, package-arch, package-freebsd, package-windows]
     runs-on: ubuntu-24.04

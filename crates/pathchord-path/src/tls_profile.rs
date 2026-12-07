@@ -439,10 +439,8 @@ mod tests {
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        PathTlsCredentials {
-            certificate: certificate.der().clone(),
-            private_key: rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-        }
+        let pem = zeroize::Zeroizing::new(certificate.pem() + &key.serialize_pem());
+        PathTlsCredentials::from_pem(pem.as_bytes()).unwrap()
     }
 
     fn pins(credentials: &PathTlsCredentials) -> Arc<PathTlsPins> {

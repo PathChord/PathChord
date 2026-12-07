@@ -676,3 +676,14 @@ Ingress 管理员 label/tag 编辑属于控制面动态 mutation，只能更新 
 Ingress 为每个已配置 Egress 维护一个 Session 槽位，可以在任何业务 flow 命中规则前预热或补充其绑定对应的 Path。Session 捕获一个不可变 TrafficPolicy 和协商的复制上限，拥有一个公共 Path 池；空闲时由后续 Stream、UDP Association 以及经 Egress 路由的 DNS 复用。Ingress 尽力维持有效基线（请求目标与硬运行时上限中的较小值）；请求目标默认为公共最小值加一，显式目标不额外增加备用 Path。只要达到公共最小值，基线缺口本身不会使服务降级或拒绝新业务。低于最小值时，若仍有 ready Path，则拒绝新业务；最后一个 ready Path 丢失或 Egress 发生硬故障时，销毁 Session 和相关业务连接。Egress 再次上线后，Ingress 创建新的 Session 和 Path 集合，并恢复配置基线，不继承旧的负载扩张目标。
 
 容量驱动的扩张可以超过基线。需求降低后，Ingress 根据当前方向需求重算目标，并在容量、生命周期和排空守卫下逐步将多余 Path 收缩到有效基线。基线补充有界运行，且不依赖业务路由规则命中。
+
+### TLS v2 身份与凭据轮换
+
+v2 身份以 `PATHCHORD-IDENTITY-V2` 行起始，其后为单个自签名 ML-DSA-65 PEM 证书和对应的单个
+未加密 PKCS#8 PEM 私钥。文件最大为 32 KiB，在 Unix 上禁止组和其他用户访问。v2 登记密钥和
+`publicKey` 字段使用无填充 base64url 编码原始 1,952 字节公钥的 SHA-256 摘要。
+`nextPublicKey` 可以增加一个不同的 Egress 指纹。
+
+Egress 每个已登记逻辑 ID 可暂存一个替换 Ingress 指纹。提升保留登记记录状态，退役旧指纹并关闭
+用其认证的 Session。以新 TLS 凭据和显式匹配的旧指纹启动 Egress 时，重新绑定授权数据库并保留
+已登记的对端。

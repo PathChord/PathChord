@@ -8,6 +8,8 @@
 
 ## Requirements
 
+下方 Noise 专属要求适用于 v1。详细契约中的 TLS 1.3 线路协议 v2 定义 v2 的记录和准入规则。
+
 ### Requirement: Complete canonical wire contract
 
 v1 实现 SHALL 满足[详细契约](#detailed-contract)中的全部布局、注册表、限制、失败规则和一致性测试向量要求。未发布的 v1 注册表 SHALL 使用最终 Session budget、status 和 admission 布局，且 SHALL NOT 暴露临时 PathRebind 或 TrafficClass 扩展。
@@ -605,3 +607,37 @@ Path 使用独立传输状态，并 MUST 在 `PATH_READY` 之前拒绝 prologue 
 
 本文档不产生 IANA 操作。profile 中的私有注册表由 PathChord 维护者负责；新增分配
 MUST 使用新的版本化 profile，并明确更新一致性测试向量。
+
+### TLS 1.3 线路协议 v2
+
+本地 v2 身份在可靠有序的 Path 载体上选择 TLS 1.3。Ingress 只提供一个 ALPN。建立 Session
+使用 `pathchord/2/bootstrap`，替换 Path 使用 `pathchord/2/join`。Egress 在 TLS 握手推进前选择
+模式。Ingress 禁用 SNI。每次握手都执行一次新的 X25519MLKEM768 交换，并使用
+TLS_AES_128_GCM_SHA256 或 TLS_CHACHA20_POLY1305_SHA256。建立 Session 时认证双方显式登记
+的 ML-DSA-65 凭据。加入 Path 必须使用未消费的有状态 TLS 票据，禁止回退到证书认证。禁用 TLS
+早期数据。
+
+TLS 明文流使用上文的帧封装和载荷注册表，帧头版本为 2。每帧在自身前面携带两字节无符号大端
+长度，长度仅覆盖帧本身。实现必须在分配前拒绝小于 37 或大于协商所得最大帧载荷加 72 的长度，
+并校验规范帧头、精确载荷长度和类型上限。EOF 时长度前缀或帧不完整都会使 Path 失败。TLS
+记录层负责每条 Path 的记录序号和认证。
+
+PATH_HELLO 是 Ingress 首帧，载荷版本为 2，传输元数据为空，绑定与帧头相同的 PathID。
+SESSION_ATTACH 是第二帧，绑定双方 ID、SessionID 和相同的 PathID，控制序号为零，并位于任何
+符合条件的可靠重试前。Egress 必须先提交 Path 才分发，并将 SESSION_ATTACH_OK 和
+PATH_READY_CAPABILITIES 作为首批两帧发送。两者继续使用现有的载荷字段编码。普通 UDP 数据报
+不得进入可靠重试批次。
+
+Egress 为已提交 Session 发出标准 TLS NewSessionTicket 消息。票据使用随机 32 字节标识，
+有效期为 120 秒，且仅能原子取出一次。Egress 每个 Session 最多保存八张待用票据。Ingress
+在幸存的就绪 Path 上发送空的 TICKET_REFILL，v2 帧类型为 16。收到显式补票请求后，Egress
+每秒每个 Session 最多替换一次已满的票据池。最后一条 Path 丢失或凭据被撤销时作废相应票据。
+
+以下心跳向量在两种 TLS 密码套件下具有相同的明文。长度前缀声明 38 字节。
+
+~~~text
+00 26 02 0a 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5b
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
+02 01 07
+~~~

@@ -732,8 +732,24 @@ A local Linux debug-build smoke comparison returned 32 MiB over a single
 echo Stream per profile. For v1 the sample recorded 0.59 MiB/s and 2,307.84
 combined role CPU seconds per returned GiB. For v2 it recorded 0.84 MiB/s
 and 690.24 CPU seconds per returned GiB. The synchronous echo fixture and
-one sample per profile measure this workload only. Join latency, concurrent
-join CPU and WAN-delay measurements remain pending.
+one sample per profile measure this workload only.
+
+The 2026-12-07 Linux debug-build benchmark timed the first echoed TCP byte
+from the first carrier becoming available. Each condition used three local
+HTTP relays and 12 fresh Sessions. Replacement CPU was measured by cutting
+two relays while a surviving Path kept the Session live. The delay fixture
+adds 20 ms per forwarded chunk in each direction.
+
+| Profile | Relay chunk delay (ms) | First echo p50 (ms) | First echo p95 (ms) | Combined CPU per replacement Path (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| v1 | 0 | 271.38 | 309.70 | 38.61 |
+| v1 | 20 | 432.84 | 458.27 | 37.50 |
+| v2 | 0 | 287.97 | 400.53 | 31.11 |
+| v2 | 20 | 439.67 | 592.13 | 31.67 |
+
+The v2 run reused Egress TLS configuration within each authorization
+generation. VM, native release-target and deployed-network measurements
+remain pending.
 
 The 2026-12-03 dependency refresh passed the Cargo advisory check, the
 Windows GNU cross-check, and all 13 strict OpenSpec validations with

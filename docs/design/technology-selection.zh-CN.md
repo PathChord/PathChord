@@ -73,7 +73,17 @@ Prometheus 导出通过 Web Gateway 的认证与 capability 边界，从同一�
 [Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)拥有节点和导入语义，包括原生 UDP 与可选
 引擎生命周期。
 
-## Noise 和记录处理
+## v2 TLS 和记录处理
+
+v2 Path 使用仓库内 Rustls 的 TLS 1.3 实现和 AWS-LC provider。建立 Session 时使用双向
+ML-DSA-65 认证及 X25519MLKEM768 密钥交换。每条替换 Path 使用一张一次性有状态票据恢复，
+并独立执行 X25519MLKEM768 密钥交换。TLS 记录直接保护带长度前缀的 PathChord 帧。
+Session 控制序号和 Stream 偏移负责跨 Path 去重。
+
+Egress 将每张票据绑定到获准的 Session。Session 失去最后一条就绪 Path 时作废其票据。
+幸存的 Path 可以承载补票请求。Session 所有者提交 Path 后才能分发其业务帧。
+
+## v1 Noise 和记录处理
 
 每个 Path 都拥有独立的 Noise 会话和传输密码状态。记录层必须：
 

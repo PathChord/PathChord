@@ -772,3 +772,18 @@ Ingress recomputes the target from current directional requirements and
 gradually drains surplus Paths toward the effective baseline, preserving
 current capacity, lifecycle, and drain guards. Baseline refill is bounded and
 independent of business route matches.
+
+### TLS v2 identity and credential rotation
+
+A v2 identity begins with the line `PATHCHORD-IDENTITY-V2`, followed by a
+single self-signed ML-DSA-65 PEM certificate and its single unencrypted
+PKCS#8 PEM private key. The complete file is at most 32 KiB and Unix
+permissions deny group and other access. For v2, the enrollment key and
+`publicKey` field encode the SHA-256 digest of the raw 1,952-byte public key
+as unpadded base64url. `nextPublicKey` can add one distinct Egress fingerprint.
+
+Egress can stage one alternate Ingress fingerprint per enrolled logical ID.
+Promoting it preserves the record state, retires the superseded fingerprint
+and closes its Sessions. Starting Egress with a new TLS credential and an
+explicit matching previous fingerprint rebinds the authorization database
+while preserving its enrolled peers.

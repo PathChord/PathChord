@@ -11,6 +11,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import select
@@ -202,12 +203,14 @@ def tls_client_hello_identity(data):
 
 
 class Relay(FixtureServer):
-    def __init__(self, capture_tls=False):
+    def __init__(self, capture_tls=False, delay_seconds=0):
         self.lock = threading.Lock()
         self.streams = set()
         self.accepted = 0
         self.capture_tls = capture_tls
         self.client_hellos = []
+        self.delay_seconds = delay_seconds
+        self.first_connected = None
         super().__init__(RelayHandler)
 
     def cut(self):
@@ -232,6 +235,8 @@ class RelayHandler(socketserver.BaseRequestHandler):
                 with fixture.lock:
                     fixture.streams.update((client, remote))
                     fixture.accepted += 1
+                    if fixture.first_connected is None:
+                        fixture.first_connected = time.monotonic()
                 try:
                     client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     capture = bytearray() if fixture.capture_tls else None
@@ -250,6 +255,8 @@ class RelayHandler(socketserver.BaseRequestHandler):
                                     capture = None
                                 elif len(capture) > 65536:
                                     capture = None
+                            if fixture.delay_seconds:
+                                time.sleep(fixture.delay_seconds)
                             (remote if peer is client else client).sendall(packet)
                 finally:
                     with fixture.lock:
@@ -646,26 +653,101 @@ def check_tls_credential_rotation(binary, directory, config, ingress_id, echo, e
         original.stop()
 
 
+def role_cpu_seconds(service):
+    stat = (Path("/proc") / str(service.process.pid) / "stat").read_text()
+    fields = stat.rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def check_first_echo(ingress, egress, relays, proxy, echo, args):
+    samples = []
+    egress_cpu = 0.0
+    ingress_cpu = 0.0
+    accepted_paths = 0
+    path_counts = []
+    refill_cpu = 0.0
+    replacement_paths = 0
+    for _ in range(args.admission_benchmark_samples):
+        for relay in relays:
+            with relay.lock:
+                relay.first_connected = None
+        before_egress = role_cpu_seconds(egress)
+        before_paths = egress.management.status()["runtime"]["admitted_paths"]
+        ingress.start()
+        try:
+            # Send a single byte so the sample excludes a bulk transfer.
+            with tunnel(proxy, echo.address, timeout=20) as stream:
+                stream.sendall(b"x")
+                check(exact(stream, 1) == b"x", "benchmark_first_echo")
+                echoed = time.monotonic()
+            carrier = min(relay.first_connected for relay in relays
+                          if relay.first_connected is not None)
+            samples.append((echoed - carrier) * 1000)
+            ready_paths = wait_for(lambda: (count if (count := ingress.management.status()["ready_paths"])
+                                            >= len(relays) else None), "benchmark_multi_path_ready")
+            path_counts.append(ready_paths)
+            ingress_cpu += role_cpu_seconds(ingress)
+            egress_cpu += role_cpu_seconds(egress) - before_egress
+            accepted_paths += egress.management.status()["runtime"]["admitted_paths"] - before_paths
+            if len(relays) >= 3:
+                session_ids, original_paths = identities(ingress.management)
+                def all_carriers_connected():
+                    for relay in relays:
+                        with relay.lock:
+                            if not relay.streams:
+                                return False
+                    return True
+                wait_for(all_carriers_connected, "benchmark_all_relays_connected")
+                before_cpu = role_cpu_seconds(ingress) + role_cpu_seconds(egress)
+                for relay in relays[1:]:
+                    relay.cut()
+
+                def replaced():
+                    sessions, paths = identities(ingress.management)
+                    check(sessions == session_ids, "benchmark_refill_keeps_session")
+                    added = len(paths - original_paths)
+                    return added if len(paths) >= len(relays) and added >= len(relays) - 1 else None
+
+                replacement_paths += wait_for(replaced, "benchmark_concurrent_refill")
+                refill_cpu += role_cpu_seconds(ingress) + role_cpu_seconds(egress) - before_cpu
+        finally:
+            ingress.stop()
+        wait_for(lambda: not egress.management.status()["runtime"]["active_sessions"],
+                 "benchmark_sessions_quiescent")
+    samples.sort()
+    def percentile(fraction):
+        return round(samples[math.ceil(len(samples) * fraction) - 1], 2)
+
+    check(accepted_paths >= len(relays) * len(samples), "benchmark_path_count")
+    emit(event="first_echo", evidence="local_process_relay",
+         wire_version=2 if args.wire_v2 else 1, samples=len(samples),
+         relay_chunk_delay_ms=args.relay_delay_ms, ready_paths_per_sample=path_counts,
+         carrier_to_first_echo_p50_ms=percentile(0.50), carrier_to_first_echo_p95_ms=percentile(0.95),
+         admitted_paths=accepted_paths,
+         combined_role_cpu_ms_per_admitted_path=round(1000 * (egress_cpu + ingress_cpu)
+                                                      / accepted_paths, 2))
+    if replacement_paths:
+        emit(event="path_refill_cpu", evidence="local_process_relay",
+             wire_version=2 if args.wire_v2 else 1, samples=len(samples),
+             relay_chunk_delay_ms=args.relay_delay_ms, replacement_paths=replacement_paths,
+             combined_role_cpu_ms_per_replacement_path=round(1000 * refill_cpu / replacement_paths, 2))
+
+
 def check_steady_transfer(ingress, egress, proxy, echo, wire_v2, mib):
     """Compare steady-state round-trip payload and role CPU on loopback."""
-    def cpu_seconds(service):
-        stat = (Path("/proc") / str(service.process.pid) / "stat").read_text()
-        fields = stat.rsplit(")", 1)[1].split()
-        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-
     # Count payload bytes received back from the target. Both roles forward
     # the same number of additional bytes in the outbound direction.
     payload = bytes(range(256)) * 256
     iterations = mib * 1024 * 1024 // len(payload)
     with tunnel(proxy, echo.address, timeout=20) as stream:
         exchange(stream)
-        cpu_start = cpu_seconds(ingress) + cpu_seconds(egress)
+        cpu_start = role_cpu_seconds(ingress) + role_cpu_seconds(egress)
         started = time.monotonic()
         for _ in range(iterations):
             stream.sendall(payload)
             check(exact(stream, len(payload)) == payload, "benchmark_echo_payload")
         elapsed = time.monotonic() - started
-        cpu = cpu_seconds(ingress) + cpu_seconds(egress) - cpu_start
+        cpu = role_cpu_seconds(ingress) + role_cpu_seconds(egress) - cpu_start
     emit(event="steady_transfer", evidence="local_process_loopback",
          wire_version=2 if wire_v2 else 1, returned_mib=mib,
          elapsed_seconds=round(elapsed, 4), returned_mib_per_second=round(mib / elapsed, 2),
@@ -699,7 +781,14 @@ def run(args):
         dns = None
         try:
             echo = FixtureServer(Echo)
-            relay, provider_relay = Relay(), Relay()
+            relay = Relay(delay_seconds=args.relay_delay_ms / 1000)
+            provider_relay = Relay()
+            admission_relays = [relay]
+            if args.admission_benchmark_samples:
+                for _ in range(args.admission_benchmark_paths - 1):
+                    extra_relay = Relay(delay_seconds=args.relay_delay_ms / 1000)
+                    admission_relays.append(extra_relay)
+                    fixtures.append(extra_relay)
             provider = Provider(provider_relay)
             fixtures.extend((provider, provider_relay, relay, echo))
             dns = Dns(("127.0.0.1", 0), DnsHandler)
@@ -727,7 +816,7 @@ def run(args):
                 resource("EgressRule", "all", {"order": 10, "catchAll": True, "egressRef": "exit"}),
                 resource("Listener", "explicit", {"type": "mixed", "bind": f"127.0.0.1:{path_port}", "protocols": ["tcp", "udp"]}),
                 resource("DNSPolicy", "dns", dns_spec), resource("FallbackPolicy", "fallback", {"action": "reject"})]
-            if args.wire_v2 and not args.transfer_benchmark_mib:
+            if args.wire_v2 and not (args.transfer_benchmark_mib or args.admission_benchmark_samples):
                 check_tls_rotation(binaries["pathchord-ingressd"], directory, path_config,
                                    ingress_id, echo)
                 check_tls_credential_rotation(binaries["pathchord-ingressd"], directory,
@@ -743,11 +832,21 @@ def run(args):
                 egress.start()
                 check(egress.management.status()["authorization_generation"] > 0,
                       "egress_identity_rotation_preserves_authorization_generation")
+            if args.admission_benchmark_samples:
+                path_config[0]["spec"]["pathPool"]["targetUsablePaths"] = len(admission_relays)
+                for index, extra_relay in enumerate(admission_relays[1:], 1):
+                    path_config.append(resource("TransitProxy", f"benchmark-relay-{index}",
+                                                {"protocol": "http", "host": "127.0.0.1",
+                                                 "port": extra_relay.address[1]}))
             write_config(directory / "path.json", path_config)
             ingress = Service(binaries["pathchord-ingressd"], ["--socket", directory / "i.sock", "--ingress-id", ingress_id,
                               "--identity", directory / "ingress.key", "--config", directory / "path.json",
                               "--data-dir", directory / "path-data"], directory, "i.sock")
             services.append(ingress)
+            if args.admission_benchmark_samples:
+                check_first_echo(ingress, egress, admission_relays,
+                                 ("127.0.0.1", path_port), echo, args)
+                return
             ingress.start()
             if args.transfer_benchmark_mib:
                 wait_for(lambda: ingress.management.status()["ready_paths"] >= 1,
@@ -985,7 +1084,19 @@ def main():
     parser.add_argument("--wire-v2", action="store_true", help="use OpenSSL-generated ML-DSA-65 identities")
     parser.add_argument("--transfer-benchmark-mib", type=int, default=0,
                         help="measure a steady-state echo transfer instead of fault injection")
+    parser.add_argument("--admission-benchmark-samples", type=int, default=0,
+                        help="measure carrier-to-first-echo latency using fresh Sessions")
+    parser.add_argument("--admission-benchmark-paths", type=int, default=3,
+                        help="target Path pool size in the admission benchmark")
+    parser.add_argument("--relay-delay-ms", type=int, default=0,
+                        help="delay each forwarded TCP chunk in the admission benchmark")
     args = parser.parse_args()
+    if args.admission_benchmark_samples < 0 or not 1 <= args.admission_benchmark_paths <= 8:
+        parser.error("admission benchmark requires nonnegative samples and 1 to 8 Paths")
+    if not 0 <= args.relay_delay_ms <= 100:
+        parser.error("relay delay must be between 0 and 100 ms")
+    if args.admission_benchmark_samples and args.transfer_benchmark_mib:
+        parser.error("select one benchmark per invocation")
     if args.transfer_benchmark_mib < 0:
         parser.error("transfer benchmark size must be nonnegative")
     if args.cycles < 1 or args.duration_seconds < 0:
