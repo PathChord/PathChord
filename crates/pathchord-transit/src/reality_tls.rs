@@ -1513,26 +1513,43 @@ mod tests {
     #[ignore = "requires PATHCHORD_TEST_SING_BOX"]
     async fn sing_box_reality_combined_decoy_flight_boundary() {
         let binary = std::env::var_os("PATHCHORD_TEST_SING_BOX").expect("sing-box executable");
+        const BOUNDARY: usize = 512;
+        // The TLS 1.3 records add 89 bytes beyond the DER certificate and
+        // CertificateVerify signature. Aim for signatures of 70 and 71 bytes.
+        const FLIGHT_OVERHEAD: usize = 89;
+        const TARGET_CERTIFICATE_LEN: usize = BOUNDARY - FLIGHT_OVERHEAD - 70;
+        // Pin P-256 because rcgen's default changed to P-384 in 0.14.11.
+        let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut padding = 16;
         let mut selected = None;
-        for _ in 0..512 {
-            let rcgen::CertifiedKey { cert, signing_key } =
-                rcgen::generate_simple_self_signed(vec!["d.test".into()]).unwrap();
-            // This TLS 1.3 flight adds 89 bytes to the certificate and
-            // CertificateVerify signature lengths.
-            let length = 512_usize.checked_sub(cert.der().len() + 89);
-            if let Some(length) = length.filter(|length| (69..=71).contains(length)) {
-                selected = Some((cert.der().clone(), signing_key.serialize_der(), length));
+        for _ in 0..32 {
+            // A second SAN lets us adjust the DER length in response to the
+            // actual certificate size, including its variable ECDSA signature.
+            let padding_name = format!("{}.test", "a".repeat(padding));
+            let mut params =
+                rcgen::CertificateParams::new(vec!["d.test".into(), padding_name]).unwrap();
+            params.serial_number = Some(1_u64.into());
+            let cert = params.self_signed(&signing_key).unwrap();
+            let certificate_len = cert.der().len();
+            if certificate_len == TARGET_CERTIFICATE_LEN {
+                selected = Some(cert.der().clone());
                 break;
             }
+            padding = (padding + TARGET_CERTIFICATE_LEN).saturating_sub(certificate_len);
+            assert!(
+                (1..=63).contains(&padding),
+                "boundary certificate length {certificate_len}"
+            );
         }
-        let (certificate, private_key, signature_length) =
+        let certificate =
             selected.expect("generate a certificate suitable for both boundary records");
+        let private_key = signing_key.serialize_der();
         for extra in 0..=1 {
             let boundary = RealityBoundary {
-                record_length: 512 + extra,
+                record_length: BOUNDARY + extra,
                 certificate: certificate.clone(),
                 private_key: private_key.clone(),
-                signature_length: signature_length + extra,
+                signature_length: BOUNDARY + extra - FLIGHT_OVERHEAD - certificate.len(),
             };
             external_reality_roundtrips_with_boundary(binary.clone(), false, Some(boundary)).await;
         }
