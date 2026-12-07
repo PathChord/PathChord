@@ -4,7 +4,7 @@
 
 - [x] 1.1 Specify enrollment/key formats, protected bootstrap, join and refill layouts, profile identification before fallback, ticket limits and expiry. Publish positive and rejection vectors for both suites.
 - [x] 1.2 Prototype the vendored Rustls issuer on a ready full or resumed connection. Interoperate with an independent TLS provider, test multiple refills and concurrent tickets, verify nonce uniqueness and confirm first-flight hybrid shares.
-- [ ] 1.3 Verify pin mismatch, credential overlap and revocation for both roles. Check key provisioning and provider availability across supported release targets.
+- [x] 1.3 Verify pin mismatch, credential overlap and revocation for both roles. Check key provisioning and provider availability across supported release targets.
 
 ## 2. Admit and rotate Paths
 

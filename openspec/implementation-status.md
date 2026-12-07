@@ -725,8 +725,15 @@ and restart. A later local run staged and promoted an Ingress fingerprint
 while both credentials held live Sessions, verified cleanup of the old
 Session and kept traffic flowing on the replacement. It also restarted
 Egress with a replacement identity and confirmed fresh traffic through the
-staged Egress pin and retained authorization database. Release-target and
-production deployment validation remain pending.
+staged Egress pin and retained authorization database.
+
+The 2026-12-07 release matrix built all three role binaries on all eight
+targets. TLS tests loaded provisioned ML-DSA-65 PEM credentials and ran
+mutual authentication and resumption on native Windows x86_64 and both
+macOS architectures. The TLS test executable compiled and linked for
+Windows ARM64, the three Linux musl targets and FreeBSD x86_64. The
+verification-only run skipped package publication.
+[Release matrix run](https://github.com/PathChord/PathChord/actions/runs/47726104487)
 
 A local Linux debug-build smoke comparison returned 32 MiB over a single
 echo Stream per profile. For v1 the sample recorded 0.59 MiB/s and 2,307.84
