@@ -246,6 +246,7 @@ jobs:
   package-alpine:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Alpine packages
+    environment: release
     needs: [source, build]
     runs-on: ubuntu-24.04
     strategy:
@@ -272,11 +273,13 @@ jobs:
           tar -xzf "$archive" -C package-input --strip-components=1
       - name: Build Alpine package in a native container
         env:
+          ALPINE_SIGNING_PRIVATE_KEY: ${{ secrets.ALPINE_SIGNING_PRIVATE_KEY }}
           ROLE: ${{ matrix.role }}
           PATHCHORD_VERSION: ${{ needs.source.outputs.version }}
         run: |
           mkdir -p dist
-          docker run --rm \
+          : "${ALPINE_SIGNING_PRIVATE_KEY:?missing Alpine release signing key}"
+          printf '%s\n' "$ALPINE_SIGNING_PRIVATE_KEY" | docker run --rm -i \
             -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
             -e ROLE="$ROLE" -e VERSION="$PATHCHORD_VERSION" \
             alpine:3.24 sh -ec '
@@ -286,15 +289,19 @@ jobs:
               chmod 777 /out
               cp -a /src /work
               chown -R builder:builder /work
-              key="/home/builder/pathchord-alpine-$ROLE.rsa"
-              su builder -s /bin/sh -c "umask 077 && openssl genrsa -out $key 2048"
+              key="/home/builder/pathchord-alpine.rsa"
+              su builder -s /bin/sh -c "umask 077 && cat > $key"
               openssl rsa -in "$key" -pubout -out "$key.pub"
+              cmp "$key.pub" /src/packaging/alpine/pathchord-alpine.rsa.pub
               install -m 0644 "$key.pub" /etc/apk/keys/
-              install -m 0644 "$key.pub" /out/
               su builder -s /bin/sh -c "PACKAGER_PRIVKEY=$key PATHCHORD_ROLE=$ROLE PATHCHORD_VERSION=$VERSION \
                 PATHCHORD_DAEMON_BINARY=/work/package-input/pathchord-${ROLE}d \
                 PATHCHORDCTL_BINARY=/work/package-input/pathchordctl \
                 /work/packaging/alpine/build.sh /out"
+              mkdir /home/builder/verify-keys
+              install -m 0644 /src/packaging/alpine/pathchord-alpine.rsa.pub /home/builder/verify-keys/
+              apk verify --keys-dir /home/builder/verify-keys /out/*.apk
+              if [ "$ROLE" = ingress ]; then install -m 0644 "$key.pub" /out/; fi
             '
       - name: Upload Alpine package
         uses: actions/upload-artifact@v7
