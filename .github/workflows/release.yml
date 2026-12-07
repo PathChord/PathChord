@@ -137,7 +137,7 @@ jobs:
             --bin pathchord-ingressd --bin pathchord-egressd --bin pathchordctl
 
       - name: Compile TLS v2 credential and provider tests
-        if: matrix.builder == 'cross' || matrix.target == 'aarch64-pc-windows-msvc'
+        if: matrix.builder == 'cross'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -146,12 +146,25 @@ jobs:
           "$BUILDER" test --locked --release --target "$TARGET" --package pathchord-path --lib --no-run
 
       - name: Verify TLS v2 credential and provider interoperability
-        if: matrix.builder == 'cargo' && matrix.target != 'aarch64-pc-windows-msvc'
+        if: runner.os == 'macOS'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: |
           cargo test --locked --release --target "$TARGET" --package pathchord-path --lib tls_profile::tests
+
+      - name: Verify TLS v2 credentials and provider on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          $testArgs = @('--locked', '--release', '--target', $env:TARGET, '--package', 'pathchord-path', '--lib')
+          if ($env:TARGET -eq 'aarch64-pc-windows-msvc') {
+            cargo test @testArgs --no-run
+          } else {
+            cargo test @testArgs tls_profile::tests
+          }
 
       - name: Assemble role packages
         if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
