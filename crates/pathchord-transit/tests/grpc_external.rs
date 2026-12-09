@@ -24,6 +24,7 @@ use tokio::{
 const UUID: &str = "6cbf3f72-3417-4922-bde6-67820d041f25";
 const PASSWORD: &str = "pathchord-grpc-test";
 const SERVICE: &str = "pathchord.testing";
+const INBOUND_TAG: &str = "grpc-fixture";
 const SERVER_NAME: &str = "tls.pathchord.test";
 
 fn grpc_config() -> TransitProxyConfig {
@@ -111,6 +112,12 @@ enum Peer {
     Xray,
 }
 
+impl Peer {
+    fn reserve_port(self) -> Option<std::net::TcpListener> {
+        matches!(self, Self::Xray).then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+    }
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
@@ -153,15 +160,11 @@ impl Server {
     }
 
     async fn start_with_service(peer: Peer, protocol: Protocol, tls: bool, service: &str) -> Self {
-        let env = match peer {
-            Peer::SingBox => "PATHCHORD_TEST_SING_BOX",
-            Peer::Xray => "PATHCHORD_TEST_XRAY",
-        };
-        let binary =
-            PathBuf::from(std::env::var_os(env).unwrap_or_else(|| panic!("{env} required")));
         let directory = TestDirectory::new();
-        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = reserved.local_addr().unwrap().port();
+        let reserved = peer.reserve_port();
+        let port = reserved
+            .as_ref()
+            .map_or(0, |listener| listener.local_addr().unwrap().port());
         let certificate = if tls {
             let rcgen::CertifiedKey { cert, signing_key } =
                 rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_owned()]).unwrap();
@@ -175,7 +178,7 @@ impl Server {
         let config = match peer {
             Peer::SingBox => {
                 let mut inbound = json!({
-                    "type": protocol.name(), "listen": "127.0.0.1", "listen_port": port,
+                    "type": protocol.name(), "tag": INBOUND_TAG, "listen": "127.0.0.1", "listen_port": 0,
                     "users": protocol.users(),
                     "transport": {"type": "grpc", "service_name": service}
                 });
@@ -185,7 +188,7 @@ impl Server {
                         "key_path": directory.0.join("server.key"), "alpn": ["h2"]
                     });
                 }
-                json!({"log":{"level":"error"}, "inbounds":[inbound], "outbounds":[{"type":"direct"}]})
+                json!({"log":{"level":"info"}, "inbounds":[inbound], "outbounds":[{"type":"direct"}]})
             }
             Peer::Xray => {
                 let clients = match protocol {
@@ -211,6 +214,25 @@ impl Server {
                 }], "outbounds":[{"protocol":"freedom", "settings":{"finalRules":[{"action":"allow"}]}}]})
             }
         };
+        Self::start_config(peer, directory, config, reserved, certificate).await
+    }
+
+    async fn start_config(
+        peer: Peer,
+        directory: TestDirectory,
+        config: Value,
+        reserved: Option<std::net::TcpListener>,
+        certificate: Option<String>,
+    ) -> Self {
+        let env = match peer {
+            Peer::SingBox => "PATHCHORD_TEST_SING_BOX",
+            Peer::Xray => "PATHCHORD_TEST_XRAY",
+        };
+        let binary =
+            PathBuf::from(std::env::var_os(env).unwrap_or_else(|| panic!("{env} required")));
+        let port = reserved
+            .as_ref()
+            .map_or(0, |listener| listener.local_addr().unwrap().port());
         let config_path = directory.0.join("server.json");
         std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
         let log = std::fs::File::create(directory.0.join("server.log")).unwrap();
@@ -231,12 +253,29 @@ impl Server {
             certificate,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
+        let listening = format!("[{INBOUND_TAG}]: tcp server started at 127.0.0.1:");
+        let log_path = server.directory.0.join("server.log");
         loop {
             if let Some(status) = server.child.try_wait().unwrap() {
                 panic!("{peer:?} exited: {status}");
             }
-            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                return server;
+            match peer {
+                Peer::SingBox => {
+                    // Only this child can report the address it bound for this inbound.
+                    let log = std::fs::read_to_string(&log_path).unwrap();
+                    if let Some(port) = log.lines().find_map(|line| {
+                        let (_, port) = line.split_once(&listening)?;
+                        port.trim().parse::<u16>().ok().filter(|&port| port != 0)
+                    }) {
+                        server.port = port;
+                        return server;
+                    }
+                }
+                Peer::Xray => {
+                    if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                        return server;
+                    }
+                }
             }
             assert!(Instant::now() < deadline, "{peer:?} readiness timed out");
             sleep(Duration::from_millis(20)).await;
@@ -697,11 +736,13 @@ async fn reality_grpc_round_trip(peer: Peer) -> Result<(), TransitError> {
             });
         }
     });
-    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = reserved.local_addr().unwrap().port();
+    let reserved = peer.reserve_port();
+    let port = reserved
+        .as_ref()
+        .map_or(0, |listener| listener.local_addr().unwrap().port());
     let config = match peer {
-        Peer::SingBox => json!({"log":{"level":"error"}, "inbounds":[{
-            "type":"vless", "listen":"127.0.0.1", "listen_port":port,
+        Peer::SingBox => json!({"log":{"level":"info"}, "inbounds":[{
+            "type":"vless", "tag": INBOUND_TAG, "listen":"127.0.0.1", "listen_port":0,
             "users":[{"uuid":UUID}], "transport":{"type":"grpc", "service_name":SERVICE},
             "tls":{"enabled":true, "server_name":SERVER_NAME, "alpn":["h2"], "reality":{
                 "enabled":true, "handshake":{"server":"127.0.0.1", "server_port":decoy_port},
@@ -717,45 +758,9 @@ async fn reality_grpc_round_trip(peer: Peer) -> Result<(), TransitError> {
         }], "outbounds":[{"protocol":"freedom", "settings":{"finalRules":[{"action":"allow"}]}}]}),
     };
     let directory = TestDirectory::new();
-    let config_path = directory.0.join("reality.json");
-    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let binary = PathBuf::from(
-        std::env::var_os(match peer {
-            Peer::SingBox => "PATHCHORD_TEST_SING_BOX",
-            Peer::Xray => "PATHCHORD_TEST_XRAY",
-        })
-        .unwrap(),
-    );
-    let log = std::fs::File::create(directory.0.join("server.log")).unwrap();
-    drop(reserved);
-    let child = Command::new(binary)
-        .args(["run", "-c"])
-        .arg(config_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log.try_clone().unwrap()))
-        .stderr(Stdio::from(log))
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut server = Server {
-        child,
-        directory,
-        port,
-        certificate: None,
-    };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = server.child.try_wait().unwrap() {
-            panic!("{peer:?} exited: {status}");
-        }
-        if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        sleep(Duration::from_millis(20)).await;
-    }
+    let server = Server::start_config(peer, directory, config, reserved, None).await;
     let mut node = grpc_config();
-    node.endpoint.port = port;
+    node.endpoint.port = server.port;
     node.options.transport.as_mut().unwrap().service_name = Some(SERVICE.to_owned());
     node.options.tls = Some(TransitTls {
         enabled: true,
