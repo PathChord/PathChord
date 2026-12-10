@@ -677,10 +677,10 @@ fn socket_error(kind: std::io::ErrorKind, message: &'static str) -> LocalServerE
     LocalServerError::Io(std::io::Error::new(kind, message))
 }
 
-#[cfg(all(test, unix, feature = "legacy-ingress-tests"))]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::{Actor, ErrorCode, LOCAL_API_VERSION, ResponseEnvelope, SystemProxyPlatform};
+    use crate::{LOCAL_API_VERSION, read_object};
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -707,26 +707,26 @@ mod tests {
                     .map(|value| (*value).to_owned())
                     .collect(),
             },
-            expected_generation: matches!(
-                operation,
-                "system_proxy.enable" | "system_proxy.disable"
-            )
-            .then(|| crate::GenerationExpectation {
-                scope: "configuration".into(),
-                value: 0,
-            }),
+            expected_generation: None,
             body,
         }
+    }
+
+    fn success_response(request: RequestEnvelope) -> ResponseEnvelope {
+        ResponseEnvelope::success(
+            request.request_id,
+            GenerationExpectation {
+                scope: "observation".to_owned(),
+                value: 1,
+            },
+            json!({"operation": request.operation}),
+        )
     }
 
     #[tokio::test]
     async fn serves_status_and_cleans_socket() {
         let path = socket_path();
-        let server = LocalControlServer::bind(
-            &path,
-            LocalControlDispatcher::new(SystemProxyPlatform::Linux),
-        )
-        .expect("bind");
+        let server = LocalControlServer::bind(&path, success_response).expect("bind");
         let mode = std::fs::metadata(&path)
             .expect("socket metadata")
             .permissions()
@@ -741,59 +741,11 @@ mod tests {
                 .expect("write request");
             let response: ResponseEnvelope = read_object(&mut client).await.expect("read response");
             assert!(response.ok);
-            assert_eq!(
-                response.result.expect("result")["control_plane"]["state"],
-                "running"
-            );
+            assert_eq!(response.result.expect("result")["operation"], "status.get");
         });
         server_result.expect("serve status");
         drop(server);
         assert!(!path.exists());
-    }
-
-    #[tokio::test]
-    async fn serves_linux_system_proxy_rejection() {
-        let path = socket_path();
-        let mut server = LocalControlServer::bind(
-            &path,
-            LocalControlDispatcher::new(SystemProxyPlatform::Linux),
-        )
-        .expect("bind");
-        server
-            .dispatcher_mut()
-            .expect("dispatcher is unique before the server starts")
-            .service_mut()
-            .register_listener(crate::ListenerDescriptor {
-                id: crate::ListenerId::new("local-http"),
-                kind: crate::ListenerKind::Http,
-                bind: Some("127.0.0.1:8080".parse().expect("address")),
-                interface: None,
-                address: None,
-                mtu: None,
-                flow_tags: std::collections::BTreeSet::new(),
-                process_metadata: crate::ProcessMetadataRequest::default(),
-                allowed_sources: Vec::new(),
-                authentication_required: false,
-            });
-        let mut client = UnixStream::connect(&path).await.expect("connect");
-        let request = request(
-            "system_proxy.enable",
-            &["system_proxy:write"],
-            json!({"listener_id": "local-http"}),
-        );
-        let (server_result, ()) = tokio::join!(server.serve_once(), async {
-            write_object(&mut client, &request)
-                .await
-                .expect("write request");
-            let response: ResponseEnvelope = read_object(&mut client).await.expect("read response");
-            assert!(!response.ok);
-            assert_eq!(
-                response.error.expect("error").code,
-                ErrorCode::UnsupportedOperation
-            );
-        });
-        server_result.expect("serve system proxy");
-        drop(server);
     }
 
     #[tokio::test]
@@ -861,11 +813,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_zero_concurrency() {
         let path = socket_path();
-        let server = LocalControlServer::bind(
-            &path,
-            LocalControlDispatcher::new(SystemProxyPlatform::Linux),
-        )
-        .expect("bind");
+        let server = LocalControlServer::bind(&path, success_response).expect("bind");
         assert!(matches!(
             server.run_concurrent(0).await,
             Err(LocalServerError::InvalidConcurrency)
@@ -885,10 +833,7 @@ mod tests {
             tasks.push(tokio::task::spawn_blocking(move || {
                 let _entered = runtime.enter();
                 barrier.wait();
-                let result = LocalControlServer::bind(
-                    path,
-                    LocalControlDispatcher::new(SystemProxyPlatform::Linux),
-                );
+                let result = LocalControlServer::bind(path, success_response);
                 // Keep the winning server and its lock alive until both
                 // attempts have completed.
                 barrier.wait();
@@ -922,20 +867,14 @@ mod tests {
     async fn live_unlocked_socket_is_not_removed_and_stale_socket_recovers() {
         let path = socket_path();
         let legacy = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let result = LocalControlServer::bind(
-            &path,
-            LocalControlDispatcher::new(SystemProxyPlatform::Linux),
-        );
+        let result = LocalControlServer::bind(&path, success_response);
         assert!(
             matches!(result, Err(LocalServerError::Io(ref error)) if error.kind() == std::io::ErrorKind::AddrInUse)
         );
         assert!(path.exists());
         drop(legacy);
-        let server = LocalControlServer::bind(
-            &path,
-            LocalControlDispatcher::new(SystemProxyPlatform::Linux),
-        )
-        .expect("stale endpoint can be recovered");
+        let server = LocalControlServer::bind(&path, success_response)
+            .expect("stale endpoint can be recovered");
         drop(server);
         assert!(!path.exists());
     }
@@ -943,11 +882,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_old_server_preserves_replaced_socket_inode() {
         let path = socket_path();
-        let server = LocalControlServer::bind(
-            &path,
-            LocalControlDispatcher::new(SystemProxyPlatform::Linux),
-        )
-        .unwrap();
+        let server = LocalControlServer::bind(&path, success_response).unwrap();
         std::fs::remove_file(&path).unwrap();
         let replacement = std::os::unix::net::UnixListener::bind(&path).unwrap();
         drop(server);

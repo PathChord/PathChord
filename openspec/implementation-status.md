@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-02.
+Status snapshot: 2026-12-10.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -31,6 +31,9 @@ Native package lifecycle and deployed interoperability evidence are recorded
 separately.
 
 ## Runtime state publication and role isolation
+
+Local socket and Web Gateway transport tests run in `pathchord-control`. Tests
+that exercise the Ingress dispatcher run in the Ingress integration suite.
 
 The [runtime state publication change](changes/archive/2026-12-10-isolate-runtime-state-publication/)
 links the subscription cache replacement to the SQLite success revision. The
