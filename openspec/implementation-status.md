@@ -32,6 +32,9 @@ separately.
 
 ## Runtime state publication and role isolation
 
+The Session actor owns UDP association cleanup in a private module shared by
+the close and drain paths.
+
 Cross-role tests run in the test-only `pathchord-e2e` package. Egress startup
 and bind precedence tests use the shipped daemon's configuration path. Local
 socket and Web Gateway transport tests run in `pathchord-control`. Tests that

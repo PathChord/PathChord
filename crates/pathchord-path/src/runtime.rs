@@ -1,4 +1,4 @@
-//! Long-lived, reliable TCP Stream ownership for one admitted Path.
+//! Session actor for TCP Streams and UDP Associations over admitted Paths.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::pending;
@@ -17,7 +17,7 @@ use pathchord_core::{
     SessionControlCancel, SessionControlFlow, SessionId, StatusReport, StatusReportDisposition,
     StreamAck, StreamData, StreamFin, StreamId, StreamOpen, StreamOpenErr, StreamOpenOk,
     StreamReceiveBuffer, StreamRst, StreamState, StreamWindow, TargetEndpoint, TrafficClassConfig,
-    UdpClose, UdpDatagram, UdpOpen, UdpOpenErr,
+    UdpOpenErr,
 };
 #[cfg(test)]
 use pathchord_noise::NoiseTransport;
@@ -29,14 +29,19 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 mod path_io;
+mod udp_associations;
+
 use path_io::{
     PathEvent, PathIo, PathRecords, PathWrite, PathWriteProgress, RecordEmission, StreamEmission,
     UdpWrite, WriteCredits,
 };
 #[cfg(test)]
 use path_io::{RecordReader, record_reader_loop};
+use udp_associations::UdpAssociations;
 
-use crate::udp::{UdpTargetEvent, UdpTargetOutcome, UdpTargetWorker, udp_datagram_fits};
+use crate::udp::UdpTargetEvent;
+#[cfg(test)]
+use pathchord_core::{UdpClose, UdpDatagram, UdpOpen};
 
 use crate::diagnostics::{
     DiagnosticDetail, DiagnosticHistory, DiagnosticIds, DiagnosticLevel, DiagnosticOutcome,
@@ -46,8 +51,7 @@ use crate::diagnostics::{
 use crate::{
     DemandKey, EgressAdmittedPath, IngressAdmittedPath, MultipathConfig, MultipathError,
     MultipathPathObservation, MultipathSession, NoiseRecordStream, PathEconomicStatus,
-    ScheduleDirection, SessionUdpError, SessionUdpHandle, UdpAssociationRuntime, UdpTargetFactory,
-    WirePriority,
+    ScheduleDirection, SessionUdpError, SessionUdpHandle, UdpTargetFactory, WirePriority,
 };
 
 const MAX_SESSION_STREAMS: usize = 256;
@@ -1660,22 +1664,6 @@ struct PendingIngressOpen {
     reply: oneshot::Sender<Result<(), OpenStreamError>>,
 }
 
-struct PendingIngressUdp {
-    traffic_class: Option<TrafficClassConfig>,
-    demand_key: Option<DemandKey>,
-    replication_budget: FlowReplicationBudget,
-    datagrams: mpsc::Sender<Vec<u8>>,
-    eligible_paths: Option<BTreeMap<PathId, u32>>,
-    reply: oneshot::Sender<Result<u64, OpenUdpError>>,
-}
-
-struct IngressUdpAssociation {
-    datagrams: mpsc::Sender<Vec<u8>>,
-    eligible_paths: Option<BTreeMap<PathId, u32>>,
-    demand_key: Option<DemandKey>,
-    replication_budget: FlowReplicationBudget,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct FlowReplicationBudget {
     stream_bytes: u64,
@@ -1924,12 +1912,6 @@ struct ClosingPath {
     reply: oneshot::Sender<Result<(), SessionRuntimeError>>,
 }
 
-struct PendingUdpSend {
-    datagram: UdpDatagram,
-    reply: Option<oneshot::Sender<Result<(), OpenUdpError>>>,
-    _permit: OwnedSemaphorePermit,
-}
-
 struct SessionTicketRegistration {
     store: Arc<crate::SessionTicketStore>,
     session_id: SessionId,
@@ -1970,17 +1952,13 @@ struct SessionActor {
     changed_streams: BTreeSet<StreamId>,
     paths_changed: bool,
     closed_streams: VecDeque<StreamId>,
-    udp_classes: HashMap<u64, TrafficClassConfig>,
-    pending_udp: HashMap<u64, VecDeque<PendingUdpSend>>,
-    closing_udp: HashMap<u64, Vec<oneshot::Sender<Result<(), OpenUdpError>>>>,
+    udp: UdpAssociations,
     role: ActorRole,
     writer_budget: Arc<Semaphore>,
     writer_control_budget: Arc<Semaphore>,
     writer_available: Arc<tokio::sync::Notify>,
     writer_backpressured: bool,
     completed_stream_bytes: Arc<Mutex<BTreeMap<StreamId, u64>>>,
-    udp_writes: HashMap<u64, Arc<()>>,
-    udp_drained: Arc<tokio::sync::Notify>,
     path_event_tx: mpsc::Sender<PathEvent>,
     path_events: mpsc::Receiver<PathEvent>,
     path_io: HashMap<PathId, PathIo>,
@@ -2006,16 +1984,9 @@ struct SessionActor {
     pending_ingress: HashMap<StreamId, PendingIngressOpen>,
     egress_requests: HashMap<RequestId, CachedEgressOpen>,
     egress_streams: HashMap<StreamId, RequestId>,
-    pending_ingress_udp: HashMap<u64, PendingIngressUdp>,
-    ingress_udp: HashMap<u64, IngressUdpAssociation>,
-    udp_workers: HashMap<u64, UdpTargetWorker>,
-    visible_udp_workers: usize,
     udp_events: mpsc::Receiver<UdpTargetEvent>,
     udp_event_tx: mpsc::Sender<UdpTargetEvent>,
     udp_target_queue_budget: Arc<Semaphore>,
-    retired_udp_associations: BTreeSet<u64>,
-    next_udp_association_id: u64,
-    udp_send_sequences: HashMap<u64, u64>,
     udp_factory: Option<Arc<dyn UdpTargetFactory>>,
     uses_tls: bool,
     udp_limits: ProtocolLimits,
@@ -2131,9 +2102,7 @@ impl SessionActor {
             changed_streams: BTreeSet::new(),
             paths_changed: true,
             closed_streams: VecDeque::new(),
-            udp_classes: HashMap::new(),
-            pending_udp: HashMap::new(),
-            closing_udp: HashMap::new(),
+            udp: UdpAssociations::new(),
             role,
             writer_budget: Arc::new(Semaphore::new(buffer_limit)),
             writer_control_budget: Arc::new(Semaphore::new(
@@ -2142,8 +2111,6 @@ impl SessionActor {
             writer_available: Arc::default(),
             writer_backpressured: false,
             completed_stream_bytes: Arc::default(),
-            udp_writes: HashMap::new(),
-            udp_drained: Arc::default(),
             path_event_tx,
             path_events,
             attached_paths: watch::Sender::new(BTreeSet::from([path_id])),
@@ -2170,16 +2137,9 @@ impl SessionActor {
             pending_ingress: HashMap::new(),
             egress_requests: HashMap::new(),
             egress_streams: HashMap::new(),
-            pending_ingress_udp: HashMap::new(),
-            ingress_udp: HashMap::new(),
-            udp_workers: HashMap::new(),
-            visible_udp_workers: 0,
             udp_events,
             udp_event_tx,
             udp_target_queue_budget: Arc::new(Semaphore::new(buffer_limit)),
-            retired_udp_associations: BTreeSet::new(),
-            next_udp_association_id: 1,
-            udp_send_sequences: HashMap::new(),
             udp_factory,
             uses_tls,
             udp_limits,
@@ -2291,7 +2251,7 @@ impl SessionActor {
             tokio::select! {
                 _ = tokio::task::yield_now(), if !self.writer_backpressured && !self.is_closing() && self.business_ready() => {},
                 () = self.writer_available.notified(), if self.writer_backpressured => self.writer_backpressured = false,
-                () = self.udp_drained.notified(), if !self.closing_udp.is_empty() || !self.retired_udp_associations.is_empty() => {},
+                () = self.udp.drain_notification(), if self.udp.has_pending_drains() => {},
                 command = receive_command(&mut self.commands) => {
                     match command {
                         Some(command) => {
@@ -2383,7 +2343,7 @@ impl SessionActor {
                     if let Err(error) = self.handle_retransmission_timeouts().await {
                         self.handle_runtime_error(error, None).await?;
                     }
-                    self.reap_abandoned_udp();
+                    self.udp.reap_abandoned();
                     if self.handle_path_health().await? {
                         return Err(SessionRuntimeError::PathClosed);
                     }
@@ -2412,7 +2372,7 @@ impl SessionActor {
             if let Err(error) = self.finish_pending_udp_closes().await {
                 self.handle_runtime_error(error, None).await?;
             }
-            self.retire_drained_udp();
+            self.udp.retire_drained();
             self.publish_snapshot(false);
         }
     }
@@ -2500,99 +2460,8 @@ impl SessionActor {
                 multipath_config,
                 reply,
             } => {
-                if self.capabilities & CAPABILITY_UDP_SESSION == 0 {
-                    let _ = reply.send(Err(OpenUdpError::Rejected {
-                        error: ErrorClass::EgressFailure,
-                        reason: b"UDP capability was not negotiated".to_vec(),
-                    }));
-                    return Ok(false);
-                }
-                let require_fresh_status = multipath_config
-                    .as_ref()
-                    .is_some_and(|config| config.require_fresh_status_report);
-                let minimum = multipath_config
-                    .as_ref()
-                    .map_or(1, |config| config.minimum_usable_paths.max(1));
-                if self
-                    .multipath
-                    .admissible_path_count(None, require_fresh_status)
-                    < minimum
-                {
-                    let _ = reply.send(Err(OpenUdpError::ResourceLimit));
-                    return Ok(false);
-                }
-                let traffic_class = multipath_config
-                    .as_ref()
-                    .and_then(|config| config.traffic_class.clone());
-                let demand_key = multipath_config
-                    .as_ref()
-                    .and_then(|config| config.demand_key.clone());
-                if traffic_class
-                    .as_ref()
-                    .is_some_and(|class| class.validate().is_err())
-                {
-                    let _ = reply.send(Err(OpenUdpError::Rejected {
-                        error: ErrorClass::LocalPolicy,
-                        reason: b"traffic class capability is unavailable or invalid".to_vec(),
-                    }));
-                    return Ok(false);
-                }
-                let replication_budget = match multipath_config
-                    .as_ref()
-                    .map(|config| self.flow_replication_budget(config))
-                    .transpose()
-                {
-                    Ok(Some(budget)) => budget,
-                    Ok(None) => FlowReplicationBudget {
-                        stream_bytes: self.multipath.session_replication_budget_bytes(),
-                        class_bytes: self.multipath.session_replication_budget_bytes(),
-                    },
-                    Err(error) => {
-                        let _ = reply.send(Err(OpenUdpError::Rejected {
-                            error: ErrorClass::LocalPolicy,
-                            reason: error.to_string().into_bytes(),
-                        }));
-                        return Ok(false);
-                    }
-                };
-                if !matches!(self.role, ActorRole::Ingress)
-                    || self.pending_ingress_udp.len() + self.ingress_udp.len()
-                        >= MAX_SESSION_STREAMS
-                {
-                    let _ = reply.send(Err(OpenUdpError::ResourceLimit));
-                    return Ok(false);
-                }
-                let association_id = self.next_udp_association_id;
-                if association_id > MAX_VARINT {
-                    let _ = reply.send(Err(OpenUdpError::ResourceLimit));
-                    return Ok(false);
-                }
-                self.next_udp_association_id = association_id
-                    .checked_add(1)
-                    .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
-                let target_flags = target_flags(&target);
-                if target_flags == 0 {
-                    let _ = reply.send(Err(OpenUdpError::ResourceLimit));
-                    return Ok(false);
-                }
-                let request = UdpOpen {
-                    association_id,
-                    target_flags,
-                    target,
-                };
-                let open = Message::UdpOpen(request);
-                self.pending_ingress_udp.insert(
-                    association_id,
-                    PendingIngressUdp {
-                        traffic_class,
-                        demand_key,
-                        replication_budget,
-                        datagrams,
-                        eligible_paths: None,
-                        reply,
-                    },
-                );
-                self.send_session_control(open, None).await?;
+                self.open_udp(target, datagrams, multipath_config, reply)
+                    .await?;
                 Ok(false)
             }
             IngressCommand::SendUdp {
@@ -2600,48 +2469,14 @@ impl SessionActor {
                 payload,
                 reply,
             } => {
-                if !self.ingress_udp.contains_key(&association_id)
-                    || self.closing_udp.contains_key(&association_id)
-                {
-                    let _ = reply.send(Err(OpenUdpError::SessionClosed));
-                    return Ok(false);
-                }
-                let sequence = self.udp_send_sequences.entry(association_id).or_insert(0);
-                let datagram_seq = *sequence;
-                if !udp_datagram_fits(
-                    association_id,
-                    datagram_seq,
-                    payload.len(),
-                    self.udp_limits.max_frame_payload(),
-                ) {
-                    let _ = reply.send(Err(OpenUdpError::ResourceLimit));
-                    return Ok(false);
-                }
-                *sequence = sequence
-                    .checked_add(1)
-                    .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
-                self.queue_udp(
-                    UdpDatagram {
-                        association_id,
-                        datagram_seq,
-                        payload,
-                    },
-                    Some(reply),
-                );
+                self.send_ingress_datagram(association_id, payload, reply)?;
                 Ok(false)
             }
             IngressCommand::CloseUdp {
                 association_id,
                 reply,
             } => {
-                if self.ingress_udp.contains_key(&association_id) {
-                    self.closing_udp
-                        .entry(association_id)
-                        .or_default()
-                        .push(reply);
-                } else {
-                    let _ = reply.send(Ok(()));
-                }
+                self.udp.request_close(association_id, reply);
                 Ok(false)
             }
             IngressCommand::AddPath {
@@ -3400,302 +3235,6 @@ impl SessionActor {
                 WirePriority::OptionalReplication,
             )
             .await;
-        Ok(())
-    }
-
-    async fn handle_udp_message(&mut self, message: Message) -> Result<(), SessionRuntimeError> {
-        if matches!(self.role, ActorRole::Egress { .. }) {
-            return self.handle_egress_udp(message).await;
-        }
-
-        match message {
-            Message::UdpOpenOk(response) => {
-                if let Some(pending) = self.pending_ingress_udp.remove(&response.association_id) {
-                    self.ingress_udp.insert(
-                        response.association_id,
-                        IngressUdpAssociation {
-                            datagrams: pending.datagrams,
-                            eligible_paths: pending.eligible_paths,
-                            demand_key: pending.demand_key,
-                            replication_budget: pending.replication_budget,
-                        },
-                    );
-                    if let Some(profile) = pending.traffic_class {
-                        self.udp_classes.insert(response.association_id, profile);
-                    }
-                    self.udp_send_sequences.insert(response.association_id, 0);
-                    let _ = pending.reply.send(Ok(response.association_id));
-                }
-            }
-            Message::UdpOpenErr(response) => {
-                if let Some(pending) = self.pending_ingress_udp.remove(&response.association_id) {
-                    let _ = pending.reply.send(Err(OpenUdpError::Rejected {
-                        error: response.error,
-                        reason: response.reason,
-                    }));
-                }
-                self.clear_udp_metadata(response.association_id);
-            }
-            Message::UdpDatagram(datagram) => {
-                if let Some(delivery) = self.ingress_udp.get(&datagram.association_id)
-                    && delivery.datagrams.try_send(datagram.payload).is_err()
-                {
-                    let association_id = datagram.association_id;
-                    self.clear_udp_metadata(association_id);
-                    self.send_udp_message(
-                        association_id,
-                        Message::UdpClose(UdpClose {
-                            association_id,
-                            error: ErrorClass::PathFailure,
-                            reason: b"Ingress UDP receive queue is full".to_vec(),
-                        }),
-                    )
-                    .await?;
-                }
-            }
-            Message::UdpClose(close) => {
-                self.clear_udp_metadata(close.association_id);
-            }
-            _ => return Err(SessionRuntimeError::UnexpectedFrame(message.frame_type())),
-        }
-        Ok(())
-    }
-
-    async fn handle_egress_udp(&mut self, message: Message) -> Result<(), SessionRuntimeError> {
-        match message {
-            Message::UdpOpen(open) => {
-                let id = open.association_id;
-                let rejection = if self.capabilities & CAPABILITY_UDP_SESSION == 0 {
-                    (
-                        ErrorClass::EgressFailure,
-                        "UDP capability was not negotiated",
-                    )
-                } else if let Some(worker) = self.udp_workers.get(&id) {
-                    if worker.target == open.target && worker.drain_deadline.is_none() {
-                        if let Some(target_visible_port) = worker.visible_port {
-                            self.send_udp_message(
-                                id,
-                                Message::UdpOpenOk(pathchord_core::UdpOpenOk {
-                                    association_id: id,
-                                    target_visible_port,
-                                }),
-                            )
-                            .await?;
-                        }
-                        return Ok(());
-                    }
-                    (
-                        ErrorClass::EgressFailure,
-                        "UDP Association target conflicts or is draining",
-                    )
-                } else if self.udp_workers.len() >= MAX_SESSION_STREAMS {
-                    (
-                        ErrorClass::ResourceLimit,
-                        "UDP Association capacity is exhausted",
-                    )
-                } else if let Some(factory) = &self.udp_factory {
-                    let runtime = UdpAssociationRuntime::new(
-                        Arc::clone(factory),
-                        self.udp_limits,
-                        1,
-                        self.buffer_limit,
-                    )?;
-                    self.udp_workers.insert(
-                        id,
-                        UdpTargetWorker::start(
-                            open,
-                            runtime,
-                            self.udp_event_tx.clone(),
-                            Arc::clone(&self.send_budget),
-                            STREAM_COMMAND_QUEUE_CAPACITY,
-                        ),
-                    );
-                    return Ok(());
-                } else {
-                    (
-                        ErrorClass::EgressFailure,
-                        "UDP is unavailable on this Egress",
-                    )
-                };
-                self.send_udp_message(
-                    id,
-                    Message::UdpOpenErr(UdpOpenErr {
-                        association_id: id,
-                        error: rejection.0,
-                        reason: rejection.1.as_bytes().to_vec(),
-                    }),
-                )
-                .await
-            }
-            Message::UdpDatagram(datagram) => {
-                if let Some(worker) = self.udp_workers.get(&datagram.association_id) {
-                    worker.send(datagram, &self.udp_target_queue_budget);
-                    return Ok(());
-                }
-                let association_id = datagram.association_id;
-                self.send_udp_message(
-                    association_id,
-                    Message::UdpClose(UdpClose {
-                        association_id,
-                        error: ErrorClass::PathFailure,
-                        reason: b"UDP Association is not open".to_vec(),
-                    }),
-                )
-                .await
-            }
-            Message::UdpClose(close) => {
-                if let Some(worker) = self.udp_workers.get_mut(&close.association_id) {
-                    if worker.visible_port.is_some() {
-                        worker.drain();
-                    } else {
-                        self.clear_udp_metadata(close.association_id);
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(SessionRuntimeError::UnexpectedFrame(message.frame_type())),
-        }
-    }
-
-    async fn handle_udp_target_event(
-        &mut self,
-        event: UdpTargetEvent,
-    ) -> Result<(), SessionRuntimeError> {
-        let id = event.association_id;
-        let Some(worker) = self.udp_workers.get_mut(&id) else {
-            return Ok(());
-        };
-        if worker.task.id() != event.worker {
-            return Ok(());
-        }
-        match event.outcome {
-            UdpTargetOutcome::Response(message) => {
-                if let Message::UdpOpenOk(opened) = &message {
-                    if worker
-                        .visible_port
-                        .replace(opened.target_visible_port)
-                        .is_none()
-                    {
-                        self.visible_udp_workers += 1;
-                    }
-                } else {
-                    self.clear_udp_metadata(id);
-                }
-                self.send_udp_message(id, message).await
-            }
-            UdpTargetOutcome::Datagram(datagram, permit) => {
-                let queue = self.pending_udp.entry(id).or_default();
-                if queue.len() < STREAM_COMMAND_QUEUE_CAPACITY {
-                    queue.push_back(PendingUdpSend {
-                        datagram,
-                        reply: None,
-                        _permit: permit,
-                    });
-                }
-                Ok(())
-            }
-            UdpTargetOutcome::Drained => {
-                self.retired_udp_associations.insert(id);
-                Ok(())
-            }
-        }
-    }
-
-    fn reap_abandoned_udp(&mut self) {
-        // The receiver is owned by the open future and then by its handle.
-        // This also observes cancellation when Drop cannot enqueue CloseUdp.
-        for (id, pending) in &self.pending_ingress_udp {
-            if pending.datagrams.is_closed() {
-                self.closing_udp.entry(*id).or_default();
-            }
-        }
-        for (id, active) in &self.ingress_udp {
-            if active.datagrams.is_closed() {
-                self.closing_udp.entry(*id).or_default();
-            }
-        }
-
-        let now = Instant::now();
-        let expired: Vec<_> = self
-            .udp_workers
-            .iter()
-            .filter_map(|(id, worker)| {
-                worker
-                    .drain_deadline
-                    .is_some_and(|deadline| now >= deadline)
-                    .then_some(*id)
-            })
-            .collect();
-        for id in expired {
-            self.clear_udp_metadata(id)
-        }
-    }
-
-    fn retire_drained_udp(&mut self) {
-        let drained: Vec<_> = self
-            .retired_udp_associations
-            .iter()
-            .copied()
-            .filter(|id| {
-                self.pending_udp.get(id).is_none_or(VecDeque::is_empty)
-                    && self
-                        .udp_writes
-                        .get(id)
-                        .is_none_or(|writes| Arc::strong_count(writes) == 1)
-            })
-            .collect();
-        for id in drained {
-            self.clear_udp_metadata(id)
-        }
-    }
-
-    fn clear_udp_metadata(&mut self, association_id: u64) {
-        self.pending_ingress_udp.remove(&association_id);
-        if let Some(waiters) = self.closing_udp.remove(&association_id) {
-            for waiter in waiters {
-                let _ = waiter.send(Ok(()));
-            }
-        }
-        self.ingress_udp.remove(&association_id);
-        if self
-            .udp_workers
-            .remove(&association_id)
-            .is_some_and(|worker| worker.visible_port.is_some())
-        {
-            self.visible_udp_workers -= 1;
-        }
-        self.udp_writes.remove(&association_id);
-        self.retired_udp_associations.remove(&association_id);
-        self.pending_udp.remove(&association_id);
-        self.udp_classes.remove(&association_id);
-        self.udp_send_sequences.remove(&association_id);
-    }
-
-    async fn finish_pending_udp_closes(&mut self) -> Result<(), SessionRuntimeError> {
-        let ready: Vec<_> = self
-            .closing_udp
-            .keys()
-            .copied()
-            .filter(|id| {
-                self.pending_udp.get(id).is_none_or(VecDeque::is_empty)
-                    && self
-                        .udp_writes
-                        .get(id)
-                        .is_none_or(|writes| Arc::strong_count(writes) == 1)
-            })
-            .collect();
-        for id in ready {
-            self.send_udp_message(
-                id,
-                Message::UdpClose(UdpClose {
-                    association_id: id,
-                    error: ErrorClass::PathFailure,
-                    reason: b"UDP Association closed locally".to_vec(),
-                }),
-            )
-            .await?;
-            self.clear_udp_metadata(id);
-        }
         Ok(())
     }
 
@@ -5157,18 +4696,7 @@ impl SessionActor {
                 self.remove_egress_request_for_stream(id);
             }
             SessionControlFlow::Udp(id) => {
-                if let Some(pending) = self.pending_ingress_udp.remove(&id) {
-                    let _ = pending.reply.send(Err(OpenUdpError::Rejected {
-                        error: ErrorClass::PathFailure,
-                        reason: b"no eligible Path remains".to_vec(),
-                    }));
-                }
-                if let Some(waiters) = self.closing_udp.remove(&id) {
-                    for waiter in waiters {
-                        let _ = waiter.send(Err(OpenUdpError::SessionClosed));
-                    }
-                }
-                self.clear_udp_metadata(id);
+                self.udp.cancel_unroutable(id);
             }
         }
         Ok(())
@@ -5200,20 +4728,7 @@ impl SessionActor {
                 flows.insert(SessionControlFlow::Stream(*id));
             }
         }
-        for (id, pending) in &self.pending_ingress_udp {
-            if pending.eligible_paths.as_ref().is_some_and(&unavailable) {
-                flows.insert(SessionControlFlow::Udp(*id));
-            }
-        }
-        for (id, association) in &self.ingress_udp {
-            if association
-                .eligible_paths
-                .as_ref()
-                .is_some_and(&unavailable)
-            {
-                flows.insert(SessionControlFlow::Udp(*id));
-            }
-        }
+        self.udp.collect_unroutable(unavailable, &mut flows);
         for flow in flows {
             let replaced = self.cancel_pending_flow_controls(flow)?;
             // A sender retains every Session control until its ACK, and an ACK
@@ -5279,32 +4794,6 @@ impl SessionActor {
             }
         }
     }
-    fn queue_udp(
-        &mut self,
-        datagram: UdpDatagram,
-        reply: Option<oneshot::Sender<Result<(), OpenUdpError>>>,
-    ) {
-        let demand_key = self
-            .ingress_udp
-            .get(&datagram.association_id)
-            .and_then(|association| association.demand_key.clone());
-        let demand_bytes = datagram.payload.len() as u64;
-        let permit = Arc::clone(&self.send_budget)
-            .try_acquire_many_owned(datagram.payload.len().max(1) as u32);
-        let queue = self.pending_udp.entry(datagram.association_id).or_default();
-        if queue.len() >= STREAM_COMMAND_QUEUE_CAPACITY || permit.is_err() {
-            if let Some(reply) = reply {
-                let _ = reply.send(Err(OpenUdpError::ResourceLimit));
-            }
-            return;
-        }
-        queue.push_back(PendingUdpSend {
-            datagram,
-            reply,
-            _permit: permit.unwrap(),
-        });
-        self.record_demand(demand_key, demand_bytes);
-    }
     fn ready_business(
         &self,
     ) -> Vec<(
@@ -5325,15 +4814,7 @@ impl SessionActor {
                 ));
             }
         }
-        for (id, queue) in &self.pending_udp {
-            if let Some(front) = queue.front() {
-                ready.push((
-                    crate::traffic_queue::FlowKey::Udp(*id),
-                    self.udp_classes.get(id).cloned(),
-                    front.datagram.payload.len(),
-                ));
-            }
-        }
+        self.udp.append_ready(&mut ready);
         ready
     }
     fn business_ready(&self) -> bool {
@@ -5358,37 +4839,7 @@ impl SessionActor {
                     )
                     .await?
                 }
-                crate::traffic_queue::FlowKey::Udp(id) => {
-                    if let Some(chunk) = self.pending_udp.get_mut(&id).and_then(VecDeque::pop_front)
-                    {
-                        let mut completion = Some(UdpWrite {
-                            reply: chunk.reply,
-                            _permit: chunk._permit,
-                            association: Some(Arc::clone(self.udp_writes.entry(id).or_default())),
-                            drained: Arc::clone(&self.udp_drained),
-                        });
-                        let result = self
-                            .send_udp_now(id, Message::UdpDatagram(chunk.datagram), &mut completion)
-                            .await;
-                        if let Some(reply) =
-                            completion.as_mut().and_then(|write| write.reply.take())
-                        {
-                            let reply_result = match &result {
-                                Ok(()) => Ok(()),
-                                Err(SessionRuntimeError::WireBudgetExhausted) => {
-                                    Err(OpenUdpError::ResourceLimit)
-                                }
-                                Err(_) => Err(OpenUdpError::SessionClosed),
-                            };
-                            let _ = reply.send(reply_result);
-                        }
-                        if let Err(error) = result
-                            && !matches!(error, SessionRuntimeError::WireBudgetExhausted)
-                        {
-                            return Err(error);
-                        }
-                    }
-                }
+                crate::traffic_queue::FlowKey::Udp(id) => self.flush_udp(id).await?,
             }
         }
         let finished: Vec<_> = self
@@ -5946,57 +5397,6 @@ impl SessionActor {
         }
     }
 
-    async fn send_udp_message(
-        &mut self,
-        association_id: u64,
-        message: Message,
-    ) -> Result<(), SessionRuntimeError> {
-        if let Message::UdpDatagram(datagram) = message {
-            self.queue_udp(datagram, None);
-            Ok(())
-        } else {
-            self.send_udp_now(association_id, message, &mut None).await
-        }
-    }
-
-    async fn send_udp_now(
-        &mut self,
-        association_id: u64,
-        message: Message,
-        completion: &mut Option<UdpWrite>,
-    ) -> Result<(), SessionRuntimeError> {
-        // UDP Associations retain their own policy snapshot even though the
-        // current v1 scheduler does not create optional datagram replicas.
-        // Keeping the read here prevents a later Session-wide policy update
-        // from silently changing that flow's accounting context.
-        let _flow_replication_budget = self
-            .ingress_udp
-            .get(&association_id)
-            .map(|association| association.replication_budget);
-        let eligible = self.active_control_eligible.clone().unwrap_or_else(|| {
-            self.ingress_udp
-                .get(&association_id)
-                .and_then(|association| association.eligible_paths.clone())
-        });
-        if message.frame_type().is_session_control() {
-            self.send_session_control(message, eligible).await?;
-            return Ok(());
-        }
-        let bytes = match &message {
-            Message::UdpDatagram(datagram) => datagram.payload.len(),
-            _ => 0,
-        };
-        let direction = self.outbound_direction();
-        let path = self.schedule_business_path(direction, bytes, eligible.as_ref())?;
-        self.queue_path_write(
-            path.path_id,
-            message,
-            WirePriority::Primary,
-            completion,
-            &mut None,
-        )
-    }
-
     async fn send_message(&mut self, message: Message) -> Result<(), SessionRuntimeError> {
         if message.frame_type().is_session_control() {
             self.send_session_control(message, None).await?;
@@ -6418,11 +5818,7 @@ impl SessionActor {
 
     fn update_summary(&self, target: &mut SessionSnapshot, closed: bool) {
         target.active_streams = self.streams.len();
-        target.active_udp_associations = if matches!(self.role, ActorRole::Ingress) {
-            self.ingress_udp.len()
-        } else {
-            self.visible_udp_workers
-        };
+        target.active_udp_associations = self.udp.active_count(&self.role);
         target.pending_session_controls = self.session_control_sender.pending_len();
         target.egress_status =
             self.latest_egress_status
@@ -6574,22 +5970,11 @@ impl SessionActor {
         for id in self.stream_observations.keys().copied().collect::<Vec<_>>() {
             self.observe_closed(id, "session_closed", StreamState::Closed);
         }
-        self.pending_udp.clear();
-        for (_, waiters) in self.closing_udp.drain() {
-            for waiter in waiters {
-                let _ = waiter.send(Err(OpenUdpError::SessionClosed));
-            }
-        }
+        self.udp.fail_pending_writes();
         for (_, pending) in self.pending_ingress.drain() {
             let _ = pending.reply.send(Err(OpenStreamError::SessionClosed));
         }
-        for (_, pending) in self.pending_ingress_udp.drain() {
-            let _ = pending.reply.send(Err(OpenUdpError::SessionClosed));
-        }
-        self.ingress_udp.clear();
-        self.udp_workers.clear();
-        self.visible_udp_workers = 0;
-        self.udp_writes.clear();
+        self.udp.shutdown_associations();
         for (_, task) in self.opening_tasks.drain() {
             task.abort();
             let _ = task.await;
@@ -10652,8 +10037,7 @@ mod tests {
         )
         .unwrap();
 
-        for action in ["open_failed", "overflow", "peer_close", "local_close"] {
-            let id = actor.next_udp_association_id;
+        for (id, action) in (1..).zip(["open_failed", "overflow", "peer_close", "local_close"]) {
             let (datagrams, _consumer) = mpsc::channel(1);
             let (reply, opened) = oneshot::channel();
             actor
@@ -10714,7 +10098,7 @@ mod tests {
                         .await
                         .unwrap(),
                     "local_close" => {
-                        let (reply, closed) = oneshot::channel();
+                        let (reply, mut closed) = oneshot::channel();
                         actor
                             .handle_command(IngressCommand::CloseUdp {
                                 association_id: id,
@@ -10722,17 +10106,20 @@ mod tests {
                             })
                             .await
                             .unwrap();
+                        actor.finish_pending_udp_closes().await.unwrap();
+                        assert!(matches!(
+                            closed.try_recv(),
+                            Err(oneshot::error::TryRecvError::Empty)
+                        ));
                         actor.flush_business().await.unwrap();
-                        actor.udp_drained.notified().await;
+                        actor.udp.drain_notification().await;
                         actor.finish_pending_udp_closes().await.unwrap();
                         assert_eq!(closed.await.unwrap(), Ok(()));
                     }
                     _ => unreachable!(),
                 }
             }
-            assert!(actor.pending_ingress_udp.is_empty() && actor.ingress_udp.is_empty());
-            assert!(actor.udp_send_sequences.is_empty() && actor.udp_classes.is_empty());
-            assert!(actor.pending_udp.is_empty() && actor.closing_udp.is_empty());
+            assert!(actor.udp.is_empty());
             assert_eq!(actor.send_budget.available_permits(), actor.buffer_limit);
         }
     }
