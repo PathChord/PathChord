@@ -8,22 +8,24 @@ Define the authenticated multipath behavior between one Ingress and one Egress, 
 
 ## Requirements
 
+v1 authenticates enrolled keys with Noise IK on every Path. v2 establishes a Session through TLS and admits replacement Paths using single-use tickets. The hybrid establishment and join requirements below apply to v2.
+
 ### Requirement: Complete protocol contract
 
-Implementations claiming protocol conformance SHALL satisfy the complete [detailed contract](#detailed-contract) and the referenced `wire-profile-v1` contract together. These requirements and scenarios supplement the detailed invariants, message semantics, and management boundaries.
+Implementations claiming v2 conformance SHALL satisfy the complete [detailed contract](#detailed-contract) and the [v2 wire profile](../wire-profile/spec.md#tls-13-wire-profile-v2) together. These requirements and scenarios supplement the detailed invariants, message semantics, and management boundaries.
 
 #### Scenario: Last ready Path is lost
 
 - **WHEN** a Session loses its last `PATH_READY` Path
-- **THEN** the Session and its business resources close, and a subsequent connection requires a new Session rather than resuming the old one
+- **THEN** both roles retire the Session on observing the loss, release its business resources and require fresh mutual authentication for its replacement
 
 ### Requirement: Explicit trust and independent Path admission
 
-Each Path SHALL use a fresh `Noise_IK_25519_ChaChaPoly_SHA256` handshake, independent transport keys, the configured EgressID prologue, and an enabled authorization record before `PATH_READY`. Implementations SHALL preserve explicit enrollment and SHALL NOT use TOFU or treat the Transit Proxy as an authenticated peer.
+The first Path SHALL establish a fresh Session through mutually authenticated hybrid key establishment bound to enrolled IngressID and EgressID. Each subsequent Path SHALL prove live Session membership in both directions without using long-term credentials again. Every Path SHALL install independent directional traffic keys before readiness. Implementations SHALL preserve explicit enrollment and SHALL NOT use TOFU or treat the Transit Proxy as an authenticated peer.
 
 #### Scenario: Authenticated key lacks authorization
 
-- **WHEN** a Noise handshake authenticates an initiator key that has no enabled Egress authorization record
+- **WHEN** Session establishment authenticates an initiator credential that has no enabled Egress authorization record
 - **THEN** the Path is rejected before `PATH_READY` and carries no business traffic
 
 #### Scenario: Authorization is disabled or revoked
@@ -61,7 +63,7 @@ Session control SHALL use its Session-wide sequence space, duplicate suppression
 #### Scenario: Flow loses all eligible Paths
 
 - **WHEN** the last ready Path in a flow's common Session pool is lost
-- **THEN** the Session and all related business resources close instead of retaining another flow's private Path subset
+- **THEN** the Session closes and its pending work cannot migrate into a fresh Session
 
 #### Scenario: One flow is cancelled while the Session remains live
 
@@ -98,7 +100,7 @@ Each sender SHALL account optional copies for all flows and control against one 
 
 ### Requirement: Egress hard failure closes the Session
 
-An Egress `down` state, authorization failure, or loss of the last ready Path SHALL close the related Session and business resources. A replacement connection SHALL use a new SessionID; `degraded` and stale status SHALL retain existing work unless a separate hard failure occurs.
+An authenticated Egress hard-down report, authorization failure, or loss of the last ready Path SHALL close the related Session and business resources. A replacement connection SHALL use a new SessionID; `degraded` and stale status SHALL retain existing work unless a separate hard failure occurs.
 
 #### Scenario: Egress reports down
 
@@ -155,11 +157,23 @@ Egress SHALL receive only the narrow Session resource limits and scheduler data 
 - **WHEN** Ingress attaches a Session with a requested replication cap
 - **THEN** Egress treats the value as an opaque resource limit and does not infer the Ingress rule or policy that produced it
 
+### Requirement: Pipelined join preserves business semantics
+
+Ingress MAY send an encrypted join request followed immediately by business frames after its TLS Finished. Egress SHALL verify Finished and commit admission before dispatching any such frame. When join confirmation is lost while the Session remains live, retries SHALL preserve RequestID, control sequence and Stream offsets. Ordinary UDP datagrams SHALL NOT be automatically retransmitted.
+
+#### Scenario: Confirmation is lost after an open executes
+
+- **WHEN** Egress dispatches a Stream open on a newly admitted Path and the confirmation is lost
+- **THEN** retrying the open on a surviving eligible Path creates at most one target connection
+
+#### Scenario: Rejected join carries business data
+
+- **WHEN** buffered business frames follow a rejected join
+- **THEN** Egress discards them without opening a target or changing business state
+
 ## Detailed contract
 
-The interoperable bytes for protocol version 1 are defined by the
-[wire profile](../wire-profile/spec.md). This document owns behavior and invariants;
-it does not define a second encoding.
+The [wire profile](../wire-profile/spec.md) defines the interoperable bytes for both versions. The Noise handshake, prologue, carrier and explicit-nonce rules below describe v1. On reliable ordered carriers, v2 uses [Session authentication with TLS v2](#session-authentication-with-tls-v2). Both profiles share the Session and flow semantics.
 
 ### Abstract
 
@@ -168,14 +182,14 @@ multipath logical channel between one Ingress and one Egress, carrying TCP
 Streams, UDP Associations, control messages, and health reports over one or
 more Transit Proxy Paths. It defines protocol behavior, lifecycle invariants,
 failure propagation, scheduling responsibilities, and management boundaries.
-The normative v1 byte layout and registries are defined by the companion
+The normative byte layouts and registries are defined by the companion
 [wire profile](../wire-profile/spec.md).
 
 ### Status of This Specification
 
 This document is the final behavioral contract for the PathChord protocol.
 Implementations claiming conformance MUST implement the requirements in this
-document and the referenced `wire-profile-v1` document together.
+document and the wire profile selected for the Session together.
 
 ### Conventions and Requirements
 

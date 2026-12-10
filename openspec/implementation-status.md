@@ -726,6 +726,12 @@ Session and kept traffic flowing on the replacement. It also restarted
 Egress with a replacement identity and confirmed fresh traffic through the
 staged Egress pin and retained authorization database.
 
+The [TLS v2 transcript corpus](../crates/pathchord-path/tests/fixtures/tls-v2/README.md)
+contains a bootstrap handshake, its issued ticket and the corresponding resumed
+join for each cipher suite. On 2026-12-10 the Linux integration test reproduced
+the captured handshake bytes, verified both role signatures and the ticket
+identity, and checked rejection of altered signatures and unknown tickets.
+
 The 2026-12-07 release matrix built all three role binaries on all eight
 targets. TLS tests loaded provisioned ML-DSA-65 PEM credentials and ran
 mutual authentication and resumption on native Windows x86_64 and both

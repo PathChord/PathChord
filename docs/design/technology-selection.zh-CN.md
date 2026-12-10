@@ -10,8 +10,9 @@
 |---|---|---|
 | 语言 | Rust | 对缓冲区、并发、平台集成和长时间运行的网络服务具有较强控制力 |
 | 异步运行时 | Tokio | 异步 I/O、定时器、取消、任务监管以及 Linux/Windows/FreeBSD 支持成熟 |
-| 密码学 | 通过 Clatter 使用 `Noise_IK_25519_ChaChaPoly_SHA256`，配合可清零 key/cipher 容器和 Orion SHA-256/HMAC adapter | 直接支持 Noise 模式、为每个 Path 提供独立握手状态、显式 nonce 传输，并可强制清理密钥状态 |
-| 对称密码原语 | 通过 Noise 实现使用 ChaCha20-Poly1305 | 与选定的 Noise 模式匹配 |
+| v2 密码学 | 使用 vendored Rustls 和 AWS-LC 实现 TLS 1.3 | Session 建立时验证双方的 ML-DSA-65 凭据，每条 Path 独立协商 X25519MLKEM768 密钥 |
+| v1 密码学 | 通过 Clatter 使用 `Noise_IK_25519_ChaChaPoly_SHA256`，配合可清零 key/cipher 容器和 Orion SHA-256/HMAC adapter | 直接支持 Noise 模式、为每个 Path 提供独立握手状态、显式 nonce 传输，并可强制清理密钥状态 |
+| v1 对称密码原语 | 通过 Noise 实现使用 ChaCha20-Poly1305 | 与选定的 Noise 模式匹配 |
 | 序列化 | 配置和管理 API 模型使用 `serde` | 共享强类型模型，同时不将线协议耦合到文本格式 |
 | 线协议帧封装 | 使用 QUIC 风格无符号变长整数的专用 Rust 编解码器 | 协议要求显式帧封装，并且不依赖通用 RPC 模式定义 |
 | 配置 | 人工编写的文件使用 YAML，并规范化为强类型 Rust 快照 | 在保持运行时求值强类型的同时提供易读的静态配置 |

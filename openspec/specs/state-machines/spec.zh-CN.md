@@ -224,6 +224,34 @@ Path 采样、Session demand 聚合和基线维护 SHALL 使用有界 counter �
 - **WHEN** 所有合格建连尝试均失败，导致请求基线无法达到
 - **THEN** 维护保留现存 Path，暴露基线缺口，并使用有界退避重试，避免忙循环或反复打开目标连接
 
+### Requirement: A single owner orders Path joins and terminal transitions
+
+Session 所有者 SHALL 将 Path 准入提交、最后一条就绪 Path 丢失、关闭和撤销授权串行处理。替换期间，Ingress SHALL 在收到就绪确认后才能主动关闭最后一条旧的就绪 Path。终止清理 SHALL 立即退役 SessionID，使全部票据失效，取消待处理的加入请求并释放关联的业务资源。
+
+#### Scenario: Last ready Path fails while a candidate is joining
+
+- **WHEN** 最后一条就绪 Path 的丢失先于候选 Path 的准入提交
+- **THEN** Session 立即关闭，迟到的准入结果被拒绝；恢复时必须使用新的 SessionID 并重新进行完整的双向认证
+
+#### Scenario: Replacement commits first
+
+- **WHEN** 旧的就绪 Path 失效前，替换 Path 已在本地完成准入提交
+- **THEN** 本地所有者在存活的就绪 Path 上保留 Session 及其业务资源
+
+### Requirement: Ticket exhaustion delays only joins
+
+两端 SHALL 按 Session 维护容量有界的票据库存，并支持通过就绪 Path 补充票据。票据耗尽时 SHALL 保持 Session 存活、维持现有业务流量，并推迟后续 Path 的加入。
+
+#### Scenario: Failed joins consume the remaining tickets
+
+- **WHEN** 最后一张票据已消耗，且仍有就绪 Path 存活
+- **THEN** Ingress 通过就绪 Path 请求补充票据，待新票据可用后使用新票据重试
+
+#### Scenario: Last Path fails while awaiting refill
+
+- **WHEN** 票据补充完成前丢失最后一条就绪 Path
+- **THEN** 优先执行终止清理，迟到的票据补充无法恢复该 Session
+
 ## Detailed contract
 
 本文档定义可观察的生命周期状态，以及使状态转换有效的守卫和动作。管理器MAY 在内部
@@ -236,7 +264,7 @@ Association。
 
 ### 共享规则
 
-`PATH_READY` 是协议准入点。只有在 Noise 身份认证、身份/授权检查、能力协商和限制协商
+`PATH_READY` 是协议准入点。只有在 所选 profile 的认证、身份/授权检查、能力协商和限制协商
 全部成功后，Path 才是 **ready**。`ACTIVE` 和 `DEGRADED` Path 属于 ready 状态；
 `DRAINING` 仍经过认证，MAY 完成已有工作，但不能准入新的业务工作。
 
@@ -458,7 +486,7 @@ Path 硬上限，则有效基线为 `B = min(R, H)`。当前需求目标为
 
 | 触发条件 | REQUIRED 守卫和动作 |
 |---|---|
-| Noise/attach 成功 | 身份、EgressID、能力和限制匹配；创建或加入一个 Session 并发出 `PATH_READY` |
+| Path 认证及 attach 成功 | 身份、EgressID、能力和限制匹配；创建或加入一个 Session 并发出 `PATH_READY` |
 | 最后一条 ready Path 丢失 | 关闭业务资源、废弃 SessionID、发出 `session.changed`，并在允许时调度新记录 |
 | Path 排空 | 不接受新工作；在截止时间前完成已确认工作，然后关闭 |
 | Egress 离线或端点重启 | 关闭所有相关资源，不复用旧 SessionID |

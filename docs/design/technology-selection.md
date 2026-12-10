@@ -10,8 +10,9 @@ This document defines the selected technologies and implementation boundaries. P
 |---|---|---|
 | Language | Rust | Strong control over buffers, concurrency, platform integration, and long-lived networking services |
 | Async runtime | Tokio | Mature async I/O, timers, cancellation, task supervision, and Linux/Windows/FreeBSD support |
-| Cryptography | `Noise_IK_25519_ChaChaPoly_SHA256` through Clatter, with zeroizing key/cipher containers and an Orion SHA-256/HMAC adapter | Direct Noise pattern support, independent handshake state per Path, explicit-nonce transport, and enforceable secret-state cleanup |
-| Symmetric primitives | ChaCha20-Poly1305 through the Noise implementation | Matches the selected Noise pattern |
+| v2 cryptography | TLS 1.3 through vendored Rustls and AWS-LC | Mutual ML-DSA-65 authentication at Session establishment and independent X25519MLKEM768 key agreement on each Path |
+| v1 cryptography | `Noise_IK_25519_ChaChaPoly_SHA256` through Clatter, with zeroizing key/cipher containers and an Orion SHA-256/HMAC adapter | Direct Noise pattern support, independent handshake state per Path, explicit-nonce transport, and enforceable secret-state cleanup |
+| v1 symmetric primitives | ChaCha20-Poly1305 through the Noise implementation | Matches the selected Noise pattern |
 | Serialization | `serde` for configuration and management API models | Shared typed models without coupling the wire protocol to a text format |
 | Wire framing | Dedicated Rust codec using QUIC-style unsigned varints | Protocol requires explicit framing and does not depend on a general RPC schema |
 | Configuration | YAML for human-authored files, normalized into typed Rust snapshots | Readable static configuration while keeping runtime evaluation typed |

@@ -8,21 +8,21 @@
 
 ## Requirements
 
-下方 Noise 专属要求适用于 v1。详细契约中的 TLS 1.3 线路协议 v2 定义 v2 的记录和准入规则。
+两个 profile 共用帧和载荷注册表。配置的身份决定 Session 使用的 profile。Noise 记录封装、显式 nonce 和 EgressID prologue 适用于 v1；TLS 记录、Session 建立、票据和加入要求适用于 v2。v1 实现 MUST 逐字节复现详细契约中发布的 Noise 兼容向量。
 
 ### Requirement: Complete canonical wire contract
 
-v1 实现 SHALL 满足[详细契约](#detailed-contract)中的全部布局、注册表、限制、失败规则和一致性测试向量要求。未发布的 v1 注册表 SHALL 使用最终 Session budget、status 和 admission 布局，且 SHALL NOT 暴露临时 PathRebind 或 TrafficClass 扩展。
+v2 实现 SHALL 遵循详细契约中的每一项布局、注册表、限额、失败规则和一致性向量要求。v2 注册表 SHALL 采用已定稿的 Session 预算、状态和准入布局，且 SHALL NOT 暴露临时的 PathRebind 或 TrafficClass 扩展。
 
 #### Scenario: Provisional frame is presented
 
-- **WHEN** 对端提供属于已移除 `PathRebind`、`PathRebindAck`、`STREAM_OPEN_CLASS` 或 `UDP_OPEN_CLASS` 的帧编码
-- **THEN** 接收方将其视为未分配的 v1 输入，并按格式错误规则只关闭承载该帧的 Path
+- **WHEN** 对端发送为已移除的 `PathRebind`、`PathRebindAck`、`STREAM_OPEN_CLASS` 或 `UDP_OPEN_CLASS` 扩展预留的帧代码
+- **THEN** 接收端将该代码视为 v2 中未分配的输入，并按畸形帧规则仅关闭承载该帧的 Path
 
 #### Scenario: Deterministic vector round trip
 
-- **WHEN** 实现编码和解码已发布的 v1 一致性测试向量
-- **THEN** 两种操作均还原完全相同的规范字节，包括指定的 Noise 兼容向量
+- **WHEN** 实现对已发布的 v2 一致性向量执行编码和解码
+- **THEN** 两项操作均能逐字节复现规范编码，包括建立 Session 和加入 Path 的握手记录向量
 
 ### Requirement: Canonical bounded decoding
 
@@ -40,50 +40,55 @@ v1 实现 SHALL 满足[详细契约](#detailed-contract)中的全部布局、注
 
 ### Requirement: Independent authenticated nonce and replay state
 
-每个方向的 Path transport SHALL 使用显式 nonce 封装，将 `frame_seq` 绑定到该 nonce，并仅在认证后应用 64 条记录的重放窗口。不同明文 SHALL NOT 复用同一方向的密钥/nonce 对；格式错误或未认证的记录 SHALL NOT 推进重放状态。密钥材料 SHALL 按详细契约要求清零。
+每条 v2 有序 Path SHALL 直接使用 TLS 1.3 记录，并为每个方向维护独立的密钥和 TLS 序列状态。TLS 记录分段或合并时 SHALL 保留帧边界。跨 Path 去重 SHALL 使用 Session 控制序号和 Stream 偏移量。
 
 #### Scenario: Authenticated record is duplicated
 
-- **WHEN** 已认证记录的 nonce 在其方向的重放窗口中重复或过旧
-- **THEN** 该记录在 Session 处理前被丢弃，不会再次应用其 payload
+- **WHEN** 某条 Path 先前已接受的密文在其后续 TLS 序列位置再次出现
+- **THEN** TLS 认证失败，Session 不会收到重复载荷
 
 #### Scenario: Nonce and frame sequence disagree
 
-- **WHEN** 解密后的 `frame_seq` 与记录 nonce 不一致
-- **THEN** 该记录不推进重放窗口，并按格式错误帧规则处理
+- **WHEN** 发送端使用与预期 TLS 记录序号不符的 nonce 保护记录
+- **THEN** TLS 在解码其中任何 PathChord 帧之前拒绝该记录
+
+#### Scenario: A TLS record fails authentication
+
+- **WHEN** TLS 报告记录无效
+- **THEN** 承载该记录的 Path 失败，未经认证的载荷不会被分发
 
 ### Requirement: Profile identity and capability negotiation
 
-对等方 SHALL 使用协议版本 1、已配置 EgressID 的确切 prologue，以及整个 Session 共用的一组协商能力。未知 capability 位 SHALL 被忽略；配置要求的 REQUIRED capability 缺失时 SHALL 使用 `EGRESS_FAILURE` 拒绝附加。
+v2 对端 SHALL 使用协议版本 2、经认证的角色和已登记的对端标识符，并在整个 Session 中采用同一组协商能力。对端 SHALL 忽略未知能力位；若缺少配置为 REQUIRED 的能力，则 SHALL 以 `EGRESS_FAILURE` 拒绝附着。
 
 #### Scenario: Required capability is absent
 
-- **WHEN** 对端的 capability 集合缺少配置要求的 REQUIRED capability
-- **THEN** 使用 `SESSION_ATTACH_REJECT` 和 `EGRESS_FAILURE` 拒绝附加
+- **WHEN** 对端的能力集合缺少配置为 REQUIRED 的能力
+- **THEN** 接收端以 `SESSION_ATTACH_REJECT` 和 `EGRESS_FAILURE` 拒绝附着
 
 #### Scenario: Unsupported version is presented
 
-- **WHEN** 对端提供非 1 的协议版本
-- **THEN** 在 `PATH_READY` 之前拒绝 Path
+- **WHEN** 对端在 v2 Path 上发送版本不是 2 的帧
+- **THEN** 在 `PATH_READY` 之前拒绝该 Path
 
 ### Requirement: Ordered Session control envelopes
 
-Session 控制 SHALL 使用已注册封装、每发送方序列空间、依赖顺序、确认规则和不透明幂等取消编码。新操作的编码器 SHALL 发送空的 eligible Path 列表；接收方必须在目标准入前拒绝已退休的非空打开限制。复制副本 SHALL 保留控制序号和 payload，同时使用新的 Path 帧序号和 Noise nonce。
+Session 控制 SHALL 使用已注册的信封、各发送端独立的序号空间、依赖顺序、确认规则和幂等的不透明取消编码。编码器 SHALL 为新操作写入空的合格 Path 列表；接收端 SHALL 在目标准入前拒绝已废弃的非空打开限制。各副本 SHALL 保留控制序号和载荷，并在各自 Path 上使用独立的 TLS 记录保护。
 
 #### Scenario: Control operation is replicated
 
-- **WHEN** 一个 `SESSION_CONTROL` 操作的副本经多条符合条件的 Path 到达
-- **THEN** 接收方在应用其依赖后仅应用该控制序号一次，并通过 Session 控制序列空间确认
+- **WHEN** 同一 `SESSION_CONTROL` 操作的副本经多条合格 Path 到达
+- **THEN** 接收端在其依赖操作完成后仅应用该控制序号一次，并通过 Session 控制序号空间予以确认
 
 #### Scenario: A new open uses the Session pool
 
-- **WHEN** 发送方在 Session 控制封装中编码 `STREAM_OPEN` 或 `UDP_OPEN`
-- **THEN** 写入 `eligible_path_count=0` 且没有 PathID，已准入 flow 在两个方向使用 Session 公共池
+- **WHEN** 发送端在 Session 控制信封中编码 `STREAM_OPEN` 或 `UDP_OPEN`
+- **THEN** 它写入 `eligible_path_count=0` 且不写入 PathID 条目，获准的流在两个方向上均使用 Session 的 Path 池
 
 #### Scenario: A peer supplies a retired per-flow list
 
-- **WHEN** 有效的 Stream 或 UDP 打开携带非空且规范的 eligible Path 列表
-- **THEN** 接收方以对应操作错误和 `LOCAL_POLICY` 拒绝打开，不创建目标连接，并以幂等方式处理拒绝和控制确认，不缩小公共池
+- **WHEN** 某个其余部分均有效的 Stream 或 UDP 打开请求携带非空且编码规范的合格 Path 列表
+- **THEN** 接收端以该操作对应的错误和 `LOCAL_POLICY` 拒绝打开，不创建目标连接，且以幂等方式处理拒绝与控制确认，保留完整的 Path 池
 
 ### Requirement: Typed Stream and UDP payload semantics
 
@@ -140,10 +145,109 @@ Stream 和 UDP payload SHALL 使用已注册的字段顺序、目标形式、地
 - **WHEN** 认证 ACK 覆盖本地尚未发送的偏移
 - **THEN** 拒绝该 ACK，不得依据它释放任何保留范围
 
+### Requirement: Length-delimited frames inside TLS
+
+每帧 SHALL 以两字节大端长度开头，该长度不含前缀本身，其后为规范的版本 2 帧头和载荷。解码器 SHALL 在分发前检查规范编码、精确的载荷长度和相应帧类型的限额。
+
+#### Scenario: Length exceeds the frame envelope
+
+- **WHEN** 前缀声明的长度小于 37 字节，或超过协商的帧载荷上限加 72 字节
+- **THEN** 接收端在为帧体分配内存前拒绝该帧
+
+#### Scenario: Incomplete frame reaches EOF
+
+- **WHEN** 读取前缀或帧体期间遇到 EOF
+- **THEN** 接收端拒绝该截断帧
+
+#### Scenario: Heartbeat vector is decoded
+
+- **WHEN** 任一 v2 TLS 密码套件交付以下明文
+- **THEN** 该帧解码为控制序号为 7、SessionID 为 91、PathID 为 92、帧序号为 2 的心跳帧
+
+~~~text
+00 26 02 0a 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5b
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
+02 01 07
+~~~
+
+#### Scenario: Heartbeat vector is malformed
+
+- **WHEN** 将前缀替换为 `00 24`，或将版本字节 `02` 替换为 `01`
+- **THEN** 对于前者，接收端在读取帧体前拒绝过短的长度；对于后者，接收端报告不支持的版本
+
+### Requirement: TLS profile for establishment and resumed Paths
+
+对端 SHALL 使用 TLS 1.3，在每条 Path 上提供全新的 X25519MLKEM768 密钥份额，并按本地偏好选用 TLS_AES_128_GCM_SHA256 或 TLS_CHACHA20_POLY1305_SHA256。建立 Session 时，双方 SHALL 使用 ML-DSA-65 凭据互相认证。每次加入 SHALL 使用一次性有状态 TLS 票据恢复连接，并执行全新的混合密钥协商。双方 SHALL 禁用 TLS 早期数据、仅使用 PSK 的密钥交换以及加入时的证书认证回退。
+
+#### Scenario: Invalid ticket on a candidate transport
+
+- **WHEN** 票据未知、已过期、已使用或属于已退役的 Session
+- **THEN** 加入尝试在该传输上结束，不建立新 Session，也不改变任何存续的 Path
+
+### Requirement: Opaque one-use ticket presentation
+
+Egress SHALL 使用 TLS NewSessionTicket 签发彼此独立、不透明的随机票据标识。Egress SHALL 将票据与其所属的活动 Session 关联，并以原子方式至多消费每张票据一次。Ingress SHALL 为每次尝试消耗不同的票据，即使尝试失败也不可重用。双方 SHALL 避免在明文握手字段中放入稳定的 Session 标识，并在加密通道内确认 Session 绑定及全新的 PathID。
+
+#### Scenario: Parallel joins present the same ticket
+
+- **WHEN** 两个候选连接出示同一张有效票据
+- **THEN** 至多一个可以加入，两者均不能改变票据所属的 Session
+
+#### Scenario: All original Paths rotate with overlap
+
+- **WHEN** 每条替换 Path 均在其前任关闭前加入
+- **THEN** 每次握手都呈现新的票据标识，并在无需再次验证长期凭据的情况下建立独立密钥
+
+### Requirement: Bounded ticket lifetime and inventory
+
+每个 Egress Session SHALL 至多持有八张未使用的票据。每张票据 SHALL 使用 32 字节随机标识。Egress SHALL 在 NewSessionTicket 中声明 120 秒有效期，并使用单调时钟执行该时限。
+
+#### Scenario: Ticket issuance exceeds inventory
+
+- **WHEN** 已提交的 Session 已持有八张未使用的票据
+- **THEN** 常规补充等待空位；显式恢复请求可以替换全部库存
+
+#### Scenario: Ticket lifetime ends
+
+- **WHEN** Egress 在票据 120 秒有效期届满时或之后收到该票据
+- **THEN** Egress 拒绝该票据，并释放它占用的库存位置
+
+### Requirement: ALPN distinguishes bootstrap and join
+
+Ingress SHALL 在每个连接上只提供一个 ALPN 值。Egress SHALL 从 ClientHello 中选择 `pathchord/2/bootstrap` 或 `pathchord/2/join`，并要求握手使用该值。Ingress SHALL 禁用 SNI，并将每个票据存储限定在同一个 Session 内。
+
+#### Scenario: Carrier offers an unknown or ambiguous mode
+
+- **WHEN** ClientHello 缺少 ALPN、提供未知模式或提供多个模式
+- **THEN** Egress 在 Path 准入前拒绝该承载连接
+
+### Requirement: Ticket refill uses a surviving encrypted Path
+
+Ingress SHALL 以 v2 帧类型 16 发送空载荷的 TICKET_REFILL。Egress SHALL 在承载该请求的 Path 上以标准 TLS NewSessionTicket 消息应答。Egress SHALL 合并待处理的补充请求，并将每个 Session 整批替换库存的频率限制为每秒至多一次。
+
+#### Scenario: Transport failures strand all previously issued tickets
+
+- **WHEN** Ingress 在就绪 Path 上请求补充票据，而服务端库存仍满
+- **THEN** Egress 可以丢弃无法再使用的票据，并按库存上限签发一批新票据，同时就绪 Path 上的业务继续运行
+
+### Requirement: Protected attach layout
+
+沿用现有的载荷字段顺序。PATH_HELLO SHALL 使用序号 0、载荷版本 2、匹配的 PathID 和空元数据。SESSION_ATTACH SHALL 使用序号 1、匹配的帧标识和控制序号零。Egress SHALL 在准入前验证身份和票据的适用范围。
+
+#### Scenario: Candidate commits
+
+- **WHEN** Egress 提交已获授权的 Path
+- **THEN** 它以出站序号 0 和 1 分别发送 SESSION_ATTACH_OK 和 PATH_READY_CAPABILITIES
+
+#### Scenario: Ticket Session differs from the protected request
+
+- **WHEN** 已恢复的承载连接发送的 PATH_HELLO 指向另一 SessionID
+- **THEN** Egress 在处理附着请求或业务数据之前关闭该候选连接
+
 ## Detailed contract
 
-本文档是 wire-profile-v1 的可互操作线路合同。该 profile 使用协议版本 1。
-提供任何非 1 协议版本的对端 MUST 在 PATH_READY 之前拒绝 Path。
+以下各节定义 v1 基线。v2 对共用的载荷编码应用 [TLS 1.3 线路协议 v2](#tls-13-线路协议-v2) 中的成帧、身份、注册表和准入规则。每种 profile 都 MUST 在 PATH_READY 前拒绝版本不匹配的帧。
 
 [协议规范](../protocol/spec.zh-CN.md)定义行为模型；本文档定义实现该模型所需的字节、
 注册表、限制和失败处理。
@@ -641,3 +745,5 @@ Egress 为已提交 Session 发出标准 TLS NewSessionTicket 消息。票据使
 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 5c
 02 01 07
 ~~~
+
+两种密码套件各有一组[建立与加入握手向量](../../../crates/pathchord-path/tests/fixtures/tls-v2/README.md)。每组包含一次双向认证的完整握手、签发的 NewSessionTicket 以及使用该票据的恢复握手。向量保留 TLS 握手消息的类型、长度和正文。

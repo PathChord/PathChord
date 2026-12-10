@@ -8,28 +8,30 @@
 
 ## Requirements
 
+v1 在每条 Path 上通过 Noise IK 认证已登记的密钥。v2 通过 TLS 建立 Session，并通过一次性票据准入替换 Path。下文的混合密钥建立和加入要求适用于 v2。
+
 ### Requirement: Complete protocol contract
 
-声明符合协议的实现 SHALL 同时满足完整的[详细契约](#detailed-contract)和所引用的 `wire-profile-v1` 契约。这些要求和场景补充详细不变量、消息语义及管理边界。
+声称符合 v2 协议的实现 SHALL 同时满足完整的[详细契约](#detailed-contract)及其引用的 [v2 线协议](../wire-profile/spec.zh-CN.md#tls-13-线路协议-v2)。这些要求和场景补充详细契约中的不变量、消息语义和管理边界。
 
 #### Scenario: Last ready Path is lost
 
 - **WHEN** Session 失去最后一条 `PATH_READY` Path
-- **THEN** Session 及其业务资源关闭，后续连接必须使用新 Session，不能恢复旧 Session
+- **THEN** 两端各自在观察到该事件时退役 Session 并释放其业务资源，建立替代 Session 时须重新进行双向认证
 
 ### Requirement: Explicit trust and independent Path admission
 
-每条 Path SHALL 在 `PATH_READY` 之前完成全新的 `Noise_IK_25519_ChaChaPoly_SHA256` 握手，使用独立传输密钥、已配置 EgressID 的 prologue 和已启用的授权记录。实现 SHALL 保留显式注册，SHALL NOT 使用 TOFU，也不得将 Transit Proxy 视为经过认证的对等方。
+第一条 Path SHALL 通过双向认证的混合密钥建立过程创建新的 Session，并与已登记的 IngressID 和 EgressID 绑定。每条后续 Path SHALL 在两个方向上证明其属于仍然存活的 Session，无需再次使用长期凭据。每条 Path SHALL 在就绪前为两个方向安装独立的流量密钥。实现 SHALL 保持显式登记，且 SHALL NOT 使用 TOFU 或将 Transit Proxy 视为已认证对端。
 
 #### Scenario: Authenticated key lacks authorization
 
-- **WHEN** Noise 握手认证的 initiator 密钥没有已启用的 Egress 授权记录
-- **THEN** Path 在 `PATH_READY` 之前被拒绝，且不承载业务流量
+- **WHEN** 建立 Session 时已认证发起端凭据，但 Egress 没有为其启用的授权记录
+- **THEN** 该 Path 在进入 `PATH_READY` 前被拒绝，且不承载任何业务流量
 
 #### Scenario: Authorization is disabled or revoked
 
-- **WHEN** 已应用的授权代次禁用或撤销某个 Ingress 的授权
-- **THEN** 立即拒绝新 Path，并终止匹配的存活 Path、Session、Stream 和目标连接
+- **WHEN** 已应用的授权代次禁用或撤销某个 Ingress 授权
+- **THEN** 立即拒绝新的 Path，并终止对应的活跃 Path、Session、Stream 和目标连接
 
 ### Requirement: Ordered and idempotent TCP Streams
 
@@ -56,17 +58,17 @@ Egress UDP Association SHALL 在 Path 迁移期间保留一个 Egress 端套接�
 
 ### Requirement: Reliable control and flow Path restrictions
 
-Session 控制 SHALL 使用 Session 范围的序列空间、重复抑制、依赖顺序、保留和重传，直到收到确认或 Session transport 关闭。控制和数据 SHALL 使用 Egress Session 的公共 Path 池，不得按 flow 指定 Path 子集；取消 SHALL 保留不透明取消边界。
+Session 控制消息 SHALL 使用 Session 范围内的序列空间、重复抑制、依赖排序、保留和重传机制，直至收到确认或 Session 传输关闭。控制和数据 SHALL 使用共用的 Egress Session Path 池，不设置各流专属的合格 Path 子集；取消操作 SHALL 保持不透明取消边界。
 
 #### Scenario: Flow loses all eligible Paths
 
-- **WHEN** 一个 flow 的公共 Session 池失去最后一条 ready Path
-- **THEN** Session 和所有相关业务资源关闭，不保留另一个 flow 的私有 Path 子集
+- **WHEN** 某个流所属的共用 Session 池失去最后一条就绪 Path
+- **THEN** 该 Session 关闭，其待处理工作不能迁移到新的 Session
 
 #### Scenario: One flow is cancelled while the Session remains live
 
-- **WHEN** Session 中其他 flow 仍存活时，本地取消一个打开中或活动 flow
-- **THEN** 现有不透明取消编码可以替换或推进该 flow 的控制序列，不暴露目标或业务数据，其他 flow 继续运行
+- **WHEN** 本地取消正在打开或已活跃的流，而 Session 中仍有其他流
+- **THEN** 现有的不透明取消编码可以替换或推进该流的控制序列，不暴露目标或业务数据，其他流继续工作
 
 ### Requirement: Uniform Egress Session scheduling
 
@@ -98,12 +100,12 @@ Session 控制 SHALL 使用 Session 范围的序列空间、重复抑制、依�
 
 ### Requirement: Egress hard failure closes the Session
 
-Egress `down`、授权失败或最后一条 ready Path 丢失 SHALL 关闭相关 Session 和业务资源。替代连接必须使用新 SessionID；`degraded` 和 stale status 在没有独立硬故障时保留已有工作。
+经认证的 Egress 硬故障报告、授权失败或最后一条就绪 Path 丢失时 SHALL 关闭相关 Session 及其业务资源。替换连接 SHALL 使用新的 SessionID；除非另有硬故障，`degraded` 和过时状态 SHALL 保留已有工作。
 
 #### Scenario: Egress reports down
 
-- **WHEN** 新鲜认证的 Egress 报告 `connected=0` 且 `service_state=down`
-- **THEN** Ingress 关闭相关 Path、Session、Stream、UDP Association、本地连接和目标连接，并废弃 SessionID
+- **WHEN** 新收到的、经认证的 Egress 报告给出 `connected=0` 且 `service_state=down`
+- **THEN** Ingress 关闭相关的 Path、Session、Stream、UDP Association、本地连接和目标连接，随后退役 SessionID
 
 ### Requirement: Stale health blocks new admission only
 
@@ -155,22 +157,35 @@ Egress SHALL 只接收 wire 所需的窄资源限制和调度数据，不得接�
 - **WHEN** Ingress 使用请求复制上限附加 Session
 - **THEN** Egress 将其作为不透明资源限制处理，不推断生成它的 Ingress 规则或策略
 
+### Requirement: Pipelined join preserves business semantics
+
+Ingress MAY 在发送其 TLS Finished 后，连续发送加密的加入请求和紧随其后的业务帧。Egress SHALL 验证 Finished 并提交准入后才可分发这些帧。若加入确认丢失而 Session 仍存活，重试 SHALL 保留 RequestID、控制序列和 Stream 偏移量。普通 UDP 数据报 SHALL NOT 自动重传。
+
+#### Scenario: Confirmation is lost after an open executes
+
+- **WHEN** Egress 在新准入的 Path 上处理了 Stream 打开请求，但确认丢失
+- **THEN** 在仍然可用的合格 Path 上重试该请求，累计最多创建一个目标连接
+
+#### Scenario: Rejected join carries business data
+
+- **WHEN** 缓冲的业务帧位于被拒绝的加入请求之后
+- **THEN** Egress 丢弃这些帧，不打开目标连接，也不改变业务状态
+
 ## Detailed contract
 
-协议版本 1 的可互操作线字节由[线协议 profile](../wire-profile/spec.zh-CN.md)定义。
-本文档负责行为和不变量，不定义第二套编码。
+两个版本的可互操作线字节由[线协议 profile](../wire-profile/spec.zh-CN.md)定义。下文的 Noise 握手、prologue、载体和显式 nonce 规则描述 v1。v2 在可靠有序的载体上采用 [TLS v2 Session 认证](#tls-v2-session-认证)。两个版本共用 Session 和流语义。
 
 ### 摘要
 
 本文档定义 PathChord 协议：在一个 Ingress 与一个 Egress 之间建立经过认证的
 多路径逻辑通道，并通过一个或多个 Transit Proxy Path 承载 TCP Stream、UDP
 Association、控制消息和健康报告。本文档定义协议行为、生命周期不变量、故障传播、
-调度职责和管理边界。规范性的 v1 字节布局及注册表由配套的[线协议 profile](../wire-profile/spec.zh-CN.md)定义。
+调度职责和管理边界。规范性的字节布局及注册表由配套的[线协议 profile](../wire-profile/spec.zh-CN.md)定义。
 
 ### 本规范的状态
 
 本文档是 PathChord 协议的最终行为契约。声明符合规范的实现 MUST 同时实现本文档
-以及所引用的 `wire-profile-v1` 文档中的要求。
+以及所选 Session 线协议 profile 中的要求。
 
 ### 约定和要求
 

@@ -280,7 +280,7 @@ endpoint。选择必须是确定且有界的，不得为每个 endpoint 创建�
 
 #### Scenario: A Path sequence reaches a successful candidate
 
-- **WHEN** 一个候选连接成功且 Noise 准入达到 ready
+- **WHEN** 一个候选连接成功且 Path 准入达到 ready
 - **THEN** Path 记录该候选并前移 cursor，后续 Stream 或 UDP 重试不会更改 Path 的传输连接
 
 #### Scenario: A Path sequence is exhausted
@@ -295,7 +295,7 @@ Path 达到认证 ready 前，Ingress SHALL 在 Path 连接截止时间和有限
 
 #### Scenario: The preferred endpoint is unavailable
 
-- **WHEN** 第一个 endpoint 在 Noise 准入完成前失败且仍有其他候选
+- **WHEN** 第一个 endpoint 在 Path 准入完成前失败且仍有其他候选
 - **THEN** Ingress 在同一个有界 Path 建立操作中尝试下一个候选
 
 #### Scenario: All endpoint candidates fail
@@ -332,6 +332,43 @@ Egress endpoint 主机名 SHALL 由所选 Transit Adapter 按配置端口解析�
 
 - **WHEN** IPv4 使用 7443 端口而 IPv6 使用 8443 端口
 - **THEN** Ingress 将它们视为两个显式候选，Path 可以独立选择任一候选
+
+### Requirement: Explicit enrollment of v2 peer credentials
+
+每个角色 SHALL 将预期对端的角色和逻辑 ID 与已登记的 ML-DSA-65 公钥显式关联。每个角色 SHALL 通过 TLS 握手验证对端持有相应私钥，且仅当自签名证书使用该对端已获授权的公钥时才接受证书。管理员 MAY 在有界的轮换期内同时登记新旧密钥。撤销凭据时 SHALL 终止以该凭据认证的 Session，并使其票据失效。
+
+#### Scenario: A replacement key is pre-enrolled
+
+- **WHEN** 显式授权的替换密钥在同一对端 ID 下通过认证
+- **THEN** 新 Session 可以使用该凭据，无需分配新的逻辑 ID
+
+#### Scenario: An enrolled key is withdrawn
+
+- **WHEN** 撤销操作生效时，对应的 Session 仍有未使用的票据
+- **THEN** 该 Session 关闭，尚未使用的票据无法再准入 Path
+
+### Requirement: Versioned TLS identity file
+
+v2 身份文件 SHALL 以 ASCII 行 `PATHCHORD-IDENTITY-V2` 开头，后接一个 PEM `CERTIFICATE` 和一个未加密的 PKCS#8 PEM `PRIVATE KEY`。文件 SHALL 使用 ML-DSA-65，大小不得超过 32 KiB。Unix 上的私有文件 SHALL 禁止所属组及其他用户访问。登记的公钥值和 Egress 的 `publicKey` SHALL 使用无填充 base64url 表示 1,952 字节原始公钥的 SHA-256 摘要。
+
+#### Scenario: Identity key does not match its certificate
+
+- **WHEN** 守护进程加载 v2 身份时发现私钥与证书不匹配
+- **THEN** 启动过程在接受或拨出任何 Path 之前拒绝该文件
+
+### Requirement: Explicit credential overlap
+
+对于 v2，Ingress MAY 在 Egress 的 `publicKey` 旁配置一个值不同的 `nextPublicKey`。Egress MAY 在现有授权下预置一个不同的 Ingress 替换指纹。提升替换指纹时 SHALL 保留逻辑身份和授权状态，撤销旧指纹并清理使用旧指纹的 Session 和票据。
+
+#### Scenario: Promotion withdraws only the superseded credential
+
+- **WHEN** Egress 在已启用的 Ingress 记录下将预置密钥提升为当前密钥
+- **THEN** 替换密钥继续获得授权，旧指纹无法再用于认证或恢复 Session
+
+#### Scenario: The local Egress identity changes
+
+- **WHEN** Egress 使用替换后的 TLS 身份启动，且显式提供的旧指纹与数据库中的记录匹配
+- **THEN** Egress 将数据库重新绑定到替换指纹，同时保留已登记的 Ingress 记录
 
 ## Detailed contract
 
