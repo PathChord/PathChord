@@ -176,9 +176,14 @@ requires Rust 1.100.0 or later.
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --workspace --bins
 cargo test --locked --workspace --all-targets
 cargo run -p pathchordctl -- --help
 ```
+
+Run the cross-role tests separately with `cargo test --locked -p pathchord-e2e`.
+On Unix, the process tests build the three executables with Cargo. Set
+`PATHCHORD_TEST_BIN_DIR` to test a specific directory of prebuilt binaries.
 
 Run the documentation checks from the repository root. The example check uses
 Cargo to run `pathchordctl`.

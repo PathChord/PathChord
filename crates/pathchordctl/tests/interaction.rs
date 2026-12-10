@@ -53,6 +53,58 @@ fn success(output: &Output) {
 }
 
 #[test]
+fn selects_explicit_and_environment_sources_without_merging_conflicts() {
+    let fixture = Fixture::new();
+    let service = fixture.0.join("egress.yaml");
+    std::fs::write(
+        &service,
+        "apiVersion: pathchord.io/v1\nkind: EgressService\nmetadata: {name: exit}\nspec: {}\n",
+    )
+    .unwrap();
+    let validate = ["config", "--role", "egress", "validate", "-o", "json"];
+    let mut command = fixture.command();
+    command.env("PATHCHORD_CONFIG", &service);
+    let output = command.args(validate).output().unwrap();
+    success(&output);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["source"],
+        service.to_str().unwrap()
+    );
+
+    let run_with_both = |args: &[&str]| {
+        fixture
+            .command()
+            .env("PATHCHORD_CONFIG", "missing.yaml")
+            .env("PATHCHORD_CONFIG_DIR", "missing.d")
+            .args(args)
+            .args(validate)
+            .output()
+            .unwrap()
+    };
+    let conflict = run_with_both(&[]);
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("set only one of PATHCHORD_CONFIG and PATHCHORD_CONFIG_DIR")
+    );
+    success(&run_with_both(&["--config", service.to_str().unwrap()]));
+}
+
+#[test]
+fn keygen_preserves_an_existing_identity() {
+    let fixture = Fixture::new();
+    let args = ["keygen", "--identity-file", "identity.key", "-o", "json"];
+    let generated = fixture.run(&args);
+    success(&generated);
+    let original = std::fs::read(fixture.0.join("identity.key")).unwrap();
+    assert!(!fixture.run(&args).status.success());
+    assert_eq!(
+        std::fs::read(fixture.0.join("identity.key")).unwrap(),
+        original
+    );
+}
+
+#[test]
 fn manages_one_egress_service_without_a_running_daemon() {
     let fixture = Fixture::new();
     let config = fixture.0.join("config");

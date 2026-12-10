@@ -1,39 +1,14 @@
-#![cfg(unix)]
+use super::{Directory, Process, binaries};
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-fn binary(name: &str) -> PathBuf {
-    let mut path = std::env::current_exe().expect("test executable path");
-    for _ in 0..8 {
-        path.pop();
-        let candidate = path.join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("could not locate role binary {name}");
-}
-
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 struct Task<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for Task<T> {
     fn drop(&mut self) {
@@ -42,7 +17,7 @@ impl<T> Drop for Task<T> {
 }
 
 fn command_json(arguments: &[&str]) -> Value {
-    let output = Command::new(binary("pathchordctl"))
+    let output = Command::new(&binaries()["pathchordctl"])
         .args(["-o", "json"])
         .args(arguments)
         .output()
@@ -61,29 +36,14 @@ fn assert_owner_and_mode(path: &Path, mode: u32) {
     assert_eq!(metadata.uid(), nix::unistd::Uid::effective().as_raw());
 }
 
-fn spawn(arguments: &[&str], directory: &Path) -> Process {
-    let role_index = arguments
-        .iter()
-        .position(|argument| matches!(*argument, "ingress" | "egress"))
-        .expect("service role");
-    let role = arguments[role_index];
-    let binary_name = match role {
-        "ingress" => "pathchord-ingressd",
-        "egress" => "pathchord-egressd",
-        other => panic!("unknown service role {other}"),
-    };
-    let mut command = Command::new(binary(binary_name));
-    let service_arguments = arguments
-        .iter()
-        .enumerate()
-        .filter_map(|(index, argument)| (index != role_index).then_some(*argument))
-        .collect::<Vec<_>>();
+fn spawn(daemon: &str, arguments: &[&str], directory: &Path) -> Process {
+    let mut command = Command::new(&binaries()[daemon]);
     command
-        .args(service_arguments)
+        .args(arguments)
         .current_dir(directory)
         .env_remove("PATHCHORD_CONFIG")
         .env_remove("PATHCHORD_CONFIG_DIR");
-    if arguments.contains(&"ingress") {
+    if daemon == "pathchord-ingressd" {
         command
             .env(
                 "PATHCHORD_CONFIG",
@@ -131,6 +91,7 @@ async fn wait_for_socket(path: &Path, process: &mut Process) {
 
 #[tokio::test]
 async fn separate_cli_processes_enroll_and_forward_http_and_udp_through_a_transit() {
+    binaries();
     tokio::time::timeout(Duration::from_secs(30), async {
         let directory = std::env::temp_dir().join(format!("pc-cli-{}-{}", std::process::id(), unused_port()));
         std::fs::create_dir(&directory).unwrap();
@@ -150,7 +111,7 @@ async fn separate_cli_processes_enroll_and_forward_http_and_udp_through_a_transi
         std::fs::write(&egress_config, format!(
             "apiVersion: pathchord.io/v1\nkind: EgressService\nmetadata: {{name: exit}}\nspec: {{bind: '{egress_address}', identity: egress.key, authorizationDb: auth.db, controlSocket: e.sock}}\n"
         )).unwrap();
-        let mut egress = spawn(&["egress", "--config", egress_config.to_str().unwrap(), "--identity", egress_key.to_str().unwrap()], &directory.0);
+        let mut egress = spawn("pathchord-egressd", &["--config", egress_config.to_str().unwrap(), "--identity", egress_key.to_str().unwrap()], &directory.0);
         wait_for_socket(&egress_socket, &mut egress).await;
         assert_owner_and_mode(&egress_socket, 0o660);
         let enrolled = command_json(&["--config", egress_config.to_str().unwrap(), "enroll", "add",
@@ -161,7 +122,7 @@ async fn separate_cli_processes_enroll_and_forward_http_and_udp_through_a_transi
             (vec!["--expected-generation", "0", "--yes"], "GenerationConflict"),
             (vec![], "confirmation declined"),
         ] {
-            let output = Command::new(binary("pathchordctl"))
+            let output = Command::new(&binaries()["pathchordctl"])
                 .args(["--socket", egress_socket.to_str().unwrap(), "enroll", "revoke", "--ingress-id", "entry"])
                 .args(options)
                 .stdin(Stdio::null())
@@ -184,7 +145,11 @@ async fn separate_cli_processes_enroll_and_forward_http_and_udp_through_a_transi
                             let mut header = Vec::new();
                             while !header.ends_with(b"\r\n\r\n") {
                                 assert!(header.len() < 8192);
-                                header.push(client.read_u8().await.unwrap());
+                                match client.read_u8().await {
+                                    Ok(byte) => header.push(byte),
+                                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && header.is_empty() => return,
+                                    Err(error) => panic!("incomplete Transit CONNECT: {error}"),
+                                }
                             }
                             assert!(header.starts_with(format!("CONNECT {address} HTTP/1.1").as_bytes()));
                             let mut target = TcpStream::connect(address).await.unwrap();
@@ -245,10 +210,19 @@ spec: {{action: reject}}
         std::fs::write(config_path.join("service.yaml"),
             "apiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {name: local}\nspec: {ingressId: entry, dataDir: ../data, credentialsDir: ../credentials, controlSocket: ../i.sock}\n"
         ).unwrap();
-        let mut ingress = spawn(&["ingress", "--config-dir", config_path.to_str().unwrap(), "--identity", ingress_key.to_str().unwrap()], &directory.0);
+        let mut ingress = spawn("pathchord-ingressd", &["--config-dir", config_path.to_str().unwrap(), "--identity", ingress_key.to_str().unwrap()], &directory.0);
         wait_for_socket(&ingress_socket, &mut ingress).await;
         assert_owner_and_mode(&ingress_socket, 0o660);
-        assert_eq!(command_json(&["--config-dir", config_path.to_str().unwrap(), "get", "status"])["ok"], true);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let status = command_json(&["--config-dir", config_path.to_str().unwrap(), "get", "status"]);
+            assert_eq!(status["ok"], true);
+            if status["result"]["ready_paths"].as_u64().unwrap() > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Ingress did not admit a Path: {status}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
 
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin_address = origin.local_addr().unwrap();
@@ -263,7 +237,7 @@ spec: {{action: reject}}
         client.write_all(format!("GET http://{origin_address}/smoke HTTP/1.1\r\nHost: {origin_address}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 200"));
+        assert!(response.starts_with(b"HTTP/1.1 200"), "unexpected proxy response: {}", String::from_utf8_lossy(&response));
         assert!(response.ends_with(b"ready"));
 
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();

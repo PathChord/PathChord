@@ -359,12 +359,20 @@ async fn resolve(args: EgressArgs) -> Result<EgressConfiguration, ServiceError> 
     let layout = RoleLayout::current(Role::Egress)?;
     let selected =
         SelectedSource::resolve(&layout, args.config.as_deref(), args.config_dir.as_deref())?;
+    resolve_selected(args, selected, &layout).await
+}
+
+async fn resolve_selected(
+    args: EgressArgs,
+    selected: SelectedSource,
+    layout: &RoleLayout,
+) -> Result<EgressConfiguration, ServiceError> {
     if selected.origin == SourceOrigin::AccountDefault
         && !selected.path.try_exists()?
         && args.identity.is_some()
         && args.egress_id.is_some()
     {
-        return merge(args, None, Path::new("."), None, &layout);
+        return merge(args, None, Path::new("."), None, layout);
     }
     let source = selected.bind().await?;
     let documents = source.load().await?;
@@ -375,7 +383,7 @@ async fn resolve(args: EgressArgs) -> Result<EgressConfiguration, ServiceError> 
         Some(service),
         source.base_directory(),
         Some(source.path().to_owned()),
-        &layout,
+        layout,
     )?;
     source.validate_private_path("identity", &resolved.identity)?;
     source.validate_private_path("authorizationDb", &resolved.authorization_db)?;
@@ -585,6 +593,88 @@ fn load_web_token(path: &Path) -> Result<WebBearerToken, ServiceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(options: &[&str]) -> EgressArgs {
+        Cli::parse_from(
+            ["pathchord-egressd"]
+                .into_iter()
+                .chain(options.iter().copied()),
+        )
+        .args
+    }
+
+    #[test]
+    fn resource_binds_win_in_order_and_cli_can_override_identity_and_socket() {
+        let layout = RoleLayout::current(Role::Egress).unwrap();
+        let base = std::env::temp_dir().join("egress-config");
+        let service = parse_egress_service_documents([r#"apiVersion: pathchord.io/v1
+kind: EgressService
+metadata: {name: edge, namespace: tenant-a}
+spec:
+  binds: ['127.0.0.1:7443', '[::1]:8443']
+  identity: resource.key
+  controlSocket: resource.sock
+  authorizationDb: ../private/authorizations.db
+"#])
+        .unwrap();
+        let args = args(&[
+            "--bind",
+            "192.0.2.1:8443",
+            "--egress-id",
+            "cli",
+            "--identity",
+            "temporary.key",
+            "--control-socket",
+            "temporary.sock",
+            "--authorization-db",
+            "cli.db",
+        ]);
+        let result = merge(args, Some(service), &base, None, &layout).unwrap();
+        assert_eq!(
+            result.binds,
+            ["127.0.0.1:7443", "[::1]:8443"].map(|addr| addr.parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(result.egress_id, "edge");
+        assert_eq!(result.identity, Path::new("temporary.key"));
+        assert_eq!(result.control_socket, Path::new("temporary.sock"));
+        assert_eq!(
+            result.authorization_db,
+            base.join("../private/authorizations.db")
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_cli_binds_preserve_order_when_default_source_is_missing() {
+        let layout = RoleLayout::current(Role::Egress).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("pathchord-missing-egress-{}", std::process::id()));
+        let source = |origin| SelectedSource {
+            path: path.clone(),
+            directory_required: true,
+            origin,
+        };
+        let args = args(&[
+            "--bind",
+            "[::1]:8443",
+            "--bind",
+            "127.0.0.1:7443",
+            "--egress-id",
+            "edge",
+            "--identity",
+            "identity.key",
+        ]);
+        let result = resolve_selected(args.clone(), source(SourceOrigin::AccountDefault), &layout)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.binds,
+            ["[::1]:8443", "127.0.0.1:7443"].map(|addr| addr.parse::<SocketAddr>().unwrap())
+        );
+        assert!(matches!(
+            resolve_selected(args, source(SourceOrigin::CommandLine), &layout).await,
+            Err(ServiceError::ConfigurationSource(_))
+        ));
+    }
 
     #[test]
     fn minimal_service_uses_role_paths_and_listener() {

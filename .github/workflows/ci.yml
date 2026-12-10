@@ -58,10 +58,15 @@ jobs:
       - name: Build role binaries used by process smoke tests
         run: cargo build --locked --workspace --bins
 
+      - name: Check role artifact isolation
+        run: scripts/check-role-artifacts.sh target/debug
+
       - name: Validate documented configurations
         run: python3 scripts/check-doc-examples.py
 
       - name: Run tests
+        env:
+          PATHCHORD_TEST_BIN_DIR: ${{ github.workspace }}/target/debug
         run: cargo test --locked --workspace --all-targets
 
   dependency-audit:

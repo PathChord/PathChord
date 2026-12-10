@@ -885,6 +885,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn administrator_labels_require_unique_key_value_pairs() {
+        assert_eq!(
+            parse_labels(vec!["admin.region=jp".into()]).unwrap()["admin.region"],
+            "jp"
+        );
+        for labels in [
+            vec!["missing-separator"],
+            vec!["=value"],
+            vec!["a=1", "a=2"],
+        ] {
+            assert!(matches!(
+                parse_labels(labels.into_iter().map(str::to_owned).collect()),
+                Err(CliError::InvalidLabel { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn status_and_system_proxy_requests_use_registered_capabilities() {
+        let status = status_request("operator");
+        assert_eq!(status.operation, "status.get");
+        assert_eq!(status.actor.capabilities, ["status:read"]);
+        let enable = system_proxy_enable_request("operator", "local-http".to_owned());
+        assert_eq!(enable.operation, "system_proxy.enable");
+        assert_eq!(enable.body["listener_id"], "local-http");
+        assert_eq!(enable.actor.capabilities, ["system_proxy:write"]);
+        let disable = system_proxy_disable_request("operator");
+        assert_eq!(disable.operation, "system_proxy.disable");
+        assert_eq!(disable.actor.capabilities, ["system_proxy:write"]);
+    }
+
+    #[test]
     fn parses_diagnostic_export_file_independently_of_output_format() {
         let parse = |args: &[&str]| {
             let cli = Cli::try_parse_from(["pathchordctl"].into_iter().chain(args.iter().copied()))

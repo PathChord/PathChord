@@ -4,7 +4,7 @@
 
 PathChord has a runnable Rust implementation. Implementation and validation evidence is recorded in `openspec/implementation-status.md`; pending work is tracked as OpenSpec changes. `README.md` defines the project vocabulary and links the documentation sets. The `docs/design/` directory contains durable architecture and design decisions, and `docs/guides/` contains user-facing configuration and operation guides. `openspec/specs/` contains capability-based behavioral and format contracts, and `openspec/changes/` contains change proposals, designs, deltas, tasks, and supporting research. The root Cargo workspace contains protocol primitives and test fixtures under `crates/`.
 
-The Rust workspace separates the protocol, Noise, Path, policy, Transit and role runtimes. `pathchord-config` and `pathchord-control` contain shared configuration and management code. Keep `pathchord-core` independent of platforms, subscription formats, and listener implementations. The shipped role daemons must build independently of the legacy `pathchord-cli` crate and of the other role's runtime.
+The Rust workspace separates the protocol, Noise, Path, policy, Transit and role runtimes. `pathchord-config` and `pathchord-control` contain shared configuration and management code. Keep `pathchord-core` independent of platforms, subscription formats, and listener implementations. Each shipped role daemon must build independently of the other role's runtime. Cross-role integration and process tests belong to the test-only `pathchord-e2e` package.
 
 ## Build, test, and development commands
 

@@ -1,7 +1,7 @@
-#![cfg(unix)]
+use super::{Directory, Process, binaries};
 
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -16,33 +16,6 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 
-fn binary(name: &str) -> PathBuf {
-    let mut path = std::env::current_exe().expect("test executable path");
-    for _ in 0..8 {
-        path.pop();
-        let candidate = path.join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    panic!("could not locate role binary {name}");
-}
-
-struct Directory(PathBuf);
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -53,7 +26,7 @@ fn port() -> u16 {
 
 fn start(directory: &Path, socket: &Path, identity: &Path, config: &Path) -> Process {
     Process(
-        Command::new(binary("pathchord-ingressd"))
+        Command::new(&binaries()["pathchord-ingressd"])
             .current_dir(directory)
             .env_remove("PATHCHORD_CONFIG")
             .env_remove("PATHCHORD_CONFIG_DIR")
@@ -184,6 +157,7 @@ spec: {{action: reject}}
 
 #[tokio::test]
 async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_restart() {
+    binaries();
     tokio::time::timeout(Duration::from_secs(55), async {
         let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_port = relay.local_addr().unwrap().port();
@@ -227,7 +201,7 @@ async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_res
             let directory = Directory(std::env::temp_dir().join(format!("pathchord-subscription-{}-{}", std::process::id(), port())));
             std::fs::create_dir_all(&directory.0).unwrap();
             let identity = directory.0.join("identity");
-            assert!(Command::new(binary("pathchordctl")).args(["keygen", "--identity-file", identity.to_str().unwrap()]).stdout(Stdio::null()).status().unwrap().success());
+            assert!(Command::new(&binaries()["pathchordctl"]).args(["keygen", "--identity-file", identity.to_str().unwrap()]).stdout(Stdio::null()).status().unwrap().success());
             let socket = directory.0.join("ingress.sock");
             let config = directory.0.join("config.yaml");
             let proxy_port = port();

@@ -138,9 +138,13 @@ Arch Linux（`.pkg.tar.*`）、FreeBSD（`.pkg`）和 Windows NSIS（`.exe`）�
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo build --locked --workspace --bins
 cargo test --locked --workspace --all-targets
 cargo run -p pathchordctl -- --help
 ```
+
+单独运行跨角色测试可使用 `cargo test --locked -p pathchord-e2e`。
+在 Unix 上，进程测试会通过 Cargo 构建三个可执行文件。设置 `PATHCHORD_TEST_BIN_DIR` 可以指定需要验证的已构建产物目录。
 
 在仓库根目录运行文档检查。示例检查会通过 Cargo 运行 `pathchordctl`。
 

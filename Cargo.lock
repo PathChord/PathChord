@@ -2342,30 +2342,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pathchord-cli"
-version = "0.1.2"
-dependencies = [
- "async-trait",
- "base64",
- "clap",
- "getrandom 0.4.3",
- "nix 0.32.0",
- "pathchord-config",
- "pathchord-control",
- "pathchord-core",
- "pathchord-egress",
- "pathchord-ingress",
- "pathchord-ingressd",
- "pathchord-noise",
- "pathchord-policy",
- "pathchord-transit",
- "serde_json",
- "thiserror",
- "tokio",
- "zeroize",
-]
-
-[[package]]
 name = "pathchord-config"
 version = "0.1.2"
 dependencies = [
@@ -2412,6 +2388,23 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "pathchord-e2e"
+version = "0.1.2"
+dependencies = [
+ "async-trait",
+ "base64",
+ "nix 0.32.0",
+ "pathchord-core",
+ "pathchord-egress",
+ "pathchord-ingress",
+ "pathchord-noise",
+ "pathchord-policy",
+ "pathchord-transit",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

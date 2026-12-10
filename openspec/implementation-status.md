@@ -32,8 +32,10 @@ separately.
 
 ## Runtime state publication and role isolation
 
-Local socket and Web Gateway transport tests run in `pathchord-control`. Tests
-that exercise the Ingress dispatcher run in the Ingress integration suite.
+Cross-role tests run in the test-only `pathchord-e2e` package. Egress startup
+and bind precedence tests use the shipped daemon's configuration path. Local
+socket and Web Gateway transport tests run in `pathchord-control`. Tests that
+exercise the Ingress dispatcher run in the Ingress integration suite.
 
 The [runtime state publication change](changes/archive/2026-12-10-isolate-runtime-state-publication/)
 links the subscription cache replacement to the SQLite success revision. The

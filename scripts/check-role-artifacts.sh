@@ -5,13 +5,13 @@ root_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root_dir"
 artifact_dir=${1:-"$root_dir/target/release"}
 ingress_tree=$(cargo tree --offline --locked -p pathchord-ingressd --edges normal --prefix none)
-if printf '%s\n' "$ingress_tree" | grep -Eq '^pathchord-(egressd?|cli) '; then
-	echo "Ingress artifact unexpectedly depends on Egress or the legacy CLI" >&2
+if printf '%s\n' "$ingress_tree" | grep -Eq '^pathchord-(egressd?|e2e) '; then
+	echo "Ingress artifact unexpectedly depends on Egress or the end-to-end tests" >&2
 	exit 1
 fi
 egress_tree=$(cargo tree --offline --locked -p pathchord-egressd --edges normal --prefix none)
-if printf '%s\n' "$egress_tree" | grep -Eq '^pathchord-(ingressd?|transit|cli) '; then
-	echo "Egress artifact unexpectedly depends on Ingress, Transit or the legacy CLI" >&2
+if printf '%s\n' "$egress_tree" | grep -Eq '^pathchord-(ingressd?|transit|e2e) '; then
+	echo "Egress artifact unexpectedly depends on Ingress, Transit or the end-to-end tests" >&2
 	exit 1
 fi
 
