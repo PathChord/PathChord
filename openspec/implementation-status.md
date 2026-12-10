@@ -32,7 +32,7 @@ separately.
 
 ## Runtime state publication and role isolation
 
-The [runtime state publication change](changes/isolate-runtime-state-publication/)
+The [runtime state publication change](changes/archive/2026-12-10-isolate-runtime-state-publication/)
 links the subscription cache replacement to the SQLite success revision. The
 ordinary private cache retains its v3 format. A transitional file records both
 versions during commit and recovery selects the version matching the durable
@@ -82,7 +82,7 @@ validation also passed.
 
 ## Runtime data-flow fixes
 
-The [runtime data-flow change](changes/runtime-data-flow-hardening/proposal.md)
+The [runtime data-flow change](changes/archive/2026-12-10-runtime-data-flow-hardening/proposal.md)
 moves UDP target setup, reads and writes into bounded per-Association workers.
 Pending opens, abandoned handles and terminal events release socket ownership.
 Egress retains RequestID records for active Streams at cache capacity. A stalled
