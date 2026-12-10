@@ -728,6 +728,12 @@ pub enum ConfigError {
     Validation(#[from] crate::ValidationError),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocumentRole {
+    Ingress,
+    Egress,
+}
+
 impl KubeConfig {
     pub fn from_yaml(input: &str) -> Result<Self, ConfigError> {
         Self::from_documents([input])
@@ -737,38 +743,41 @@ impl KubeConfig {
     pub fn from_documents<'a>(
         inputs: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, ConfigError> {
-        Self::parse_documents(inputs, true)
+        Self::parse_documents(inputs, DocumentRole::Ingress)
     }
 
     pub fn from_service_documents<'a>(
         inputs: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, ConfigError> {
-        Self::parse_documents(inputs, false)
+        Self::parse_documents(inputs, DocumentRole::Egress)
     }
 
     fn parse_documents<'a>(
         inputs: impl IntoIterator<Item = &'a str>,
-        require_ingress: bool,
+        role: DocumentRole,
     ) -> Result<Self, ConfigError> {
+        let files = inputs.into_iter().map(serde_yaml::from_str_multi::<Value>);
         let mut values = Vec::new();
-        for input in inputs {
-            for value in serde_yaml::from_str_multi::<Value>(input)? {
-                if value == Value::Null {
-                    continue;
-                }
-                if kind_of(&value)? == "List" {
-                    let list: ResourceList = serde_yaml::from_value(value)?;
-                    check_api_version(&list.api_version)?;
-                    if list.kind != "List" {
-                        return Err(ConfigError::InvalidEnvelope("kind must be List".into()));
-                    }
-                    values.extend(list.items);
-                } else {
-                    values.push(value);
+        match role {
+            DocumentRole::Ingress => {
+                for documents in files {
+                    expand_resource_documents(documents?, &mut values)?;
                 }
             }
+            DocumentRole::Egress => {
+                // Check role membership in source order, before decoding any
+                // List envelope or resource spec, including those in earlier files.
+                let mut accepted = Vec::new();
+                for documents in files {
+                    let documents = documents?;
+                    for value in &documents {
+                        check_egress_document_kinds(value)?;
+                    }
+                    accepted.extend(documents);
+                }
+                expand_resource_documents(accepted, &mut values)?;
+            }
         }
-
         let mut resources = Vec::with_capacity(values.len());
         let mut keys = HashSet::new();
         for value in values {
@@ -793,7 +802,7 @@ impl KubeConfig {
                 "at most one IngressService is allowed".into(),
             ));
         }
-        if require_ingress
+        if role == DocumentRole::Ingress
             && resources
                 .iter()
                 .any(|resource| matches!(resource, KubeResource::EgressService(_)))
@@ -801,7 +810,7 @@ impl KubeConfig {
             return Err(ConfigError::UnsupportedKind("EgressService".into()));
         }
         resources.sort_by(|left, right| left.key().cmp(&right.key()));
-        validate_resource_set(&resources, require_ingress)?;
+        validate_resource_set(&resources, role == DocumentRole::Ingress)?;
         Ok(Self { resources })
     }
 
@@ -1333,6 +1342,54 @@ fn parse_bind(bind: &BindSpec) -> Result<Endpoint, String> {
             })
         }
     }
+}
+
+fn check_egress_document_kinds(document: &Value) -> Result<(), ConfigError> {
+    fn check_resource(value: &Value) -> Result<(), ConfigError> {
+        let kind = map_field(value, "kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind == "EgressService" {
+            Ok(())
+        } else {
+            Err(ConfigError::UnsupportedKind(kind.to_owned()))
+        }
+    }
+
+    if document.is_null() {
+        return Ok(());
+    }
+    if map_field(document, "kind").and_then(Value::as_str) == Some("List") {
+        if let Some(items) = map_field(document, "items").and_then(Value::as_sequence) {
+            for item in items {
+                check_resource(item)?;
+            }
+        }
+        return Ok(());
+    }
+    check_resource(document)
+}
+
+fn expand_resource_documents(
+    documents: Vec<Value>,
+    values: &mut Vec<Value>,
+) -> Result<(), ConfigError> {
+    for value in documents {
+        if value.is_null() {
+            continue;
+        }
+        if kind_of(&value)? == "List" {
+            let list: ResourceList = serde_yaml::from_value(value)?;
+            check_api_version(&list.api_version)?;
+            if list.kind != "List" {
+                return Err(ConfigError::InvalidEnvelope("kind must be List".into()));
+            }
+            values.extend(list.items);
+        } else {
+            values.push(value);
+        }
+    }
+    Ok(())
 }
 
 fn kind_of(value: &Value) -> Result<String, ConfigError> {
@@ -2837,6 +2894,14 @@ items:
         user: true
         group: true
 "#;
+
+    #[test]
+    fn reports_missing_ingress_kind_before_errors_in_later_files() {
+        assert!(matches!(
+            KubeConfig::from_documents(["metadata: {name: first}", "invalid: ["]),
+            Err(ConfigError::InvalidEnvelope(reason)) if reason == "kind is required"
+        ));
+    }
 
     #[test]
     fn parses_list_and_converts_to_domain_config() {

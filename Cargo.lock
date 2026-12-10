@@ -2348,7 +2348,6 @@ dependencies = [
  "atomic-write-file",
  "base64",
  "nix 0.32.0",
- "noyalib-serde-yaml",
  "pathchord-policy",
  "serde",
  "serde_json",

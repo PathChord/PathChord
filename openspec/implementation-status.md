@@ -35,12 +35,18 @@ separately.
 The Ingress library coordinates hot reload across the durable control store,
 subscription visibility and the forwarding policy. The daemon supplies the
 platform update. The Session actor owns UDP association cleanup in a private
-module shared by the close and drain paths.
+module shared by the close and drain paths. Both role configuration loaders use
+the same resource parser, with Egress accepting only EgressService resources.
 
 Cross-role tests run in the test-only `pathchord-e2e` package. Egress startup
 and bind precedence tests use the shipped daemon's configuration path. Local
 socket and Web Gateway transport tests run in `pathchord-control`. Tests that
 exercise the Ingress dispatcher run in the Ingress integration suite.
+
+On 2026-12-10 the locked Linux workspace run passed 1,207 tests across 55 test
+targets after rebuilding the role binaries. Cargo skipped 114 tests marked
+ignored. The run included all 20 restored control transport and Ingress tests.
+The workspace also passed strict Clippy and the role artifact isolation check.
 
 The [runtime state publication change](changes/archive/2026-12-10-isolate-runtime-state-publication/)
 links the subscription cache replacement to the SQLite success revision. The

@@ -79,61 +79,23 @@ pub struct EgressServiceResource {
 pub fn parse_egress_service_documents<'a>(
     inputs: impl IntoIterator<Item = &'a str>,
 ) -> Result<EgressServiceResource, EgressConfigurationError> {
-    let inputs = inputs.into_iter().collect::<Vec<_>>();
-    reject_ingress_resource_kinds(&inputs)?;
-    let kube = KubeConfig::from_service_documents(inputs.iter().copied())?;
-    let mut service = None;
-    let mut service_count = 0;
-    for resource in kube.resources {
-        let Some((metadata, spec)) = resource.egress_service() else {
-            return Err(EgressConfigurationError::UnsupportedKind {
-                kind: resource.kind().to_owned(),
-            });
-        };
-        service_count += 1;
-        service = Some(EgressServiceResource {
-            name: metadata.name.clone(),
-            namespace: metadata.namespace.clone(),
-            spec: spec.clone(),
-        });
-    }
-    if service_count != 1 {
-        return Err(EgressConfigurationError::ServiceCount(service_count));
-    }
-    Ok(service.expect("service count was checked"))
-}
-
-fn reject_ingress_resource_kinds(inputs: &[&str]) -> Result<(), EgressConfigurationError> {
-    for input in inputs {
-        for value in serde_yaml::from_str_multi::<serde_json::Value>(input)
-            .map_err(pathchord_policy::ConfigError::Yaml)?
-        {
-            if value.is_null() {
-                continue;
-            }
-            let values = if value.get("kind").and_then(serde_json::Value::as_str) == Some("List") {
-                value
-                    .get("items")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-            } else {
-                vec![value]
-            };
-            for resource in values {
-                let kind = resource
-                    .get("kind")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                if kind != "EgressService" {
-                    return Err(EgressConfigurationError::UnsupportedKind {
-                        kind: kind.to_owned(),
-                    });
-                }
-            }
+    let kube = KubeConfig::from_service_documents(inputs).map_err(|error| match error {
+        pathchord_policy::ConfigError::UnsupportedKind(kind) => {
+            EgressConfigurationError::UnsupportedKind { kind }
         }
-    }
-    Ok(())
+        other => EgressConfigurationError::Parse(other),
+    })?;
+    let [resource] = kube.resources.as_slice() else {
+        return Err(EgressConfigurationError::ServiceCount(kube.resources.len()));
+    };
+    let (metadata, spec) = resource
+        .egress_service()
+        .expect("Egress parser enforces the role");
+    Ok(EgressServiceResource {
+        name: metadata.name.clone(),
+        namespace: metadata.namespace.clone(),
+        spec: spec.clone(),
+    })
 }
 
 pub async fn load_egress_service(
@@ -584,6 +546,42 @@ mod tests {
             assert!(matches!(
                 parse_egress_service_documents([source.as_str()]),
                 Err(EgressConfigurationError::UnsupportedKind { kind: actual }) if actual == kind
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_list_members_across_documents_before_decoding_egress_specs() {
+        let list = "apiVersion: pathchord.io/v1
+kind: List
+metadata: {name: services}
+items:
+  - apiVersion: pathchord.io/v1
+    kind: EgressService
+    metadata: {name: edge}
+    spec: {identity: edge.key.json}";
+        assert_eq!(
+            parse_egress_service_documents(["---", list]).unwrap().name,
+            "edge"
+        );
+        let foreign = list.replace("kind: EgressService", "kind: Listener");
+        let invalid = list.replace("identity: edge.key.json", "unknownField: true");
+        assert!(
+            matches!(parse_egress_service_documents([invalid.as_str(), foreign.as_str()]),
+            Err(EgressConfigurationError::UnsupportedKind { kind }) if kind == "Listener")
+        );
+    }
+
+    #[test]
+    fn reports_egress_role_errors_before_later_yaml_or_list_envelope_errors() {
+        for inputs in [
+            vec!["kind: Listener", "invalid: ["],
+            vec!["kind: List\nitems: [{kind: Listener}]"],
+            vec!["kind: List\nitems: []", "kind: Listener"],
+        ] {
+            assert!(matches!(
+                parse_egress_service_documents(inputs),
+                Err(EgressConfigurationError::UnsupportedKind { kind }) if kind == "Listener"
             ));
         }
     }
