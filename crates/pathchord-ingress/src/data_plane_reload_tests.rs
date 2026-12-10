@@ -108,6 +108,86 @@ fn registry(configs: &[TransitProxyConfig]) -> AdapterRegistry<NoTransitCredenti
 }
 
 #[tokio::test]
+async fn pending_reload_publishes_control_visibility_and_platform_settings_once() {
+    const BASE: &str = "apiVersion: pathchord.io/v1
+kind: DNSPolicy
+metadata: {name: dns}
+spec: {defaultRoute: local, local: {servers: ['192.0.2.53:53']}}
+---
+apiVersion: pathchord.io/v1
+kind: FallbackPolicy
+metadata: {name: fallback}
+spec: {action: reject}";
+    let subscription = |name: &str, path: &str| {
+        format!(
+            "\n---\napiVersion: pathchord.io/v1\nkind: Subscription\nmetadata: {{name: {name}}}\nspec: {{source: {{type: clash, url: 'https://example.test/{path}'}}}}\n"
+        )
+    };
+    let original = format!(
+        "{BASE}{}{}{}",
+        subscription("stable", "a"),
+        subscription("changed", "b"),
+        subscription("removed", "c")
+    );
+    let next = format!(
+        "{BASE}{}{}{}",
+        subscription("stable", "a"),
+        subscription("changed", "new"),
+        subscription("added", "d")
+    );
+    let handle = crate::ConfigReloadHandle::from_yaml(&original, 1).unwrap();
+    handle.enable_runtime_commit().unwrap();
+    let initial = handle.snapshot().unwrap();
+    let plane =
+        plane(ValidatedPolicySnapshot::new(Generation::new(1), (*initial.config).clone()).unwrap());
+    let mut dispatcher = crate::LocalControlDispatcher::new(crate::SystemProxyPlatform::Linux);
+    dispatcher
+        .service_mut()
+        .reconcile_policy_resources(1, &initial.config)
+        .unwrap();
+    let control = Mutex::new(dispatcher);
+    let registry = registry(&[]);
+    assert_eq!(
+        handle.reload_text(&next),
+        crate::ReloadOutcome::Pending { generation: 2 }
+    );
+    let mut published = false;
+    handle
+        .apply_pending_policy(&plane, &control, &registry, |config| {
+            assert_eq!(config.subscriptions.len(), 3);
+            published = true;
+        })
+        .await
+        .unwrap();
+    assert!(published);
+    assert_eq!(handle.status().active_generation, 2);
+    assert_eq!(plane.policy_generation(), 2);
+    let id = |name: &str| {
+        pathchord_policy::SubscriptionId::new(name)
+            .as_str()
+            .to_owned()
+    };
+    assert_eq!(
+        *plane.blocked_subscriptions.read().await,
+        BTreeSet::from([id("added"), id("changed"), id("removed")])
+    );
+    let snapshot = control.lock().await.service().snapshot();
+    assert_eq!(snapshot.subscriptions.len(), 3);
+    assert!(
+        snapshot
+            .subscriptions
+            .keys()
+            .all(|key| key.as_str() != id("removed"))
+    );
+    handle
+        .apply_pending_policy(&plane, &control, &registry, |_| {
+            panic!("candidate already published")
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn referenced_egress_policy_changes_require_restart() {
     let current = egress_policy(1, 8_000);
     let next = egress_policy(2, 16_000);

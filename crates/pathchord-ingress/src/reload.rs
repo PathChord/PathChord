@@ -208,26 +208,71 @@ impl ConfigReloadHandle {
             .map_err(|_| ReloadError::Lock)
     }
 
+    /// Prepare adapters without holding the control lock, then publish the current
+    /// candidate and its platform settings in one data-plane transaction.
+    pub async fn apply_pending_policy<P: pathchord_transit::TransitCredentialProvider + 'static>(
+        &self,
+        plane: &crate::IngressDataPlane,
+        control: &tokio::sync::Mutex<crate::LocalControlDispatcher>,
+        registry: &pathchord_transit::AdapterRegistry<P>,
+        publish_platform: impl FnOnce(&PolicyConfig) + Send,
+    ) -> Result<(), ReloadError> {
+        let Some(candidate) = self.pending_snapshot()? else {
+            return Ok(());
+        };
+        let generation = candidate.generation;
+        let validated = match pathchord_policy::ValidatedPolicySnapshot::new(
+            Generation::new(generation),
+            (*candidate.config).clone(),
+        ) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return self.reject_runtime_candidate(generation, error.to_string()),
+        };
+        let prepared = match plane
+            .prepare_static_snapshot_with_compiled(
+                &validated,
+                (*candidate.compiled).clone(),
+                registry,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => return self.reject_runtime_candidate(generation, error.to_string()),
+        };
+        let mut dispatcher = control.lock().await;
+        match plane
+            .commit_policy_reload(prepared, self, dispatcher.service_mut(), || {
+                publish_platform(&candidate.config)
+            })
+            .await
+        {
+            // A superseded candidate is already gone. A durable control failure
+            // leaves the current candidate pending for the next polling attempt.
+            Ok(_) | Err(crate::DataPlaneError::ControlCommitRejected) => Ok(()),
+            Err(error) => self.reject_runtime_candidate(generation, error.to_string()),
+        }
+    }
+
     /// Run a synchronous durable hook while the candidate identity is locked.
     /// A superseded candidate never reaches the hook. The caller holds its
     /// runtime publication locks, so no await can split the commit.
-    pub fn commit_runtime_candidate<F>(
+    pub(crate) fn commit_runtime_candidate<T, F>(
         &self,
         generation: u64,
         durable_commit: F,
-    ) -> Result<bool, ReloadError>
+    ) -> Result<Option<T>, ReloadError>
     where
-        F: FnOnce() -> Result<(), ReloadError>,
+        F: FnOnce(&PolicyConfig) -> Result<T, ReloadError>,
     {
         let mut state = self.state.write().map_err(|_| ReloadError::Lock)?;
-        if state
+        let Some(candidate) = state
             .pending
             .as_ref()
-            .is_none_or(|candidate| candidate.generation != generation)
-        {
-            return Ok(false);
-        }
-        durable_commit()?;
+            .filter(|candidate| candidate.generation == generation)
+        else {
+            return Ok(None);
+        };
+        let result = durable_commit(&candidate.config)?;
         state.active = state.pending.take().expect("candidate checked under lock");
         state.status = ReloadStatus {
             state: ReloadState::Applied,
@@ -236,7 +281,7 @@ impl ConfigReloadHandle {
             reason: None,
             diagnostic: None,
         };
-        Ok(true)
+        Ok(Some(result))
     }
 
     pub fn reject_runtime_candidate(
@@ -1183,11 +1228,16 @@ items:
         assert_eq!(handle.status().state, ReloadState::Pending);
         assert!(
             handle
-                .commit_runtime_candidate(8, || Err(ReloadError::ControlCommit))
+                .commit_runtime_candidate(8, |_| Err::<(), _>(ReloadError::ControlCommit))
                 .is_err()
         );
         assert_eq!(handle.snapshot().unwrap().generation, 7);
-        assert!(handle.commit_runtime_candidate(8, || Ok(())).unwrap());
+        assert!(
+            handle
+                .commit_runtime_candidate(8, |_| Ok(()))
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(handle.snapshot().unwrap().generation, 8);
         assert_eq!(handle.status().state, ReloadState::Applied);
     }
@@ -1200,9 +1250,10 @@ items:
         handle.reload_text(&changed);
         handle.reload_text("malformed: [");
         assert!(
-            !handle
-                .commit_runtime_candidate(2, || panic!("stale durable hook"))
+            handle
+                .commit_runtime_candidate::<(), _>(2, |_| panic!("stale durable hook"))
                 .unwrap()
+                .is_none()
         );
         assert_eq!(
             handle.reload_text(&changed),
@@ -1211,9 +1262,10 @@ items:
         handle.reject_runtime_candidate(2, "old failure").unwrap();
         assert_eq!(handle.pending_snapshot().unwrap().unwrap().generation, 4);
         assert!(
-            !handle
-                .commit_runtime_candidate(2, || panic!("stale durable hook"))
+            handle
+                .commit_runtime_candidate::<(), _>(2, |_| panic!("stale durable hook"))
                 .unwrap()
+                .is_none()
         );
         handle
             .reject_runtime_candidate(4, "adapter unavailable")

@@ -248,6 +248,40 @@ impl fmt::Debug for SubscriptionSpec {
     }
 }
 
+impl TryFrom<&PolicySubscriptionConfig> for SubscriptionSpec {
+    type Error = ControlError;
+
+    fn try_from(subscription: &PolicySubscriptionConfig) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: SubscriptionId::new(subscription.id.as_str())?,
+            source_type: subscription.source.source_type.as_str().to_owned(),
+            display_name: subscription.id.resource_name().to_owned(),
+            enabled: subscription.enabled,
+            url: subscription.source.url.clone(),
+            credentials_ref: subscription.source.credentials_ref.clone(),
+            user_agent: subscription.source.user_agent.clone(),
+            refresh: SubscriptionRefreshSpec {
+                interval_seconds: subscription.refresh.interval_seconds,
+                timeout_seconds: subscription.refresh.timeout_seconds,
+                max_attempts: subscription.refresh.max_attempts,
+                backoff_seconds: subscription.refresh.backoff_seconds,
+            },
+            cache: subscription
+                .cache
+                .as_ref()
+                .map(|cache| SubscriptionCacheSpec {
+                    path: cache.path.clone(),
+                    max_age_seconds: cache.max_age_seconds,
+                }),
+        })
+    }
+}
+
+pub(crate) struct SubscriptionVisibility {
+    pub(crate) enabled: bool,
+    pub(crate) spec_changed: bool,
+}
+
 impl SubscriptionSpec {
     pub(crate) fn validate(&self) -> Result<(), ControlError> {
         if SubscriptionSourceType::from_name(&self.source_type).is_none() {
@@ -1667,12 +1701,50 @@ impl IngressControlService {
             .map(crate::ConfigReloadHandle::status)
     }
 
+    /// Reconcile startup and hot reload against the same declarative resources.
+    pub fn reconcile_policy_resources(
+        &mut self,
+        generation: u64,
+        config: &pathchord_policy::PolicyConfig,
+    ) -> Result<(), ControlError> {
+        self.reconcile_policy_visibility(generation, config)
+            .map(drop)
+    }
+
+    pub(crate) fn reconcile_policy_visibility(
+        &mut self,
+        generation: u64,
+        config: &pathchord_policy::PolicyConfig,
+    ) -> Result<BTreeMap<String, SubscriptionVisibility>, ControlError> {
+        let nodes = config
+            .transit_proxies
+            .iter()
+            .map(|proxy| NodeId::new(proxy.id.as_str()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let subscriptions = config
+            .subscriptions
+            .iter()
+            .map(SubscriptionSpec::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.reconcile_resources(generation, nodes, subscriptions)
+    }
+
     pub fn reconcile_declarative_resources(
         &mut self,
         generation: u64,
         nodes: impl IntoIterator<Item = NodeId>,
         subscriptions: impl IntoIterator<Item = SubscriptionSpec>,
     ) -> Result<(), ControlError> {
+        self.reconcile_resources(generation, nodes, subscriptions)
+            .map(drop)
+    }
+
+    fn reconcile_resources(
+        &mut self,
+        generation: u64,
+        nodes: impl IntoIterator<Item = NodeId>,
+        subscriptions: impl IntoIterator<Item = SubscriptionSpec>,
+    ) -> Result<BTreeMap<String, SubscriptionVisibility>, ControlError> {
         // Validate the whole candidate before modifying any runtime or durable state.
         let mut declared = BTreeMap::new();
         for spec in subscriptions {
@@ -1800,7 +1872,28 @@ impl IngressControlService {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
-        Ok(())
+        let previous = &checkpoint.snapshot.subscriptions;
+        let current = &self.snapshot.subscriptions;
+        let mut visibility = BTreeMap::new();
+        for id in previous.keys().filter(|id| !current.contains_key(*id)) {
+            visibility.insert(
+                id.as_str().to_owned(),
+                SubscriptionVisibility {
+                    enabled: false,
+                    spec_changed: true,
+                },
+            );
+        }
+        for (id, state) in current {
+            visibility.insert(
+                id.as_str().to_owned(),
+                SubscriptionVisibility {
+                    enabled: state.spec.enabled,
+                    spec_changed: previous.get(id).is_none_or(|old| old.spec != state.spec),
+                },
+            );
+        }
+        Ok(visibility)
     }
 
     pub fn record_authentication_failure(&mut self, source: &str) -> Result<(), ControlError> {

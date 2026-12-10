@@ -105,11 +105,10 @@ async fn declare_subscription(
         subscriptions: vec![subscription.clone()],
         ..Default::default()
     };
-    let (_, specs) = declarative_control_resources(&policy).unwrap();
     let mut dispatcher = control.lock().await;
     dispatcher
         .service_mut()
-        .reconcile_declarative_resources(1, [], specs)
+        .reconcile_policy_resources(1, &policy)
         .unwrap();
     dispatcher.service().snapshot().generation
 }
@@ -343,11 +342,7 @@ async fn stale_subscription_registration_cannot_follow_deletion() {
     .unwrap();
     let mut replacement = subscription.clone();
     replacement.source.url = "https://example.invalid/replacement".into();
-    let (_, mut specs) = declarative_control_resources(&PolicyConfig {
-        subscriptions: vec![replacement],
-        ..Default::default()
-    })
-    .unwrap();
+    let spec = pathchord_ingress::SubscriptionSpec::try_from(&replacement).unwrap();
     let replacement_generation = {
         let mut dispatcher = control.lock().await;
         dispatcher
@@ -356,7 +351,7 @@ async fn stale_subscription_registration_cannot_follow_deletion() {
                 "test",
                 pathchord_core::RequestId::new(2),
                 after_delete,
-                specs.pop().unwrap(),
+                spec,
             )
             .unwrap();
         dispatcher.service().snapshot().generation

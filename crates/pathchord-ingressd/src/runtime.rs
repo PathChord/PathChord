@@ -25,11 +25,8 @@ use pathchord_ingress::{
     ListenerKind, LocalControlDispatcher, LocalControlServer, LocalDnsAdapter, MAX_NODE_COUNT,
     NodeHealthState, NodeId, NodeObservation, PathObservation, PlatformProxyAdapter,
     RejectListenerCredentials, SessionObservation, StaticListenerCredentialVerifier,
-    StreamObservation, SubscriptionCacheSpec as ControlSubscriptionCacheSpec,
-    SubscriptionId as ControlSubscriptionId,
-    SubscriptionRefreshSpec as ControlSubscriptionRefreshSpec,
-    SubscriptionSpec as ControlSubscriptionSpec, SystemProxyPlatform, TcpFlowOpener,
-    TransitProbeState, UdpFlowOpener, WebGateway, WebGatewayConfig,
+    StreamObservation, SubscriptionId as ControlSubscriptionId, SystemProxyPlatform, TcpFlowOpener,
+    TransitProbeState, UdpFlowOpener, WebGateway, WebGatewayConfig, adapter_capabilities,
 };
 use pathchord_ingress::{RuntimeError, WebBearerToken};
 #[cfg(test)]
@@ -39,13 +36,12 @@ use pathchord_noise::generate_static_keypair;
 use pathchord_path::diagnostics::{
     DiagnosticLevel, DiagnosticRole, configure_diagnostic_logging, log_service_event,
 };
-#[cfg(test)]
-use pathchord_policy::FallbackAction;
 use pathchord_policy::{
-    AuthenticationMode, FlowProtocol, Generation, ListenerConfig,
-    ListenerKind as PolicyListenerKind, PolicyConfig, RuntimeNodeState, SubscriptionSourceType,
-    TransitProxyRuntimeStatus,
+    AuthenticationMode, Generation, ListenerConfig, ListenerKind as PolicyListenerKind,
+    PolicyConfig, RuntimeNodeState, SubscriptionSourceType, TransitProxyRuntimeStatus,
 };
+#[cfg(test)]
+use pathchord_policy::{FallbackAction, FlowProtocol};
 use pathchord_transit::TransitCredentialProvider;
 use pathchord_transit::{
     AdapterRegistry, DynamicNodeState, DynamicTransitSnapshot, FileTransitCredentialProvider,
@@ -259,7 +255,7 @@ pub async fn run_ingress_service(
     for proxy in &policy_config.transit_proxies {
         let adapter = adapter_registry.build(proxy).await?;
         adapter.prepare().await?;
-        let capabilities = adapter_capabilities(adapter.as_ref(), &proxy.options);
+        let capabilities = adapter_capabilities(adapter.as_ref(), proxy);
         data_plane
             .register_transit_adapter(
                 proxy.id.clone(),
@@ -287,13 +283,7 @@ pub async fn run_ingress_service(
         platform_proxy_adapter(&data_dir),
     )?;
     control_service.set_reload_handle(reload_handle.clone());
-    let (configured_nodes, configured_subscriptions) =
-        declarative_control_resources(&policy_config)?;
-    control_service.reconcile_declarative_resources(
-        1,
-        configured_nodes,
-        configured_subscriptions,
-    )?;
+    control_service.reconcile_policy_resources(1, &policy_config)?;
     let control_snapshot = control_service.snapshot();
     for (id, admin) in &control_snapshot.nodes {
         data_plane
@@ -1319,7 +1309,6 @@ async fn apply_reloaded_policies(
     protection: EndpointProtection,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
-    let mut applied_generation = handle.status().active_generation;
     let mut interval = tokio::time::interval(Duration::from_millis(250));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -1330,112 +1319,15 @@ async fn apply_reloaded_policies(
                 }
             }
             _ = interval.tick() => {
-                let Some(snapshot) = handle.pending_snapshot()? else { continue; };
-                if snapshot.generation <= applied_generation { continue; }
-                let validated = pathchord_policy::ValidatedPolicySnapshot::new(
-                    Generation::new(snapshot.generation),
-                    (*snapshot.config).clone(),
-                ).map_err(pathchord_policy::ConfigError::from)?;
-                let prepared = match cancellable_ingress_work(
-                    shutdown.clone(),
-                    data_plane.prepare_static_snapshot_with_compiled(
-                        &validated,
-                        (*snapshot.compiled).clone(),
-                        adapter_registry.as_ref(),
-                    ),
-                ).await {
-                    Some(Ok(prepared)) => prepared,
-                    Some(Err(error)) => {
-                        handle.reject_runtime_candidate(snapshot.generation, error.to_string())?;
-                        continue;
-                    }
+                match cancellable_ingress_work(shutdown.clone(), handle.apply_pending_policy(
+                    &data_plane, &control, &adapter_registry, |policy| protection.configure(policy),
+                )).await {
+                    Some(result) => result?,
                     None => return Ok(()),
-                };
-                let (nodes, subscriptions) = declarative_control_resources(&snapshot.config)?;
-                let mut dispatcher = control.lock().await;
-                let previous_subscriptions = dispatcher.service().snapshot().subscriptions;
-                let handle_for_commit = handle.clone();
-                let protection = &protection;
-                let candidate_policy = Arc::clone(&snapshot.config);
-                let outcome = data_plane.commit_static_snapshot_with_subscription_visibility(prepared, move || {
-                    let committed = handle_for_commit
-                        .commit_runtime_candidate(snapshot.generation, || {
-                            dispatcher
-                                .service_mut()
-                                .reconcile_declarative_resources(
-                                    snapshot.generation,
-                                    nodes,
-                                    subscriptions,
-                                )
-                                .map_err(|_| pathchord_ingress::ReloadError::ControlCommit)
-                        })
-                        .map_err(|_| pathchord_ingress::DataPlaneError::ControlCommitRejected)?;
-                    if committed {
-                        protection.configure(&candidate_policy);
-                        let current = dispatcher.service().snapshot().subscriptions;
-                        let mut visibility: BTreeMap<String, (bool, bool)> = previous_subscriptions.keys()
-                            .map(|id| (id.as_str().to_owned(), (false, true)))
-                            .collect();
-                        for (id, state) in current {
-                            let changed = previous_subscriptions.get(&id).is_none_or(|previous| previous.spec != state.spec);
-                            visibility.insert(id.as_str().to_owned(), (state.spec.enabled, changed));
-                        }
-                        Ok(visibility)
-                    } else {
-                        Err(pathchord_ingress::DataPlaneError::ControlCommitRejected)
-                    }
-                }).await;
-                let outcome = match outcome {
-                    Ok(outcome) => outcome,
-                    Err(pathchord_ingress::DataPlaneError::ControlCommitRejected) => continue,
-                    Err(error) => {
-                        let _ = handle.reject_runtime_candidate(snapshot.generation, error.to_string());
-                        continue;
-                    }
-                };
-                applied_generation = outcome.generation;
+                }
             }
         }
     }
-}
-
-fn declarative_control_resources(
-    config: &PolicyConfig,
-) -> Result<(Vec<NodeId>, Vec<ControlSubscriptionSpec>), ServiceError> {
-    let nodes = config
-        .transit_proxies
-        .iter()
-        .map(|proxy| NodeId::new(proxy.id.as_str()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let subscriptions = config
-        .subscriptions
-        .iter()
-        .map(|subscription| {
-            Ok(ControlSubscriptionSpec {
-                id: ControlSubscriptionId::new(subscription.id.as_str())?,
-                source_type: subscription.source.source_type.as_str().to_owned(),
-                display_name: subscription.id.resource_name().to_owned(),
-                enabled: subscription.enabled,
-                url: subscription.source.url.clone(),
-                credentials_ref: subscription.source.credentials_ref.clone(),
-                user_agent: subscription.source.user_agent.clone(),
-                refresh: ControlSubscriptionRefreshSpec {
-                    interval_seconds: subscription.refresh.interval_seconds,
-                    timeout_seconds: subscription.refresh.timeout_seconds,
-                    max_attempts: subscription.refresh.max_attempts,
-                    backoff_seconds: subscription.refresh.backoff_seconds,
-                },
-                cache: subscription
-                    .cache
-                    .as_ref()
-                    .map(|cache| ControlSubscriptionCacheSpec {
-                        path: cache.path.clone(),
-                        max_age_seconds: cache.max_age_seconds,
-                    }),
-            })
-        })
-        .collect::<Result<Vec<_>, pathchord_ingress::ControlError>>()?;
-    Ok((nodes, subscriptions))
 }
 
 async fn publish_dynamic_nodes(
@@ -1477,7 +1369,7 @@ async fn publish_dynamic_nodes(
         };
         if let Some(admission) = snapshot.validated_admission(&node.config.id) {
             let adapter = admission.adapter();
-            status.capabilities = adapter_capabilities(adapter.as_ref(), &node.config.options);
+            status.capabilities = adapter_capabilities(adapter.as_ref(), &node.config);
             let outcome = data_plane
                 .register_verified_dynamic_transit_adapter(node.config.clone(), admission, status)
                 .await;
@@ -1758,20 +1650,6 @@ async fn sync_control_nodes(
     Ok(())
 }
 
-fn adapter_capabilities(
-    adapter: &dyn pathchord_transit::TransitAdapter,
-    options: &pathchord_policy::TransitOptions,
-) -> BTreeSet<FlowProtocol> {
-    let mut capabilities = BTreeSet::new();
-    if adapter.supports_tcp() {
-        capabilities.insert(FlowProtocol::Tcp);
-    }
-    if adapter.supports_udp() && options.udp != Some(false) {
-        capabilities.insert(FlowProtocol::Udp);
-    }
-    capabilities
-}
-
 fn listener_descriptor(listener: ListenerConfig) -> Result<ListenerDescriptor, ServiceError> {
     let kind = match listener.kind {
         PolicyListenerKind::Http => ListenerKind::Http,
@@ -1917,7 +1795,12 @@ mod tests {
             subscriptions: configs.clone(),
             ..Default::default()
         };
-        let (_, specs) = declarative_control_resources(&config).unwrap();
+        let specs = config
+            .subscriptions
+            .iter()
+            .map(pathchord_ingress::SubscriptionSpec::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_ne!(specs[0].id, specs[1].id);
         for (spec, expected) in specs.iter().zip(&configs) {
             assert_eq!(spec.display_name, "provider");

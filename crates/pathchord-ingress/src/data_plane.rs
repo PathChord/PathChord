@@ -880,18 +880,29 @@ impl IngressDataPlane {
             .await
     }
 
-    /// Commits declarative subscription visibility in the same publication
-    /// barrier as the static graph and its durable control transaction.
-    pub async fn commit_static_snapshot_with_subscription_visibility<F>(
+    /// Publishes the control transaction, platform update, and forwarding policy
+    /// under one barrier. Superseded or rejected candidates never run the hook.
+    pub(crate) async fn commit_policy_reload(
         &self,
         prepared: PreparedStaticReload,
-        before_commit: F,
-    ) -> Result<StaticReloadOutcome, DataPlaneError>
-    where
-        F: FnOnce() -> Result<BTreeMap<String, (bool, bool)>, DataPlaneError> + Send,
-    {
-        self.commit_static_snapshot_inner(prepared, || before_commit().map(Some))
-            .await
+        handle: &crate::ConfigReloadHandle,
+        control: &mut crate::IngressControlService,
+        publish_platform: impl FnOnce() + Send,
+    ) -> Result<StaticReloadOutcome, DataPlaneError> {
+        let generation = prepared.outcome.generation;
+        self.commit_static_snapshot_inner(prepared, || {
+            let visibility = handle
+                .commit_runtime_candidate(generation, |policy| {
+                    control
+                        .reconcile_policy_visibility(generation, policy)
+                        .map_err(|_| crate::ReloadError::ControlCommit)
+                })
+                .map_err(|_| DataPlaneError::ControlCommitRejected)?
+                .ok_or(DataPlaneError::ControlCommitRejected)?;
+            publish_platform();
+            Ok(Some(visibility))
+        })
+        .await
     }
 
     async fn commit_static_snapshot_inner<F>(
@@ -900,7 +911,10 @@ impl IngressDataPlane {
         before_commit: F,
     ) -> Result<StaticReloadOutcome, DataPlaneError>
     where
-        F: FnOnce() -> Result<Option<BTreeMap<String, (bool, bool)>>, DataPlaneError> + Send,
+        F: FnOnce() -> Result<
+                Option<BTreeMap<String, crate::control::SubscriptionVisibility>>,
+                DataPlaneError,
+            > + Send,
     {
         let _configuration = self.configuration_gate.write().await;
         if self
@@ -971,8 +985,8 @@ impl IngressDataPlane {
         if let Some(visibility) = before_commit()? {
             // An absent source is deleted. Mark it unavailable before the
             // new graph is published; a concurrent old worker cannot revive it.
-            for (id, (enabled, changed)) in &visibility {
-                if !*enabled || *changed {
+            for (id, state) in &visibility {
+                if !state.enabled || state.spec_changed {
                     blocked_subscriptions.insert(id.clone());
                 }
             }
@@ -986,7 +1000,7 @@ impl IngressDataPlane {
                 };
                 let enabled = visibility
                     .get(&source.subscription)
-                    .is_some_and(|(enabled, _)| *enabled)
+                    .is_some_and(|state| state.enabled)
                     && !blocked_subscriptions.contains(&source.subscription);
                 if !enabled {
                     blocked_subscriptions.insert(source.subscription.clone());
@@ -3477,7 +3491,7 @@ impl DataPlaneDnsAdapter {
     }
 }
 
-fn adapter_capabilities(
+pub fn adapter_capabilities(
     adapter: &dyn TransitAdapter,
     config: &TransitProxyConfig,
 ) -> BTreeSet<FlowProtocol> {
