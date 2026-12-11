@@ -57,7 +57,7 @@ yamux = "=0.14.1"
 
 [dev-dependencies]
 rcgen = "0.14.10"
-tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true

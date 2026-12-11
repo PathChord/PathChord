@@ -60,7 +60,8 @@ impl Peer {
         if let Some(window) = window {
             transport.stream_receive_window(VarInt::from_u32(window));
         }
-        transport.datagram_receive_buffer_size(Some(256 * 1024));
+        // Hold a complete congestion-test burst, independent of the client's send queue.
+        transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
         transport.datagram_send_buffer_size(256 * 1024);
         server.transport_config(Arc::new(transport));
         let endpoint = QuicEndpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
@@ -201,9 +202,7 @@ async fn udp_over_stream_uses_authenticated_tuic_connect_and_survives_cancelled_
         std::io::ErrorKind::UnexpectedEof
     );
     close.await.unwrap().unwrap();
-    timeout(TEST_TIMEOUT, connection.closed())
-        .await
-        .expect("UDP stream closure must release the QUIC session");
+    verify_reused_tcp(&adapter, &connection).await;
 }
 
 #[tokio::test]
@@ -250,7 +249,7 @@ async fn udp_over_stream_cancelled_send_completes_before_the_next_packet() {
 }
 
 #[tokio::test]
-async fn stalled_udp_over_stream_send_times_out_and_closes_session() {
+async fn stalled_udp_over_stream_send_times_out_without_closing_sibling_streams() {
     let peer = Peer::with_stream_window(8, Some(256));
     let adapter =
         peer.adapter_with_options(STALL_TIMEOUT, Some("1s"), [("udp_over_stream", "true")]);
@@ -264,14 +263,12 @@ async fn stalled_udp_over_stream_send_times_out_and_closes_session() {
         .await
         .unwrap();
     assert!(matches!(result, Err(error) if error.to_string().contains("timed out")));
-    timeout(Duration::from_secs(2), connection.closed())
-        .await
-        .expect("timed-out stream must release the session and heartbeat");
+    verify_reused_tcp(&adapter, &connection).await;
     assert!(socket.send(b"late").await.is_err());
 }
 
 #[tokio::test]
-async fn dropping_udp_over_stream_closes_session_and_stops_heartbeat() {
+async fn dropping_udp_over_stream_keeps_idle_connection_until_adapter_drop() {
     let peer = Peer::new(8);
     let adapter = peer.adapter_with_options(
         Duration::from_secs(2),
@@ -285,9 +282,11 @@ async fn dropping_udp_over_stream_closes_session_and_stops_heartbeat() {
         .unwrap()
         .unwrap();
     drop(socket);
-    timeout(Duration::from_secs(2), connection.closed())
+    verify_reused_tcp(&adapter, &connection).await;
+    drop(adapter);
+    timeout(TEST_TIMEOUT, connection.closed())
         .await
-        .expect("dropping the UDP stream must release the session and heartbeat");
+        .expect("dropping the idle adapter must release its connection");
 }
 
 #[tokio::test]
@@ -397,9 +396,7 @@ async fn udp_over_stream_rejects_a_truncated_packet_without_reusing_the_stream()
     );
     assert!(socket.receive().await.is_err());
     drop(socket);
-    timeout(Duration::from_secs(2), connection.closed())
-        .await
-        .expect("broken stream must release its session");
+    verify_reused_tcp(&adapter, &connection).await;
 }
 
 fn target() -> ConnectRequest {
@@ -426,6 +423,22 @@ async fn connect_tcp(
     let adapter = peer.adapter(Duration::from_secs(2), None);
     let (connection, stream) = tokio::join!(peer.accept_auth(), adapter.connect(target()));
     (connection, stream.unwrap())
+}
+
+async fn verify_reused_tcp(adapter: &Arc<dyn TransitAdapter>, connection: &quinn::Connection) {
+    timeout(TEST_TIMEOUT, async {
+        let mut stream = adapter.connect(target()).await.unwrap();
+        let (mut response, mut request) = connection.accept_bi().await.unwrap();
+        let mut command = [0; 9];
+        request.read_exact(&mut command).await.unwrap();
+        assert_eq!(&command, &[5, 1, 1, 127, 0, 0, 1, 0x14, 0xe9]);
+        response.write_all(b"ok").await.unwrap();
+        let mut echoed = [0; 2];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ok");
+    })
+    .await
+    .expect("TCP request did not use the established QUIC connection");
 }
 
 async fn read_udp_request(connection: &quinn::Connection) -> (u16, Vec<u8>) {
@@ -480,6 +493,211 @@ async fn send_udp_response(
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn concurrent_tcp_and_udp_share_one_authenticated_connection_and_isolate_associations() {
+    for relay in ["native", "quic"] {
+        let peer = Peer::new(16);
+        let adapter =
+            peer.adapter_with_options(TEST_TIMEOUT, Some("1m"), [("udp_relay_mode", relay)]);
+        timeout(TEST_TIMEOUT, async {
+            let (connection, stream, first, second) = tokio::join!(
+                peer.accept_auth(),
+                adapter.connect(target()),
+                adapter.connect_udp(target()),
+                adapter.connect_udp(target())
+            );
+            let (mut tcp, mut first, mut second) =
+                (stream.unwrap(), first.unwrap(), second.unwrap());
+            let (mut tcp_response, mut tcp_request) = connection.accept_bi().await.unwrap();
+            let mut header = [0; 9];
+            tcp_request.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header, &[5, 1, 1, 127, 0, 0, 1, 0x14, 0xe9]);
+            let read_request = async || {
+                if relay == "native" {
+                    decode_udp_request(&connection.read_datagram().await.unwrap())
+                } else {
+                    read_udp_request(&connection).await
+                }
+            };
+            let send_reply = async |association, packet_id, payload: &[u8]| {
+                if relay == "native" {
+                    connection
+                        .send_datagram(udp_response(association, packet_id, payload).into())
+                        .unwrap();
+                } else {
+                    send_udp_response(&connection, association, packet_id, payload).await;
+                }
+            };
+            first.send(b"one").await.unwrap();
+            let (first_id, payload) = read_request().await;
+            assert_eq!(payload, b"one");
+            second.send(b"two").await.unwrap();
+            let (second_id, payload) = read_request().await;
+            assert_eq!(payload, b"two");
+            assert_ne!(first_id, second_id);
+            send_reply(second_id, 0, b"second reply").await;
+            send_reply(first_id, 0, b"first reply").await;
+            assert_eq!(first.receive().await.unwrap(), b"first reply");
+            assert_eq!(second.receive().await.unwrap(), b"second reply");
+            first.close().await.unwrap();
+            send_reply(first_id, 1, b"late first reply").await;
+            send_reply(second_id, 1, b"second still open").await;
+            assert_eq!(second.receive().await.unwrap(), b"second still open");
+            tcp_response.write_all(b"ok").await.unwrap();
+            let mut echoed = [0; 2];
+            tcp.read_exact(&mut echoed).await.unwrap();
+            assert_eq!(&echoed, b"ok");
+            second.close().await.unwrap();
+            drop(tcp);
+            verify_reused_tcp(&adapter, &connection).await;
+        })
+        .await
+        .expect("concurrent TUIC flows did not share the authenticated connection");
+    }
+}
+
+#[tokio::test]
+async fn native_datagram_bursts_wait_for_capacity_across_associations() {
+    const PACKETS: u16 = 8;
+    const PAYLOAD_LEN: usize = 60_000;
+    let peer = Peer::new(16);
+    let adapter =
+        peer.adapter_with_options(TEST_TIMEOUT, Some("1m"), [("udp_relay_mode", "native")]);
+    let (connection, first) = tokio::join!(peer.accept_auth(), adapter.connect_udp(target()));
+    let mut first = first.unwrap();
+    let mut second = adapter.connect_udp(target()).await.unwrap();
+    let identify = async |socket: &mut pathchord_transit::BoxedTransitDatagram| {
+        socket.send(b"id").await.unwrap();
+        let frame = timeout(TEST_TIMEOUT, connection.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        decode_udp_request(&frame).0
+    };
+    let first_id = identify(&mut first).await;
+    let second_id = identify(&mut second).await;
+    assert_ne!(first_id, second_id);
+
+    // On this current-thread runtime, immediate sends can queue the entire
+    // burst before Quinn gets a turn. Its application send buffer is 512 KiB.
+    let send = async |socket: &mut pathchord_transit::BoxedTransitDatagram, marker: u8| {
+        let payload = vec![marker; PAYLOAD_LEN];
+        for _ in 0..PACKETS {
+            socket.send(&payload).await.unwrap();
+        }
+    };
+    // These two complete datagrams are queued ahead of the bulk writes. The
+    // QUIC driver cannot drain them until this test yields to the runtime.
+    first.send(b"first queued").await.unwrap();
+    second.send(b"second queued").await.unwrap();
+    let mut sending =
+        std::pin::pin!(async { tokio::join!(send(&mut first, 0x51), send(&mut second, 0x72)) });
+    assert!(
+        futures_util::FutureExt::now_or_never(sending.as_mut()).is_none(),
+        "a full QUIC buffer must block the senders rather than evict their queued datagrams"
+    );
+
+    let receive = async {
+        let mut queued = BTreeSet::new();
+        let mut fragmented = BTreeSet::new();
+        while queued.len() < 2 || fragmented.len() < 2 {
+            let frame = connection.read_datagram().await.unwrap();
+            assert_eq!(&frame[..2], &[5, 2]);
+            let association = u16::from_be_bytes([frame[2], frame[3]]);
+            assert!(association == first_id || association == second_id);
+            if frame[6] == 1 {
+                let (_, payload) = decode_udp_request(&frame);
+                let expected = if association == first_id {
+                    b"first queued".as_slice()
+                } else {
+                    b"second queued"
+                };
+                assert_eq!(payload, expected);
+                queued.insert(association);
+            } else {
+                let header = if frame[7] == 0 { 17 } else { 11 };
+                let data = &frame[header..];
+                assert!(frame[7] < frame[6]);
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([frame[8], frame[9]])),
+                    data.len()
+                );
+                let marker = if association == first_id { 0x51 } else { 0x72 };
+                assert!(data.iter().all(|byte| *byte == marker));
+                fragmented.insert(association);
+            }
+        }
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(sending, receive)
+    })
+    .await
+    .expect("both associations must transmit after Quinn resumes draining the buffer");
+}
+
+#[tokio::test]
+async fn peer_connection_loss_fails_current_flows_and_authenticates_the_next_connection() {
+    let peer = Peer::new(8);
+    let adapter = peer.adapter(TEST_TIMEOUT, None);
+    let (connection, stream, socket) = tokio::join!(
+        peer.accept_auth(),
+        adapter.connect(target()),
+        adapter.connect_udp(target())
+    );
+    let mut stream = stream.unwrap();
+    let mut socket = socket.unwrap();
+    connection.close(VarInt::from_u32(1), b"fixture restart");
+    timeout(TEST_TIMEOUT, async {
+        assert!(stream.read_u8().await.is_err());
+        assert!(socket.receive().await.is_err());
+    })
+    .await
+    .unwrap();
+    let (replacement, stream) = tokio::join!(peer.accept_auth(), adapter.connect(target()));
+    let mut stream = stream.unwrap();
+    let (mut response, mut request) = replacement.accept_bi().await.unwrap();
+    let mut header = [0; 9];
+    request.read_exact(&mut header).await.unwrap();
+    response.write_all(b"new").await.unwrap();
+    let mut reply = [0; 3];
+    timeout(TEST_TIMEOUT, stream.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"new");
+}
+
+#[tokio::test]
+async fn idle_connection_is_closed_after_sixty_seconds_even_while_heartbeats_succeed() {
+    let peer = Peer::new(8);
+    let adapter = peer.adapter(TEST_TIMEOUT, Some("1s"));
+    let (connection, stream) = tokio::join!(peer.accept_auth(), adapter.connect(target()));
+    let stream = stream.unwrap();
+    let (_send, mut recv) = connection.accept_bi().await.unwrap();
+    let mut header = [0; 9];
+    recv.read_exact(&mut header).await.unwrap();
+    drop(stream);
+    // Step the clock in intervals shorter than QUIC's own idle timeout. Let the
+    // real loopback sockets deliver a heartbeat between steps.
+    for _ in 0..6 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        tokio::time::resume();
+        let heartbeat = timeout(TEST_TIMEOUT, connection.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(heartbeat.as_ref(), &[5, 4]);
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(7)).await;
+    tokio::time::resume();
+    assert!(matches!(
+        timeout(TEST_TIMEOUT, connection.closed()).await.unwrap(),
+        quinn::ConnectionError::ApplicationClosed(_)
+    ));
 }
 
 #[tokio::test]
@@ -541,7 +759,7 @@ async fn cancelled_udp_send_finishes_before_the_next_packet() {
 }
 
 #[tokio::test]
-async fn stalled_udp_send_respects_timeout_and_closes_the_session() {
+async fn stalled_udp_send_respects_timeout_without_closing_the_connection() {
     let peer = Peer::with_stream_window(8, Some(256));
     let adapter = peer.adapter(STALL_TIMEOUT, None);
     let (connection, socket) = tokio::join!(peer.accept_auth(), adapter.connect_udp(target()));
@@ -555,15 +773,15 @@ async fn stalled_udp_send_respects_timeout_and_closes_the_session() {
     assert!(matches!(result, Err(error) if error.to_string().contains("timed out")));
     // Keeping the stream unread ensures the peer never grants further credit.
     let _stalled_stream = stalled_stream.unwrap();
-    timeout(Duration::from_secs(2), connection.closed())
-        .await
-        .expect("timed-out UDP send left the session open");
+    verify_reused_tcp(&adapter, &connection).await;
 }
 
 #[tokio::test]
 async fn queued_udp_stream_bytes_are_bounded_and_capacity_is_reclaimed() {
     let peer = Peer::new(8);
-    let (connection, mut socket) = connect_udp(&peer, None).await;
+    let adapter = peer.adapter(TEST_TIMEOUT, None);
+    let (connection, socket) = tokio::join!(peer.accept_auth(), adapter.connect_udp(target()));
+    let mut socket = socket.unwrap();
     socket.send(b"request").await.unwrap();
     let (association, _) = read_udp_request(&connection).await;
     let large = vec![0x42; 60_000];
@@ -598,20 +816,25 @@ async fn queued_udp_stream_bytes_are_bounded_and_capacity_is_reclaimed() {
         "consuming queued packets must release their byte budget"
     );
 
-    // Close while unread packets remain, then prove a fresh association can
-    // use its full budget and the old connection has actually terminated.
+    // Drop while packets remain unread. A new association on this same
+    // connection must regain the byte budget held by the old queue.
     for id in 8..12 {
         send_udp_response(&connection, association, id, &large).await;
     }
     drop(socket);
-    timeout(Duration::from_secs(2), connection.closed())
+    let mut dissociate = timeout(TEST_TIMEOUT, connection.accept_uni())
         .await
-        .expect("dropping a full queue left its session running");
-    let (next_connection, mut next_socket) = connect_udp(&peer, None).await;
+        .unwrap()
+        .unwrap();
+    let mut expected = vec![5, 3];
+    expected.extend_from_slice(&association.to_be_bytes());
+    assert_eq!(dissociate.read_to_end(4).await.unwrap(), expected);
+    let mut next_socket = adapter.connect_udp(target()).await.unwrap();
     next_socket.send(b"new association").await.unwrap();
-    let (next_association, _) = read_udp_request(&next_connection).await;
+    let (next_association, _) = read_udp_request(&connection).await;
+    assert_ne!(next_association, association);
     for id in 0..4 {
-        send_udp_response(&next_connection, next_association, id, &large).await;
+        send_udp_response(&connection, next_association, id, &large).await;
     }
     sleep(Duration::from_millis(100)).await;
     for _ in 0..4 {
@@ -751,7 +974,7 @@ async fn shutdown_then_drop_preserves_queued_upload_and_fin() {
 }
 
 #[tokio::test]
-async fn dropping_a_short_tcp_flow_closes_its_session() {
+async fn dropping_the_last_tcp_flow_after_adapter_drop_releases_the_connection() {
     let peer = Peer::new(8);
     let (connection, stream) = connect_tcp(&peer).await;
     let (_send, mut recv) = connection.accept_bi().await.unwrap();
@@ -795,7 +1018,7 @@ async fn configured_heartbeat_uses_datagrams_and_keeps_the_session_usable() {
 }
 
 #[tokio::test]
-async fn dropping_udp_with_heartbeat_stops_the_quic_session() {
+async fn dropping_the_last_udp_flow_after_adapter_drop_stops_heartbeats() {
     let peer = Peer::new(8);
     let (connection, socket) = connect_udp(&peer, Some("20ms")).await;
     let heartbeat = timeout(TEST_TIMEOUT, connection.read_datagram())

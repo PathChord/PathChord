@@ -578,9 +578,7 @@ fn clash_node(value: Value, index: usize) -> Node {
     node.protocol =
         canonical_protocol(&text(&mut fields, "type", &mut node.invalid).unwrap_or_default());
     node.host = text(&mut fields, "server", &mut node.invalid).unwrap_or_default();
-    node.port = number(&mut fields, "port", &mut node.invalid)
-        .and_then(|value| u16::try_from(value).ok())
-        .unwrap_or_default();
+    node.port = bounded_number::<u16>(&mut fields, "port", &mut node.invalid).unwrap_or_default();
     node.weight = bounded_number::<u32>(&mut fields, "weight", &mut node.invalid).unwrap_or(100);
     node.tags = string_list(&mut fields, "tags", &mut node.invalid)
         .into_iter()
@@ -614,6 +612,33 @@ fn clash_node(value: Value, index: usize) -> Node {
         ],
         &mut node,
     );
+    match node.protocol.as_str() {
+        "http" | "https" => {
+            if !["username", "password"]
+                .iter()
+                .all(|key| node.credentials.get(*key).is_some_and(|v| !v.is_empty()))
+            {
+                node.credentials.remove("username");
+                node.credentials.remove("password");
+            }
+        }
+        "tuic" => {
+            if let Some(value) = node.credentials.remove("heartbeat") {
+                match value.parse::<i64>() {
+                    Ok(millis) if millis > 0 => {
+                        node.credentials
+                            .insert("heartbeat".into(), format!("{millis}ms"));
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        node.invalid.insert("heartbeat-interval".into());
+                    }
+                }
+            }
+        }
+        "hysteria2" => normalize_clash_hysteria2(&mut node),
+        _ => {}
+    }
     if node.protocol == "vmess"
         && let Some(cipher) = node.credentials.remove("cipher")
     {
@@ -641,10 +666,11 @@ fn clash_node(value: Value, index: usize) -> Node {
             node.options.udp_over_tcp = Some(version.unwrap_or(1));
         }
     }
-    if node.protocol == "ss" && node.options.udp.is_none() {
-        // Mihomo's Shadowsocks `udp` flag defaults to false; an omitted value
-        // must not silently enable a capability absent from the source node.
-        node.options.udp = Some(false);
+    if matches!(
+        node.protocol.as_str(),
+        "ss" | "socks5" | "vmess" | "vless" | "xtls" | "trojan" | "anytls"
+    ) {
+        node.options.udp.get_or_insert(false);
     }
     node.options.tcp_fast_open = flag(&mut fields, "tfo", &mut node.invalid);
     node.options.bind_interface = text(&mut fields, "interface-name", &mut node.invalid);
@@ -690,7 +716,12 @@ fn clash_node(value: Value, index: usize) -> Node {
     tls.server_name = text(&mut fields, "servername", &mut node.invalid)
         .or_else(|| text(&mut fields, "sni", &mut node.invalid));
     tls.insecure = flag(&mut fields, "skip-cert-verify", &mut node.invalid).unwrap_or_default();
-    tls.alpn = string_list(&mut fields, "alpn", &mut node.invalid);
+    tls.alpn = if node.protocol == "tuic" && fields.get("alpn").is_none_or(Value::is_null) {
+        fields.remove("alpn");
+        vec!["h3".into()]
+    } else {
+        string_list(&mut fields, "alpn", &mut node.invalid)
+    };
     tls.fingerprint = text(&mut fields, "client-fingerprint", &mut node.invalid);
     tls.certificate_sha256 = text(&mut fields, "fingerprint", &mut node.invalid);
     if tls
@@ -722,8 +753,8 @@ fn clash_node(value: Value, index: usize) -> Node {
         && network != "tcp"
     {
         node.options.transport = Some(TransitTransport {
-            kind: if network == "h2" {
-                "http".into()
+            kind: if network == "http" {
+                "http1".into()
             } else {
                 network
             },
@@ -733,31 +764,160 @@ fn clash_node(value: Value, index: usize) -> Node {
     for (key, kind) in [
         ("ws-opts", "ws"),
         ("grpc-opts", "grpc"),
-        ("http-opts", "http"),
-        ("h2-opts", "http"),
+        ("http-opts", "http1"),
+        ("h2-opts", "h2"),
         ("http-upgrade-opts", "httpupgrade"),
     ] {
         if let Some(value) = fields.remove(key) {
             if let Some(mut options) = value.as_object().cloned() {
-                let mut transport = node.options.transport.take().unwrap_or_default();
-                if !transport.kind.is_empty() && transport.kind != kind {
-                    node.invalid.insert("network".to_owned());
+                if node
+                    .options
+                    .transport
+                    .as_ref()
+                    .is_none_or(|transport| transport.kind != kind)
+                {
+                    if !options.is_empty() {
+                        node.unsupported.insert(key.to_owned());
+                    }
+                    continue;
                 }
-                transport.kind = kind.to_owned();
-                transport.path = text(&mut options, "path", &mut node.invalid);
+                let http_keys: &[&str] = match kind {
+                    "http1" => &["method", "path", "headers"],
+                    "h2" => &["host", "path"],
+                    _ => &[],
+                };
+                if !http_keys.is_empty() {
+                    options.retain(|name, _| {
+                        if http_keys.contains(&name.as_str()) {
+                            true
+                        } else {
+                            node.unsupported.insert(format!("{key}.{name}"));
+                            false
+                        }
+                    });
+                }
+                let mut transport = node.options.transport.take().expect("selected transport");
+                let mut http_request = pathchord_policy::TransitHttpRequest::default();
+                if kind == "http1" {
+                    match options.remove("path") {
+                        Some(Value::Array(paths)) => {
+                            for path in paths {
+                                if let Value::String(path) = path {
+                                    http_request.paths.push(path);
+                                } else {
+                                    node.invalid.insert("http-opts.path".into());
+                                }
+                            }
+                        }
+                        Some(Value::String(path)) => transport.path = Some(path),
+                        None | Some(Value::Null) => {}
+                        _ => {
+                            node.invalid.insert("http-opts.path".into());
+                        }
+                    }
+                    http_request.method = text(&mut options, "method", &mut node.invalid)
+                        .filter(|value| !value.is_empty());
+                } else {
+                    transport.path = text(&mut options, "path", &mut node.invalid);
+                }
                 transport.host = string_list(&mut options, "host", &mut node.invalid);
                 transport.service_name = text(&mut options, "grpc-service-name", &mut node.invalid);
                 transport.max_early_data =
                     bounded_number::<u32>(&mut options, "max-early-data", &mut node.invalid);
                 transport.early_data_header_name =
                     text(&mut options, "early-data-header-name", &mut node.invalid);
-                let headers = options.remove("headers");
+                let mut headers = options.remove("headers");
+                if kind == "http1"
+                    && let Some(Value::Object(values)) = &mut headers
+                {
+                    values.retain(|name, value| {
+                        let Some(alternatives) = value.as_array() else {
+                            return true;
+                        };
+                        if matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+                        ) {
+                            node.unsupported.insert(format!("{key}.{name}"));
+                        } else if let Some(strings) = alternatives
+                            .iter()
+                            .map(|item| item.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                        {
+                            if !strings.is_empty() {
+                                http_request.header_values.insert(name.clone(), strings);
+                            }
+                        } else {
+                            node.invalid.insert(format!("{key}.{name}"));
+                        }
+                        false
+                    });
+                }
+                if http_request != pathchord_policy::TransitHttpRequest::default() {
+                    transport.http_request = Some(Box::new(http_request));
+                }
                 transport.headers = header_map(headers, key, &mut node);
                 leftovers(options, &format!("{key}."), &mut node);
                 node.options.transport = Some(transport);
             } else {
                 node.invalid.insert(key.to_owned());
             }
+        }
+    }
+    if let Some(transport) = &mut node.options.transport {
+        if transport.kind == "grpc"
+            && transport
+                .service_name
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+        {
+            transport.service_name = Some("GunService".into());
+        }
+        if matches!(transport.kind.as_str(), "http1" | "h2") {
+            transport.path = transport
+                .path
+                .take()
+                .filter(|path| !path.is_empty())
+                .map(|path| escape_go_path(path.as_bytes()));
+            for path in transport
+                .http_request
+                .iter_mut()
+                .flat_map(|request| &mut request.paths)
+            {
+                *path = if path.is_empty() {
+                    "/".into()
+                } else {
+                    escape_go_path(path.as_bytes())
+                };
+            }
+        }
+        if transport.kind == "h2" {
+            transport
+                .headers
+                .insert("Accept-Encoding".into(), "identity".into());
+            if let Some(tls) = &mut node.options.tls
+                && tls.enabled
+            {
+                tls.alpn = vec!["h2".into()];
+            }
+        }
+        if matches!(transport.kind.as_str(), "http1" | "h2")
+            && !matches!(node.protocol.as_str(), "vmess" | "vless" | "xtls")
+        {
+            node.unsupported.insert("network".into());
+        }
+        if transport.kind == "ws"
+            && matches!(node.protocol.as_str(), "vmess" | "vless" | "xtls")
+            && let Some(tls) = &mut node.options.tls
+            && tls.enabled
+            && tls.server_name.as_deref().unwrap_or_default().is_empty()
+            && let Some((_, host)) = transport
+                .headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("host"))
+        {
+            tls.server_name = Some(host.clone());
         }
     }
     if let Some(value) = fields.remove("smux") {
@@ -784,6 +944,145 @@ fn clash_node(value: Value, index: usize) -> Node {
     }
     leftovers(fields, "", &mut node);
     node
+}
+
+fn normalize_clash_hysteria2(node: &mut Node) {
+    for (mbps_key, bytes_key, field) in [
+        ("up_mbps", "up_bytes_per_second", "up"),
+        ("down_mbps", "down_bytes_per_second", "down"),
+    ] {
+        if let Some(value) = node.credentials.remove(mbps_key) {
+            match clash_bytes_per_second(&value) {
+                Some(rate) if rate % 125_000 == 0 => {
+                    node.credentials
+                        .insert(mbps_key.into(), (rate / 125_000).to_string());
+                }
+                Some(rate) => {
+                    node.credentials.insert(bytes_key.into(), rate.to_string());
+                }
+                None => {
+                    node.invalid.insert(field.into());
+                }
+            }
+        }
+    }
+    let Some(ports) = node.credentials.remove("server_ports") else {
+        return;
+    };
+    if ports.trim().is_empty() || ports.trim() == "*" {
+        return;
+    }
+    let parts = ports.split([',', '/']);
+    if ports.len() > 4096 || parts.clone().count() > 28 {
+        node.invalid.insert("ports".into());
+        return;
+    }
+    let mut ranges = Vec::new();
+    for part in parts.filter(|part| !part.is_empty()) {
+        let Some((start, end)) = clash_unsigned_range::<u16>(part).filter(|(start, _)| *start > 0)
+        else {
+            node.invalid.insert("ports".into());
+            return;
+        };
+        if node.port == 0 {
+            node.port = start;
+        }
+        ranges.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        });
+    }
+    if ranges.is_empty() {
+        node.invalid.insert("ports".into());
+        return;
+    }
+    node.credentials
+        .insert("server_ports".into(), ranges.join(","));
+    let interval = node.credentials.remove("hop_interval");
+    if let Some(interval) = interval.filter(|value| !value.trim().is_empty()) {
+        let Some((start, end)) =
+            clash_unsigned_range::<u64>(&interval).filter(|(_, end)| *end <= 86_400)
+        else {
+            node.invalid.insert("hop-interval".into());
+            return;
+        };
+        let start = if start == 0 { 30 } else { start.max(5) };
+        node.credentials
+            .insert("hop_interval".into(), format!("{start}s"));
+        if end > start {
+            node.credentials
+                .insert("hop_interval_max".into(), format!("{end}s"));
+        }
+    }
+}
+
+fn clash_unsigned_range<T: std::str::FromStr + Ord + Copy>(value: &str) -> Option<(T, T)> {
+    let (start, end) = value.split_once('-').unwrap_or((value, value));
+    let parse = |s: &str| s.trim_matches([' ', '[', ']']).parse::<T>().ok();
+    let (start, end) = (parse(start)?, parse(end)?);
+    Some((start.min(end), start.max(end)))
+}
+
+fn clash_bytes_per_second(value: &str) -> Option<u64> {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let amount = value[..digits].parse::<u128>().ok()?;
+    let suffix = &value[digits..];
+    let (scale, bits) = if suffix.is_empty() {
+        (1_000_000, true)
+    } else {
+        let unit = suffix.trim_start_matches(|ch: char| ch.is_ascii_whitespace());
+        let (prefix, bits) = if let Some(prefix) = unit.strip_suffix("bps") {
+            (prefix, true)
+        } else {
+            (unit.strip_suffix("Bps")?, false)
+        };
+        let scale = match prefix {
+            "" => 1,
+            "K" => 1_000,
+            "M" => 1_000_000,
+            "G" => 1_000_000_000,
+            "T" => 1_000_000_000_000,
+            _ => return None,
+        };
+        (scale, bits)
+    };
+    u64::try_from(amount.checked_mul(scale)? / if bits { 8 } else { 1 }).ok()
+}
+
+// Mihomo's HTTP and h2 clients assign these values to net/url.URL.Path.
+// The normalized PathAndQuery stores the escaped request target.
+fn escape_go_path(path: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut target = String::with_capacity(path.len());
+    for &byte in path {
+        if byte.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&byte) {
+            target.push(char::from(byte));
+        } else {
+            write!(&mut target, "%{byte:02X}").expect("writing into String");
+        }
+    }
+    target
+}
+
+// Go URL.setPath retains a valid RawPath only while it still encodes Path.
+// Adding a missing slash to Path invalidates the old RawPath.
+fn sing_box_http_path(raw: &str) -> Option<String> {
+    if raw.len() > 8192 {
+        return None;
+    }
+    let decoded = decode_percent_bytes(raw)?;
+    if !decoded.starts_with(b"/") {
+        return Some(format!("/{}", escape_go_path(&decoded)));
+    }
+    let raw_is_valid = raw
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=:@[]%".contains(&byte));
+    if raw_is_valid {
+        // A leading encoded slash would produce a relative wire request target.
+        return raw.starts_with('/').then(|| raw.to_owned());
+    }
+    Some(escape_go_path(&decoded))
 }
 
 fn parse_multiplex(value: Value, clash: bool, node: &mut Node) -> Option<TransitMultiplex> {
@@ -1195,6 +1494,21 @@ fn sing_box_native_node(value: &Value, index: usize) -> Option<Node> {
             ..TransitTransport::default()
         };
         options.path = text(&mut transport, "path", &mut node.invalid);
+        if options.kind == "http" {
+            if let Some(path) = &mut options.path {
+                *path = sing_box_http_path(path)?;
+            }
+            if let Some(method) =
+                text(&mut transport, "method", &mut node.invalid).filter(|value| !value.is_empty())
+            {
+                options.http_request = Some(Box::new(pathchord_policy::TransitHttpRequest {
+                    method: Some(method),
+                    ..Default::default()
+                }));
+            }
+        } else if matches!(options.kind.as_str(), "http1" | "h2") {
+            return None;
+        }
         options.host = string_list(&mut transport, "host", &mut node.invalid);
         options.service_name = text(&mut transport, "service_name", &mut node.invalid);
         options.max_early_data =
@@ -1208,6 +1522,18 @@ fn sing_box_native_node(value: &Value, index: usize) -> Option<Node> {
             return None;
         }
         node.options.transport = Some(options);
+    }
+    if matches!(node.protocol.as_str(), "http" | "https") {
+        if node
+            .credentials
+            .get("username")
+            .is_some_and(|value| !value.is_empty())
+        {
+            node.credentials.entry("password".into()).or_default();
+        } else {
+            node.credentials.remove("username");
+            node.credentials.remove("password");
+        }
     }
     if node.protocol == "hysteria2"
         && let Some(value) = fields.remove("obfs")
@@ -1328,6 +1654,10 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 fn decode_percent(text: &str) -> Option<String> {
+    String::from_utf8(decode_percent_bytes(text)?).ok()
+}
+
+fn decode_percent_bytes(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     let mut input = text.bytes();
     while let Some(byte) = input.next() {
@@ -1339,7 +1669,7 @@ fn decode_percent(text: &str) -> Option<String> {
             bytes.push(byte);
         }
     }
-    String::from_utf8(bytes).ok()
+    Some(bytes)
 }
 
 fn uris(body: &[u8]) -> Result<Vec<Node>, SubscriptionError> {

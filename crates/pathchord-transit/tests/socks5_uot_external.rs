@@ -262,3 +262,80 @@ async fn socks5_udp_over_tcp_uses_the_configured_tls_tunnel() {
     peer.kill().await.unwrap();
     peer.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn clash_explicit_udp_associate_uses_tls_control_and_the_advertised_relay() {
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["socks.test".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut control = TlsAcceptor::from(Arc::new(tls))
+            .accept(socket)
+            .await
+            .unwrap();
+        let mut greeting = [0; 3];
+        control.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 0]);
+        control.write_all(&[5, 0]).await.unwrap();
+        let mut request = [0; 10];
+        control.read_exact(&mut request).await.unwrap();
+        assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+        let mut reply = vec![5, 0, 0, 1, 0, 0, 0, 0];
+        reply.extend(relay.local_addr().unwrap().port().to_be_bytes());
+        control.write_all(&reply).await.unwrap();
+        let mut bytes = [0; 64];
+        let (n, from) = relay.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(
+            &bytes[..n],
+            b"\x00\x00\x00\x01\x7f\x00\x00\x01\x00\x35payload"
+        );
+        relay.send_to(&bytes[..n], from).await.unwrap();
+        assert_eq!(control.read(&mut bytes).await.unwrap(), 0);
+    });
+    let mut cfg = config(proxy, 2);
+    cfg.options.udp_over_tcp = None;
+    cfg.options.tls = Some(TransitTls {
+        enabled: true,
+        server_name: Some("socks.test".into()),
+        certificate: vec![cert.pem()],
+        ..Default::default()
+    });
+    let duration = Duration::from_secs(3);
+    // Native configs require UoT for a TLS-protected packet path.
+    assert!(Socks5TransitAdapter::from_config(&cfg, None, duration).is_err());
+    cfg.source = Some(pathchord_policy::TransitSource {
+        source_type: "clash".into(),
+        subscription: "test".into(),
+    });
+    cfg.options.udp = None;
+    assert!(
+        !Socks5TransitAdapter::from_config(&cfg, None, duration)
+            .unwrap()
+            .supports_udp()
+    );
+    cfg.options.udp = Some(true);
+    let adapter = Socks5TransitAdapter::from_config(&cfg, None, duration).unwrap();
+    let request = ConnectRequest {
+        destination: Endpoint {
+            host: "127.0.0.1".into(),
+            port: 53,
+        },
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut packets = adapter.connect_udp(request).await.unwrap();
+        packets.send(b"payload").await.unwrap();
+        assert_eq!(packets.receive().await.unwrap(), b"payload");
+        packets.close().await.unwrap();
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

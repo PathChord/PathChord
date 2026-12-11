@@ -88,10 +88,7 @@ impl VmessAdapter {
                 .parse::<u16>()
                 .map_err(|_| unsupported("VMess alter_id must be an integer between 0 and 65535"))
         })?;
-        let uuid = credential
-            .field("uuid")
-            .ok_or_else(|| unsupported("VMess UUID is missing"))?;
-        let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| unsupported("VMess UUID is invalid"))?;
+        let uuid = credential.v2ray_user_id()?;
         let security = credential.field("security");
         let security = if config
             .source
@@ -408,12 +405,7 @@ pub(crate) struct VmessFramingOptions {
 
 impl VmessFramingOptions {
     fn validate(self, cipher: BodyCipherKind) -> Result<(), TransitError> {
-        if (self.global_padding || self.authenticated_length)
-            && !matches!(
-                cipher,
-                BodyCipherKind::Aes128Gcm | BodyCipherKind::ChaCha20Poly1305
-            )
-        {
+        if (self.global_padding || self.authenticated_length) && !cipher.is_aead() {
             return Err(unsupported(
                 "VMess padding and authenticated length require an AEAD body cipher",
             ));
@@ -446,6 +438,10 @@ enum BodyCipherKind {
 }
 
 impl BodyCipherKind {
+    fn is_aead(self) -> bool {
+        matches!(self, Self::Aes128Gcm | Self::ChaCha20Poly1305)
+    }
+
     fn parse(value: &str) -> Result<Self, TransitError> {
         match value.to_ascii_lowercase().as_str() {
             "aes-128-gcm" | "auto" => Ok(Self::Aes128Gcm),
@@ -531,11 +527,12 @@ impl RecordCodec {
         let length_cipher = framing
             .authenticated_length
             .then(|| BodyCipher::new(kind, &kdf16(request_key, &[b"auth_len"])));
-        let shake = framing.global_padding.then(|| {
-            let mut hash = Shake128::default();
-            sha3::digest::Update::update(&mut hash, body_iv);
-            hash.finalize_xof()
-        });
+        let shake = (kind.is_aead() && (!framing.authenticated_length || framing.global_padding))
+            .then(|| {
+                let mut hash = Shake128::default();
+                sha3::digest::Update::update(&mut hash, body_iv);
+                hash.finalize_xof()
+            });
         Self {
             body: BodyCipher::new(kind, body_key),
             body_iv: *body_iv,
@@ -559,7 +556,7 @@ impl RecordCodec {
         let mut bytes = [0; 2];
         self.shake
             .as_mut()
-            .expect("padding SHAKE state")
+            .expect("VMess framing SHAKE state")
             .read(&mut bytes);
         u16::from_be_bytes(bytes)
     }
@@ -596,7 +593,7 @@ impl RecordCodec {
         } else {
             let mut length =
                 u16::try_from(body_len).map_err(|_| protocol("VMess record length overflow"))?;
-            if self.framing.global_padding {
+            if self.shake.is_some() {
                 length ^= self.next_shake();
             }
             length.to_be_bytes().to_vec()
@@ -648,7 +645,7 @@ impl RecordCodec {
         } else {
             0
         };
-        if self.framing.global_padding && self.length_cipher.is_none() {
+        if self.shake.is_some() && self.length_cipher.is_none() {
             length ^= usize::from(self.next_shake());
         }
         let ciphertext_len = length
@@ -944,7 +941,7 @@ fn seal_header(
     // Unencrypted TCP is a raw stream. UDP still uses length-delimited chunks
     // so that packet boundaries survive the byte transport.
     let mut options = u8::from(cipher != BodyCipherKind::Plain || command != 1);
-    if framing.global_padding || framing.authenticated_length {
+    if cipher.is_aead() {
         options |= 4;
         options |= u8::from(framing.global_padding) << 3;
         options |= u8::from(framing.authenticated_length) << 4;
@@ -2466,6 +2463,43 @@ mod tests {
     }
 
     #[test]
+    fn default_aead_headers_and_chunk_lengths_match_reference_clients() {
+        let key = [0x21; 16];
+        let iv = [0x37; 16];
+        let framing = VmessFramingOptions::default();
+        let target = Endpoint {
+            host: "127.0.0.1".into(),
+            port: 9,
+        };
+        for kind in [BodyCipherKind::Aes128Gcm, BodyCipherKind::ChaCha20Poly1305] {
+            for command in [1, 2, 3] {
+                let sealed =
+                    seal_header(&key, HeaderMode::Aead, &target, command, kind, framing).unwrap();
+                let auth = &sealed.bytes[..16];
+                let nonce = &sealed.bytes[34..42];
+                let header_key = kdf16(&key, &[b"VMess Header AEAD Key", auth, nonce]);
+                let header_iv = kdf12(&key, &[b"VMess Header AEAD Nonce", auth, nonce]);
+                let header = Aes128Gcm::new_from_slice(&header_key)
+                    .unwrap()
+                    .decrypt(
+                        Nonce::from_slice(&header_iv),
+                        Payload {
+                            msg: &sealed.bytes[42..],
+                            aad: auth,
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(header[34], 0x05, "{kind:?}, command {command}");
+            }
+            let mut codec = RecordCodec::new(kind, &key, &iv, &key, &iv, framing);
+            // SHAKE128 of the direction's IV supplies one big-endian u16 per record.
+            for (payload, length) in [(b"abc".as_slice(), [0x0c, 0xf1]), (b"defg", [0x82, 0x2b])] {
+                assert_eq!(&codec.encode(payload).unwrap()[..2], &length);
+            }
+        }
+    }
+
+    #[test]
     fn authenticated_record_framing_rejects_tampering_and_nonce_reuse() {
         let req_key = [0x21; 16];
         let req_iv = [0x37; 16];
@@ -3241,7 +3275,7 @@ mod tests {
     async fn native_vmess_tcp_interoperates_with_sing_box() {
         let binary =
             PathBuf::from(std::env::var_os("PATHCHORD_TEST_SING_BOX").expect("reference engine"));
-        let uuid = "6cbf3f72-3417-4922-bde6-67820d041f25";
+        let uuid = "c8f36fe6-c19c-52d9-a15e-2b211ee3322d";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -3321,7 +3355,7 @@ mod tests {
             ("chacha20-poly1305", both),
         ] {
             let credentials = TransitCredential::new(BTreeMap::from([
-                ("uuid".into(), uuid.into()),
+                ("uuid".into(), "fixture-user".into()),
                 ("security".into(), security.into()),
             ]));
             let mut configured = config.clone();

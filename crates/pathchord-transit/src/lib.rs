@@ -28,6 +28,7 @@ mod hysteria2_adapter;
 mod hysteria2_codec;
 mod native_protocol;
 mod native_transport;
+mod quic_session;
 mod reality_adapter;
 #[allow(dead_code)]
 mod reality_client_hello;
@@ -118,6 +119,33 @@ impl TransitCredential {
     #[must_use]
     pub fn field(&self, name: &str) -> Option<&str> {
         self.fields.get(name).map(String::as_str)
+    }
+
+    /// VMess and VLESS map a non-UUID user ID into the nil UUID namespace.
+    pub(crate) fn v2ray_user_id(&self) -> Result<uuid::Uuid, TransitError> {
+        use sha1::{Digest, Sha1};
+
+        let id = self
+            .field("uuid")
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| TransitError::Unsupported("VMess/VLESS user ID is missing".into()))?;
+        // gofrs/uuid accepts compact and hyphenated UUIDs in both wrappers.
+        let bare = id
+            .strip_prefix("urn:uuid:")
+            .or_else(|| id.strip_prefix('{')?.strip_suffix('}'))
+            .unwrap_or(id);
+        if matches!(bare.len(), 32 | 36)
+            && let Ok(uuid) = uuid::Uuid::parse_str(bare)
+        {
+            return Ok(uuid);
+        }
+        let digest = Sha1::new()
+            .chain_update(uuid::Uuid::nil().as_bytes())
+            .chain_update(id.as_bytes())
+            .finalize();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Ok(uuid::Builder::from_sha1_bytes(bytes).into_uuid())
     }
 
     pub(crate) fn fields(&self) -> BTreeMap<String, String> {
@@ -388,6 +416,34 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn v2ray_user_ids_preserve_uuids_and_hash_the_exact_text() {
+        let parse = |id: &str| {
+            TransitCredential::new(BTreeMap::from([("uuid".into(), id.into())])).v2ray_user_id()
+        };
+        let uuid = uuid::uuid!("6cbf3f72-3417-4922-bde6-67820d041f25");
+        for form in [
+            uuid.to_string(),
+            uuid.simple().to_string(),
+            uuid.urn().to_string(),
+            uuid.braced().to_string(),
+            format!("{{{}}}", uuid.simple()),
+            format!("urn:uuid:{}", uuid.simple()),
+        ] {
+            assert_eq!(parse(&form).unwrap(), uuid);
+        }
+        assert_eq!(
+            parse("fixture-user").unwrap(),
+            uuid::uuid!("c8f36fe6-c19c-52d9-a15e-2b211ee3322d")
+        );
+        assert_eq!(
+            parse(" 空格A ").unwrap(),
+            uuid::uuid!("b7993123-92c2-51f4-aaac-ed963a515b15")
+        );
+        assert!(parse("").is_err());
+        assert!(TransitCredential::default().v2ray_user_id().is_err());
+    }
 
     struct FakeAdapter {
         metadata: TransitMetadata,

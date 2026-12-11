@@ -18,9 +18,10 @@ use quinn::{ClientConfig, Endpoint, RecvStream, SendStream, TransportConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
 
+use crate::quic_session::{Association, Associations, Lease, SessionCache};
 use crate::tuic_codec::{
-    TuicAddress, TuicCredentials, TuicEndpoint, TuicPacket, decode_packet,
-    encode_authenticate_token, encode_connect, encode_dissociate, encode_packet,
+    COMMAND_PACKET, TUIC_VERSION, TuicAddress, TuicCredentials, TuicEndpoint, TuicPacket,
+    decode_packet, encode_authenticate_token, encode_connect, encode_dissociate, encode_packet,
 };
 use crate::{
     AdapterKind, BoxedTransitConnection, BoxedTransitDatagram, ConnectRequest,
@@ -29,6 +30,7 @@ use crate::{
 };
 
 pub(crate) struct TuicAdapter {
+    sessions: SessionCache<TuicSession>,
     metadata: TransitMetadata,
     endpoint: TransitEndpoint,
     credentials: TuicCredentials,
@@ -155,6 +157,7 @@ impl TuicAdapter {
             .clone()
             .unwrap_or_else(|| config.endpoint.host.clone());
         Ok(Self {
+            sessions: SessionCache::default(),
             metadata: TransitMetadata {
                 adapter_id: config.id.as_str().to_owned(),
                 kind: AdapterKind::ExternalProxy {
@@ -176,6 +179,15 @@ impl TuicAdapter {
             heartbeat,
             timeout,
         })
+    }
+
+    async fn lease(&self) -> Result<Lease<TuicSession>, TransitError> {
+        self.sessions
+            .acquire(
+                |session| session.connection.close_reason().is_none(),
+                self.connect_session(),
+            )
+            .await
     }
 
     async fn connect_session(&self) -> Result<TuicSession, TransitError> {
@@ -221,20 +233,46 @@ impl TuicAdapter {
             .await
             .map_err(|_| TransitError::Connection("TUIC handshake timed out".into()))?
             .map_err(|error| TransitError::Connection(format!("TUIC handshake failed: {error}")))?;
+        let mut token = [0_u8; 32];
+        connection
+            .export_keying_material(
+                &mut token,
+                &self.credentials.uuid,
+                self.credentials.password.as_bytes(),
+            )
+            .map_err(|_| TransitError::Protocol("TUIC TLS exporter failed".into()))?;
+        let mut auth = connection
+            .open_uni()
+            .await
+            .map_err(|_| TransitError::Connection("TUIC auth stream failed".into()))?;
+        auth.write_all(&encode_authenticate_token(&self.credentials.uuid, &token))
+            .await
+            .map_err(|_| TransitError::Connection("TUIC auth write failed".into()))?;
+        auth.finish()
+            .map_err(|_| TransitError::Connection("TUIC auth finish failed".into()))?;
         let heartbeat = connection.clone();
         let interval = self.heartbeat;
         let heartbeat_task = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(interval).await;
                 if heartbeat
-                    .send_datagram(crate::tuic_codec::encode_heartbeat())
+                    .send_datagram_wait(crate::tuic_codec::encode_heartbeat())
+                    .await
                     .is_err()
                 {
                     break;
                 }
             }
         });
+        let associations = Arc::new(Associations::default());
+        let reader = spawn_packet_reader(
+            connection.clone(),
+            self.udp_relay,
+            Arc::clone(&associations),
+        );
         Ok(TuicSession {
+            associations,
+            reader,
             connection,
             _endpoint: endpoint,
             heartbeat: heartbeat_task,
@@ -246,25 +284,8 @@ impl TuicAdapter {
         destination: &TransitEndpoint,
     ) -> Result<BoxedTransitConnection, TransitError> {
         timeout(self.timeout, async {
-            let session = self.connect_session().await?;
+            let session = self.lease().await?;
             let connection = &session.connection;
-            let mut token = [0_u8; 32];
-            connection
-                .export_keying_material(
-                    &mut token,
-                    &self.credentials.uuid,
-                    self.credentials.password.as_bytes(),
-                )
-                .map_err(|_| TransitError::Protocol("TUIC TLS exporter failed".into()))?;
-            let mut auth = connection
-                .open_uni()
-                .await
-                .map_err(|_| TransitError::Connection("TUIC auth stream failed".into()))?;
-            auth.write_all(&encode_authenticate_token(&self.credentials.uuid, &token))
-                .await
-                .map_err(|_| TransitError::Connection("TUIC auth write failed".into()))?;
-            auth.finish()
-                .map_err(|_| TransitError::Connection("TUIC auth finish failed".into()))?;
             let endpoint = TuicEndpoint {
                 address: tuic_address(destination)?,
                 port: destination.port,
@@ -335,49 +356,31 @@ impl TransitAdapter for TuicAdapter {
             }));
         }
         timeout(self.timeout, async {
-            let session = self.connect_session().await?;
-            let connection = &session.connection;
-            let mut token = [0_u8; 32];
-            connection
-                .export_keying_material(
-                    &mut token,
-                    &self.credentials.uuid,
-                    self.credentials.password.as_bytes(),
-                )
-                .map_err(|_| TransitError::Protocol("TUIC TLS exporter failed".into()))?;
-            let mut auth = connection
-                .open_uni()
-                .await
-                .map_err(|_| TransitError::Connection("TUIC auth stream failed".into()))?;
-            auth.write_all(&encode_authenticate_token(&self.credentials.uuid, &token))
-                .await
-                .map_err(|_| TransitError::Connection("TUIC auth write failed".into()))?;
-            auth.finish()
-                .map_err(|_| TransitError::Connection("TUIC auth finish failed".into()))?;
             let endpoint = TuicEndpoint {
                 address: tuic_address(&request.destination)?,
                 port: request.destination.port,
             };
-            let mut association = [0_u8; 2];
-            getrandom::fill(&mut association).map_err(|_| {
-                TransitError::Connection("TUIC association ID generation failed".into())
-            })?;
-            let association_id = u16::from_be_bytes(association).max(1);
-            let (incoming_packets, incoming_task) = if self.udp_relay == UdpRelay::Quic {
-                let (receiver, task) = spawn_packet_reader(session.connection.clone());
-                (Some(receiver), Some(task))
-            } else {
-                (None, None)
-            };
+            let (session, association) = self
+                .sessions
+                .acquire_with(
+                    |session| {
+                        if session.connection.close_reason().is_some() {
+                            return None;
+                        }
+                        session.associations.register(u32::from(u16::MAX)).ok()
+                    },
+                    self.connect_session(),
+                )
+                .await?;
             Ok(Box::new(TuicDatagram {
                 session,
                 endpoint,
-                association_id,
+                association,
                 packet_id: 0,
                 relay: self.udp_relay,
                 fragments: FragmentReassembler::default(),
-                incoming_packets,
-                incoming_task,
+                failed: false,
+                dissociating: false,
                 pending_send: None,
                 close_timeout: self.timeout.min(Duration::from_secs(2)),
                 io_timeout: self.timeout,
@@ -466,7 +469,7 @@ fn valid_reply_source(expected: &TuicEndpoint, source: &TuicEndpoint) -> bool {
 struct TuicStream {
     send: SendStream,
     recv: RecvStream,
-    _session: TuicSession,
+    _session: Lease<TuicSession>,
     shutdown: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send>>>,
     shutdown_result: Option<Result<(), (io::ErrorKind, String)>>,
     shutdown_timeout: Duration,
@@ -477,10 +480,13 @@ struct TuicSession {
     connection: quinn::Connection,
     _endpoint: quinn::Endpoint,
     heartbeat: tokio::task::JoinHandle<()>,
+    associations: Arc<Associations>,
+    reader: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for TuicSession {
     fn drop(&mut self) {
+        self.reader.abort();
         self.heartbeat.abort();
         self.connection.close(0_u32.into(), b"closed");
     }
@@ -488,34 +494,50 @@ impl Drop for TuicSession {
 
 #[derive(Debug)]
 struct TuicDatagram {
-    session: TuicSession,
+    session: Lease<TuicSession>,
     endpoint: TuicEndpoint,
-    association_id: u16,
+    association: Association,
     packet_id: u16,
     relay: UdpRelay,
     fragments: FragmentReassembler,
-    incoming_packets: Option<tokio::sync::mpsc::Receiver<QueuedPacket>>,
-    incoming_task: Option<tokio::task::JoinHandle<()>>,
+    failed: bool,
+    dissociating: bool,
     pending_send: Option<tokio::task::JoinHandle<Result<(), TransitError>>>,
     close_timeout: Duration,
     io_timeout: Duration,
 }
 
-#[derive(Debug)]
-struct QueuedPacket {
-    bytes: bytes::Bytes,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
 impl TuicDatagram {
-    async fn read_stream_packet(&mut self) -> Result<bytes::Bytes, TransitError> {
-        self.incoming_packets
-            .as_mut()
-            .expect("QUIC relay has a packet reader")
-            .recv()
+    fn start_dissociate(
+        &mut self,
+        runtime: &tokio::runtime::Handle,
+    ) -> tokio::task::JoinHandle<Result<(), TransitError>> {
+        self.dissociating = true;
+        let connection = self.session.connection.clone();
+        let id = self.association.id as u16;
+        let close_timeout = self.close_timeout;
+        runtime.spawn(async move {
+            timeout(close_timeout, async {
+                let mut stream = connection.open_uni().await.map_err(|_| {
+                    TransitError::Connection("TUIC dissociate stream failed".into())
+                })?;
+                stream
+                    .write_all(&encode_dissociate(id))
+                    .await
+                    .map_err(|_| TransitError::Connection("TUIC dissociate write failed".into()))?;
+                stream.finish().map_err(|_| {
+                    TransitError::Connection("TUIC dissociate finish failed".into())
+                })?;
+                match stream.stopped().await {
+                    Ok(None) => Ok(()),
+                    _ => Err(TransitError::Connection(
+                        "TUIC dissociate acknowledgement failed".into(),
+                    )),
+                }
+            })
             .await
-            .map(|packet| packet.bytes)
-            .ok_or_else(|| TransitError::Connection("TUIC UDP stream receive failed".into()))
+            .map_err(|_| TransitError::Connection("TUIC dissociate timed out".into()))?
+        })
     }
 
     async fn flush_pending_send(&mut self) -> Result<(), TransitError> {
@@ -524,6 +546,9 @@ impl TuicDatagram {
                 .await
                 .map_err(|_| TransitError::Connection("TUIC UDP sender stopped".into()))?;
             self.pending_send = None;
+            if result.is_err() {
+                self.failed = true;
+            }
             result?;
         }
         Ok(())
@@ -532,49 +557,51 @@ impl TuicDatagram {
 
 impl Drop for TuicDatagram {
     fn drop(&mut self) {
-        if let Some(task) = self.incoming_task.take() {
-            task.abort();
-        }
         if let Some(task) = self.pending_send.take() {
             task.abort();
+        }
+        if !self.dissociating
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            drop(self.start_dissociate(&runtime));
         }
     }
 }
 
 fn spawn_packet_reader(
     connection: quinn::Connection,
-) -> (
-    tokio::sync::mpsc::Receiver<QueuedPacket>,
-    tokio::task::JoinHandle<()>,
-) {
+    relay: UdpRelay,
+    associations: Arc<Associations>,
+) -> tokio::task::JoinHandle<()> {
     const MAX_STREAM_PACKET: usize = u16::MAX as usize + 270;
     const MAX_PENDING_STREAMS: usize = 8;
-    const MAX_QUEUED_BYTES: usize = 256 * 1024;
-    let (sender, receiver) = tokio::sync::mpsc::channel(64);
-    let task = tokio::spawn(async move {
-        let budget = Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BYTES));
+    tokio::spawn(async move {
         let mut streams = FuturesUnordered::new();
         loop {
-            tokio::select! {
-                accepted = connection.accept_uni(), if streams.len() < MAX_PENDING_STREAMS => {
-                    let Ok(mut stream) = accepted else { break; };
+            let packet = tokio::select! {
+                result = connection.read_datagram() => {
+                    let Ok(packet) = result else { break };
+                    if relay != UdpRelay::Native { continue }
+                    packet
+                }
+                accepted = connection.accept_uni(), if relay == UdpRelay::Quic && streams.len() < MAX_PENDING_STREAMS => {
+                    let Ok(mut stream) = accepted else { break };
                     streams.push(async move {
                         timeout(Duration::from_secs(5), stream.read_to_end(MAX_STREAM_PACKET)).await
                     });
+                    continue;
                 }
                 Some(result) = streams.next(), if !streams.is_empty() => {
-                    if let Ok(Ok(packet)) = result {
-                        // A full bounded queue drops UDP packets rather than
-                        // blocking all other stream readers indefinitely.
-                        if let Ok(permit) = Arc::clone(&budget).try_acquire_many_owned(packet.len() as u32) {
-                            let _ = sender.try_send(QueuedPacket { bytes: bytes::Bytes::from(packet), _permit: permit });
-                        }
-                    }
+                    let Ok(Ok(packet)) = result else { continue };
+                    packet.into()
                 }
+            };
+            if let Some([TUIC_VERSION, COMMAND_PACKET, hi, lo]) = packet.first_chunk::<4>() {
+                associations.dispatch(u32::from(u16::from_be_bytes([*hi, *lo])), packet);
             }
         }
-    });
-    (receiver, task)
+        associations.close();
+    })
 }
 
 #[derive(Debug, Default)]
@@ -709,6 +736,11 @@ impl FragmentReassembler {
 #[async_trait]
 impl TransitDatagram for TuicDatagram {
     async fn send(&mut self, payload: &[u8]) -> Result<(), TransitError> {
+        if self.failed {
+            return Err(TransitError::Connection(
+                "TUIC UDP association failed".into(),
+            ));
+        }
         let io_timeout = self.io_timeout;
         let result = timeout(io_timeout, async {
             if self.relay == UdpRelay::Quic {
@@ -718,7 +750,7 @@ impl TransitDatagram for TuicDatagram {
                 return Err(unsupported("TUIC UDP packet exceeds the protocol limit"));
             }
             let template = TuicPacket {
-                association_id: self.association_id,
+                association_id: self.association.id as u16,
                 packet_id: self.packet_id,
                 fragment_total: 1,
                 fragment_id: 0,
@@ -759,7 +791,8 @@ impl TransitDatagram for TuicDatagram {
                             .map_err(|error| unsupported(error.to_string()))?;
                         self.session
                             .connection
-                            .send_datagram(encoded)
+                            .send_datagram_wait(encoded)
+                            .await
                             .map_err(|_| {
                                 TransitError::Connection("TUIC UDP datagram send failed".into())
                             })?;
@@ -774,7 +807,6 @@ impl TransitDatagram for TuicDatagram {
                     let mut stream = self.session.connection.open_uni().await.map_err(|_| {
                         TransitError::Connection("TUIC UDP stream open failed".into())
                     })?;
-                    let connection = self.session.connection.clone();
                     self.pending_send = Some(tokio::spawn(async move {
                         let operation = async {
                             stream.write_all(&packet).await.map_err(|_| {
@@ -787,7 +819,7 @@ impl TransitDatagram for TuicDatagram {
                         match timeout(io_timeout, operation).await {
                             Ok(result) => result,
                             Err(_) => {
-                                connection.close(0_u32.into(), b"UDP send timeout");
+                                let _ = stream.reset(0u32.into());
                                 Err(TransitError::Connection("TUIC UDP send timed out".into()))
                             }
                         }
@@ -803,9 +835,7 @@ impl TransitDatagram for TuicDatagram {
                 if let Some(task) = self.pending_send.take() {
                     task.abort();
                 }
-                self.session
-                    .connection
-                    .close(0_u32.into(), b"UDP send timeout");
+                self.failed = true;
                 Err(TransitError::Connection("TUIC UDP send timed out".into()))
             }
         }
@@ -813,23 +843,13 @@ impl TransitDatagram for TuicDatagram {
 
     async fn receive(&mut self) -> Result<Vec<u8>, TransitError> {
         loop {
-            let packet = match self.relay {
-                UdpRelay::Native => {
-                    self.session.connection.read_datagram().await.map_err(|_| {
-                        TransitError::Connection("TUIC UDP datagram receive failed".into())
-                    })?
-                }
-                UdpRelay::Quic => self.read_stream_packet().await?,
-            };
-            if packet == crate::tuic_codec::encode_heartbeat() {
-                continue;
-            }
-            let packet = decode_packet(&packet).map_err(|error| unsupported(error.to_string()))?;
-            if packet.association_id != self.association_id {
-                return Err(TransitError::Protocol(
-                    "TUIC UDP association ID mismatch".into(),
+            if self.failed {
+                return Err(TransitError::Connection(
+                    "TUIC UDP association failed".into(),
                 ));
             }
+            let packet = self.association.receive().await?;
+            let packet = decode_packet(&packet).map_err(|error| unsupported(error.to_string()))?;
             if !matches!(packet.endpoint.address, TuicAddress::None)
                 && !valid_reply_source(&self.endpoint, &packet.endpoint)
             {
@@ -844,36 +864,12 @@ impl TransitDatagram for TuicDatagram {
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), TransitError> {
-        let close_timeout = self.close_timeout;
-        timeout(close_timeout, async {
-            self.flush_pending_send().await?;
-            let mut command =
-                self.session.connection.open_uni().await.map_err(|_| {
-                    TransitError::Connection("TUIC dissociate stream failed".into())
-                })?;
-            command
-                .write_all(&encode_dissociate(self.association_id))
-                .await
-                .map_err(|_| TransitError::Connection("TUIC dissociate write failed".into()))?;
-            command
-                .finish()
-                .map_err(|_| TransitError::Connection("TUIC dissociate finish failed".into()))?;
-            if command
-                .stopped()
-                .await
-                .map_err(|_| {
-                    TransitError::Connection("TUIC dissociate acknowledgement failed".into())
-                })?
-                .is_some()
-            {
-                return Err(TransitError::Connection(
-                    "TUIC dissociate was stopped by peer".into(),
-                ));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| TransitError::Connection("TUIC dissociate timed out".into()))?
+        timeout(self.close_timeout, self.flush_pending_send())
+            .await
+            .map_err(|_| TransitError::Connection("TUIC UDP pending send timed out".into()))??;
+        self.start_dissociate(&tokio::runtime::Handle::current())
+            .await
+            .map_err(|_| TransitError::Connection("TUIC dissociate cancelled".into()))?
     }
 }
 impl AsyncRead for TuicStream {

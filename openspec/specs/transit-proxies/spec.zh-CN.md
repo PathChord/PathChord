@@ -305,6 +305,68 @@ Session 复用行为，每个 Session 同时只允许一个活跃 Stream。
 - **WHEN** 打开 UoT v2 UDP association
 - **THEN** 适配器使用与 TCP 共享的池租用或创建 AnyTLS Session，打开一个 Stream，并在等待成功的 SYNACK 前发送 UoT v2 请求
 
+### Requirement: Preserve accepted source semantics
+
+Transit SHALL 在准备导入节点时保留来源特有的传输选择、能力默认值、时间单位、TLS 身份和认证行为。
+
+#### Scenario: A supported Clash node omits UDP
+
+- **WHEN** Clash SOCKS5、Shadowsocks、VMess、VLESS、Trojan 或 AnyTLS 节点省略 `udp`
+- **THEN** 其适配器不公布普通 UDP 能力
+
+#### Scenario: A Clash node selects a transport-specific default
+
+- **WHEN** Clash TUIC 节点省略 ALPN，Clash gRPC 节点省略服务名，或 Clash VLESS、VMess WSS 节点只指定 Host 而未指定 TLS 服务名
+- **THEN** 客户端分别提供 h3、调用 GunService、或使用 WebSocket Host 验证 TLS
+
+#### Scenario: A Clash node selects an HTTP carrier
+
+- **WHEN** 受支持的 Clash VLESS 或 VMess 节点选择 HTTP 或 h2
+- **THEN** HTTP 版本由传输选择决定，与 TLS 独立，HTTP/1 客户端在等待响应之前发送首段负载
+
+#### Scenario: An old normalization is restored from cache
+
+- **WHEN** 缓存的节点早于这些来源专用默认值
+- **THEN** 准入要求从配置的来源成功刷新
+
+### Requirement: Match native client wire defaults
+
+受支持的适配器 SHALL 保留参考客户端对数据包标识、已认证握手元数据、长度掩码和填充规则的默认值。
+
+#### Scenario: A peer supplies a multi-part AnyTLS padding rule
+
+- **WHEN** 选定的规则包含多个目标长度和检查标记
+- **THEN** 客户端按顺序对剩余字节执行各项规则
+
+#### Scenario: An SS2022 client sends its first datagram
+
+- **WHEN** 已认证的 UDP 关联发送首包
+- **THEN** 包标识为零，后续发送单调递增
+
+#### Scenario: VMess and VLESS use reference client identities
+
+- **WHEN** 非空用户 ID 无法解析为 UUID
+- **THEN** VMess 和 VLESS 在 nil 命名空间中使用原始 UTF-8 字节派生 UUIDv5
+
+#### Scenario: An AEAD VMess or REALITY handshake uses default options
+
+- **WHEN** VMess 选择 AEAD body 或客户端构造 REALITY proof
+- **THEN** VMess 默认启用分块长度掩码，REALITY proof 声明客户端版本 1.8.2
+
+### Requirement: Share authenticated QUIC connections
+
+每个 Hysteria2 或 TUIC 适配器 SHALL 在独立 TCP 流与 UDP 关联间复用健康的已认证连接，最多保留一条空闲连接，最多 60 秒。
+
+#### Scenario: Consecutive requests reach the same node
+
+- **WHEN** 新 flow 开始且该适配器有健康的可复用连接
+- **THEN** 使用该连接，各 flow 的数据和关闭操作相互独立
+
+#### Scenario: The last flow closes
+
+- **WHEN** 没有剩余 flow 且空闲期限已到
+- **THEN** 适配器释放连接及其心跳和接收任务
+
 ## Detailed contract
 
 本文档定义节点连接语义、订阅规范化、provider 展开及用量元数据。
@@ -351,6 +413,10 @@ REALITY 使用 Vision。未启用 multiplex 时数据报使用 XUDP；启用受�
 数据及时到达时，第一个 Vision 请求和上行帧共用带填充的外层 TLS 记录。空闲连接在有界延迟后
 发送带填充的空帧；完整 CONTINUE 帧之后的 EOF 是有效的流结束。
 
+对于 VLESS 和 VMess，非空且不能解析为 UUID 的用户 ID 使用原始 UTF-8 字节在 nil 命名空间中派生 UUIDv5。
+REALITY proof 声明版本 1.8.2。VMess AEAD body 默认启用分块流和长度掩码（请求选项 0x05）。
+每个方向以其 IV 初始化 SHAKE128 流生成长度掩码；启用认证长度时使用对应的 AEAD 编码。
+
 VMess `globalPadding` 和 `authenticatedLength` 仅在 AEAD 正文密码下接受。长度认证的线协议
 以请求 key 和 IV 派生两个方向的长度密钥和 nonce 序列，因此对端会跨方向重复使用同一组
 key/nonce。每个方向必须在自身记录计数器回卷前停止。
@@ -382,6 +448,13 @@ Salamander salt；短头包不填充，已超过最大值的分片也不额外�
 Hysteria2 `up_mbps` 和 `down_mbps` 是可选的非负整数 Mbps 值；无效值和转换为字节每秒时
 溢出的值在准备阶段被拒绝。每 Mbps 等于 125,000 字节每秒，缺省值为零。`down_mbps` 作为
 客户端接收速率提示在请求的 `Hysteria-CC-RX` 中发送；零表示未知，服务端可以忽略该提示。
+
+Hysteria2 认证填充为 256–2047 个随机字节，TCP 请求填充为 64–511 个字节。
+Hysteria2 和 TUIC 的同一适配器复用健康的已认证 QUIC 连接，按关联分发数据报，并在空闲 60 秒后释放连接。
+复用期间 Hysteria2 每十秒执行 QUIC 保活。单个流关闭时，其他流保持工作。TUIC native DATAGRAM 负载和心跳遵循本地发送队列背压。
+每个关联最多排队 64 个入站包、256 KiB，每条连接的共享预算为 4 MiB。
+队列已满时丢弃到达的数据报；其他关联可在剩余共享预算内继续接收。
+一条仍存活的连接不重复使用已分配的关联标识。
 
 Hysteria2 使用 `h3` ALPN 进行 HTTP/3 认证。显式 ALPN 列表含有其他协议时，适配器在准备阶段拒绝该配置。
 
@@ -422,8 +495,8 @@ TLS、Host、path、经过验证的头、配置的证书及 pin 校验，以及�
 空闲 Session 继续处理对端控制帧。
 
 在打开首个 Stream 前，Session 发送带填充的认证记录和 `cmdSettings`，其中包含协议版本
-2、客户端标识以及创建 Session 时采用的填充方案的小写 MD5 摘要。初始方案为官方默认方案。
-写入端按有界的分包规则使用 waste 帧进行填充。适配器验证 `cmdServerSettings`，并将有效的
+2、客户端标识以及创建 Session 时采用的填充方案的小写 MD5 摘要。初始方案为官方默认方案。认证填充为零字节，其长度必须能用无符号 16 位字段表示。
+写入端在方案停止前按顺序执行各个长度目标和检查标记，分割剩余负载并按目标发送 waste 帧。适配器验证 `cmdServerSettings`，并将有效的
 `cmdUpdatePaddingScheme` 更新原子应用于后续 Session。打开 Stream 时发送 SYN 和目标
 地址，随后等待成功的 SYNACK。UoT v2 还会在等待 SYNACK 前发送 association 请求。
 
@@ -439,7 +512,7 @@ heartbeat 回复失败、ALERT 和失败的 SYNACK 都会使 Session 退出。�
 | 字段 | 默认值与含义 |
 | --- | --- |
 | `tls` | 缺省；TLS 对象，字段为 `enabled`、`serverName`、`insecure`、有序 `truststore`、`alpn`、`certificates`、`certificateSha256`、`clientCertificates`、`clientKeyField`、`clientHelloFingerprint`、`reality` |
-| `transport` | 缺省；对象，字段为 `type`、`path`、`hosts`、`headers`、`serviceName`、`maxEarlyDataBytes`、`earlyDataHeaderName` |
+| `transport` | 缺省；对象，字段为 `type`、`path`、`hosts`、`headers`、`httpRequest`、`serviceName`、`maxEarlyDataBytes`、`earlyDataHeaderName` |
 | `headers` | `{}`；非秘密 HTTP CONNECT 头 |
 | `udp` | 缺省；使用适配器能力；`false` 禁用普通 UDP 转发 |
 | `udpOverTcpVersion` | 缺省；SOCKS5 或 Shadowsocks UDP-over-TCP 版本 `1` 或 `2`；与 `udp: false` 不兼容 |
@@ -480,12 +553,16 @@ TLS 布尔值默认 `false`；truststore 默认 `["system"]`，`certificates`、
 pin 仍必须匹配。Reality 使用 `publicKey` 和 `shortId`；`clientHelloFingerprint` 需要实现所请求
 ClientHello profile 的适配器。`insecure` 是显式证书验证选项，不得在验证失败后自动采用。
 
-传输 `type` 为 `tcp`、`ws`、`grpc`、`http`、`httpupgrade`、`quic` 或 `xhttp`；模型接受该值
-不表示原生适配器支持它。普通 TCP 不接受 HTTP 传输参数。`http` 传输支持 VLESS、VMess 和 Trojan，
-可配置 path、最多一个 Host 和经过验证的头。未启用 TLS 时使用 HTTP/1.1 PUT，启用 TLS 时使用
-带 `h2` ALPN 的 HTTP/2 PUT；对端响应状态必须为 200。默认 path 为 `/`；未配置 Host 时，明文
-传输使用端点 host，TLS 传输使用 `www.example.com`。冲突的 Host 值、多个 host、service-name
-或 early-data 选项以及由帧控制的头均会被拒绝。Trojan 仍然要求 TLS。V2Ray `quic` 传输用于
+传输 `type` 为 `tcp`、`ws`、`grpc`、`http`、`http1`、`h2`、`httpupgrade`、`quic` 或 `xhttp`，各适配器验证受支持的组合。
+VLESS、VMess 和 Trojan 的 `http` 在明文上使用 HTTP/1.1，有 TLS 时使用 HTTP/2。
+`http1` 和 `h2` 固定 HTTP 版本，可使用明文或 TLS；Trojan 要求 TLS。HTTP/2 使用 TLS 时协商 h2。
+`http` 和 `h2` 默认 PUT，`http1` 默认 GET；`http` 和 `http1` 可用 `httpRequest.method` 覆盖。
+默认路径为 `/`。无显式 Host 时 HTTP/2 使用 `www.example.com`，HTTP/1 使用节点端点主机。
+客户端为每条连接选择 Host。`http1` 可用 `httpRequest.paths` 取代 `path` 并从 `httpRequest.headerValues` 中为每个头选值（每列表最多 16 项）。
+两个头映射中的名称必须唯一。相互冲突的 Host、帧控制头、service-name 或 early-data 选项会被拒绝。
+HTTP/1 可以在收到 200 响应前发送首段负载；`http1` 使用 Content-Length 指定首段负载的长度。
+
+V2Ray `quic` 传输用于
 VLESS、VMess 和 Trojan 时要求 TLS；未配置 ALPN 时使用 `h3`，显式配置的 ALPN 保持原样。
 REALITY、Vision、ClientHello 指纹和其他未消费的传输参数会被拒绝，不会静默更改。
 HTTPUpgrade 支持在 TCP
@@ -534,7 +611,7 @@ h2mux 为 `2`）、padding 标志 `1`、大端 `u16` padding 长度及相应数�
 | `vmess` | `uuid`、`security` 或等价 `cipher`、`alter_id` |
 | `trojan`、`anytls` | `password`；Trojan-Go SS 加密还使用私有 `trojan_go_ss_method` 和 `trojan_go_ss_password` 字段 |
 | `hysteria` | `auth` 或 `password`、`up_mbps`、`down_mbps`、`obfs`、`server_ports`、`hop_interval` |
-| `hysteria2` | `password` 或等价的 `auth`、`obfs`、`obfs_password`、`gecko_min_packet_size`、`gecko_max_packet_size`、`server_ports`、`hop_interval`、`up_mbps`、`down_mbps` |
+| `hysteria2` | `password` 或等价的 `auth`、`obfs`、`obfs_password`、`gecko_min_packet_size`、`gecko_max_packet_size`、`server_ports`、`hop_interval`、`up_mbps`、`down_mbps`；Clash 导入可保留精确的 `up_bytes_per_second`、`down_bytes_per_second`、`hop_interval_max` |
 | `tuic` | `uuid`、`password`、`congestion_control`、`udp_relay_mode`、`heartbeat`、`zero_rtt_handshake`、`udp_over_stream` |
 | `ssh` | `username`、`password`、`private_key`、`private_key_passphrase`、`host_key` |
 | `shadowtls` | `password`、`version` |
@@ -572,6 +649,13 @@ v2ray-plugin WebSocket 模式；UDP 使用普通 Shadowsocks 数据报，显式�
 `singbox` 到 `sing_box`；`quantumult_x` 和 `quantumult-x` 到 `quantumult`。导入只规范化节点
 定义，不导入其他工具的路由规则、组、脚本或完整应用配置。识别分享链接格式不得表示其节点
 协议可用。
+Clash 的 SOCKS5、SS、VLESS、VMess、Trojan、AnyTLS 在省略 `udp` 时默认关闭普通 UDP。
+Clash TUIC 省略 ALPN 时提供 h3，`heartbeat-interval` 的单位是毫秒（零表示十秒）。
+Clash Hysteria2 将数字速率解释为 Mbps，带十进制 bit/s 或 byte/s 单位的速率保留到字节每秒；
+可用端口范围提供端点端口。Clash 端口切换间隔以秒为单位，下限为零时取 30 秒，非零下限至少为五秒。若配置区间，每次切换重新采样。Clash VLESS/VMess 的 `network: http` 选择 `http1`，`network: h2` 选择 `h2`。
+WSS 省略 TLS 服务名时，使用显式 WebSocket Host 作为 TLS 身份。Clash gRPC 默认服务名为 `GunService`，显式绝对 RPC 路径保持原样。Clash h2 发送 `Accept-Encoding: identity`。
+sing-box HTTP 配有用户名但省略密码时使用空密码；Clash 仅在两个字段均非空时发送 HTTP Basic 认证。
+
 Clash VLESS 省略 `packet-encoding` 或将其设为空，以及 sing-box VLESS 省略
 `packet_encoding` 时默认使用 XUDP；启用 multiplex 时使用其 UDP 帧。sing-box 中显式空值
 仅在既不使用 Vision 也不使用 multiplex 时表示普通 VLESS UDP；启用 multiplex 时使用其自身帧。
@@ -590,7 +674,7 @@ Vision 与显式空值的组合不可用。手写原生 VLESS 节点不启用 mu
 凭据值。根请求与所有引用的 HTTP provider 使用同一有效 User-Agent，未配置时默认为
 `clash.meta`。旧版本中未绑定 User-Agent 的缓存无法证明其来源身份，不得发布。
 
-来源绑定的规范化节点缓存使用 envelope 版本 `3` 和规范原生选项名。版本 2 的规范化缓存或包含任一退役原生选项路径的缓存都不兼容：必须返回有界、脱敏的 `cache_incompatible` 诊断，且不得从该缓存发布节点。加载器不得安装原生别名、丢弃字段、替换为默认值、部分解码节点或猜测私有凭据内容来继续使用不兼容缓存。版本 1 缓存仍属于无法验证来源的缓存，MUST NOT 发布。
+来源绑定的规范化节点缓存使用 envelope 版本 `4` 和来源专用的默认值。版本 2 或 3 的规范化缓存或包含任一退役原生选项路径的缓存都不兼容：必须返回有界、脱敏的 `cache_incompatible` 诊断，且不得从该缓存发布节点。加载器不得安装原生别名、丢弃字段、替换为默认值、部分解码节点或猜测私有凭据内容来继续使用不兼容缓存。版本 1 缓存仍属于无法验证来源的缓存，MUST NOT 发布。
 
 拒绝不兼容缓存后，如果当前来源及生命周期下存在独立有效的活动快照，可以在有界认证刷新期间继续使用该快照。冷启动时若无该快照且来源离线，订阅保持不可用。刷新必须保留凭据 origin 和获取预算边界，并经过常规规范化、校验与适配器准备后才能发布。缓存加载、保留快照和过期刷新工作均不得复活已禁用、已删除、已替换来源或命中 tombstone 的节点。
 
@@ -619,11 +703,10 @@ provider 不得收到该凭据。重定向处理必须保留此凭据边界。Pr
 
 ### UDP 路由边界
 
-普通 direct、SOCKS5 和 SS 路由可以使用原生 UDP 转发，包括 SS2022 数据报 Session 状态。
+普通 direct、SOCKS5 和 SS 路由可以使用原生 UDP 转发，包括 SS2022 数据报 Session 状态。SS2022 客户端每个 Session 从包序号 0 开始。对每个服务端 Session，接收端接受落后最高序号至多 8128 的未见包，跳过重复包及更旧的包，保持 UDP 关联。
 SOCKS5 relay 回复必须验证，TCP 控制连接必须持有到 Association 关闭。禁用节点 UDP 后必须
 阻止新的普通 UDP Association。SOCKS 和 Shadowsocks UDP-over-TCP 将数据报封装在配置的代理
-TCP 流中；配置 TLS 或 TCP 插件时也经过相应层。TLS SOCKS 节点不得静默发送明文 UDP；不支持的 `udp: true`
-组合必须拒绝。
+TCP 流中；配置 TLS 或 TCP 插件时也经过相应层。Clash SOCKS5 显式设置 `tls: true` 和 `udp: true` 时，普通 UDP ASSOCIATE 使用经过验证的 TLS 控制连接和独立的 UDP relay。其他 TLS SOCKS 节点需要显式 UoT 才能中继 UDP。
 TUIC `udp_over_stream` 在经过认证的 QUIC stream 上使用 UoT v2，不能与显式
 `udp_relay_mode` 同时配置。对端可施加小于协议 65,535 字节上限的数据包限制；不得静默截断。
 

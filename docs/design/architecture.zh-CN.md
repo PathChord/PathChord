@@ -140,6 +140,9 @@ Egress 的有效容量是全局 scheduler/resource 估计值，受配置 wire �
 保持不可用，且不拥有 PathChord 授权或密码状态。[Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)定义受支持
 文档类型、provider 展开及用量事实。
 
+Hysteria2 和 TUIC 在各自的 Transit 适配器内复用健康的已认证 QUIC 连接。
+TCP 流和 UDP 关联各自独立关闭，节点可以在 60 秒内再次使用空闲连接。
+
 AnyTLS Transit Proxy 通过节点范围内的池为 TCP 和 UoT v2 UDP 复用健康的 TLS Session，
 每个 AnyTLS Session 同时承载一个活跃 Stream。这些传输状态独立于 PathChord Session
 及其每条 Path 的密码状态。池和失败语义由 Transit Proxy 契约定义。

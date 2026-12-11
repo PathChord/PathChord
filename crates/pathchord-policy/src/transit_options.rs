@@ -204,6 +204,8 @@ pub struct TransitTransport {
     pub kind: String,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_request: Option<Box<TransitHttpRequest>>,
     #[serde(default, rename = "hosts")]
     pub host: Vec<String>,
     #[serde(default)]
@@ -216,12 +218,24 @@ pub struct TransitTransport {
     pub early_data_header_name: Option<String>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransitHttpRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub header_values: BTreeMap<String, Vec<String>>,
+}
+
 impl std::fmt::Debug for TransitTransport {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("TransitTransport")
             .field("type", &self.kind)
             .field("path", &self.path.as_ref().map(|_| "<redacted>"))
+            .field("has_http_request", &self.http_request.is_some())
             .field("hosts", &self.host)
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("service_name", &self.service_name)
@@ -253,20 +267,22 @@ impl TransitOptions {
         fn bounded(value: &str, maximum: usize) -> bool {
             value.len() <= maximum && !value.chars().any(char::is_control)
         }
+        fn valid_header_name(name: &str) -> bool {
+            !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+                && !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "proxy-authorization" | "authorization"
+                )
+        }
         fn headers(values: &BTreeMap<String, String>) -> bool {
             values.len() <= 128
-                && values.iter().all(|(name, value)| {
-                    !name.is_empty()
-                        && name.len() <= 128
-                        && name.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
-                        })
-                        && bounded(value, 8192)
-                        && !matches!(
-                            name.to_ascii_lowercase().as_str(),
-                            "proxy-authorization" | "authorization"
-                        )
-                })
+                && values
+                    .iter()
+                    .all(|(name, value)| valid_header_name(name) && bounded(value, 8192))
         }
         if !headers(&self.headers) {
             return Err("options.headers contains invalid, secret, or excessive fields");
@@ -325,8 +341,31 @@ impl TransitOptions {
         if let Some(transport) = &self.transport
             && (!matches!(
                 transport.kind.as_str(),
-                "tcp" | "ws" | "grpc" | "http" | "httpupgrade" | "quic" | "xhttp"
+                "tcp" | "ws" | "grpc" | "http" | "http1" | "h2" | "httpupgrade" | "quic" | "xhttp"
             ) || !headers(&transport.headers)
+                || transport.http_request.as_ref().is_some_and(|request| {
+                    !matches!(transport.kind.as_str(), "http" | "http1")
+                        || request
+                            .method
+                            .as_ref()
+                            .is_some_and(|method| method.is_empty() || !bounded(method, 64))
+                        || (!request.paths.is_empty() || !request.header_values.is_empty())
+                            && transport.kind != "http1"
+                        || !request.paths.is_empty() && transport.path.is_some()
+                        || request.paths.len() > 16
+                        || request.paths.iter().any(|path| !bounded(path, 8192))
+                        || transport.headers.len() + request.header_values.len() > 128
+                        || request.header_values.iter().any(|(name, values)| {
+                            !valid_header_name(name)
+                                || matches!(
+                                    name.to_ascii_lowercase().as_str(),
+                                    "cookie" | "set-cookie"
+                                )
+                                || values.is_empty()
+                                || values.len() > 16
+                                || values.iter().any(|value| !bounded(value, 8192))
+                        })
+                })
                 || transport.host.len() > 16
                 || transport
                     .host

@@ -4,18 +4,19 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use shadowsocks::ProxySocket;
 use shadowsocks::config::ServerConfig;
 use shadowsocks::context::SharedContext;
 use shadowsocks::relay::socks5::Address;
 use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket, lookup_host};
+use tokio::net::{UdpSocket, lookup_host};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::{
-    BoxedTransitDatagram, Endpoint, TransitDatagram, TransitError, connect_tcp_endpoint,
+    BoxedTransitConnection, BoxedTransitDatagram, Endpoint, TransitDatagram, TransitError,
     validate_destination,
 };
 
@@ -94,90 +95,86 @@ impl TransitDatagram for DirectDatagram {
     }
 }
 
-#[derive(Debug)]
 struct SocksDatagram {
     socket: UdpSocket,
-    control: TcpStream,
+    control: BoxedTransitConnection,
     destination: Endpoint,
     header: Vec<u8>,
 }
 
+impl std::fmt::Debug for SocksDatagram {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksDatagram").finish_non_exhaustive()
+    }
+}
+
 pub(crate) async fn socks5_connect_udp(
-    proxy: &Endpoint,
+    mut control: BoxedTransitConnection,
+    peer: SocketAddr,
     credentials: Option<&(String, String)>,
     destination: &Endpoint,
-    connect_timeout: Duration,
 ) -> Result<BoxedTransitDatagram, TransitError> {
-    validate_destination(destination)?;
-    timeout(connect_timeout, async {
-        let mut control = connect_tcp_endpoint(proxy, connect_timeout).await?;
-        authenticate_socks(&mut control, credentials).await?;
-        let peer = control
-            .peer_addr()
-            .map_err(|_| connection("SOCKS5 control peer is unavailable"))?;
-        // The relay learns the actual UDP source rather than assuming the TCP
-        // source port or a private endpoint survives NAT unchanged.
-        let associate: &[u8] = if peer.is_ipv4() {
-            &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]
-        } else {
-            &[
-                5, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ]
-        };
-        control
-            .write_all(associate)
-            .await
-            .map_err(|_| connection("SOCKS5 UDP ASSOCIATE write failed"))?;
-        let mut response = [0; 4];
-        control
-            .read_exact(&mut response)
-            .await
-            .map_err(|_| protocol("SOCKS5 UDP ASSOCIATE response is truncated"))?;
-        if response[..3] != [5, 0, 0] {
-            return Err(protocol("SOCKS5 proxy rejected UDP ASSOCIATE"));
-        }
-        let relay = read_socks_address(&mut control, response[3]).await?;
-        let relay = match relay.host.parse::<IpAddr>() {
-            Ok(ip) => SocketAddr::new(if ip.is_unspecified() { peer.ip() } else { ip }, relay.port),
-            Err(_) => lookup_host((relay.host.as_str(), relay.port))
-                .await
-                .map_err(|_| connection("SOCKS5 relay name resolution failed"))?
-                .find(|address| address.is_ipv4() == peer.is_ipv4())
-                .ok_or_else(|| connection("SOCKS5 relay has no compatible address"))?,
-        };
-        if relay.port() == 0
-            || relay.ip().is_unspecified()
-            || relay.ip().is_multicast()
-            || relay.ip() == IpAddr::V4(Ipv4Addr::BROADCAST)
-        {
-            return Err(protocol("SOCKS5 relay endpoint is invalid"));
-        }
-        let socket = UdpSocket::bind(if relay.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        })
+    authenticate_socks(&mut control, credentials).await?;
+    // The relay learns the actual UDP source rather than assuming the TCP
+    // source port or a private endpoint survives NAT unchanged.
+    let associate: &[u8] = if peer.is_ipv4() {
+        &[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]
+    } else {
+        &[
+            5, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+    };
+    control
+        .write_all(associate)
         .await
-        .map_err(|_| connection("SOCKS5 UDP socket bind failed"))?;
-        socket
-            .connect(relay)
+        .map_err(|_| connection("SOCKS5 UDP ASSOCIATE write failed"))?;
+    let mut response = [0; 4];
+    control
+        .read_exact(&mut response)
+        .await
+        .map_err(|_| protocol("SOCKS5 UDP ASSOCIATE response is truncated"))?;
+    if response[..3] != [5, 0, 0] {
+        return Err(protocol("SOCKS5 proxy rejected UDP ASSOCIATE"));
+    }
+    let relay = read_socks_address(&mut control, response[3]).await?;
+    let relay = match relay.host.parse::<IpAddr>() {
+        Ok(ip) => SocketAddr::new(if ip.is_unspecified() { peer.ip() } else { ip }, relay.port),
+        Err(_) => lookup_host((relay.host.as_str(), relay.port))
             .await
-            .map_err(|_| connection("SOCKS5 relay connection failed"))?;
-        let mut header = vec![0, 0, 0];
-        encode_address(destination, &mut header)?;
-        Ok(Box::new(SocksDatagram {
-            socket,
-            control,
-            destination: destination.clone(),
-            header,
-        }) as BoxedTransitDatagram)
+            .map_err(|_| connection("SOCKS5 relay name resolution failed"))?
+            .find(|address| address.is_ipv4() == peer.is_ipv4())
+            .ok_or_else(|| connection("SOCKS5 relay has no compatible address"))?,
+    };
+    if relay.port() == 0
+        || relay.ip().is_unspecified()
+        || relay.ip().is_multicast()
+        || relay.ip() == IpAddr::V4(Ipv4Addr::BROADCAST)
+    {
+        return Err(protocol("SOCKS5 relay endpoint is invalid"));
+    }
+    let socket = UdpSocket::bind(if relay.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
     })
     .await
-    .map_err(|_| connection("SOCKS5 UDP handshake timed out"))?
+    .map_err(|_| connection("SOCKS5 UDP socket bind failed"))?;
+    socket
+        .connect(relay)
+        .await
+        .map_err(|_| connection("SOCKS5 relay connection failed"))?;
+    let mut header = vec![0, 0, 0];
+    encode_address(destination, &mut header)?;
+    Ok(Box::new(SocksDatagram {
+        socket,
+        control,
+        destination: destination.clone(),
+        header,
+    }) as BoxedTransitDatagram)
 }
 
 async fn authenticate_socks(
-    control: &mut TcpStream,
+    control: &mut BoxedTransitConnection,
     credentials: Option<&(String, String)>,
 ) -> Result<(), TransitError> {
     if credentials.is_some_and(|(username, password)| {
@@ -223,7 +220,10 @@ async fn authenticate_socks(
     Ok(())
 }
 
-async fn read_socks_address(control: &mut TcpStream, kind: u8) -> Result<Endpoint, TransitError> {
+async fn read_socks_address(
+    control: &mut BoxedTransitConnection,
+    kind: u8,
+) -> Result<Endpoint, TransitError> {
     let host = match kind {
         1 => {
             let mut address = [0; 4];
@@ -340,9 +340,8 @@ impl TransitDatagram for SocksDatagram {
     async fn send(&mut self, payload: &[u8]) -> Result<(), TransitError> {
         check_payload(payload, self.header.len())?;
         let mut probe = [0; 1];
-        match self.control.try_read(&mut probe) {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            _ => return Err(connection("SOCKS5 UDP control connection closed")),
+        if self.control.read(&mut probe).now_or_never().is_some() {
+            return Err(connection("SOCKS5 UDP control connection closed"));
         }
         let mut packet = self.header.clone();
         packet.extend_from_slice(payload);
@@ -385,35 +384,47 @@ impl TransitDatagram for SocksDatagram {
     }
 }
 
-#[derive(Debug, Default)]
+const REPLAY_BLOCKS: usize = 128;
+const REPLAY_DISTANCE: u64 = (REPLAY_BLOCKS as u64 - 1) * 64;
+
+#[derive(Debug)]
 struct ReplayWindow {
-    highest: Option<u64>,
-    seen: u64,
+    highest: u64,
+    seen: [u64; REPLAY_BLOCKS],
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            highest: 0,
+            seen: [0; REPLAY_BLOCKS],
+        }
+    }
 }
 
 impl ReplayWindow {
     fn accept(&mut self, packet: u64) -> bool {
-        let Some(highest) = self.highest else {
-            self.highest = Some(packet);
-            self.seen = 1;
-            return true;
-        };
-        if packet > highest {
-            let distance = packet - highest;
-            self.seen = if distance >= 64 {
-                1
-            } else {
-                (self.seen << distance) | 1
-            };
-            self.highest = Some(packet);
-            return true;
-        }
-        let distance = highest - packet;
-        if distance >= 64 || self.seen & (1 << distance) != 0 {
+        if self.highest.saturating_sub(packet) > REPLAY_DISTANCE {
             return false;
         }
-        self.seen |= 1 << distance;
-        true
+        let block = packet / 64;
+        if packet > self.highest {
+            let previous_block = self.highest / 64;
+            let advance = block - previous_block;
+            if advance >= REPLAY_BLOCKS as u64 {
+                self.seen.fill(0);
+            } else {
+                for next in previous_block + 1..=block {
+                    self.seen[next as usize % REPLAY_BLOCKS] = 0;
+                }
+            }
+            self.highest = packet;
+        }
+        let word = &mut self.seen[block as usize % REPLAY_BLOCKS];
+        let mask = 1 << (packet % 64);
+        let unseen = *word & mask == 0;
+        *word |= mask;
+        unseen
     }
 }
 
@@ -469,7 +480,7 @@ struct ShadowsocksDatagram {
     aead_2022: bool,
     client_session_id: u64,
     server_sessions: ServerSessions,
-    packet_id: u64,
+    next_packet_id: Option<u64>,
 }
 
 pub(crate) async fn ss_connect_udp(
@@ -497,7 +508,7 @@ pub(crate) async fn ss_connect_udp(
         aead_2022: server.method().is_aead_2022(),
         client_session_id: u64::from_be_bytes(identifier),
         server_sessions: ServerSessions::default(),
-        packet_id: 0,
+        next_packet_id: Some(0),
     }))
 }
 
@@ -505,13 +516,13 @@ pub(crate) async fn ss_connect_udp(
 impl TransitDatagram for ShadowsocksDatagram {
     async fn send(&mut self, payload: &[u8]) -> Result<(), TransitError> {
         check_payload(payload, 512)?;
-        self.packet_id = self
-            .packet_id
-            .checked_add(1)
+        let packet_id = self
+            .next_packet_id
             .ok_or_else(|| protocol("Shadowsocks UDP packet identifier exhausted"))?;
+        self.next_packet_id = packet_id.checked_add(1);
         let mut control = UdpSocketControlData::default();
         control.client_session_id = self.client_session_id;
-        control.packet_id = self.packet_id;
+        control.packet_id = packet_id;
         self.socket
             .send_with_ctrl(&self.target, &control, payload)
             .await
@@ -521,40 +532,48 @@ impl TransitDatagram for ShadowsocksDatagram {
 
     async fn receive(&mut self) -> Result<Vec<u8>, TransitError> {
         let mut packet = vec![0; 65_536];
-        let (length, source, _, control) = self
-            .socket
-            .recv_with_ctrl(&mut packet)
-            .await
-            .map_err(|_| protocol("Shadowsocks UDP response failed authentication"))?;
-        let source = match source {
-            Address::SocketAddress(address) => Endpoint {
-                host: address.ip().to_string(),
-                port: address.port(),
-            },
-            Address::DomainNameAddress(host, port) => Endpoint { host, port },
-        };
-        if !matches_destination(&self.destination, &source) {
-            return Err(protocol(
-                "Shadowsocks UDP response source does not match its target",
-            ));
-        }
-        if self.aead_2022 {
-            let control = control
-                .ok_or_else(|| protocol("Shadowsocks 2022 UDP response lacks session metadata"))?;
-            if control.client_session_id != self.client_session_id
-                || !self.server_sessions.accept(
-                    control.server_session_id,
-                    control.packet_id,
-                    Instant::now(),
-                )
-            {
+        loop {
+            use shadowsocks::relay::udprelay::proxy_socket::ProxySocketError;
+            let (length, source, _, control) = match self.socket.recv_with_ctrl(&mut packet).await {
+                Ok(datagram) => datagram,
+                Err(ProxySocketError::ProtocolError(_)) if self.aead_2022 => continue,
+                Err(ProxySocketError::IoError(_)) => {
+                    return Err(connection("Shadowsocks UDP receive failed"));
+                }
+                Err(_) => return Err(protocol("Shadowsocks UDP response failed authentication")),
+            };
+            let source = match source {
+                Address::SocketAddress(address) => Endpoint {
+                    host: address.ip().to_string(),
+                    port: address.port(),
+                },
+                Address::DomainNameAddress(host, port) => Endpoint { host, port },
+            };
+            if !matches_destination(&self.destination, &source) {
+                if self.aead_2022 {
+                    continue;
+                }
                 return Err(protocol(
-                    "Shadowsocks 2022 UDP response session or packet identity is invalid",
+                    "Shadowsocks UDP response source does not match its target",
                 ));
             }
+            if self.aead_2022 {
+                let control = control.ok_or_else(|| {
+                    protocol("Shadowsocks 2022 UDP response lacks session metadata")
+                })?;
+                if control.client_session_id != self.client_session_id
+                    || !self.server_sessions.accept(
+                        control.server_session_id,
+                        control.packet_id,
+                        Instant::now(),
+                    )
+                {
+                    continue;
+                }
+            }
+            packet.truncate(length);
+            return Ok(packet);
         }
-        packet.truncate(length);
-        Ok(packet)
     }
 }
 
@@ -564,7 +583,7 @@ mod tests {
     use shadowsocks::config::ServerType;
     use shadowsocks::context::Context;
     use shadowsocks::crypto::CipherKind;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
 
     #[tokio::test]
@@ -635,7 +654,7 @@ mod tests {
                 assert_eq!(control.read(&mut [0]).await.unwrap(),0);
                 closed_tx.send(()).unwrap();
             });
-            let mut datagram=socks5_connect_udp(&Endpoint{host:address.ip().to_string(),port:address.port()},Some(&("alice".into(),"secret".into())),&Endpoint{host:"remote-only.invalid".into(),port:53},Duration::from_secs(1)).await.unwrap();
+            let mut datagram=socks5_connect_udp(Box::new(TcpStream::connect(address).await.unwrap()),address,Some(&("alice".into(),"secret".into())),&Endpoint{host:"remote-only.invalid".into(),port:53}).await.unwrap();
             datagram.send(b"udp-domain").await.unwrap();
             assert_eq!(datagram.receive().await.unwrap(),b"udp-domain");
             datagram.close().await.unwrap();
@@ -670,16 +689,13 @@ mod tests {
                 let _ = control.read(&mut [0]).await;
             });
             let mut datagram = socks5_connect_udp(
-                &Endpoint {
-                    host: address.ip().to_string(),
-                    port: address.port(),
-                },
+                Box::new(TcpStream::connect(address).await.unwrap()),
+                address,
                 None,
                 &Endpoint {
                     host: "127.0.0.1".into(),
                     port: 53,
                 },
-                Duration::from_secs(1),
             )
             .await
             .unwrap();
@@ -722,14 +738,25 @@ mod tests {
                 config.set_addr(socket.local_addr().unwrap());
                 let server = tokio::spawn(async move {
                     let mut packet = vec![0; 65_536];
-                    for server_session_id in [1234, 1235] {
+                    for (sequence, server_session_id) in [1234, 1235].into_iter().enumerate() {
                         let (length, peer, target, _, control) =
                             socket.recv_from_with_ctrl(&mut packet).await.unwrap();
                         assert_eq!(
                             target,
                             Address::DomainNameAddress("remote-only.invalid".into(), 53)
                         );
+                        if method.is_aead_2022() {
+                            assert_eq!(control.as_ref().unwrap().packet_id, sequence as u64);
+                        }
                         let mut response = control.unwrap_or_default();
+                        if method.is_aead_2022() && sequence == 1 {
+                            response.server_session_id = 1234;
+                            response.packet_id = 1;
+                            socket
+                                .send_to_with_ctrl(peer, &target, &response, b"duplicate")
+                                .await
+                                .unwrap();
+                        }
                         response.server_session_id = server_session_id;
                         response.packet_id = 1;
                         socket
@@ -770,6 +797,15 @@ mod tests {
         assert!(window.accept(80));
         assert!(!window.accept(4));
         assert!(window.accept(79));
+        assert!(window.accept(8192));
+        assert!(window.accept(64));
+        assert!(!window.accept(63));
+        assert!(!window.accept(64));
+        assert!(window.accept(16384));
+        assert!(window.accept(8256));
+        assert!(window.accept(u64::MAX));
+        assert!(window.accept(u64::MAX - REPLAY_DISTANCE));
+        assert!(!window.accept(u64::MAX - REPLAY_DISTANCE - 1));
     }
 
     #[test]

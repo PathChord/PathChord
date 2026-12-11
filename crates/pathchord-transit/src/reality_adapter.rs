@@ -29,7 +29,7 @@ use x509_parser::parse_x509_certificate;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::native_transport::NativeTransport;
-use crate::reality_codec::RealityConfig;
+use crate::reality_codec::{RealityConfig, RealitySessionId};
 use crate::{
     AdapterKind, BoxedTransitConnection, BoxedTransitDatagram, ConnectRequest, Endpoint,
     TransitAdapter, TransitCredential, TransitError, TransitMetadata,
@@ -109,12 +109,7 @@ impl RealityVlessAdapter {
         crate::adapter_registry::validate_credentials(Some(credential), &allowed)?;
         let vision =
             crate::vision::VisionFlow::parse(credential.field("flow")).map_err(unsupported)?;
-        let uuid = uuid::Uuid::parse_str(
-            credential
-                .field("uuid")
-                .ok_or_else(|| unsupported("VLESS UUID is missing"))?,
-        )
-        .map_err(|_| unsupported("VLESS UUID is invalid"))?;
+        let uuid = credential.v2ray_user_id()?;
 
         if !tls_options.client_certificate.is_empty() || tls_options.client_key_field.is_some() {
             return Err(unsupported(
@@ -563,14 +558,16 @@ impl RealityCallback for RealityConnectionState {
         if raw_hello.len() < 71 {
             return Err(Error::General("REALITY ClientHello is truncated".into()));
         }
-        let mut plaintext = [0_u8; 16];
-        plaintext[0] = 1;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::General("REALITY clock is before Unix epoch".into()))?
             .as_secs() as u32;
-        plaintext[4..8].copy_from_slice(&timestamp.to_be_bytes());
-        plaintext[8..].copy_from_slice(&self.short_id);
+        let plaintext = RealitySessionId {
+            version: [1, 8, 2],
+            timestamp,
+            short_id: self.short_id,
+        }
+        .encode();
         let mut aad = raw_hello.to_vec();
         aad[39..71].fill(0);
         let mut proof = plaintext.to_vec();
@@ -708,6 +705,29 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::process::Command;
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn client_proof_carries_the_reference_version_and_configured_short_id() {
+        use crate::reality_codec::{client_ephemeral_public, decrypt_session_id, derive_auth_key};
+        use rustls::crypto::SupportedKxGroup;
+
+        let server_secret = [3; 32];
+        let short_id = [0xab; 8];
+        let state =
+            RealityConnectionState::new(client_ephemeral_public(server_secret), short_id, false);
+        let client = crate::reality_tls::REALITY_X25519_GROUP.start().unwrap();
+        let random = [5; 32];
+        let hello = [0; 96];
+        let mut proof = [0; 32];
+        state
+            .apply_reality(client.as_ref(), &random, &mut proof, &hello)
+            .unwrap();
+        let auth_key =
+            derive_auth_key(server_secret, client.pub_key().try_into().unwrap(), &random).unwrap();
+        let decoded = decrypt_session_id(proof, auth_key, &random, &hello).unwrap();
+        assert_eq!(decoded.version, [1, 8, 2]);
+        assert_eq!(decoded.short_id, short_id);
+    }
 
     #[derive(Debug)]
     struct CountingVerifier {
@@ -1220,7 +1240,7 @@ mod tests {
     async fn native_reality_vless_interoperates_with_sing_box() {
         let binary =
             PathBuf::from(std::env::var_os("PATHCHORD_TEST_SING_BOX").expect("reference peer"));
-        let uuid = "6cbf3f72-3417-4922-bde6-67820d041f25";
+        let uuid = "c8f36fe6-c19c-52d9-a15e-2b211ee3322d";
         let private_key = "-AxPYYdSOc0L8SVojHT0CHsejcb15DcdD2ZI8QaALlo";
         let public_key = "Q7VhOFla3pZJiGzjiNfwi3j-QfEr9FOdDpQIiDANtRM";
         let short_id = "0123456789abcdef";
@@ -1349,7 +1369,7 @@ mod tests {
             },
         };
         let credentials = TransitCredential::new(BTreeMap::from([
-            ("uuid".into(), uuid.into()),
+            ("uuid".into(), "fixture-user".into()),
             ("flow".into(), crate::vision::FLOW_VISION.into()),
         ]));
         let adapter = Arc::new(

@@ -310,6 +310,72 @@ active Stream per Session.
 - **WHEN** a UoT v2 UDP association is opened
 - **THEN** it leases or creates an AnyTLS Session using the same pool as TCP, opens one Stream, and sends the UoT v2 request before waiting for successful SYNACK
 
+### Requirement: Preserve accepted source semantics
+
+Transit SHALL preserve source-specific transport selection, capability defaults,
+timing units, TLS identity and authentication when preparing imported nodes.
+
+#### Scenario: A supported Clash node omits UDP
+
+- **WHEN** a Clash SOCKS5, Shadowsocks, VMess, VLESS, Trojan or AnyTLS node omits `udp`
+- **THEN** its adapter does not advertise ordinary UDP
+
+#### Scenario: A Clash node selects a transport-specific default
+
+- **WHEN** a Clash TUIC node omits ALPN, a Clash gRPC node omits its service name, or a Clash VLESS or VMess WSS node specifies a Host without a TLS server name
+- **THEN** the client respectively offers h3, calls GunService, or verifies TLS with the WebSocket Host
+
+#### Scenario: A Clash node selects an HTTP carrier
+
+- **WHEN** a supported Clash VLESS or VMess node selects HTTP or h2
+- **THEN** the carrier follows the selected HTTP version independently of TLS and the HTTP/1 client sends its first payload before waiting for the response
+
+#### Scenario: An old normalization is restored from cache
+
+- **WHEN** the cache predates these source-specific defaults
+- **THEN** admission requires a successful refresh from the configured source
+
+### Requirement: Match native client wire defaults
+
+Supported adapters SHALL preserve their reference client defaults for packet
+identifiers, authenticated handshake metadata, length masking and padding rules.
+
+#### Scenario: A peer supplies a multi-part AnyTLS padding rule
+
+- **WHEN** the selected rule contains several target lengths and check markers
+- **THEN** the client executes them in order against the remaining bytes
+
+#### Scenario: An SS2022 client sends its first datagram
+
+- **WHEN** an authenticated UDP association sends its first packet
+- **THEN** it uses packet identifier zero and subsequent sends advance monotonically
+
+#### Scenario: VMess and VLESS use reference client identities
+
+- **WHEN** a nonempty user ID cannot be parsed as a UUID
+- **THEN** VMess and VLESS use UUIDv5 over its original UTF-8 bytes in the nil namespace
+
+#### Scenario: An AEAD VMess or REALITY handshake uses default options
+
+- **WHEN** VMess selects an AEAD body or a client creates a REALITY proof
+- **THEN** VMess enables chunk-length masking by default and the REALITY proof advertises client version 1.8.2
+
+### Requirement: Share authenticated QUIC connections
+
+Each Hysteria2 or TUIC adapter SHALL reuse a healthy authenticated connection
+across independent TCP streams and UDP associations, retaining at most one idle
+connection for up to 60 seconds.
+
+#### Scenario: Consecutive requests reach the same node
+
+- **WHEN** a new flow begins while the adapter has a healthy reusable connection
+- **THEN** it uses that connection and isolates each flow's data and closure
+
+#### Scenario: The last flow closes
+
+- **WHEN** no flow remains and the idle deadline expires
+- **THEN** the adapter releases the connection and its heartbeat and receive tasks
+
 ## Detailed contract
 
 This document defines node connection semantics, subscription normalization,
@@ -364,6 +430,13 @@ record when data arrives promptly. An idle connection emits a padded empty
 frame after a bounded delay; a complete CONTINUE frame followed by EOF is a
 valid stream end.
 
+For VLESS and VMess, a nonempty user ID that is not a UUID maps to UUIDv5
+using its original UTF-8 bytes and the nil namespace. The REALITY proof
+advertises version 1.8.2. VMess AEAD bodies use chunk stream and chunk
+masking by default (request option 0x05). Each direction uses a SHAKE128
+stream seeded by its IV for masked lengths; authenticated lengths use their
+AEAD encoding when enabled.
+
 VMess `globalPadding` and `authenticatedLength` are accepted only with an
 AEAD body cipher. The authenticated-length wire format derives both directional
 length keys and nonce sequences from the request key and IV; peers therefore
@@ -410,6 +483,17 @@ invalid values and values whose conversion to bytes per second overflows are
 rejected at preparation. Each Mbps is 125,000 bytes per second. Omitted values
 are zero. `down_mbps` is sent as the client's receive-rate hint in the request
 `Hysteria-CC-RX`; zero means unknown, and the server may ignore the hint.
+
+Hysteria2 authentication sends random padding of 256–2047 bytes; its TCP request
+uses 64–511 bytes of padding. Both Hysteria2 and TUIC share a healthy authenticated
+QUIC connection per adapter, dispatch datagrams by association, and release the
+idle connection after 60 seconds. During reuse, Hysteria2 enables QUIC keepalive
+at ten seconds. Closing a logical flow preserves its siblings. TUIC native
+DATAGRAM payloads and heartbeats respect local send-queue backpressure.
+Each association queues up to 64 incoming packets and 256 KiB, with a 4 MiB
+budget per connection. A full queue drops the incoming datagram; other associations
+can continue receiving within the remaining shared budget. Association identifiers
+are never recycled on a live connection.
 
 Hysteria2 uses `h3` ALPN for HTTP/3 authentication. An explicit ALPN list
 containing another protocol is rejected during adapter preparation.
@@ -466,7 +550,9 @@ control frames.
 Before opening the first Stream, a Session sends the padded authentication
 record and `cmdSettings` with protocol version 2, a client identity, and the
 lowercase MD5 digest of the captured padding scheme. The initial scheme is the
-official default. The writer applies its bounded packet rules using waste frames.
+official default. Authentication padding is zero-filled and fits its unsigned
+16-bit length. The writer applies every length and check marker in sequence until the scheme stops.
+It splits remaining payload and emits waste frames for the applicable targets.
 The adapter validates `cmdServerSettings` and atomically adopts valid
 `cmdUpdatePaddingScheme` updates for future Sessions. Each open sends SYN
 and the destination, then waits for successful SYNACK. UoT v2 also sends the
@@ -486,7 +572,7 @@ are retained as unavailable-node diagnostics rather than silently ignored.
 | Field | Default and meaning |
 | --- | --- |
 | `tls` | absent; TLS object with `enabled`, `serverName`, `insecure`, ordered `truststore`, `alpn`, `certificates`, `certificateSha256`, `clientCertificates`, `clientKeyField`, `clientHelloFingerprint`, `reality` |
-| `transport` | absent; object with `type`, `path`, `hosts`, `headers`, `serviceName`, `maxEarlyDataBytes`, `earlyDataHeaderName` |
+| `transport` | absent; object with `type`, `path`, `hosts`, `headers`, `httpRequest`, `serviceName`, `maxEarlyDataBytes`, `earlyDataHeaderName` |
 | `headers` | `{}`; non-secret HTTP CONNECT headers |
 | `udp` | absent; use adapter capability; `false` disables ordinary UDP forwarding |
 | `udpOverTcpVersion` | absent; SOCKS5 or Shadowsocks UDP-over-TCP version `1` or `2`; incompatible with `udp: false` |
@@ -545,15 +631,21 @@ Reality uses `publicKey` and `shortId`; `clientHelloFingerprint` requires an
 adapter that implements the requested ClientHello profile. `insecure` is an explicit certificate-verification option,
 never a fallback after validation failure.
 
-Transport `type` is `tcp`, `ws`, `grpc`, `http`, `httpupgrade`, `quic`,
-or `xhttp`; accepting the type in the model does not imply native support. Plain
-TCP cannot carry HTTP transport parameters. The `http` transport supports a
-path, at most one Host and validated headers for VLESS, VMess and Trojan. It
-uses HTTP/1.1 PUT without TLS and HTTP/2 PUT with TLS and `h2` ALPN; the peer
-response must have status 200. The default path is `/`; without a configured
-Host, plaintext uses the endpoint host and TLS uses `www.example.com`.
-Conflicting Host values, multiple host overrides, service-name or early-data options,
-and framing-controlled headers are rejected. Trojan still requires TLS.
+Transport `type` is `tcp`, `ws`, `grpc`, `http`, `http1`, `h2`, `httpupgrade`,
+`quic` or `xhttp`. Each adapter validates its supported combinations. For
+VLESS, VMess and Trojan, `http` uses HTTP/1.1 without TLS and HTTP/2 with TLS.
+`http1` and `h2` select a fixed HTTP version with or without TLS. Trojan requires
+TLS. HTTP/2 over TLS negotiates h2. The default method is PUT for `http` and
+`h2` and GET for `http1`; `httpRequest.method` can override the default for `http` and
+`http1`. The default path is `/`. With no explicit Host, HTTP/2 uses
+`www.example.com` and HTTP/1 uses the endpoint host. The client chooses a Host
+per connection. `http1` can choose from `httpRequest.paths` in place of `path` and from
+`httpRequest.headerValues` for each alternative-valued header (up to 16 choices per list).
+Header names must be unique across both header maps. Conflicting Host values,
+framing-controlled headers, service-name and early-data options are rejected.
+HTTP/1 permits the first payload before receiving status 200; the `http1`
+carrier sends the length of its first payload in Content-Length.
+
 The V2Ray `quic` transport requires TLS for VLESS, VMess and Trojan; it uses
 `h3` ALPN when no ALPN is configured and preserves explicit ALPN values. It
 rejects REALITY, Vision, ClientHello fingerprints and other unconsumed
@@ -626,7 +718,7 @@ performs final protocol validation.
 | `vmess` | `uuid`, `security` or equivalent `cipher`, `alter_id` |
 | `trojan`, `anytls` | `password`; Trojan-Go SS encryption additionally uses private `trojan_go_ss_method` and `trojan_go_ss_password` fields |
 | `hysteria` | `auth` or `password`, `up_mbps`, `down_mbps`, `obfs`, `server_ports`, `hop_interval` |
-| `hysteria2` | `password` or equivalent `auth`, `obfs`, `obfs_password`, `gecko_min_packet_size`, `gecko_max_packet_size`, `server_ports`, `hop_interval`, `up_mbps`, `down_mbps` |
+| `hysteria2` | `password` or equivalent `auth`, `obfs`, `obfs_password`, `gecko_min_packet_size`, `gecko_max_packet_size`, `server_ports`, `hop_interval`, `up_mbps`, `down_mbps`; Clash imports may retain exact `up_bytes_per_second`, `down_bytes_per_second` and `hop_interval_max` |
 | `tuic` | `uuid`, `password`, `congestion_control`, `udp_relay_mode`, `heartbeat`, `zero_rtt_handshake`, `udp_over_stream` |
 | `ssh` | `username`, `password`, `private_key`, `private_key_passphrase`, `host_key` |
 | `shadowtls` | `password`, `version` |
@@ -675,6 +767,19 @@ to `uri`; `sing-box` and `singbox` to `sing_box`; `quantumult_x` and
 `quantumult-x` to `quantumult`. Import normalizes node definitions, not another
 tool's routing rules, groups, scripts, or complete application configuration.
 Recognizing a share-link format MUST NOT imply its node protocol is usable.
+Clash `udp` defaults to false for SOCKS5, SS, VLESS, VMess, Trojan and AnyTLS.
+Clash TUIC offers h3 when ALPN is omitted and interprets `heartbeat-interval`
+in milliseconds (zero selects ten seconds). Clash Hysteria2 interprets numeric
+rates as Mbps and rates with decimal bit/s or byte/s units at byte/s precision;
+a port range may supply the endpoint port. Clash hop intervals are in seconds.
+A zero lower bound selects 30 seconds, a positive lower bound is at least five
+seconds, and an interval range is resampled on each hop. Clash VLESS/VMess `network: http`
+selects `http1`, `network: h2` selects `h2`, and WSS uses an explicit Host
+for TLS identity when the TLS name is omitted. Clash gRPC defaults its service
+to `GunService` and preserves an explicit absolute RPC target. Clash h2 requests
+send `Accept-Encoding: identity`. A sing-box HTTP username with omitted password uses an empty
+password. Clash sends HTTP Basic only when both fields are nonempty.
+
 Clash VLESS with omitted or empty `packet-encoding` and sing-box VLESS with
 omitted `packet_encoding` default to XUDP unless multiplex is enabled, in which
 case its UDP framing is used. An explicit empty sing-box value requests ordinary
@@ -705,8 +810,8 @@ User-Agent, defaulting to `clash.meta` when none is configured. A cache from a
 previous version that did not bind a User-Agent cannot establish that source
 identity and MUST NOT publish.
 
-Source-bound normalized-node caches use envelope version `3` and the
-canonical native option names. A version-2 normalized cache or a cache
+Source-bound normalized-node caches use envelope version `4` and the
+source-specific defaults. A version-2 or version-3 normalized cache or a cache
 containing any retired native option path is incompatible: it MUST return a
 bounded sanitized `cache_incompatible` diagnostic and publish no nodes from
 that cache. A loader MUST NOT install native aliases, discard fields,
@@ -758,13 +863,17 @@ economics; they do not override authorization, health, or explicit policy.
 ### UDP routing boundaries
 
 Ordinary direct, SOCKS5, and SS routes can use native UDP forwarding, including
-SS2022 datagram session state. SOCKS5 relay replies are validated and its TCP
+SS2022 datagram session state. Per client session the first SS2022 packet
+identifier is zero. The receiver accepts previously unseen packets up to 8128
+identifiers behind the highest observed for that server session, and skips
+duplicates and older packets without terminating the UDP association. SOCKS5 relay replies are validated and its TCP
 control connection remains owned until association close. Disabling node UDP
 prevents new ordinary UDP associations. SOCKS and Shadowsocks UDP-over-TCP
 carry datagrams inside the configured proxy TCP stream, including TLS or a
 TCP plugin when configured.
-A TLS SOCKS node cannot silently send plaintext UDP; an unsupported `udp: true`
-combination is rejected.
+For a Clash SOCKS5 node with explicit `tls: true` and `udp: true`, ordinary
+UDP ASSOCIATE uses the verified TLS control connection and a separate UDP relay.
+Other TLS SOCKS nodes require explicit UoT to relay UDP.
 TUIC `udp_over_stream` uses UoT v2 over its authenticated QUIC stream and
 cannot be combined with an explicit `udp_relay_mode`. Its peer may impose a
 smaller packet limit than the protocol's 65,535-byte maximum; packets MUST NOT

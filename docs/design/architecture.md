@@ -171,6 +171,10 @@ PathChord adapter is implemented and do not own PathChord authorization or crypt
 [Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md) defines supported document
 families, private engine ownership, provider expansion, and accounting facts.
 
+Hysteria2 and TUIC share a healthy authenticated QUIC connection within each
+Transit adapter. TCP streams and UDP associations retain independent lifetimes;
+the node can use an idle connection again within 60 seconds.
+
 An AnyTLS Transit Proxy reuses healthy TLS Sessions for TCP and UoT v2 UDP
 through a pool scoped to the node, with one active Stream per AnyTLS Session.
 This transport state is independent of the PathChord Session and its per-Path

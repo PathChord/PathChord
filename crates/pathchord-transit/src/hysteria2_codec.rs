@@ -17,6 +17,32 @@ pub const MAX_UDP_PAYLOAD: usize = 4096;
 pub const AUTH_PADDING_MIN: usize = 256;
 pub const AUTH_PADDING_MAX: usize = 2048;
 
+const TCP_PADDING_MIN: usize = 64;
+const TCP_PADDING_MAX: usize = 512;
+
+fn random_padding(min: usize, max: usize) -> Result<String, &'static str> {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let random = getrandom::u32().map_err(|_| "Hysteria2 padding randomness failed")?;
+    let len = min + random as usize % (max - min);
+    let mut padding = String::with_capacity(len);
+    while padding.len() < len {
+        let mut bytes = [0u8; 128];
+        getrandom::fill(&mut bytes).map_err(|_| "Hysteria2 padding randomness failed")?;
+        for sample in bytes
+            .into_iter()
+            .filter(|n| *n < 248)
+            .take(len - padding.len())
+        {
+            padding.push(char::from(ALPHABET[usize::from(sample) % ALPHABET.len()]));
+        }
+    }
+    Ok(padding)
+}
+
+pub(crate) fn authentication_padding() -> Result<String, &'static str> {
+    random_padding(AUTH_PADDING_MIN, AUTH_PADDING_MAX)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthHeaders {
     pub password: String,
@@ -120,7 +146,9 @@ pub fn encode_tcp_request(address: &str, payload: &[u8]) -> Result<Vec<u8>, &'st
     put_varint(FRAME_TYPE_TCP_REQUEST, &mut output)?;
     put_varint(address.len() as u64, &mut output)?;
     output.extend_from_slice(address.as_bytes());
-    put_varint(0, &mut output)?;
+    let padding = random_padding(TCP_PADDING_MIN, TCP_PADDING_MAX)?;
+    put_varint(padding.len() as u64, &mut output)?;
+    output.extend_from_slice(padding.as_bytes());
     output.extend_from_slice(payload);
     Ok(output)
 }
@@ -339,7 +367,15 @@ mod tests {
             &output[position..position + address_len],
             b"example.com:443"
         );
-        assert!(output.ends_with(b"hello"));
+        position += address_len;
+        let length = read_varint(&output, &mut position).unwrap() as usize;
+        assert!((TCP_PADDING_MIN..TCP_PADDING_MAX).contains(&length));
+        assert!(
+            output[position..position + length]
+                .iter()
+                .all(u8::is_ascii_alphanumeric)
+        );
+        assert_eq!(&output[position + length..], b"hello");
     }
 
     #[test]
@@ -363,8 +399,10 @@ mod tests {
         let headers = AuthHeaders {
             password: "secret".into(),
             receive_bps: 1_000_000,
-            padding: "a".repeat(AUTH_PADDING_MIN),
+            padding: authentication_padding().unwrap(),
         };
+        assert!((AUTH_PADDING_MIN..AUTH_PADDING_MAX).contains(&headers.padding.len()));
+        assert_ne!(headers.padding, authentication_padding().unwrap());
         assert_eq!(headers.fields().unwrap()[1].1, "1000000");
         assert!(
             AuthHeaders {

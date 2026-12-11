@@ -215,22 +215,27 @@ impl NativeTransport {
                         *client = Arc::new(configured);
                     }
                 }
-                "http" => {
-                    if tls_options.as_ref().is_some_and(|tls| {
-                        tls.enabled && tls.alpn.iter().any(|value| value != "h2")
-                    }) {
-                        return Err(unsupported("HTTP transport TLS requires h2 ALPN"));
-                    }
-                    http = Some(crate::http_transport::HttpTransport::new(
+                "http" | "http1" | "h2" => {
+                    let carrier = crate::http_transport::HttpTransport::new(
                         config,
                         transport,
                         tls.is_some(),
-                    )?);
-                    if let Some((client, _)) = &mut tls
-                        && client.alpn_protocols.is_empty()
-                    {
-                        Arc::make_mut(client).alpn_protocols = vec![b"h2".to_vec()];
+                    )?;
+                    if let Some((client, _)) = &mut tls {
+                        let alpn = if carrier.is_http2() { "h2" } else { "http/1.1" };
+                        if tls_options
+                            .as_ref()
+                            .is_some_and(|tls| tls.alpn.iter().any(|entry| entry != alpn))
+                        {
+                            return Err(unsupported(
+                                "HTTP transport TLS ALPN conflicts with HTTP version",
+                            ));
+                        }
+                        if client.alpn_protocols.is_empty() {
+                            Arc::make_mut(client).alpn_protocols = vec![alpn.as_bytes().to_vec()];
+                        }
                     }
+                    http = Some(carrier);
                 }
                 "quic" => {
                     if !matches!(config.protocol.as_str(), "vless" | "vmess" | "trojan") {
@@ -360,10 +365,16 @@ impl NativeTransport {
             let mut stream: BoxedTransitConnection = Box::new(stream);
             if let Some((tls, name)) = &self.tls {
                 let mut tls = tls_override.unwrap_or_else(|| Arc::clone(tls));
-                if (self.grpc.is_some() || self.http.is_some()) && tls.alpn_protocols.is_empty() {
-                    let mut configured = (*tls).clone();
-                    configured.alpn_protocols = vec![b"h2".to_vec()];
-                    tls = Arc::new(configured);
+                let requires_h2 =
+                    self.grpc.is_some() || self.http.as_ref().is_some_and(|http| http.is_http2());
+                if tls.alpn_protocols.is_empty() {
+                    if requires_h2 {
+                        Arc::make_mut(&mut tls).alpn_protocols.push(b"h2".to_vec());
+                    } else if self.http.is_some() {
+                        Arc::make_mut(&mut tls)
+                            .alpn_protocols
+                            .push(b"http/1.1".to_vec());
+                    }
                 }
                 let connector = tokio_rustls::TlsConnector::from(tls);
                 if let Some(direct) = direct {
@@ -395,7 +406,7 @@ impl NativeTransport {
                                     "native proxy TLS handshake failed: {error}"
                                 ))
                             })?;
-                    if self.grpc.is_some() || self.http.is_some() {
+                    if requires_h2 {
                         let negotiated = tls_stream.get_ref().1.alpn_protocol();
                         // REALITY authenticates the tunneled peer separately.
                         // It can omit ALPN while still carrying HTTP/2; an
@@ -405,6 +416,16 @@ impl NativeTransport {
                         {
                             return Err(unsupported("HTTP/2 TLS peer did not negotiate h2"));
                         }
+                    } else if self.http.is_some()
+                        && tls_stream
+                            .get_ref()
+                            .1
+                            .alpn_protocol()
+                            .is_some_and(|protocol| protocol != b"http/1.1")
+                    {
+                        return Err(unsupported(
+                            "HTTP/1 TLS peer negotiated a conflicting protocol",
+                        ));
                     }
                     if self.require_tls13
                         && tls_stream.get_ref().1.protocol_version()
@@ -448,7 +469,7 @@ impl NativeTransport {
             } else if let Some(grpc) = &self.grpc {
                 stream = grpc.connect(stream).await?;
             } else if let Some(http) = &self.http {
-                stream = http.connect(stream).await?;
+                stream = http.connect(stream, self.timeout).await?;
             }
             Ok(stream)
         })

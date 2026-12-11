@@ -30,7 +30,7 @@ pub use usage::{SubscriptionDocument, SubscriptionUsage};
 pub const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SUBSCRIPTION_NODES: usize = 10_000;
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
-const CACHE_ENVELOPE_VERSION: u8 = 3;
+const CACHE_ENVELOPE_VERSION: u8 = 4;
 const CACHE_INCOMPATIBLE_CODE: &str = "cache_incompatible";
 const MAX_BACKOFF_SECONDS: u64 = 3_600;
 
@@ -2197,7 +2197,7 @@ proxies:
         let document = br#"proxies:
   - {name: tcp, type: http, server: proxy.test, port: 8080}
   - {name: no-udp, type: socks5, server: proxy.test, port: 1080, udp: false}
-  - {name: invalid, type: vless, server: proxy.test, port: 443, uuid: not-a-uuid}
+  - {name: invalid, type: vless, server: proxy.test, port: 443, uuid: fixture-user-id, flow: unsupported}
 "#;
         let mut manager = SubscriptionManager::new(
             Arc::new(ScriptedFetcher::new([Ok(document.to_vec())])),
@@ -2234,7 +2234,7 @@ proxies:
             invalid.state,
             DynamicNodeState::Unavailable(NodeUnavailableReason::AdapterUnavailable)
         );
-        assert!(!format!("{:?}", invalid.diagnostic).contains("not-a-uuid"));
+        assert!(!format!("{:?}", invalid.diagnostic).contains("fixture-user-id"));
 
         let mut changed = manager.snapshot().clone();
         let id = selected
@@ -2694,7 +2694,7 @@ proxies:
         );
         assert!(!path.exists());
 
-        // An existing valid v3 cache from an older database has no receipt.
+        // An existing valid cache from an older database has no receipt.
         let legacy = prepare().await.unwrap().staged_cache.unwrap();
         let mut prior = serde_json::from_slice::<serde_json::Value>(&legacy.contents).unwrap();
         prior["published_at_unix_seconds"] = serde_json::json!(1);
@@ -2791,6 +2791,24 @@ proxies:
 
         let mut envelope: CacheEnvelope =
             serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        // Version 3 used the same canonical keys, but lost source defaults.
+        envelope.version = 3;
+        atomic_write(&cache_path, serde_json::to_vec(&envelope).unwrap())
+            .await
+            .unwrap();
+        let mut previous = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new([])),
+            &directory,
+            BTreeSet::new(),
+        );
+        assert_eq!(
+            previous.load_cache(&subscription).await.unwrap(),
+            CacheLoadOutcome::Incompatible {
+                code: CACHE_INCOMPATIBLE_CODE
+            }
+        );
+        assert!(previous.snapshot().nodes.is_empty());
+        envelope.version = CACHE_ENVELOPE_VERSION;
         envelope.published_at_unix_seconds = 1;
         atomic_write(&cache_path, serde_json::to_vec(&envelope).unwrap())
             .await
@@ -2815,7 +2833,7 @@ proxies:
         };
         let subscription = config(SubscriptionSourceType::Clash, Some(cache.clone()));
         let cache_path = directory.join(&cache.path);
-        for version in [2, CACHE_ENVELOPE_VERSION] {
+        for version in [2, 3, CACHE_ENVELOPE_VERSION] {
             let old_envelope = serde_json::json!({
                 "version": version,
                 "subscription_id": subscription.id.as_str(),

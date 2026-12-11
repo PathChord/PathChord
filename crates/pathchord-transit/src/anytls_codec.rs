@@ -90,6 +90,12 @@ impl AnyTlsPaddingScheme {
             if rules.len() > MAX_PADDING_RULES {
                 return Err("AnyTLS padding scheme has too many rules");
             }
+            if packet == 0
+                && let Some(AnyTlsPaddingRule::Range { min, max }) = Self::auth_rule(&rules)
+                && (min > MAX_FRAME_PAYLOAD || max > MAX_FRAME_PAYLOAD + 1)
+            {
+                return Err("AnyTLS authentication padding exceeds u16 length");
+            }
             if !rules.is_empty() {
                 records.insert(packet, rules);
             }
@@ -132,6 +138,27 @@ impl AnyTlsPaddingScheme {
         self.records.get(&packet).map_or(&[], Vec::as_slice)
     }
 
+    fn auth_rule(rules: &[AnyTlsPaddingRule]) -> Option<AnyTlsPaddingRule> {
+        rules
+            .iter()
+            .copied()
+            .find(|rule| matches!(rule, AnyTlsPaddingRule::Range { .. }))
+    }
+
+    pub fn authentication_record(&self, password: &str) -> Result<Bytes, &'static str> {
+        let length = match Self::auth_rule(self.rules(0)) {
+            Some(rule) => Self::sample_size(rule)?.unwrap_or_default(),
+            None => 0,
+        };
+        let padding_len = u16::try_from(length)
+            .map_err(|_| "AnyTLS authentication padding exceeds u16 length")?;
+        let mut record = BytesMut::with_capacity(34 + length);
+        record.extend_from_slice(&password_hash(password));
+        record.put_u16(padding_len);
+        record.resize(34 + length, 0);
+        Ok(record.freeze())
+    }
+
     pub fn sample_size(rule: AnyTlsPaddingRule) -> Result<Option<usize>, &'static str> {
         match rule {
             AnyTlsPaddingRule::Check => Ok(None),
@@ -139,7 +166,10 @@ impl AnyTlsPaddingScheme {
                 if max < min {
                     return Err("AnyTLS padding range is invalid");
                 }
-                let span = max - min + 1;
+                if min == max {
+                    return Ok(Some(min));
+                }
+                let span = max - min;
                 let mut random = [0_u8; 8];
                 getrandom::fill(&mut random).map_err(|_| "AnyTLS padding randomness failed")?;
                 let value = (u64::from_ne_bytes(random) % span as u64) as usize;
@@ -449,19 +479,6 @@ pub fn password_hash(password: &str) -> [u8; 32] {
     Sha256::digest(password.as_bytes()).into()
 }
 
-/// AnyTLS authentication is one contiguous record: SHA256(password), a
-/// big-endian u16 padding length, and exactly that many padding bytes.
-pub fn authentication_record(password: &str, padding: &[u8]) -> Result<Bytes, &'static str> {
-    if padding.len() > MAX_FRAME_PAYLOAD {
-        return Err("AnyTLS authentication padding exceeds u16 length");
-    }
-    let mut output = BytesMut::with_capacity(34 + padding.len());
-    output.extend_from_slice(&password_hash(password));
-    output.put_u16(padding.len() as u16);
-    output.extend_from_slice(padding);
-    Ok(output.freeze())
-}
-
 pub fn verify_authentication_record(password: &str, record: &[u8]) -> Result<Bytes, &'static str> {
     if record.len() < 34 || record[..32] != password_hash(password) {
         return Err("AnyTLS password authentication failed");
@@ -487,9 +504,12 @@ mod tests {
             &[AnyTlsPaddingRule::Range { min: 30, max: 30 }]
         );
         assert!(matches!(scheme.rules(2)[1], AnyTlsPaddingRule::Check));
-        assert!(
-            AnyTlsPaddingScheme::sample_size(AnyTlsPaddingRule::Range { min: 5, max: 5 }).is_ok()
-        );
+        for max in [5, 6] {
+            assert_eq!(
+                AnyTlsPaddingScheme::sample_size(AnyTlsPaddingRule::Range { min: 5, max }).unwrap(),
+                Some(5)
+            );
+        }
     }
 
     #[test]
@@ -579,15 +599,27 @@ mod tests {
 
     #[test]
     fn authentication_is_one_contiguous_record_with_bounded_padding() {
-        let record = authentication_record("secret", b"pad").unwrap();
-        assert_eq!(&record[..32], &password_hash("secret"));
-        assert_eq!(&record[32..34], 3_u16.to_be_bytes());
-        assert_eq!(&record[34..], b"pad");
-        assert!(authentication_record("secret", &vec![0; MAX_FRAME_PAYLOAD + 1]).is_err());
-        assert_eq!(
-            verify_authentication_record("secret", &record).unwrap(),
-            Bytes::from_static(b"pad")
-        );
+        // Fixed ranges include their sole endpoint. Nonconstant ranges exclude the upper one.
+        for rule in ["65536-65536", "65535-65537"] {
+            assert!(AnyTlsPaddingScheme::parse(format!("stop=1\n0={rule}").as_bytes()).is_err());
+        }
+        for (rule, len) in [
+            ("0=65535-65536", 65535),
+            ("0=65535-65535", 65535),
+            ("0=3-3,80000-80000", 3),
+            ("1=80000-80000", 0),
+        ] {
+            let scheme = AnyTlsPaddingScheme::parse(format!("stop=2\n{rule}").as_bytes()).unwrap();
+            let record = scheme.authentication_record("secret").unwrap();
+            assert_eq!(&record[..32], &password_hash("secret"));
+            assert_eq!(&record[32..34], (len as u16).to_be_bytes());
+            let padding = verify_authentication_record("secret", &record).unwrap();
+            assert_eq!(padding.len(), len);
+            assert!(padding.iter().all(|&byte| byte == 0));
+        }
+        let record = AnyTlsPaddingScheme::default_scheme()
+            .authentication_record("secret")
+            .unwrap();
         assert!(verify_authentication_record("wrong", &record).is_err());
     }
 

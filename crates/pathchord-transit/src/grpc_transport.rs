@@ -37,7 +37,32 @@ impl GrpcConfig {
             return Err(unsupported("unsupported gRPC transport parameters"));
         }
         let service = transport.service_name.as_deref().unwrap_or_default();
-        let path = if let Some(custom) = service.strip_prefix('/') {
+        let path = if config
+            .source
+            .as_ref()
+            .is_some_and(|source| source.source_type == "clash")
+        {
+            // Gun uses the literal service path as the HTTP/2 request target.
+            let path = if service.starts_with('/') {
+                service.to_owned()
+            } else {
+                format!(
+                    "/{}/Tun",
+                    if service.is_empty() {
+                        "GunService"
+                    } else {
+                        service
+                    }
+                )
+            };
+            if !path
+                .parse::<http::uri::PathAndQuery>()
+                .is_ok_and(|parsed| parsed.as_str() == path)
+            {
+                return Err(unsupported("Clash gRPC service path cannot be represented"));
+            }
+            path
+        } else if let Some(custom) = service.strip_prefix('/') {
             // Xray accepts an absolute custom service/method path. The part
             // after `|` is the multi-mode server method, which we do not use.
             let (service, method) = custom.rsplit_once('/').unwrap_or(("", custom));

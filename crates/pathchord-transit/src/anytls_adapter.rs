@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 use crate::anytls_codec::{
     AnyTlsAddress, AnyTlsCommand, AnyTlsFrame, AnyTlsPaddingScheme, AnyTlsSettings,
-    MAX_FRAME_PAYLOAD, authentication_record,
+    FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD,
 };
 use crate::native_transport::NativeTransport;
 use crate::{
@@ -124,10 +124,9 @@ impl AnyTlsAdapter {
             if let Err(request) = self.sessions.lease(request) {
                 let mut stream = self.transport.connect().await?;
                 let scheme = self.padding.lock().expect("AnyTLS padding state").clone();
-                let mut padding = vec![0; packet_padding_target(&scheme, 0)?];
-                getrandom::fill(&mut padding)
-                    .map_err(|_| protocol("AnyTLS padding randomness failed"))?;
-                let auth = authentication_record(&self.password, &padding).map_err(protocol)?;
+                let auth = scheme
+                    .authentication_record(&self.password)
+                    .map_err(protocol)?;
                 stream.write_all(&auth).await.map_err(io_failure)?;
                 let session = Session::new(stream, scheme, Arc::clone(&self.padding));
                 tokio::spawn(session.run(request, Arc::downgrade(&self.sessions)));
@@ -214,24 +213,40 @@ struct SessionWriter {
 impl SessionWriter {
     async fn write(&mut self, mut data: BytesMut) -> Result<(), TransitError> {
         self.packet = self.packet.saturating_add(1);
-        let target = packet_padding_target(&self.scheme, self.packet)?;
-        while target.saturating_sub(data.len()) >= crate::anytls_codec::FRAME_HEADER_LEN {
-            let length = (target - data.len() - crate::anytls_codec::FRAME_HEADER_LEN)
-                .min(MAX_FRAME_PAYLOAD);
-            encode_frame(
-                &mut data,
-                AnyTlsCommand::Waste,
-                0,
-                Bytes::from(vec![0; length]),
-            )?;
-        }
-        self.write_bytes(&data).await
-    }
-
-    async fn write_bytes(&mut self, data: &[u8]) -> Result<(), TransitError> {
         self.writing = true;
-        self.upstream.write_all(data).await.map_err(io_failure)?;
-        self.upstream.flush().await.map_err(io_failure)?;
+        if self.packet < self.scheme.stop() {
+            for &rule in self.scheme.rules(self.packet) {
+                let Some(target) = AnyTlsPaddingScheme::sample_size(rule).map_err(protocol)? else {
+                    if data.is_empty() {
+                        break;
+                    }
+                    continue;
+                };
+                let segment = if data.len() > target {
+                    data.split_to(target)
+                } else {
+                    let mut segment = data.split();
+                    let extra = if segment.is_empty() {
+                        FRAME_HEADER_LEN + target
+                    } else {
+                        target - segment.len()
+                    };
+                    if extra > FRAME_HEADER_LEN {
+                        append_waste(&mut segment, extra)?;
+                    }
+                    segment
+                };
+                self.upstream
+                    .write_all(&segment)
+                    .await
+                    .map_err(io_failure)?;
+                self.upstream.flush().await.map_err(io_failure)?;
+            }
+        }
+        if !data.is_empty() {
+            self.upstream.write_all(&data).await.map_err(io_failure)?;
+            self.upstream.flush().await.map_err(io_failure)?;
+        }
         self.writing = false;
         Ok(())
     }
@@ -244,21 +259,26 @@ impl SessionWriter {
     ) -> Result<(), TransitError> {
         let mut data = BytesMut::new();
         encode_frame(&mut data, command, id, payload)?;
-        if command == AnyTlsCommand::Push {
-            self.write(data).await
-        } else {
-            self.write_bytes(&data).await
-        }
+        self.write(data).await
     }
 }
 
-fn packet_padding_target(scheme: &AnyTlsPaddingScheme, packet: u32) -> Result<usize, TransitError> {
-    for rule in scheme.rules(packet) {
-        if let Some(size) = AnyTlsPaddingScheme::sample_size(*rule).map_err(protocol)? {
-            return Ok(size);
-        }
+fn append_waste(output: &mut BytesMut, mut size: usize) -> Result<(), TransitError> {
+    while size >= FRAME_HEADER_LEN {
+        let frame_size = if size > FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD {
+            (FRAME_HEADER_LEN + MAX_FRAME_PAYLOAD).min(size - FRAME_HEADER_LEN)
+        } else {
+            size
+        };
+        encode_frame(
+            output,
+            AnyTlsCommand::Waste,
+            0,
+            Bytes::from(vec![0; frame_size - FRAME_HEADER_LEN]),
+        )?;
+        size -= frame_size;
     }
-    Ok(0)
+    Ok(())
 }
 
 fn encode_frame(
@@ -810,6 +830,79 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn session_writer_splits_payload_and_applies_control_padding_until_stop() {
+        #[derive(Clone, Default)]
+        struct Recorder(Arc<Mutex<Vec<Vec<u8>>>>);
+
+        impl AsyncWrite for Recorder {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0.lock().unwrap().push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let recorder = Recorder::default();
+        let upstream: BoxedTransitConnection =
+            Box::new(tokio::io::join(tokio::io::empty(), recorder.clone()));
+        let (_, upstream) = tokio::io::split(upstream);
+        let mut writer = SessionWriter {
+            upstream,
+            scheme: AnyTlsPaddingScheme::parse(
+                b"stop=4\n1=9-9,24-24\n2=15-15,c,55-55\n3=7-7,8-8\n4=50-50",
+            )
+            .unwrap(),
+            packet: 0,
+            writing: false,
+        };
+        writer
+            .frame(AnyTlsCommand::Push, 1, Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            writer
+                .frame(AnyTlsCommand::HeartResponse, 3, Bytes::new())
+                .await
+                .unwrap();
+        }
+        let writes = recorder.0.lock().unwrap();
+        assert_eq!(
+            writes.iter().map(Vec::len).collect::<Vec<_>>(),
+            [9, 24, 15, 7, 15, 7]
+        );
+        let mut frames = BytesMut::from(writes.concat().as_slice());
+        let mut received = Vec::new();
+        while let Some(frame) = AnyTlsFrame::decode(&mut frames).unwrap() {
+            received.push((frame.command, frame.payload));
+        }
+        assert!(frames.is_empty());
+        assert_eq!(received[0].1.as_ref(), b"hello");
+        assert_eq!(
+            received.iter().map(|(cmd, _)| *cmd).collect::<Vec<_>>(),
+            [
+                AnyTlsCommand::Push,
+                AnyTlsCommand::Waste,
+                AnyTlsCommand::HeartResponse,
+                AnyTlsCommand::Waste,
+                AnyTlsCommand::HeartResponse,
+                AnyTlsCommand::Waste,
+                AnyTlsCommand::HeartResponse,
+            ]
+        );
+    }
+
     fn test_request() -> (
         OpenRequest,
         oneshot::Receiver<Result<BoxedTransitConnection, TransitError>>,
@@ -881,6 +974,38 @@ mod tests {
         let expired = pool.release(Instant::now());
         assert!(pool.lease(test_request().0).is_err());
         assert!(expired.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn unusable_authentication_padding_retires_session_without_replacing_node_scheme() {
+        let (upstream, mut peer) = tokio::io::duplex(1024);
+        let pool = Arc::new(SessionPool::default());
+        let original = AnyTlsPaddingScheme::parse(b"stop=1\n0=30-30").unwrap();
+        let node_padding = Arc::new(Mutex::new(original.clone()));
+        let session = Session::new(
+            Box::new(upstream),
+            original.clone(),
+            Arc::clone(&node_padding),
+        );
+        let (request, result) = test_request();
+        let worker = tokio::spawn(session.run(request, Arc::downgrade(&pool)));
+        read_open(&mut peer, 1).await;
+        let mut frame = BytesMut::new();
+        encode_frame(
+            &mut frame,
+            AnyTlsCommand::UpdatePaddingScheme,
+            0,
+            Bytes::from_static(b"stop=1\n0=65536-65536"),
+        )
+        .unwrap();
+        peer.write_all(&frame).await.unwrap();
+        assert!(matches!(
+            result.await.unwrap(),
+            Err(TransitError::Protocol(_))
+        ));
+        worker.await.unwrap();
+        assert_eq!(*node_padding.lock().unwrap(), original);
+        assert!(pool.idle.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

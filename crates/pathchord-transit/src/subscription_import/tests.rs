@@ -136,9 +136,86 @@ proxies:
     );
     assert!(nodes[0].diagnostic.is_none());
     let transport = nodes[0].config.options.transport.as_ref().unwrap();
-    assert_eq!(transport.kind, "http");
+    assert_eq!(transport.kind, "h2");
     assert_eq!(transport.host, ["front.test"]);
     assert_eq!(transport.path.as_deref(), Some("/tunnel"));
+}
+
+#[test]
+fn clash_carrier_defaults_preserve_source_semantics() {
+    let nodes = imports(
+        SubscriptionSourceType::Clash,
+        r#"
+proxies:
+  - {name: http, type: vmess, uuid: text-id, server: proxy.test, port: 443, cipher: auto, tls: true, network: http, http-opts: {method: POST, path: [/a, "/b?x=1"], headers: {X-Route: [one, two]}}}
+  - {name: grpc, type: vless, uuid: text-id, server: proxy.test, port: 443, network: grpc}
+  - {name: ws, type: vless, uuid: text-id, server: proxy.test, port: 443, network: ws, tls: true, ws-opts: {headers: {Host: front.test}}}
+  - {name: wss-sni, type: vless, uuid: text-id, server: proxy.test, port: 443, network: ws, tls: true, servername: tls.test, ws-opts: {headers: {Host: front.test}}}
+"#,
+    );
+    for node in &nodes {
+        assert!(node.diagnostic.is_none(), "{:?}", node.diagnostic);
+    }
+    let http = nodes[0].config.options.transport.as_ref().unwrap();
+    assert_eq!(http.kind, "http1");
+    let request = http.http_request.as_ref().unwrap();
+    assert_eq!(request.method.as_deref(), Some("POST"));
+    assert_eq!(request.paths, ["/a", "/b%3Fx=1"]);
+    assert_eq!(request.header_values["X-Route"], ["one", "two"]);
+    assert_eq!(
+        nodes[1]
+            .config
+            .options
+            .transport
+            .as_ref()
+            .unwrap()
+            .service_name
+            .as_deref(),
+        Some("GunService")
+    );
+    for (node, expected) in nodes[2..].iter().zip(["front.test", "tls.test"]) {
+        assert_eq!(
+            node.config
+                .options
+                .tls
+                .as_ref()
+                .unwrap()
+                .server_name
+                .as_deref(),
+            Some(expected)
+        );
+    }
+    let nodes = imports(
+        SubscriptionSourceType::SingBox,
+        r#"{"outbounds":[{"tag":"grpc","type":"vless","uuid":"text-id","server":"proxy.test","server_port":443,"transport":{"type":"grpc"}}]}"#,
+    );
+    assert!(nodes[0].diagnostic.is_none());
+    assert!(
+        nodes[0]
+            .config
+            .options
+            .transport
+            .as_ref()
+            .unwrap()
+            .service_name
+            .is_none()
+    );
+}
+
+#[test]
+fn inactive_clash_transport_options_do_not_select_another_carrier() {
+    let nodes = imports(
+        SubscriptionSourceType::Clash,
+        r#"
+proxies:
+  - {name: stale-options, type: vless, uuid: fixture-id, server: proxy.test, port: 443, network: tcp, http-opts: {path: [/tunnel]}}
+  - {name: empty-options, type: vless, uuid: fixture-id, server: proxy.test, port: 443, grpc-opts: {}}
+"#,
+    );
+    assert!(nodes[0].config.options.transport.is_none());
+    assert!(nodes[0].diagnostic.is_some());
+    assert!(nodes[1].config.options.transport.is_none());
+    assert!(nodes[1].diagnostic.is_none());
 }
 
 #[test]
@@ -210,7 +287,7 @@ proxies:
 
 #[tokio::test]
 async fn vmess_packet_encodings_are_prepared_from_subscription_forms() {
-    let clash = b"proxies:\n - {name: packet, type: vmess, server: proxy.test, port: 443, uuid: 11111111-1111-1111-1111-111111111111, cipher: aes-128-gcm, packet-encoding: packet}\n";
+    let clash = b"proxies:\n - {name: packet, type: vmess, server: proxy.test, port: 443, uuid: 11111111-1111-1111-1111-111111111111, cipher: aes-128-gcm, udp: true, packet-encoding: packet}\n";
     let sing_box = br#"{"outbounds":[{"type":"vmess","server":"proxy.test","server_port":443,"uuid":"11111111-1111-1111-1111-111111111111","security":"aes-128-gcm","packet_encoding":"xudp"}]}"#;
     for (source_type, source, expected) in [
         (
@@ -836,14 +913,187 @@ fn shadowsocks_none_and_plain_allow_empty_or_missing_password_but_not_empty_ciph
     assert!(nodes[2..].iter().all(|node| node.diagnostic.is_some()));
 }
 
-#[test]
-fn clash_shadowsocks_udp_defaults_to_disabled() {
-    let nodes = imports(
-        SubscriptionSourceType::Clash,
-        "proxies:\n  - {name: default, type: ss, server: proxy.test, port: 8388, cipher: aes-128-gcm, password: fixture}\n  - {name: udp, type: ss, server: proxy.test, port: 8388, cipher: aes-128-gcm, password: fixture, udp: true}\n",
+#[tokio::test]
+async fn clash_udp_defaults_follow_each_protocol_at_admission() {
+    let mut nodes = Vec::new();
+    for protocol in [
+        "socks5",
+        "ss",
+        "vless",
+        "vmess",
+        "trojan",
+        "anytls",
+        "hysteria2",
+        "tuic",
+    ] {
+        for udp in [None, Some(true), Some(false)] {
+            let mut node = serde_json::json!({"type":protocol, "name":format!("{protocol}-{udp:?}"), "server":"proxy.test", "port":443});
+            if matches!(protocol, "tuic" | "vmess" | "vless") {
+                node["uuid"] = "11111111-1111-1111-1111-111111111111".into();
+            }
+            if matches!(protocol, "ss" | "trojan" | "anytls" | "hysteria2" | "tuic") {
+                node["password"] = "test-password".into();
+            }
+            if protocol == "ss" {
+                node["cipher"] = "aes-128-gcm".into();
+            }
+            if let Some(udp) = udp {
+                node["udp"] = udp.into();
+            }
+            nodes.push(node);
+        }
+    }
+    let source = serde_json::to_vec(&serde_json::json!({"proxies":nodes})).unwrap();
+    let registry = crate::AdapterRegistry::native(
+        Arc::new(crate::NoTransitCredentials),
+        Duration::from_secs(1),
     );
-    assert_eq!(nodes[0].config.options.udp, Some(false));
-    assert_eq!(nodes[1].config.options.udp, Some(true));
+    let mut manager = SubscriptionManager::new(
+        Arc::new(ScriptedFetcher::new([Ok(source)])),
+        std::env::temp_dir(),
+        registry.available_protocols(),
+    );
+    assert!(matches!(
+        manager
+            .refresh(&config(SubscriptionSourceType::Clash))
+            .await,
+        RefreshOutcome::Published { .. }
+    ));
+    prepare_imported_nodes(&mut manager).await;
+    assert_eq!(manager.snapshot().selectable_nodes().count(), nodes.len());
+    for node in manager.snapshot().selectable_nodes() {
+        let name = &node.config.labels["source.name"];
+        let expected = name.ends_with("Some(true)")
+            || (name.ends_with("None")
+                && matches!(node.config.protocol.as_str(), "hysteria2" | "tuic"));
+        assert_eq!(
+            manager
+                .snapshot()
+                .validated_adapter(&node.config.id)
+                .unwrap()
+                .supports_udp(),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn http_basic_credentials_follow_source_defaults() {
+    for (format, key) in [
+        (SubscriptionSourceType::Clash, "proxies"),
+        (SubscriptionSourceType::SingBox, "outbounds"),
+    ] {
+        for user in [None, Some(""), Some("user")] {
+            for pass in [None, Some(""), Some("secret")] {
+                let mut node = serde_json::json!({"type":"http","server":"proxy.test"});
+                match format {
+                    SubscriptionSourceType::Clash => {
+                        node["port"] = 80.into();
+                    }
+                    _ => {
+                        node["server_port"] = 80.into();
+                    }
+                }
+                if let Some(value) = user {
+                    node["username"] = value.into();
+                }
+                if let Some(value) = pass {
+                    node["password"] = value.into();
+                }
+                let body = serde_json::json!({(key):[node]}).to_string();
+                let node = imports(format, &body).remove(0);
+                assert!(node.diagnostic.is_none());
+                let auth = user == Some("user")
+                    && (format == SubscriptionSourceType::SingBox || pass == Some("secret"));
+                assert_eq!(node.credential.field("username"), auth.then_some("user"));
+                assert_eq!(
+                    node.credential.field("password"),
+                    auth.then_some(pass.unwrap_or_default())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn clash_tuic_preserves_explicit_alpn_and_millisecond_heartbeats() {
+    for (options, alpn, heartbeat) in [
+        ("", vec!["h3"], None),
+        (", alpn: [], heartbeat-interval: 0", vec![], None),
+        (
+            ", alpn: [custom], heartbeat-interval: -1",
+            vec!["custom"],
+            None,
+        ),
+        (", heartbeat-interval: 600", vec!["h3"], Some("600ms")),
+    ] {
+        let body = format!(
+            "proxies:\n - {{name: node, type: tuic, server: proxy.test, port: 443, uuid: test, password: test{options}}}"
+        );
+        let node = imports(SubscriptionSourceType::Clash, &body).remove(0);
+        assert!(node.diagnostic.is_none());
+        assert_eq!(node.config.options.tls.unwrap().alpn, alpn);
+        assert_eq!(node.credential.field("heartbeat"), heartbeat);
+    }
+}
+
+#[test]
+fn clash_hopping_normalizes_zero_and_fixed_intervals() {
+    for (interval, min, max) in [
+        ("0", Some("30s"), None),
+        ("2", Some("5s"), None),
+        ("9", Some("9s"), None),
+        ("0-35", Some("30s"), Some("35s")),
+    ] {
+        let body = format!(
+            "proxies:\n - {{name: node, type: hysteria2, server: proxy.test, ports: '2000-2001', hop-interval: '{interval}', password: secret}}"
+        );
+        let node = imports(SubscriptionSourceType::Clash, &body).remove(0);
+        assert!(node.diagnostic.is_none());
+        assert_eq!(node.credential.field("hop_interval"), min);
+        assert_eq!(node.credential.field("hop_interval_max"), max);
+    }
+}
+
+#[tokio::test]
+async fn clash_hysteria2_accepts_exact_bandwidth_and_port_only_endpoints() {
+    let body = br#"proxies:
+ - {name: hop, type: hysteria2, server: proxy.test, ports: '8444-8443/444,444', hop-interval: '12-1', up: 10 Mbps, down: 125 Kbps, password: fixture}
+ - {name: invalid, type: hysteria2, server: proxy.test, ports: '65536', password: fixture}
+"#;
+    let mut manager = SubscriptionManager::new(
+        Arc::new(ScriptedFetcher::new([Ok(body.to_vec())])),
+        std::env::temp_dir(),
+        BTreeSet::from(["hysteria2".into()]),
+    );
+    assert!(matches!(
+        manager
+            .refresh(&config(SubscriptionSourceType::Clash))
+            .await,
+        RefreshOutcome::Published { .. }
+    ));
+    prepare_imported_nodes(&mut manager).await;
+    let nodes: Vec<_> = manager.snapshot().selectable_nodes().collect();
+    assert_eq!(nodes.len(), 1);
+    let node = nodes[0];
+    assert_eq!(node.config.endpoint.port, 8443);
+    assert_eq!(
+        node.credential.field("server_ports"),
+        Some("8443-8444,444,444")
+    );
+    assert_eq!(node.credential.field("hop_interval"), Some("5s"));
+    assert_eq!(node.credential.field("hop_interval_max"), Some("12s"));
+    assert_eq!(node.credential.field("up_mbps"), Some("10"));
+    assert_eq!(
+        node.credential.field("down_bytes_per_second"),
+        Some("15625")
+    );
+    assert_eq!(clash_bytes_per_second("2 MBps"), Some(2_000_000));
+    assert_eq!(clash_bytes_per_second("9bps"), Some(1));
+    assert_eq!(clash_bytes_per_second("10"), Some(1_250_000));
+    assert_eq!(clash_bytes_per_second("12.5 Mbps"), None);
+    assert_eq!(clash_bytes_per_second("100000000000000000000 GBps"), None);
 }
 
 #[test]
@@ -1301,8 +1551,8 @@ fn clash_socks_udp_over_tcp_defaults_to_version_one() {
         SubscriptionSourceType::Clash,
         r#"
 proxies:
-  - {name: default, type: socks5, server: proxy.test, port: 1080, udp-over-tcp: true}
-  - {name: v2, type: socks5, server: proxy.test, port: 1080, udp-over-tcp: true, udp-over-tcp-version: 2}
+  - {name: default, type: socks5, server: proxy.test, port: 1080, udp: true, udp-over-tcp: true}
+  - {name: v2, type: socks5, server: proxy.test, port: 1080, udp: true, udp-over-tcp: true, udp-over-tcp-version: 2}
   - {name: invalid, type: socks5, server: proxy.test, port: 1080, udp-over-tcp-version: 2}
 "#,
     );
@@ -1910,4 +2160,123 @@ fn sanitized_provider_exports_from_format_specific_user_agents_import() {
         }
         assert!(nodes.iter().any(|node| node.config.protocol == protocol));
     }
+}
+
+#[tokio::test]
+async fn foreign_clash_grpc_custom_service_reaches_the_peer_verbatim() {
+    for (service, target) in [
+        ("/custom", "/custom"),
+        ("/svc/Tun|Other", "/svc/Tun|Other"),
+        ("nested/svc", "/nested/svc/Tun"),
+        ("", "/GunService/Tun"),
+    ] {
+        let body = serde_json::json!({"proxies":[{
+            "name":"test","type":"vless","server":"proxy.test","port":443,
+            "uuid":"fixture-id","network":"grpc","grpc-opts":{"grpc-service-name":service}
+        }]})
+        .to_string();
+        let node = imports(SubscriptionSourceType::Clash, &body).remove(0);
+        let transport = node.config.options.transport.as_ref().unwrap();
+        let grpc = crate::grpc_transport::GrpcConfig::new(&node.config, transport, false).unwrap();
+        let (client, server) = tokio::io::duplex(8192);
+        let peer = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            let (request, _) = connection.accept().await.unwrap().unwrap();
+            request.uri().path_and_query().unwrap().to_string()
+        });
+        let _stream = grpc.connect(Box::new(client)).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), peer)
+                .await
+                .unwrap()
+                .unwrap(),
+            target
+        );
+    }
+    for service in ["/not a path", "/fragment#lost"] {
+        let body = serde_json::json!({"proxies":[{
+            "name":"test","type":"vless","server":"proxy.test","port":443,
+            "uuid":"fixture-id","network":"grpc","grpc-opts":{"grpc-service-name":service}
+        }]})
+        .to_string();
+        let node = imports(SubscriptionSourceType::Clash, &body).remove(0);
+        let transport = node.config.options.transport.as_ref().unwrap();
+        assert!(crate::grpc_transport::GrpcConfig::new(&node.config, transport, false).is_err());
+    }
+}
+
+#[tokio::test]
+async fn foreign_clash_h2_sends_identity_and_diagnoses_unconsumed_carrier_fields() {
+    let nodes = imports(
+        SubscriptionSourceType::Clash,
+        r#"
+proxies:
+ - {name: valid, type: vmess, uuid: test, server: proxy.test, port: 443, network: h2}
+ - {name: h2-invalid, type: vmess, uuid: test, server: proxy.test, port: 443, network: h2, h2-opts: {headers: {x-test: value}}}
+ - {name: http-invalid, type: vmess, uuid: test, server: proxy.test, port: 443, network: http, http-opts: {host: [front.test]}}
+"#,
+    );
+    let http = nodes[0].config.options.transport.as_ref().unwrap();
+    let carrier = crate::http_transport::HttpTransport::new(&nodes[0].config, http, false).unwrap();
+    let (client, server) = tokio::io::duplex(8192);
+    let peer = tokio::spawn(async move {
+        let mut connection = h2::server::handshake(server).await.unwrap();
+        let (request, _) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(request.headers()[http::header::ACCEPT_ENCODING], "identity");
+    });
+    let _stream = carrier
+        .connect(Box::new(client), Duration::from_secs(3))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), peer)
+        .await
+        .unwrap()
+        .unwrap();
+    for (node, field) in nodes[1..].iter().zip(["h2-opts.headers", "http-opts.host"]) {
+        assert!(
+            node.diagnostic
+                .as_ref()
+                .unwrap()
+                .fields
+                .iter()
+                .any(|key| key == field)
+        );
+    }
+}
+
+#[tokio::test]
+async fn foreign_sing_box_http_paths_match_go_request_uri() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    for (raw, expected) in [
+        ("", "/"),
+        ("service", "/service"),
+        ("sub%2Fname", "/sub/name"),
+        ("/sub%2fname", "/sub%2fname"),
+        ("/a?b", "/a%3Fb"),
+        ("/a#b", "/a%23b"),
+        ("a b", "/a%20b"),
+        ("/a\tb", "/a%09b"),
+        ("/%FF", "/%FF"),
+    ] {
+        let body = serde_json::json!({"outbounds":[{
+            "type":"vless","server":"proxy.test","server_port":443,"uuid":"fixture-id",
+            "transport":{"type":"http","path":raw}
+        }]})
+        .to_string();
+        let node = imports(SubscriptionSourceType::SingBox, &body).remove(0);
+        let http = node.config.options.transport.as_ref().unwrap();
+        let carrier = crate::http_transport::HttpTransport::new(&node.config, http, false).unwrap();
+        let (client, server) = tokio::io::duplex(8192);
+        let mut stream = carrier
+            .connect(Box::new(client), Duration::from_secs(3))
+            .await
+            .unwrap();
+        stream.write_all(b"x").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(server).read_line(&mut line).await.unwrap();
+        assert_eq!(line, format!("PUT {expected} HTTP/1.1\r\n"));
+    }
+    assert!(sing_box_http_path("/invalid%").is_none());
+    assert!(sing_box_http_path("%2Frelative-request-target").is_none());
 }

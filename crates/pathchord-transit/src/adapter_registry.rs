@@ -435,6 +435,7 @@ pub(crate) fn validate_native_options(
     let transport_supported = options.transport.as_ref().is_none_or(|transport| {
         transport.kind == "tcp"
             && transport.path.is_none()
+            && transport.http_request.is_none()
             && transport.host.is_empty()
             && transport.headers.is_empty()
             && transport.service_name.is_none()

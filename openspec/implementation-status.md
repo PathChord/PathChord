@@ -30,6 +30,28 @@ cross-checks for the CLI and Egress compile their platform-specific paths.
 Native package lifecycle and deployed interoperability evidence are recorded
 separately.
 
+## Transit interoperability
+
+The [Transit peer semantics change](changes/align-transit-peer-semantics/)
+preserves the source defaults of supported Clash and sing-box nodes and
+updates the VMess, REALITY, Shadowsocks 2022, AnyTLS, TUIC and Hysteria2 clients.
+The subscription cache uses envelope v4. Nodes from a v3 cache need a fresh
+download to recover source distinctions that normalization discarded.
+
+On Linux, all five previously affected Clash protocols published UDP disabled
+when the source omitted it, matching mihomo v1.19.34. Imported VLESS gRPC with
+the default service name, WSS with only a Host override, and TUIC without
+explicit ALPN relayed TCP through local mihomo listeners. Both VMess and VLESS
+accepted a non-UUID user ID. Independent peer-side capture confirmed VMess
+option 0x05 and REALITY client version 1.8.2 for PathChord, mihomo v1.19.34
+and sing-box v1.14.7. The Linux workspace suite passed 1,236 tests with 114
+ignored. The pinned sing-box script passed all 70 tests including the separate
+Gecko relay. The mihomo listener fixture also passed TCP echoes for seven
+protocols, including five VMess security choices. Loopback lifecycle tests
+covered concurrent UDP associations sharing QUIC, backpressure, idle
+eviction, and reconnection. The original findings are recorded in the
+[implementation comparison](changes/archive/2026-11-17-support-sing-box-dae-transit-protocols/research/2026-12-10-mihomo-sing-box-transit.md).
+
 ## Runtime state publication and role isolation
 
 The Ingress library coordinates hot reload across the durable control store,
@@ -50,7 +72,7 @@ The workspace also passed strict Clippy and the role artifact isolation check.
 
 The [runtime state publication change](changes/archive/2026-12-10-isolate-runtime-state-publication/)
 links the subscription cache replacement to the SQLite success revision. The
-ordinary private cache retains its v3 format. A transitional file records both
+ordinary private cache uses the normalized Transit envelope. A transitional file records both
 versions during commit and recovery selects the version matching the durable
 receipt. Independent probes follow the applied policy, and dynamic publication
 updates changed nodes while preserving administrator metadata.
@@ -168,7 +190,7 @@ Transit option keys fail with `CONFIG_RETIRED_FIELD` and a canonical replacement
 path. Native endpoints use `host`; EgressService Web options are grouped under
 `web`; Transit option lists, byte limits, UDP-over-TCP versions, and ClientHello
 profiles use explicit canonical names. Foreign subscription syntax and private
-credential JSON remain unchanged. Normalized Transit caches use version 3;
+credential JSON remain unchanged. Normalized Transit caches use version 4;
 older or retired-option caches are rejected before node publication and
 refreshed under the configured subscription source and its existing budgets.
 

@@ -73,12 +73,7 @@ impl NativeProtocolAdapter {
             "vless" => {
                 let flow = crate::vision::VisionFlow::parse(credential.field("flow"))
                     .map_err(unsupported)?;
-                let uuid = uuid::Uuid::parse_str(
-                    credential
-                        .field("uuid")
-                        .ok_or_else(|| unsupported("VLESS UUID is missing"))?,
-                )
-                .map_err(|_| unsupported("VLESS UUID is invalid"))?;
+                let uuid = credential.v2ray_user_id()?;
                 Authentication::Vless(Zeroizing::new(*uuid.as_bytes()), flow)
             }
             _ => {
@@ -1018,7 +1013,7 @@ mod tests {
             for (protocol,tls,websocket) in [("vless",false,false),("vless",true,false),("vless",false,true),("vless",true,true),("trojan",true,false),("trojan",true,true)] {
                 let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let port=listener.local_addr().unwrap().port();drop(listener);
                 let field=if protocol=="vless"{"uuid"}else{"password"};
-                let secret=if protocol=="vless"{"6cbf3f72-3417-4922-bde6-67820d041f25"}else{"native-trojan-secret"};
+                let secret=if protocol=="vless"{"fixture-user"}else{"native-trojan-secret"};
                 let mut inbound=json!({"type":protocol,"listen":"127.0.0.1","listen_port":port,"users":[{field:secret}]});
                 let mut config=node(protocol,port);
                 if tls {

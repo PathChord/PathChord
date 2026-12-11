@@ -9,7 +9,7 @@ use std::{
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use pathchord_policy::{TransitProxyConfig, TransitTransport};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::{BoxedTransitConnection, TransitError};
 
@@ -17,10 +17,12 @@ const MAX_HEADER: usize = 16 * 1024;
 const MAX_WRITE: usize = 16 * 1024;
 
 pub(crate) struct HttpTransport {
-    tls: bool,
-    uri: http::Uri,
-    headers: http::HeaderMap,
-    request: Vec<u8>,
+    http2: bool,
+    content_length: bool,
+    method: http::Method,
+    hosts: Vec<http::uri::Authority>,
+    paths: Vec<http::uri::PathAndQuery>,
+    headers: Vec<(HeaderName, Vec<HeaderValue>)>,
 }
 
 impl HttpTransport {
@@ -30,27 +32,64 @@ impl HttpTransport {
         tls: bool,
     ) -> Result<Self, TransitError> {
         if options.service_name.is_some()
-            || options.host.len() > 1
             || options.max_early_data.is_some()
             || options.early_data_header_name.is_some()
         {
             return Err(unsupported("HTTP transport parameters are unsupported"));
         }
-        let path = options.path.as_deref().unwrap_or("/");
-        if !path.starts_with('/')
-            || path.contains('#')
-            || path.parse::<http::uri::PathAndQuery>().is_err()
+        let http2 = options.kind == "h2" || options.kind == "http" && tls;
+        let content_length = options.kind == "http1";
+        let default_options = pathchord_policy::TransitHttpRequest::default();
+        let http_request = options.http_request.as_deref().unwrap_or(&default_options);
+        let default_method = if content_length { "GET" } else { "PUT" };
+        let method = http::Method::from_bytes(
+            http_request
+                .method
+                .as_deref()
+                .unwrap_or(default_method)
+                .as_bytes(),
+        )
+        .map_err(|_| unsupported("HTTP transport method is invalid"))?;
+        let paths = if http_request.paths.is_empty() {
+            vec![options.path.as_deref().unwrap_or("/")]
+        } else {
+            http_request.paths.iter().map(String::as_str).collect()
+        };
+        let paths: Vec<http::uri::PathAndQuery> = paths
+            .into_iter()
+            .map(|path| {
+                if !path.starts_with('/') || path.contains('#') {
+                    return Err(unsupported("HTTP transport path is invalid"));
+                }
+                path.parse()
+                    .map_err(|_| unsupported("HTTP transport path is invalid"))
+            })
+            .collect::<Result<_, _>>()?;
+        let default_host = if http2 {
+            "www.example.com".to_owned()
+        } else if node.endpoint.host.contains(':') {
+            format!("[{}]", node.endpoint.host)
+        } else {
+            node.endpoint.host.clone()
+        };
+        let mut hosts = options.host.clone();
+        let mut seen = std::collections::HashSet::new();
+        let mut headers = Vec::new();
+        for (name, values) in options
+            .headers
+            .iter()
+            .map(|(k, v)| (k, std::slice::from_ref(v)))
+            .chain(
+                http_request
+                    .header_values
+                    .iter()
+                    .map(|(k, v)| (k, v.as_slice())),
+            )
         {
-            return Err(unsupported("HTTP transport path is invalid"));
-        }
-        let mut headers = http::HeaderMap::new();
-        for (name, value) in &options.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| unsupported("HTTP transport header name is invalid"))?;
-            let value = HeaderValue::from_str(value)
-                .map_err(|_| unsupported("HTTP transport header value is invalid"))?;
-            if headers.contains_key(&name) {
-                return Err(unsupported("HTTP transport has duplicate headers"));
+            if !seen.insert(name.clone()) || values.is_empty() {
+                return Err(unsupported("HTTP transport has duplicate or empty headers"));
             }
             if matches!(
                 name,
@@ -61,99 +100,104 @@ impl HttpTransport {
             ) {
                 return Err(unsupported("HTTP transport header conflicts with framing"));
             }
-            headers.insert(name, value);
-        }
-        let header_host = headers
-            .get(http::header::HOST)
-            .and_then(|value| value.to_str().ok());
-        if let (Some(configured), Some(header)) = (options.host.first(), header_host)
-            && configured != header
-        {
-            return Err(unsupported("HTTP transport Host options conflict"));
-        }
-        let default_host = if tls {
-            "www.example.com".to_owned()
-        } else if node.endpoint.host.contains(':') {
-            format!("[{}]", node.endpoint.host)
-        } else {
-            node.endpoint.host.clone()
-        };
-        let host = options
-            .host
-            .first()
-            .map(String::as_str)
-            .or(header_host)
-            .unwrap_or(&default_host);
-        if host.contains('@') || host.parse::<http::uri::Authority>().is_err() {
-            return Err(unsupported("HTTP transport Host is invalid"));
-        }
-        let uri = format!("{}://{host}{path}", if tls { "https" } else { "http" })
-            .parse()
-            .map_err(|_| unsupported("HTTP transport URI is invalid"))?;
-        let mut request = format!("PUT {path} HTTP/1.1\r\nHost: {host}\r\n").into_bytes();
-        for (name, value) in &headers {
             if name == http::header::HOST {
-                continue;
+                if !hosts.is_empty() && hosts != values {
+                    return Err(unsupported("HTTP transport Host options conflict"));
+                }
+                hosts = values.to_vec();
+            } else {
+                let values = values
+                    .iter()
+                    .map(|value| {
+                        HeaderValue::from_str(value)
+                            .map_err(|_| unsupported("HTTP transport header value is invalid"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                headers.push((name, values));
             }
-            request.extend_from_slice(name.as_str().as_bytes());
-            request.extend_from_slice(b": ");
-            request.extend_from_slice(value.as_bytes());
-            request.extend_from_slice(b"\r\n");
         }
-        request.extend_from_slice(b"\r\n");
-        if request.len() > MAX_HEADER {
+        if hosts.is_empty() {
+            hosts.push(default_host);
+        }
+        let hosts: Vec<http::uri::Authority> = hosts
+            .into_iter()
+            .map(|host| {
+                if host.contains('@') {
+                    return Err(unsupported("HTTP transport Host is invalid"));
+                }
+                host.parse()
+                    .map_err(|_| unsupported("HTTP transport Host is invalid"))
+            })
+            .collect::<Result<_, _>>()?;
+        let max_size = method.as_str().len()
+            + paths.iter().map(|p| p.as_str().len()).max().unwrap()
+            + hosts.iter().map(|h| h.as_str().len()).max().unwrap()
+            + 64
+            + headers
+                .iter()
+                .map(|(k, vs)| {
+                    k.as_str().len() + 4 + vs.iter().map(|v| v.as_bytes().len()).max().unwrap()
+                })
+                .sum::<usize>();
+        if max_size > MAX_HEADER {
             return Err(unsupported(
                 "HTTP transport request exceeds the header limit",
             ));
         }
-        headers.remove(http::header::HOST);
         Ok(Self {
-            tls,
-            uri,
+            http2,
+            content_length,
+            method,
+            paths,
+            hosts,
             headers,
-            request,
         })
+    }
+
+    pub(crate) fn is_http2(&self) -> bool {
+        self.http2
     }
 
     pub(crate) async fn connect(
         &self,
-        mut stream: BoxedTransitConnection,
+        stream: BoxedTransitConnection,
+        timeout: std::time::Duration,
     ) -> Result<BoxedTransitConnection, TransitError> {
-        if !self.tls {
-            stream
-                .write_all(&self.request)
-                .await
-                .map_err(|_| protocol())?;
-            stream.flush().await.map_err(|_| protocol())?;
-            let mut response = Vec::with_capacity(512);
-            while response.len() < MAX_HEADER && !response.ends_with(b"\r\n\r\n") {
-                response.push(stream.read_u8().await.map_err(|_| protocol())?);
-            }
-            if !response.ends_with(b"\r\n\r\n") {
-                return Err(protocol());
-            }
-            let text = std::str::from_utf8(&response).map_err(|_| protocol())?;
-            let mut lines = text.split("\r\n");
-            let mut status = lines.next().ok_or_else(protocol)?.split_whitespace();
-            if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1"))
-                || status.next() != Some("200")
-            {
-                return Err(protocol());
-            }
-            for line in lines.take_while(|line| !line.is_empty()) {
-                let (name, value) = line.split_once(':').ok_or_else(protocol)?;
-                HeaderName::from_bytes(name.as_bytes()).map_err(|_| protocol())?;
-                HeaderValue::from_str(value.trim()).map_err(|_| protocol())?;
-            }
-            return Ok(stream);
+        let path = choose(&self.paths)?;
+        let host = choose(&self.hosts)?;
+        let mut headers = http::HeaderMap::new();
+        for (name, values) in &self.headers {
+            headers.insert(name.clone(), choose(values)?.clone());
         }
+        if !self.http2 {
+            let mut head =
+                format!("{} {path} HTTP/1.1\r\nHost: {host}\r\n", self.method).into_bytes();
+            for (name, value) in headers.iter() {
+                head.extend_from_slice(name.as_str().as_bytes());
+                head.extend_from_slice(b": ");
+                head.extend_from_slice(value.as_bytes());
+                head.extend_from_slice(b"\r\n");
+            }
+            return Ok(Box::new(http1::Http1Io::new(
+                stream,
+                head,
+                self.content_length,
+                timeout,
+            )));
+        }
+        let uri = http::Uri::builder()
+            .scheme("https")
+            .authority(host.clone())
+            .path_and_query(path.clone())
+            .build()
+            .map_err(|_| protocol())?;
         let (mut client, connection) = h2::client::handshake(stream)
             .await
             .map_err(|_| protocol())?;
         let mut request = http::Request::builder()
-            .method(http::Method::PUT)
-            .uri(self.uri.clone());
-        *request.headers_mut().ok_or_else(protocol)? = self.headers.clone();
+            .method(self.method.clone())
+            .uri(uri);
+        *request.headers_mut().ok_or_else(protocol)? = headers;
         let (response, send) = client
             .send_request(request.body(()).map_err(|_| protocol())?, false)
             .map_err(|_| protocol())?;
@@ -173,6 +217,16 @@ impl HttpTransport {
         }))
     }
 }
+
+fn choose<T>(items: &[T]) -> Result<&T, TransitError> {
+    if items.len() == 1 {
+        return Ok(&items[0]);
+    }
+    let sample = getrandom::u32().map_err(|_| protocol())?;
+    Ok(&items[((u64::from(sample) * items.len() as u64) >> 32) as usize])
+}
+
+mod http1;
 
 fn unsupported(message: &str) -> TransitError {
     TransitError::Unsupported(message.to_owned())
@@ -341,6 +395,7 @@ impl AsyncWrite for Http2Io {
 mod tests {
     use super::*;
     use pathchord_policy::{Endpoint, TransitOptions, TransitProxyId};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn config() -> (TransitProxyConfig, TransitTransport) {
         let node = TransitProxyConfig {
@@ -389,12 +444,66 @@ mod tests {
             server.read_exact(&mut request).await.unwrap();
             assert_eq!(&request, b"request");
         });
-        let mut stream = transport.connect(Box::new(client)).await.unwrap();
+        let mut stream = transport
+            .connect(Box::new(client), std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
         let mut reply = [0; 5];
         stream.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"reply");
         stream.write_all(b"request").await.unwrap();
         peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http1_sends_first_payload_before_response_with_or_without_tls() {
+        for (kind, tls, first_line, content_length) in [
+            ("http", false, "PUT /tunnel?x=1 HTTP/1.1", false),
+            ("http1", true, "GET /tunnel?x=1 HTTP/1.1", true),
+        ] {
+            let (node, mut options) = config();
+            options.kind = kind.into();
+            let carrier = HttpTransport::new(&node, &options, tls).unwrap();
+            assert!(!carrier.is_http2());
+            let (client, mut peer) = tokio::io::duplex(64);
+            let roundtrip = async {
+                let server = async {
+                    let mut header = Vec::new();
+                    while !header.ends_with(b"\r\n\r\n") {
+                        header.push(peer.read_u8().await.unwrap());
+                    }
+                    let head = String::from_utf8(header).unwrap();
+                    assert_eq!(head.lines().next(), Some(first_line));
+                    assert_eq!(head.contains("Content-Length: 5\r\n"), content_length);
+                    let mut data = [0; 5];
+                    peer.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"hello");
+                    peer.write_all(b"HTTP/1.1 200 OK\r\n\r\nworld")
+                        .await
+                        .unwrap();
+                };
+                let client = async {
+                    let mut stream = carrier
+                        .connect(Box::new(client), std::time::Duration::from_secs(2))
+                        .await
+                        .unwrap();
+                    if content_length {
+                        let mut scratch = [0];
+                        assert!(
+                            futures_util::poll!(Box::pin(stream.read(&mut scratch))).is_pending()
+                        );
+                    }
+                    stream.write_all(b"hello").await.unwrap();
+                    let mut data = [0; 5];
+                    stream.read_exact(&mut data).await.unwrap();
+                    assert_eq!(&data, b"world");
+                };
+                tokio::join!(server, client);
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(3), roundtrip)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
@@ -420,7 +529,10 @@ mod tests {
                 .unwrap();
             while connection.accept().await.is_some() {}
         });
-        let mut stream = transport.connect(Box::new(client)).await.unwrap();
+        let mut stream = transport
+            .connect(Box::new(client), std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
         let mut byte = [0];
         assert!(stream.read(&mut byte).await.is_err());
         assert!(stream.read(&mut byte).await.is_err());

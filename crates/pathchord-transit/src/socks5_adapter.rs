@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -117,13 +117,22 @@ impl Socks5TransitAdapter {
             }
             None => None,
         };
-        if tls.is_some() && config.options.udp == Some(true) && udp_over_tcp_version.is_none() {
+        let clash_tls_associate = config.options.udp == Some(true)
+            && config
+                .source
+                .as_ref()
+                .is_some_and(|source| source.source_type == "clash");
+        if tls.is_some()
+            && config.options.udp == Some(true)
+            && udp_over_tcp_version.is_none()
+            && !clash_tls_associate
+        {
             return Err(TransitError::Unsupported(
                 "SOCKS UDP over a TLS control connection is unsupported".into(),
             ));
         }
-        let udp_enabled =
-            config.options.udp != Some(false) && (tls.is_none() || udp_over_tcp_version.is_some());
+        let udp_enabled = config.options.udp != Some(false)
+            && (tls.is_none() || udp_over_tcp_version.is_some() || clash_tls_associate);
         let username = credential.and_then(|value| value.field("username"));
         let password = credential.and_then(|value| value.field("password"));
         let credentials = match (username, password) {
@@ -162,12 +171,12 @@ impl Socks5TransitAdapter {
         })
     }
 
-    async fn open_tunnel(
-        &self,
-        destination: &Endpoint,
-    ) -> Result<BoxedTransitConnection, TransitError> {
+    async fn open_control(&self) -> Result<(BoxedTransitConnection, SocketAddr), TransitError> {
         let stream = connect_tcp_endpoint(&self.proxy, self.connect_timeout).await?;
-        let mut stream: BoxedTransitConnection = if let Some((tls, name)) = &self.tls {
+        let peer = stream
+            .peer_addr()
+            .map_err(|_| TransitError::Connection("SOCKS5 control peer is unavailable".into()))?;
+        let stream: BoxedTransitConnection = if let Some((tls, name)) = &self.tls {
             let stream = timeout(
                 self.connect_timeout,
                 tokio_rustls::TlsConnector::from(Arc::clone(tls)).connect(name.clone(), stream),
@@ -179,6 +188,14 @@ impl Socks5TransitAdapter {
         } else {
             Box::new(stream)
         };
+        Ok((stream, peer))
+    }
+
+    async fn open_tunnel(
+        &self,
+        destination: &Endpoint,
+    ) -> Result<BoxedTransitConnection, TransitError> {
+        let (mut stream, _) = self.open_control().await?;
         timeout(
             self.connect_timeout,
             establish_socks5_tunnel(&mut stream, destination, self.credentials.as_ref()),
@@ -232,13 +249,19 @@ impl TransitAdapter for Socks5TransitAdapter {
                 TransitError::Connection("SOCKS5 UDP-over-TCP handshake timed out".into())
             })?;
         }
-        crate::datagram::socks5_connect_udp(
-            &self.proxy,
-            self.credentials.as_ref(),
-            &request.destination,
-            self.connect_timeout,
-        )
+        validate_destination(&request.destination)?;
+        timeout(self.connect_timeout, async {
+            let (control, peer) = self.open_control().await?;
+            crate::datagram::socks5_connect_udp(
+                control,
+                peer,
+                self.credentials.as_ref(),
+                &request.destination,
+            )
+            .await
+        })
         .await
+        .map_err(|_| TransitError::Connection("SOCKS5 UDP handshake timed out".into()))?
     }
 }
 

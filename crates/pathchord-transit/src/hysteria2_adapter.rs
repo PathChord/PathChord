@@ -31,12 +31,14 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
 
 use crate::hysteria2_codec::{AuthHeaders, AuthResponse, ServerReceiveRate};
+use crate::quic_session::{Association, Associations, Lease, SessionCache};
 use crate::{
     AdapterKind, BoxedTransitConnection, ConnectRequest, Endpoint as TransitEndpoint,
     TransitAdapter, TransitCredential, TransitError, TransitMetadata,
 };
 
 pub(crate) struct Hysteria2Adapter {
+    sessions: SessionCache<Hysteria2Session>,
     metadata: TransitMetadata,
     endpoint: TransitEndpoint,
     server_name: String,
@@ -45,7 +47,7 @@ pub(crate) struct Hysteria2Adapter {
     receive_bps: u64,
     obfuscation: Obfuscation,
     hop_ports: Option<PortRanges>,
-    hop_interval: Option<Duration>,
+    hop_interval: Option<HopInterval>,
     tls: Arc<rustls::ClientConfig>,
     connect_timeout: Duration,
     udp_enabled: bool,
@@ -81,14 +83,31 @@ fn parse_mbps(value: &str, name: &str) -> Result<u64, TransitError> {
         })
 }
 
+fn credential_rate(
+    credential: &TransitCredential,
+    mbps: &str,
+    bytes: &str,
+) -> Result<u64, TransitError> {
+    match (credential.field(mbps), credential.field(bytes)) {
+        (Some(value), None) => parse_mbps(value, mbps),
+        (None, Some(value)) => value
+            .parse()
+            .map_err(|_| TransitError::Unsupported(format!("Hysteria2 {bytes} is invalid"))),
+        (None, None) => Ok(0),
+        (Some(_), Some(_)) => Err(TransitError::Unsupported(format!(
+            "Hysteria2 {mbps} and {bytes} conflict"
+        ))),
+    }
+}
+
 #[derive(Debug)]
 struct SalamanderSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     password: Option<Vec<u8>>,
     canonical: std::net::SocketAddr,
     hop_ports: Option<PortRanges>,
-    hop_interval: Option<Duration>,
-    hop_state: Mutex<(usize, Instant)>,
+    hop_interval: Option<HopInterval>,
+    hop_state: Mutex<Option<(u16, Instant)>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +133,7 @@ impl PortRanges {
     }
 }
 
-fn parse_hop_ports(value: &str) -> Result<PortRanges, TransitError> {
+fn parse_hop_ports(value: &str, preserve_weights: bool) -> Result<PortRanges, TransitError> {
     let mut ranges = Vec::new();
     if value.is_empty() || value.len() > 4096 {
         return Err(TransitError::Unsupported(
@@ -152,25 +171,49 @@ fn parse_hop_ports(value: &str) -> Result<PortRanges, TransitError> {
             ranges.push((port, port));
         }
     }
-    ranges.sort_unstable();
-    let mut normalized: Vec<(u16, u16)> = Vec::new();
-    for (start, end) in ranges {
-        if let Some(last) = normalized.last_mut()
-            && u32::from(start) <= u32::from(last.1) + 1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            normalized.push((start, end));
+    if !preserve_weights {
+        ranges.sort_unstable();
+        let mut normalized: Vec<(u16, u16)> = Vec::new();
+        for (start, end) in ranges {
+            if let Some(last) = normalized.last_mut()
+                && u32::from(start) <= u32::from(last.1) + 1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                normalized.push((start, end));
+            }
         }
+        ranges = normalized;
     }
-    let total = normalized
+    let total = ranges
         .iter()
         .map(|(start, end)| u32::from(*end) - u32::from(*start) + 1)
         .sum();
-    Ok(PortRanges {
-        ranges: normalized,
-        total,
-    })
+    Ok(PortRanges { ranges, total })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HopInterval {
+    min: Duration,
+    max: Duration,
+}
+
+impl HopInterval {
+    fn next(self) -> io::Result<Duration> {
+        if self.min == self.max {
+            return Ok(self.min);
+        }
+        // Configured durations are bounded to 24 hours.
+        let width = (self.max - self.min).as_nanos() as u64 + 1;
+        let limit = u64::MAX - u64::MAX % width;
+        loop {
+            let random = getrandom::u64()
+                .map_err(|_| io::Error::other("Hysteria2 hop interval randomness failed"))?;
+            if random < limit {
+                return Ok(self.min + Duration::from_nanos(random % width));
+            }
+        }
+    }
 }
 
 fn parse_hop_interval(value: &str) -> Result<Duration, TransitError> {
@@ -199,7 +242,7 @@ impl SalamanderSocket {
         password: Option<&str>,
         canonical: std::net::SocketAddr,
         hop_ports: Option<PortRanges>,
-        hop_interval: Option<Duration>,
+        hop_interval: Option<HopInterval>,
     ) -> Self {
         Self {
             inner,
@@ -207,7 +250,7 @@ impl SalamanderSocket {
             canonical,
             hop_ports,
             hop_interval,
-            hop_state: Mutex::new((0, Instant::now())),
+            hop_state: Mutex::new(None),
         }
     }
 
@@ -219,15 +262,19 @@ impl SalamanderSocket {
             .hop_state
             .lock()
             .map_err(|_| io::Error::other("Hysteria2 hop state is unavailable"))?;
-        if state.0 == 0
-            || self
-                .hop_interval
-                .is_some_and(|interval| state.1.elapsed() >= interval)
+        let now = Instant::now();
+        if let Some((port, deadline)) = *state
+            && now < deadline
         {
-            state.0 = usize::from(ports.random()?);
-            state.1 = Instant::now();
+            return Ok(std::net::SocketAddr::new(original.ip(), port));
         }
-        Ok(std::net::SocketAddr::new(original.ip(), state.0 as u16))
+        let port = ports.random()?;
+        let interval = self
+            .hop_interval
+            .expect("hopping ports have an interval")
+            .next()?;
+        *state = Some((port, now + interval));
+        Ok(std::net::SocketAddr::new(original.ip(), port))
     }
 }
 
@@ -359,6 +406,17 @@ impl Hysteria2Adapter {
             "up_mbps",
             "down_mbps",
         ];
+        let clash = config
+            .source
+            .as_ref()
+            .is_some_and(|source| source.source_type == "clash");
+        if clash {
+            allowed.extend([
+                "up_bytes_per_second",
+                "down_bytes_per_second",
+                "hop_interval_max",
+            ]);
+        }
         if let Some(field) = config
             .options
             .tls
@@ -386,16 +444,8 @@ impl Hysteria2Adapter {
                 "Hysteria2 password is invalid".into(),
             ));
         }
-        let send_bps = credential
-            .field("up_mbps")
-            .map(|value| parse_mbps(value, "up_mbps"))
-            .transpose()?
-            .unwrap_or(0);
-        let receive_bps = credential
-            .field("down_mbps")
-            .map(|value| parse_mbps(value, "down_mbps"))
-            .transpose()?
-            .unwrap_or(0);
+        let send_bps = credential_rate(credential, "up_mbps", "up_bytes_per_second")?;
+        let receive_bps = credential_rate(credential, "down_mbps", "down_bytes_per_second")?;
         let gecko_min = credential.field("gecko_min_packet_size");
         let gecko_max = credential.field("gecko_max_packet_size");
         if (gecko_min.is_some() || gecko_max.is_some()) && credential.field("obfs") != Some("gecko")
@@ -433,16 +483,31 @@ impl Hysteria2Adapter {
         };
         let hop_ports = credential
             .field("server_ports")
-            .map(parse_hop_ports)
+            .map(|value| parse_hop_ports(value, clash))
             .transpose()?;
-        let hop_interval = credential
+        let hop_min = credential
             .field("hop_interval")
             .map(parse_hop_interval)
-            .transpose()?
-            .or_else(|| hop_ports.as_ref().map(|_| Duration::from_secs(30)));
-        if hop_interval.is_some() && hop_ports.is_none() {
+            .transpose()?;
+        let hop_max = credential
+            .field("hop_interval_max")
+            .map(parse_hop_interval)
+            .transpose()?;
+        if hop_ports.is_none() && (hop_min.is_some() || hop_max.is_some()) {
             return Err(TransitError::Unsupported(
                 "Hysteria2 hop_interval requires server_ports".into(),
+            ));
+        }
+        let hop_interval = hop_ports.as_ref().map(|_| {
+            let min = hop_min.unwrap_or(Duration::from_secs(30));
+            HopInterval {
+                min,
+                max: hop_max.unwrap_or(min),
+            }
+        });
+        if hop_interval.is_some_and(|interval| interval.max < interval.min) {
+            return Err(TransitError::Unsupported(
+                "Hysteria2 maximum hop interval is below the minimum".into(),
             ));
         }
         let mut tls_options = config
@@ -477,6 +542,7 @@ impl Hysteria2Adapter {
         crate::tls::server_name(&config.endpoint.host, Some(&tls_options))?;
         let tls = crate::tls::configure(base_tls, Some(&tls_options), Some(credential))?;
         Ok(Self {
+            sessions: SessionCache::default(),
             metadata: TransitMetadata {
                 adapter_id: config.id.as_str().to_owned(),
                 kind: AdapterKind::ExternalProxy {
@@ -501,6 +567,51 @@ impl Hysteria2Adapter {
         })
     }
 
+    async fn lease(&self) -> Result<Lease<Hysteria2Session>, TransitError> {
+        self.lease_with(|_| Some(())).await.map(|(lease, ())| lease)
+    }
+
+    async fn lease_with<T>(
+        &self,
+        reserve: impl Fn(&Hysteria2Session) -> Option<T>,
+    ) -> Result<(Lease<Hysteria2Session>, T), TransitError> {
+        timeout(
+            self.connect_timeout,
+            self.sessions.acquire_with(
+                |session| {
+                    if session.connection.close_reason().is_some()
+                        || session
+                            .http3
+                            .as_ref()
+                            .is_none_or(|driver| driver.is_finished())
+                    {
+                        return None;
+                    }
+                    reserve(session)
+                },
+                async {
+                    let mut session = self.connect_session().await?;
+                    session.udp_enabled = self.authenticate(&mut session).await?;
+                    if session.udp_enabled && self.udp_enabled {
+                        let connection = session.connection.clone();
+                        let associations = Arc::clone(&session.associations);
+                        session.reader = Some(tokio::spawn(async move {
+                            while let Ok(packet) = connection.read_datagram().await {
+                                if let Some(id) = packet.first_chunk::<4>() {
+                                    associations.dispatch(u32::from_be_bytes(*id), packet);
+                                }
+                            }
+                            associations.close();
+                        }));
+                    }
+                    Ok(session)
+                },
+            ),
+        )
+        .await
+        .map_err(|_| TransitError::Connection("Hysteria2 session setup timed out".into()))?
+    }
+
     async fn connect_session(&self) -> Result<Hysteria2Session, TransitError> {
         let address = timeout(
             self.connect_timeout,
@@ -521,6 +632,8 @@ impl Hysteria2Adapter {
         ));
         let mut transport = TransportConfig::default();
         transport.congestion_controller_factory(Arc::new(brutal::BrutalFactory::new()));
+        transport.max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()));
+        transport.keep_alive_interval(Some(Duration::from_secs(10)));
         transport.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
         transport.datagram_send_buffer_size(4 * 1024 * 1024);
         config.transport_config(Arc::new(transport));
@@ -576,6 +689,9 @@ impl Hysteria2Adapter {
             connection,
             _endpoint: endpoint,
             http3: None,
+            udp_enabled: false,
+            associations: Arc::default(),
+            reader: None,
         })
     }
 
@@ -608,7 +724,8 @@ impl Hysteria2Adapter {
         let auth = AuthHeaders {
             password: self.password.clone(),
             receive_bps: self.receive_bps,
-            padding: "a".repeat(crate::hysteria2_codec::AUTH_PADDING_MIN),
+            padding: crate::hysteria2_codec::authentication_padding()
+                .map_err(|message| TransitError::Connection(message.into()))?,
         };
         let fields = auth
             .fields()
@@ -673,20 +790,23 @@ impl TransitAdapter for Hysteria2Adapter {
         request: ConnectRequest,
     ) -> Result<BoxedTransitConnection, TransitError> {
         crate::validate_destination(&request.destination)?;
-        let mut session = self.connect_session().await?;
-        self.authenticate(&mut session).await?;
+        let session = self.lease().await?;
         let destination = format_destination(&request.destination);
-        let (mut send, recv) = session
-            .connection
-            .open_bi()
+        let (send, recv) = timeout(self.connect_timeout, async {
+            let (mut send, recv) =
+                session.connection.open_bi().await.map_err(|_| {
+                    TransitError::Connection("Hysteria2 TCP stream open failed".into())
+                })?;
+            send.write_all(
+                &crate::hysteria2_codec::encode_tcp_request(&destination, &[])
+                    .map_err(|message| TransitError::Unsupported(message.into()))?,
+            )
             .await
-            .map_err(|_| TransitError::Connection("Hysteria2 TCP stream open failed".into()))?;
-        send.write_all(
-            &crate::hysteria2_codec::encode_tcp_request(&destination, &[])
-                .map_err(|message| TransitError::Unsupported(message.into()))?,
-        )
+            .map_err(|_| TransitError::Connection("Hysteria2 TCP request failed".into()))?;
+            Ok::<_, TransitError>((send, recv))
+        })
         .await
-        .map_err(|_| TransitError::Connection("Hysteria2 TCP request failed".into()))?;
+        .map_err(|_| TransitError::Connection("Hysteria2 TCP stream setup timed out".into()))??;
         Ok(Box::new(Hysteria2Stream {
             send,
             recv,
@@ -713,19 +833,20 @@ impl TransitAdapter for Hysteria2Adapter {
             ));
         }
         crate::validate_destination(&request.destination)?;
-        let mut session = self.connect_session().await?;
-        if !self.authenticate(&mut session).await? {
-            return Err(TransitError::Unsupported(
-                "Hysteria2 server did not advertise UDP relay".into(),
-            ));
-        }
-        let mut id_bytes = [0_u8; 4];
-        getrandom::fill(&mut id_bytes).map_err(|_| {
-            TransitError::Connection("Hysteria2 session id generation failed".into())
-        })?;
+        let (session, association) = self
+            .lease_with(|session| {
+                if !session.udp_enabled {
+                    return Some(Err(TransitError::Unsupported(
+                        "Hysteria2 server did not advertise UDP relay".into(),
+                    )));
+                }
+                session.associations.register(u32::MAX).ok().map(Ok)
+            })
+            .await?;
+        let association = association?;
         Ok(Box::new(Hysteria2Datagram {
             session,
-            session_id: u32::from_be_bytes(id_bytes),
+            association,
             packet_id: 0,
             destination: format_destination(&request.destination),
             fragments: Hysteria2Fragments::default(),
@@ -746,11 +867,17 @@ struct Hysteria2Session {
     connection: quinn::Connection,
     _endpoint: Endpoint,
     http3: Option<tokio::task::JoinHandle<()>>,
+    udp_enabled: bool,
+    associations: Arc<Associations>,
+    reader: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for Hysteria2Session {
     fn drop(&mut self) {
         self.connection.close(0_u32.into(), b"closed");
+        if let Some(reader) = &self.reader {
+            reader.abort();
+        }
         if let Some(driver) = &self.http3 {
             driver.abort();
         }
@@ -760,7 +887,7 @@ impl Drop for Hysteria2Session {
 struct Hysteria2Stream {
     send: SendStream,
     recv: RecvStream,
-    session: Option<Hysteria2Session>,
+    session: Option<Lease<Hysteria2Session>>,
     drain_timeout: Duration,
     response_done: bool,
     response_buffer: Vec<u8>,
@@ -788,8 +915,8 @@ impl Drop for Hysteria2Stream {
 }
 
 struct Hysteria2Datagram {
-    session: Hysteria2Session,
-    session_id: u32,
+    session: Lease<Hysteria2Session>,
+    association: Association,
     packet_id: u16,
     destination: String,
     fragments: Hysteria2Fragments,
@@ -902,7 +1029,7 @@ impl std::fmt::Debug for Hysteria2Datagram {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Hysteria2Datagram")
-            .field("session_id", &self.session_id)
+            .field("session_id", &self.association.id)
             .finish_non_exhaustive()
     }
 }
@@ -916,7 +1043,7 @@ impl crate::TransitDatagram for Hysteria2Datagram {
             ));
         }
         let mut packet = crate::hysteria2_codec::UdpMessage {
-            session_id: self.session_id,
+            session_id: self.association.id,
             packet_id: self.packet_id,
             fragment_id: 0,
             fragment_count: 1,
@@ -963,16 +1090,9 @@ impl crate::TransitDatagram for Hysteria2Datagram {
 
     async fn receive(&mut self) -> Result<Vec<u8>, TransitError> {
         loop {
-            let encoded = self.session.connection.read_datagram().await.map_err(|_| {
-                TransitError::Connection("Hysteria2 UDP datagram receive failed".into())
-            })?;
+            let encoded = self.association.receive().await?;
             let packet = crate::hysteria2_codec::decode_udp_message(&encoded)
                 .map_err(|message| TransitError::Protocol(message.into()))?;
-            if packet.session_id != self.session_id {
-                return Err(TransitError::Protocol(
-                    "Hysteria2 UDP session id does not match".into(),
-                ));
-            }
             if let Some(payload) = self.fragments.push(packet, Instant::now())? {
                 return Ok(payload);
             }
@@ -1321,19 +1441,27 @@ mod tests {
     #[test]
     fn server_port_ranges_are_bounded_and_normalized() {
         assert_eq!(
-            parse_hop_ports("443,8443,8443").unwrap().ranges,
+            parse_hop_ports("443,8443,8443", false).unwrap().ranges,
             vec![(443, 443), (8443, 8443)]
         );
         assert_eq!(
-            parse_hop_ports("1000-1002").unwrap().ranges,
+            parse_hop_ports("1000-1002", false).unwrap().ranges,
             vec![(1000, 1002)]
         );
-        let all = parse_hop_ports("1-65535").unwrap();
+        let weighted = parse_hop_ports("8443-8444,444,444", true).unwrap();
+        assert_eq!(weighted.total, 4);
+        assert_eq!(
+            (0..4)
+                .map(|index| weighted.select(index))
+                .collect::<Vec<_>>(),
+            [8443, 8444, 444, 444]
+        );
+        let all = parse_hop_ports("1-65535", false).unwrap();
         assert_eq!(all.ranges, vec![(1, 65535)]);
         assert_eq!(all.total, 65535);
         assert_eq!(all.select(0), 1);
         assert_eq!(all.select(65534), 65535);
-        let ranges = parse_hop_ports("4090-8192,4096-10000,12000").unwrap();
+        let ranges = parse_hop_ports("4090-8192,4096-10000,12000", false).unwrap();
         assert_eq!(ranges.ranges, vec![(4090, 10000), (12000, 12000)]);
         let samples: BTreeSet<_> = (0..100).map(|_| ranges.random().unwrap()).collect();
         assert!(samples.len() > 1);
@@ -1342,15 +1470,26 @@ mod tests {
                 .iter()
                 .all(|port| (4090..=10000).contains(port) || *port == 12000)
         );
-        assert!(parse_hop_ports("0").is_err());
-        assert!(parse_hop_ports("1002-1000").is_err());
-        assert!(parse_hop_ports("1,,2").is_err());
+        assert!(parse_hop_ports("0", false).is_err());
+        assert!(parse_hop_ports("1002-1000", false).is_err());
+        assert!(parse_hop_ports("1,,2", false).is_err());
         assert_eq!(parse_hop_interval("2s").unwrap(), Duration::from_secs(2));
         assert_eq!(
             parse_hop_interval("500ms").unwrap(),
             Duration::from_millis(500)
         );
         assert!(parse_hop_interval("0s").is_err());
+    }
+
+    #[test]
+    fn hop_interval_samples_within_the_inclusive_range() {
+        let min = Duration::from_secs(5);
+        let max = Duration::from_secs(12);
+        let variable = HopInterval { min, max };
+        for _ in 0..24 {
+            assert!((min..=max).contains(&variable.next().unwrap()));
+        }
+        assert_eq!(HopInterval { min, max: min }.next().unwrap(), min);
     }
 
     #[test]
@@ -1516,6 +1655,14 @@ mod tests {
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let incoming = endpoint.accept().await.unwrap().await.unwrap();
+            let echo = incoming.clone();
+            tokio::spawn(async move {
+                while let Ok(packet) = echo.read_datagram().await {
+                    if echo.send_datagram(packet).is_err() {
+                        break;
+                    }
+                }
+            });
             let watch = incoming.clone();
             tokio::spawn(async move {
                 watch.closed().await;
@@ -1537,6 +1684,9 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .to_owned();
+            let padding = request.headers()["hysteria-padding"].as_bytes();
+            assert!((256..2048).contains(&padding.len()));
+            assert!(padding.iter().all(u8::is_ascii_alphanumeric));
             tx.send((password, receive_rate)).unwrap();
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
@@ -1634,6 +1784,75 @@ mod tests {
         })
         .await
         .expect("Hysteria2 HTTP/3 authentication matrix timed out");
+    }
+
+    #[tokio::test]
+    async fn authenticated_connection_routes_concurrent_and_sequential_udp_associations() {
+        timeout(Duration::from_secs(5), async {
+            // The fixture accepts exactly one QUIC connection and one authentication.
+            let (adapter, request, closed, server) =
+                mock_h3_auth(Some("0"), Some("true"), 233, Duration::ZERO).await;
+            let target = || ConnectRequest {
+                destination: TransitEndpoint {
+                    host: "127.0.0.1".into(),
+                    port: 5353,
+                },
+            };
+            let (a, b) = tokio::join!(adapter.connect_udp(target()), adapter.connect_udp(target()));
+            let (mut a, mut b) = (a.unwrap(), b.unwrap());
+            assert_eq!(request.await.unwrap().0, "fixture-password");
+            a.send(b"first").await.unwrap();
+            b.send(b"second").await.unwrap();
+            assert_eq!(b.receive().await.unwrap(), b"second");
+            assert_eq!(a.receive().await.unwrap(), b"first");
+            drop((a, b));
+            let mut last = adapter.connect_udp(target()).await.unwrap();
+            drop(adapter);
+            last.send(b"still active").await.unwrap();
+            assert_eq!(last.receive().await.unwrap(), b"still active");
+            drop(last);
+            closed.await.unwrap();
+            server.abort();
+        })
+        .await
+        .expect("Hysteria2 did not reuse a single authenticated connection");
+    }
+
+    #[tokio::test]
+    async fn keepalive_preserves_idle_carrier_past_quic_timeout_and_stops_on_eviction() {
+        let (adapter, request, closed, server) =
+            mock_h3_auth(Some("0"), Some("true"), 233, Duration::ZERO).await;
+        let lease = adapter.lease().await.unwrap();
+        request.await.unwrap();
+        let connection = lease.connection.clone();
+        let driver = lease.http3.as_ref().unwrap().abort_handle();
+        let reader = lease.reader.as_ref().unwrap().abort_handle();
+        drop(lease);
+        // Deliver the loopback QUIC PINGs and ACKs between virtual time steps.
+        let before = connection.stats().frame_tx.ping;
+        for _ in 0..8 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::time::resume();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            connection.stats().frame_tx.ping >= before + 2,
+            "client sent no periodic QUIC keepalives"
+        );
+        let reused = adapter.lease().await.unwrap();
+        assert_eq!(reused.connection.stable_id(), connection.stable_id());
+        drop(reused);
+        drop(adapter);
+        timeout(Duration::from_secs(5), async {
+            closed.await.unwrap();
+            while !driver.is_finished() || !reader.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("carrier driver or datagram reader outlived eviction");
+        server.abort();
     }
 
     #[tokio::test]
@@ -1943,8 +2162,7 @@ mod tests {
                 let adapter = Hysteria2Adapter::from_config(
                     &config, &credentials, Duration::from_secs(5), crate::adapter_registry::native_tls_roots()
                 ).unwrap();
-                let mut session = adapter.connect_session().await.unwrap();
-                adapter.authenticate(&mut session).await.unwrap();
+                let session = adapter.lease().await.unwrap();
                 let connection = session.connection.clone();
                 let controller = connection.congestion_state().into_any()
                     .downcast::<brutal::BrutalController>().unwrap();

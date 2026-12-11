@@ -21,8 +21,8 @@ pub use service_config::{
 };
 
 pub use transit_options::{
-    TransitMultiplex, TransitOptions, TransitReality, TransitTls, TransitTransport,
-    TransitVmessOptions, parse_certificate_sha256,
+    TransitHttpRequest, TransitMultiplex, TransitOptions, TransitReality, TransitTls,
+    TransitTransport, TransitVmessOptions, parse_certificate_sha256,
 };
 
 pub use compiled::{
