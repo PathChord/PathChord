@@ -32,7 +32,7 @@ separately.
 
 ## Transit interoperability
 
-The [Transit peer semantics change](changes/align-transit-peer-semantics/)
+The [Transit peer semantics change](changes/archive/2026-12-11-align-transit-peer-semantics/)
 preserves the source defaults of supported Clash and sing-box nodes and
 updates the VMess, REALITY, Shadowsocks 2022, AnyTLS, TUIC and Hysteria2 clients.
 The subscription cache uses envelope v4. Nodes from a v3 cache need a fresh
