@@ -50,11 +50,11 @@ where
 {
     let (length, prefix) = timeout(prefix_deadline, read_prefix(reader))
         .await
-        .map_err(|_| LocalProtocolError::Io("length-prefix read deadline exceeded".into()))??;
+        .map_err(|_| LocalProtocolError::Deadline("prefix_read_timeout"))??;
     let mut payload = vec![0_u8; length];
     timeout(payload_deadline, reader.read_exact(&mut payload))
         .await
-        .map_err(|_| LocalProtocolError::Io("payload read deadline exceeded".into()))??;
+        .map_err(|_| LocalProtocolError::Deadline("payload_read_timeout"))??;
     let mut framed = Vec::with_capacity(prefix.len() + payload.len());
     framed.extend_from_slice(&prefix);
     framed.extend_from_slice(&payload);

@@ -415,7 +415,10 @@ impl MultipathSession {
         path_id: PathId,
         observation: MultipathPathObservation,
     ) -> Result<(), MultipathError> {
-        if self.lifecycle.session_state() == SessionState::Closed {
+        if matches!(
+            self.lifecycle.session_state(),
+            SessionState::Draining | SessionState::Closed
+        ) {
             return Err(MultipathError::SessionClosed);
         }
         validate_observation(&observation)?;
@@ -465,7 +468,7 @@ impl MultipathSession {
         }
         self.lifecycle.unregister_path(path_id)?;
         self.paths.remove(&path_id);
-        let remaining_ready_paths = self.ready_path_count();
+        let remaining_ready_paths = self.lifecycle.ready_path_count();
         let session_closed = remaining_ready_paths == 0;
         let retransmissions = if session_closed {
             Vec::new()
@@ -474,6 +477,8 @@ impl MultipathSession {
         };
         if session_closed {
             self.lifecycle.transition_session(SessionState::Closed)?;
+        } else if self.ready_path_count() == 0 {
+            self.lifecycle.transition_session(SessionState::Draining)?;
         } else if self.lifecycle.session_state() != SessionState::Draining {
             self.lifecycle.transition_session(SessionState::Degraded)?;
         }
@@ -523,10 +528,12 @@ impl MultipathSession {
             return Err(MultipathError::UnknownPath(path_id));
         }
         self.transition_path_terminal(path_id, state)?;
-        let remaining_ready_paths = self.ready_path_count();
+        let remaining_ready_paths = self.lifecycle.ready_path_count();
         let session_closed = remaining_ready_paths == 0;
         if session_closed {
             self.lifecycle.transition_session(SessionState::Closed)?;
+        } else if self.ready_path_count() == 0 {
+            self.lifecycle.transition_session(SessionState::Draining)?;
         } else if self.lifecycle.session_state() != SessionState::Draining {
             self.lifecycle.transition_session(SessionState::Degraded)?;
         }
@@ -733,7 +740,11 @@ impl MultipathSession {
             }
         };
         if let Some(next_state) = next_state {
-            self.lifecycle.transition_path(path_id, next_state)?;
+            if next_state == PathState::Draining {
+                self.drain_path(path_id)?;
+            } else {
+                self.lifecycle.transition_path(path_id, next_state)?;
+            }
         }
         Ok(disposition)
     }
@@ -1084,6 +1095,14 @@ impl MultipathSession {
         true
     }
 
+    pub(crate) fn current_replication_bytes(&self) -> u64 {
+        if self.replication_window_started.elapsed() < Duration::from_secs(1) {
+            self.session_replication_used
+        } else {
+            0
+        }
+    }
+
     fn refresh_replication_window(&mut self) {
         if self.replication_window_started.elapsed() >= Duration::from_secs(1) {
             self.replication_window_started = Instant::now();
@@ -1166,7 +1185,11 @@ impl MultipathSession {
             .collect();
         candidates.sort_by(
             |(left_id, left_score, left_scheduled), (right_id, right_score, right_scheduled)| {
-                compare_ratios(*left_scheduled, *left_score, *right_scheduled, *right_score)
+                self.is_draining(*left_id)
+                    .cmp(&self.is_draining(*right_id))
+                    .then_with(|| {
+                        compare_ratios(*left_scheduled, *left_score, *right_scheduled, *right_score)
+                    })
                     .then_with(|| left_id.cmp(right_id))
             },
         );
@@ -1186,7 +1209,12 @@ impl MultipathSession {
     }
 
     fn path_is_schedulable_by_id(&self, path_id: PathId, path: &ManagedPath) -> bool {
-        if !self.path_can_carry_existing(path_id, path) {
+        if !self
+            .lifecycle
+            .path_state(path_id)
+            .is_some_and(PathState::can_admit_business)
+            || !self.path_can_carry_existing(path_id, path)
+        {
             return false;
         }
         let Some(status) = path.status.latest() else {
@@ -1198,11 +1226,12 @@ impl MultipathSession {
     }
 
     fn path_can_carry_existing(&self, path_id: PathId, path: &ManagedPath) -> bool {
-        if !self
-            .lifecycle
-            .path_state(path_id)
-            .is_some_and(PathState::can_admit_business)
-        {
+        if !self.lifecycle.path_state(path_id).is_some_and(|state| {
+            matches!(
+                state,
+                PathState::Active | PathState::Degraded | PathState::Draining
+            )
+        }) {
             return false;
         }
         if !path.economics.hard_available {
@@ -1214,7 +1243,9 @@ impl MultipathSession {
         status.connected
             && matches!(
                 status.service_state,
-                EgressServiceState::Up | EgressServiceState::Degraded
+                EgressServiceState::Up
+                    | EgressServiceState::Degraded
+                    | EgressServiceState::Draining
             )
     }
 }
@@ -1993,6 +2024,29 @@ mod tests {
                 .path_id,
             PathId::new(2)
         );
+    }
+
+    #[test]
+    fn draining_path_keeps_existing_work_alive_after_the_active_path_fails() {
+        let mut session =
+            MultipathSession::new(SessionId::new(1), MultipathConfig::default()).unwrap();
+        let draining = PathId::new(1);
+        let active = PathId::new(2);
+        for id in [draining, active] {
+            session.add_path(id, observation(10_000, 10, 0)).unwrap();
+        }
+        session.drain_path(draining).unwrap();
+        assert!(!session.mark_path_failed(active).unwrap().session_closed);
+        assert_eq!(session.state(), SessionState::Draining);
+        assert!(session.schedule(ScheduleDirection::Upstream, 1).is_err());
+        assert_eq!(
+            session
+                .schedule_existing(ScheduleDirection::Upstream, 1)
+                .unwrap()
+                .path_id,
+            draining
+        );
+        assert!(session.mark_path_closed(draining).unwrap().session_closed);
     }
 
     #[test]

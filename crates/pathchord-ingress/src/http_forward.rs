@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::{
     BoxedLocalConnection, ConnectionContext, FlowBridgeError, FlowBridgeStats,
-    ListenerCredentialVerifier, TargetAddress, TargetHost, TcpFlowOpener,
+    ListenerCredentialVerifier, TargetAddress, TcpFlowOpener,
 };
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -292,18 +292,7 @@ pub(crate) fn forward_target(uri: &Uri) -> Result<TargetAddress, String> {
     } else {
         format!("{authority}:80")
     };
-    let target = crate::http_connect::parse_authority(&authority)?;
-    if let TargetHost::Hostname(host) = &target.host
-        && (host.is_empty()
-            || host.chars().any(|ch| {
-                ch.is_control()
-                    || ch.is_whitespace()
-                    || matches!(ch, '/' | '\\' | '#' | '?' | '[' | ']')
-            }))
-    {
-        return Err("invalid HTTP target hostname".to_owned());
-    }
-    Ok(target)
+    crate::http_connect::parse_authority(&authority)
 }
 
 fn header_has_token(headers: &HeaderMap, name: &str, expected: &str) -> bool {

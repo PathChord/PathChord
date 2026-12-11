@@ -12,8 +12,8 @@ use tokio::time::Instant;
 
 use super::path_io::UdpWrite;
 use super::{
-    ActorRole, FlowReplicationBudget, MAX_SESSION_STREAMS, OpenUdpError,
-    STREAM_COMMAND_QUEUE_CAPACITY, SessionActor, SessionRuntimeError, target_flags,
+    ActorRole, FlowReplicationBudget, MAX_RETIRED_STREAM_LEDGERS, MAX_SESSION_STREAMS,
+    OpenUdpError, STREAM_COMMAND_QUEUE_CAPACITY, SessionActor, SessionRuntimeError, target_flags,
 };
 use crate::traffic_queue::FlowKey;
 use crate::udp::{UdpTargetEvent, UdpTargetOutcome, UdpTargetWorker, udp_datagram_fits};
@@ -251,7 +251,6 @@ impl UdpAssociations {
         self.in_flight.clear();
     }
 
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.opening.is_empty()
             && self.active.is_empty()
@@ -272,6 +271,10 @@ impl SessionActor {
         multipath_config: Option<MultipathConfig>,
         reply: oneshot::Sender<Result<u64, OpenUdpError>>,
     ) -> Result<(), SessionRuntimeError> {
+        if self.retired_emissions.len() >= MAX_RETIRED_STREAM_LEDGERS {
+            let _ = reply.send(Err(OpenUdpError::ResourceLimit));
+            return Ok(());
+        }
         if self.capabilities & CAPABILITY_UDP_SESSION == 0 {
             let _ = reply.send(Err(OpenUdpError::Rejected {
                 error: ErrorClass::EgressFailure,
@@ -351,7 +354,19 @@ impl SessionActor {
             target_flags,
             target,
         };
-        let open = Message::UdpOpen(request);
+        if let Err(error) = self
+            .send_session_control(Message::UdpOpen(request), None)
+            .await
+        {
+            if matches!(error, SessionRuntimeError::Message(_)) {
+                let _ = reply.send(Err(OpenUdpError::Rejected {
+                    error: ErrorClass::LocalPolicy,
+                    reason: error.to_string().into_bytes(),
+                }));
+                return Ok(());
+            }
+            return Err(error);
+        }
         self.udp.opening.insert(
             association_id,
             PendingIngressUdp {
@@ -363,7 +378,6 @@ impl SessionActor {
                 reply,
             },
         );
-        self.send_session_control(open, None).await?;
         Ok(())
     }
 
@@ -492,7 +506,11 @@ impl SessionActor {
                         ErrorClass::EgressFailure,
                         "UDP Association target conflicts or is draining",
                     )
-                } else if self.udp.workers.len() >= MAX_SESSION_STREAMS {
+                } else if self.multipath.ready_path_count() == 0 || self.is_closing() {
+                    (ErrorClass::EgressFailure, "Session is draining")
+                } else if self.retired_emissions.len() >= MAX_RETIRED_STREAM_LEDGERS
+                    || self.udp.workers.len() >= MAX_SESSION_STREAMS
+                {
                     (
                         ErrorClass::ResourceLimit,
                         "UDP Association capacity is exhausted",

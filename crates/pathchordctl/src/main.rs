@@ -30,6 +30,9 @@ struct Cli {
     /// Local Unix socket or Windows Named Pipe. Defaults by operation.
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
+    /// Replay an uncertain mutation at its original socket with the same arguments.
+    #[arg(long, global = true, requires = "socket", value_name = "REQUEST_ID:GENERATION", value_parser = parse_retry)]
+    retry_request: Option<RetryRequest>,
     /// Requested actor; local control assigns the authenticated OS owner.
     #[arg(long, global = true, default_value = "local-admin")]
     actor: String,
@@ -209,8 +212,15 @@ enum CliError {
     Confirmation,
     #[error("could not discover a local {role} endpoint: {details}")]
     Discovery { role: &'static str, details: String },
-    #[error("mutation outcome is uncertain at {socket}: {message}")]
-    Uncertain { socket: PathBuf, message: String },
+    #[error(
+        "mutation outcome is uncertain at {socket}: {message}. Inspect the resource or repeat the same command at this socket with --retry-request {request_id}:{generation}"
+    )]
+    Uncertain {
+        socket: PathBuf,
+        request_id: String,
+        generation: u64,
+        message: String,
+    },
     #[error("local control request timed out")]
     Timeout,
     #[error("{0}")]
@@ -237,12 +247,26 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), CliError> {
     let Cli {
         socket,
+        retry_request,
         actor,
         output,
         config,
         config_dir,
         command,
     } = cli;
+    let is_mutation = match &command {
+        Command::SystemProxy(_) => true,
+        Command::Enroll(args) => !matches!(
+            args.command,
+            EnrollmentCommand::List | EnrollmentCommand::Get(_)
+        ),
+        _ => false,
+    };
+    if retry_request.is_some() && !is_mutation {
+        return Err(CliError::Config(
+            "--retry-request requires a management mutation".into(),
+        ));
+    }
     let detailed = matches!(command, Command::Describe(_));
     let command = match command {
         Command::Keygen(args) => return run_keygen(args, output),
@@ -344,7 +368,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 scope: "configuration".to_owned(),
                 value: generation,
             });
-            mutate(&socket, request).await?
+            mutate(&socket, request, retry_request).await?
         }
         Command::Enroll(args) => {
             let mut command = args.command;
@@ -408,7 +432,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             let request = run_enrollment_request(actor, command)?;
             if request.expected_generation.is_some() {
-                mutate(&socket, request).await?
+                mutate(&socket, request, retry_request).await?
             } else {
                 call_local(&socket, request).await?
             }
@@ -471,9 +495,17 @@ async fn discover(
             }
         }
     }
+    let mut first_rejection = None;
     for socket in candidates {
         match call_local(&socket, status_request(actor)).await {
-            Ok(status) if !status.ok => return Ok((socket, status)),
+            Ok(status) if !status.ok => {
+                let reason = status.error.as_ref().map(|error| error.code);
+                failures.push(format!(
+                    "{}: status probe rejected ({reason:?})",
+                    socket.display()
+                ));
+                first_rejection.get_or_insert((socket, status));
+            }
             Ok(status) if (field(&status, "egress_id").is_some()) == (role == Role::Egress) => {
                 return Ok((socket, status));
             }
@@ -481,10 +513,16 @@ async fn discover(
             Err(error) => failures.push(format!("{}: {error}", socket.display())),
         }
     }
-    Err(CliError::Discovery {
+    let error = CliError::Discovery {
         role: role.name(),
         details: failures.join("; "),
-    })
+    };
+    if let Some(rejection) = first_rejection {
+        // Preserve the service envelope for JSON/YAML output after every probe failed.
+        eprintln!("pathchordctl: {error}");
+        return Ok(rejection);
+    }
+    Err(error)
 }
 
 async fn configured_socket(
@@ -516,11 +554,52 @@ async fn configured_socket(
     Ok(socket.map(|path| source.base_directory().join(path)))
 }
 
-async fn mutate(socket: &Path, request: RequestEnvelope) -> Result<ResponseEnvelope, CliError> {
+#[derive(Clone, Debug)]
+struct RetryRequest {
+    request_id: String,
+    generation: u64,
+}
+
+fn parse_retry(input: &str) -> Result<RetryRequest, String> {
+    let (id, generation) = input
+        .split_once(':')
+        .ok_or("expected REQUEST_ID:GENERATION")?;
+    if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(
+            "expected the 32-digit hexadecimal request ID from the original command".into(),
+        );
+    }
+    Ok(RetryRequest {
+        request_id: id.to_owned(),
+        generation: generation.parse().map_err(|_| "invalid generation")?,
+    })
+}
+
+async fn mutate(
+    socket: &Path,
+    mut request: RequestEnvelope,
+    retry: Option<RetryRequest>,
+) -> Result<ResponseEnvelope, CliError> {
+    let expected = request
+        .expected_generation
+        .as_mut()
+        .ok_or(CliError::MissingGeneration)?;
+    if let Some(retry) = retry {
+        expected.value = retry.generation;
+        request.request_id = retry.request_id;
+    } else if request.request_id == "request-id-generation-failed" {
+        return Err(CliError::RequestId(
+            "no unique mutation ID available".into(),
+        ));
+    }
+    let generation = expected.value;
+    let request_id = request.request_id.clone();
     call_local(socket, request)
         .await
         .map_err(|error| CliError::Uncertain {
             socket: socket.to_owned(),
+            request_id,
+            generation,
             message: error.to_string(),
         })
 }
@@ -883,6 +962,49 @@ async fn exchange(_socket: &Path, _request: RequestEnvelope) -> Result<ResponseE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uncertain_mutation_replays_original_request_and_generation() {
+        let socket = std::env::temp_dir().join(format!("pc-retry-{}.sock", request_id().unwrap()));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let first: RequestEnvelope = read_object(&mut stream).await.unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let replay: RequestEnvelope = read_object(&mut stream).await.unwrap();
+            assert_eq!(first, replay);
+            let response = ResponseEnvelope::success(
+                replay.request_id,
+                replay.expected_generation.unwrap(),
+                serde_json::json!({}),
+            );
+            write_object(&mut stream, &response).await.unwrap();
+        });
+        let original = request_with_generation(
+            "authorizations.enable",
+            "operator",
+            serde_json::json!({"ingress_id":"entry"}),
+            vec!["authorization:write"],
+            5,
+        );
+        let CliError::Uncertain {
+            request_id,
+            generation,
+            ..
+        } = mutate(&socket, original.clone(), None).await.unwrap_err()
+        else {
+            panic!("expected uncertain outcome");
+        };
+        let retry = parse_retry(&format!("{request_id}:{generation}")).unwrap();
+        let mut next = original;
+        next.request_id = super::request_id().unwrap();
+        next.expected_generation.as_mut().unwrap().value = 6;
+        assert!(mutate(&socket, next, Some(retry)).await.unwrap().ok);
+        task.await.unwrap();
+        std::fs::remove_file(socket).unwrap();
+    }
 
     #[test]
     fn administrator_labels_require_unique_key_value_pairs() {

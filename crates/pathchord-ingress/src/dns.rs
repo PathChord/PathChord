@@ -194,19 +194,18 @@ impl DnsRuntime {
         if wire_query.len() > MAX_DNS_MESSAGE_BYTES {
             return Err(DnsError::MalformedQuery);
         }
-        let permit = Arc::clone(&self.inflight)
-            .try_acquire_owned()
-            .map_err(|_| DnsError::InflightLimit)?;
         let query = Message::from_vec(wire_query).map_err(|_| DnsError::MalformedQuery)?;
         if query.metadata.message_type != MessageType::Query || query.queries.is_empty() {
             return Err(DnsError::MalformedQuery);
         }
 
         if self.policy.default_route == DnsRoute::Blocked {
-            drop(permit);
             return blocked_response(&query, self.policy.blocked_response);
         }
 
+        let permit = Arc::clone(&self.inflight)
+            .try_acquire_owned()
+            .map_err(|_| DnsError::InflightLimit)?;
         let cache_key = canonical_query_key(&query)?;
         if let Some(response) =
             self.cache
@@ -880,7 +879,9 @@ mod tests {
         ] {
             let mut config = policy(DnsRoute::Blocked);
             config.blocked_response = blocked;
+            config.max_inflight = 1;
             let runtime = DnsRuntime::new(config, DnsAdapters::default()).unwrap();
+            let _occupied = runtime.inflight.try_acquire().unwrap();
             let response =
                 Message::from_vec(&runtime.resolve(&query(9, RecordType::AAAA)).await.unwrap())
                     .unwrap();

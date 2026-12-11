@@ -240,6 +240,9 @@ pub(super) async fn run(
 
 fn validation_diagnostic(error: &(dyn std::error::Error + 'static)) -> (&'static str, String) {
     use pathchord_policy::ConfigError;
+    if let Some(error) = error.downcast_ref::<pathchord_policy::CompileError>() {
+        return (error.diagnostic_code(), error.to_string());
+    }
     let config_error = error.downcast_ref::<ConfigError>().or_else(|| {
         match error.downcast_ref::<pathchord_config::EgressConfigurationError>() {
             Some(pathchord_config::EgressConfigurationError::Parse(error)) => Some(error),
@@ -264,8 +267,8 @@ fn validation_diagnostic(error: &(dyn std::error::Error + 'static)) -> (&'static
             ("CONFIG_DUPLICATE_RESOURCE", error.to_string())
         }
         Some(ConfigError::RetiredField { .. }) => ("CONFIG_RETIRED_FIELD", error.to_string()),
-        _ if error.is::<pathchord_policy::CompileError>() => {
-            ("CONFIG_COMPILE_ERROR", error.to_string())
+        Some(ConfigError::InvalidField { .. } | ConfigError::InvalidSpec { .. }) => {
+            ("CONFIG_INVALID_FIELD", error.to_string())
         }
         _ => ("CONFIG_VALIDATION_FAILED", error.to_string()),
     }
@@ -496,7 +499,10 @@ async fn edit(
                 .iter_mut()
                 .find(|resource| selector.matches(resource))
                 .ok_or("managed resource not found; adopt a hand-authored resource first")?;
-            let patch: Value = serde_yaml::from_str(&read_manifest(&file)?)?;
+            let [patch]: [_; 1] = pathchord_policy::decode_resource_yaml(&read_manifest(&file)?)?
+                .try_into()
+                .map_err(|_| "expected a single patch document")?;
+            let patch = serde_json::to_value(patch)?;
             if !patch.is_object() {
                 return Err("the patch must be a YAML mapping".into());
             }
@@ -619,14 +625,7 @@ async fn edit(
     }
     let activation = match (original, next) {
         (Some(original), Some(next)) if original == next => "configuration unchanged",
-        (Some(original), Some(next))
-            if original.ingress_service == next.ingress_service
-                && original.egresses == next.egresses
-                && original.listeners == next.listeners
-                && original.dns_policy == next.dns_policy =>
-        {
-            "eligible for reload"
-        }
+        (Some(original), Some(next)) if !original.requires_restart(&next) => "eligible for reload",
         _ => "restart required",
     };
     print(
@@ -668,24 +667,10 @@ fn read_manifest(path: &Path) -> Result<String> {
 }
 
 fn resources(text: &str) -> Result<Vec<Value>> {
-    let mut resources = Vec::new();
-    for doc in serde_yaml::from_str_multi::<Value>(text)? {
-        if doc.is_null() {
-            continue;
-        }
-        if doc["kind"] == "List" {
-            resources.extend(
-                doc["items"]
-                    .as_array()
-                    .ok_or("List requires items")?
-                    .iter()
-                    .cloned(),
-            );
-        } else {
-            resources.push(doc);
-        }
-    }
-    Ok(resources)
+    pathchord_policy::resource_objects(text)?
+        .into_iter()
+        .map(|value| serde_json::to_value(value).map_err(Into::into))
+        .collect()
 }
 
 fn serialize(resources: &[Value]) -> Result<String> {

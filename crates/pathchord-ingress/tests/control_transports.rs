@@ -71,6 +71,11 @@ fn dispatcher() -> SharedManagementDispatcher<LocalControlDispatcher> {
             state: ConnectionState::Open,
             bytes_sent: 10,
             bytes_received: 20,
+            target_kind: None,
+            protocol: None,
+            opened_at_ms: None,
+            closed_at_ms: None,
+            close_reason: None,
             target_display: Some("private.example.test:443".into()),
         })
         .unwrap();
@@ -176,7 +181,17 @@ async fn prometheus_export_uses_the_gateway_authentication_and_metric_capability
             .starts_with("text/plain; version=0.0.4")
     );
     let text = response.text().await.unwrap();
-    assert!(text.contains("# TYPE pathchord_active_sessions gauge"));
+    // This fixture has a listener observation and no Session producer.
+    assert!(
+        text.contains(
+            "# TYPE pathchord_target_connections gauge\npathchord_target_connections 1\n"
+        )
+    );
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("pathchord_active_sessions "))
+    );
     assert!(!text.contains("scrape-token-secret"));
     gateway.stop().await;
     let gateway = start(
@@ -396,7 +411,7 @@ fn recovery_dispatcher(
             }
             "metrics.snapshot" => {
                 queries.metrics += 1;
-                if matches!(fault, RecoveryFault::Metrics) && queries.metrics == 2 {
+                if matches!(fault, RecoveryFault::Metrics) && queries.metrics == 1 {
                     return failure(ErrorCode::PersistenceUnavailable);
                 }
             }
@@ -473,8 +488,8 @@ async fn sse_gap_query_failures_end_without_acknowledging_recovery_and_release_c
             .expect("failed recovery must end the stream")
             .unwrap();
         assert!(
-            body.contains("event: metrics.snapshot"),
-            "initial authorization succeeds: {fault:?}"
+            !body.contains("event: metrics.snapshot"),
+            "failed recovery must not publish a partial snapshot: {fault:?}"
         );
         assert!(
             !body.contains("\"resources\""),
@@ -600,7 +615,11 @@ async fn sse_replays_events_updates_after_mutation_and_bounds_clients() {
         .await
         .unwrap();
     let body = read_sse_until(replay, "node.changed").await;
-    assert!(body.contains("metrics.snapshot"));
+    let replayed = body
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(replayed).unwrap()["id"], 1);
     assert!(body.contains("id: 1"));
     assert!(body.contains("node.changed"));
     gateway.stop().await;
@@ -691,4 +710,120 @@ async fn serves_linux_system_proxy_rejection() {
     });
     server_result.expect("serve system proxy");
     drop(server);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lost_local_response_replays_the_committed_mutation_exactly_once() {
+    use pathchord_control::{
+        Actor, GenerationExpectation, LOCAL_API_VERSION, LocalControlServer, read_object,
+        write_object,
+    };
+    use tokio::net::UnixStream;
+
+    let path = std::env::temp_dir().join(format!("pathchord-lost-response-{}", std::process::id()));
+    let mut server = LocalControlServer::bind(
+        &path,
+        LocalControlDispatcher::new(SystemProxyPlatform::Linux),
+    )
+    .unwrap();
+    server
+        .dispatcher_mut()
+        .unwrap()
+        .service_mut()
+        .add_node(NodeId::new("node-1").unwrap())
+        .unwrap();
+    let request = RequestEnvelope {
+        api_version: LOCAL_API_VERSION.into(),
+        operation: "nodes.patch_tags".into(),
+        request_id: "lost-local-response".into(),
+        actor: Actor {
+            id: "ignored".into(),
+            capabilities: Vec::new(),
+        },
+        expected_generation: Some(GenerationExpectation {
+            scope: "configuration".into(),
+            value: 0,
+        }),
+        body: json!({"node_id":"node-1", "add":["preferred"], "remove":[]}),
+    };
+    let mut abandoned = UnixStream::connect(&path).await.unwrap();
+    write_object(&mut abandoned, &request).await.unwrap();
+    drop(abandoned);
+    assert!(matches!(
+        server.serve_once().await,
+        Err(pathchord_control::LocalServerError::ResponseDelivery)
+    ));
+    let mut retry = UnixStream::connect(&path).await.unwrap();
+    write_object(&mut retry, &request).await.unwrap();
+    let (served, response) = tokio::join!(
+        server.serve_once(),
+        read_object::<_, ResponseEnvelope>(&mut retry)
+    );
+    served.unwrap();
+    let response = response.unwrap();
+    assert!(response.ok, "{response:?}");
+    assert_eq!(response.result.unwrap()["applied_generation"]["value"], 1);
+    assert_eq!(
+        server
+            .dispatcher_mut()
+            .unwrap()
+            .service_mut()
+            .snapshot()
+            .generation,
+        1
+    );
+}
+
+#[tokio::test]
+async fn egress_sse_snapshot_requests_only_egress_resources() {
+    let queries = Arc::new(StdMutex::new(Vec::new()));
+    let recorded = Arc::clone(&queries);
+    let dispatcher = move |request: RequestEnvelope| {
+        recorded.lock().unwrap().push(request.operation.clone());
+        let data = match request.operation.as_str() {
+            "events.subscribe" => json!({"reset_required":true, "latest_event_id":11, "items":[]}),
+            "metrics.snapshot" => json!({"captured_at_ms":42}),
+            "authorizations.list" => {
+                json!({"items":[{"ingress_id":"operator"}], "next_page_token":null})
+            }
+            "sessions.list" | "metrics.paths" | "metrics.streams" => {
+                json!({"items":[], "next_page_token":null})
+            }
+            op => panic!("unexpected Egress request {op}"),
+        };
+        ResponseEnvelope::success(
+            request.request_id,
+            pathchord_control::GenerationExpectation {
+                scope: "authorization".into(),
+                value: 7,
+            },
+            data,
+        )
+    };
+    let gateway = start(
+        WebGatewayConfig {
+            authorizations_enabled: true,
+            ..Default::default()
+        },
+        Arc::new(Mutex::new(dispatcher)),
+    )
+    .await;
+    let response = Client::new()
+        .get(gateway.url("/api/v1/events"))
+        .header("last-event-id", "999")
+        .send()
+        .await
+        .unwrap();
+    let body = read_sse_until(response, "\"resources\"").await;
+    assert!(body.contains("id: 11"));
+    assert!(body.contains("\"ingress_id\":\"operator\""));
+    assert!(
+        !queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|name| name == "nodes.list")
+    );
+    gateway.stop().await;
 }

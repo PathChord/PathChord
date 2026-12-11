@@ -81,6 +81,9 @@ const PATH_DEGRADED_AFTER: Duration = Duration::from_secs(3);
 const PATH_FAILED_AFTER: Duration = Duration::from_secs(6);
 const STATUS_REPORT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_EGRESS_REQUEST_CACHE: usize = 256;
+// A retired Stream can still receive ACKs over another Path. Bound its lifetime
+// accounting independently of the shorter diagnostic history.
+const MAX_RETIRED_STREAM_LEDGERS: usize = 4096;
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const TARGET_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const TARGET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -328,6 +331,7 @@ impl Default for EgressStatusConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSnapshot {
+    pub admitted_generation: Option<u64>,
     pub stream_id: StreamId,
     pub state: StreamState,
     pub target: TargetEndpoint,
@@ -347,7 +351,10 @@ pub struct StreamSnapshot {
 pub struct SessionSnapshot {
     pub session_id: SessionId,
     pub path_id: PathId,
+    /// Authenticated Paths, including those finishing existing work while draining.
     pub ready_paths: usize,
+    /// Active or degraded Paths eligible by lifecycle for new work.
+    pub usable_paths: usize,
     pub ready_path_ids: Vec<PathId>,
     pub path_states: BTreeMap<PathId, pathchord_core::PathState>,
     pub path_lifecycles: BTreeMap<PathId, pathchord_core::PathLifecycleObservation>,
@@ -363,6 +370,9 @@ pub struct SessionSnapshot {
     pub active_streams: usize,
     pub active_udp_associations: usize,
     pub pending_session_controls: usize,
+    pub control_acked: u64,
+    pub control_retransmissions: u64,
+    pub local_replication_used_bps: u64,
     pub egress_status: Option<EgressStatusObservation>,
     pub streams: BTreeMap<StreamId, StreamSnapshot>,
     pub pending_stream_opens: usize,
@@ -379,6 +389,7 @@ impl SessionSnapshot {
             session_id,
             path_id,
             ready_paths: 1,
+            usable_paths: 1,
             ready_path_ids: vec![path_id],
             path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
             path_lifecycles: BTreeMap::new(),
@@ -394,6 +405,9 @@ impl SessionSnapshot {
             active_streams: 0,
             active_udp_associations: 0,
             pending_session_controls: 0,
+            control_acked: 0,
+            control_retransmissions: 0,
+            local_replication_used_bps: 0,
             egress_status: None,
             streams: BTreeMap::new(),
             pending_stream_opens: 0,
@@ -426,7 +440,7 @@ impl From<&SessionSnapshot> for SessionAdmissionSummary {
                 .egress_status
                 .as_ref()
                 .is_some_and(|status| status.fresh),
-            ready_paths: state.ready_paths,
+            ready_paths: state.usable_paths,
         }
     }
 }
@@ -457,6 +471,15 @@ pub enum PathExclusionReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathQualitySnapshot {
+    pub frame_sent: u64,
+    pub frame_received: u64,
+    pub frame_lost: u64,
+    pub frame_duplicate: u64,
+    pub downstream_jitter_ms: Option<u64>,
+    pub upstream_reordering_events: u64,
+    pub sampled_rtt: bool,
+    pub sampled_throughput: bool,
+    pub congestion_window_bytes: Option<u64>,
     pub attribution: Option<PathAttribution>,
     pub rtt_ms: u64,
     pub jitter_ms: u64,
@@ -716,6 +739,7 @@ impl IngressSessionHandle {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(IngressCommand::OpenTcp {
+                admitted_generation: None,
                 target,
                 io: Box::new(actor_io),
                 eligible_paths: (!eligible_paths.is_empty()).then_some(eligible_paths),
@@ -734,6 +758,17 @@ impl IngressSessionHandle {
         eligible_paths: BTreeMap<PathId, u32>,
         multipath_config: MultipathConfig,
     ) -> Result<BoxedSessionStream, OpenStreamError> {
+        self.open_tcp_at_generation(target, eligible_paths, multipath_config, None)
+            .await
+    }
+
+    pub async fn open_tcp_at_generation(
+        &self,
+        target: TargetEndpoint,
+        eligible_paths: BTreeMap<PathId, u32>,
+        multipath_config: MultipathConfig,
+        admitted_generation: Option<u64>,
+    ) -> Result<BoxedSessionStream, OpenStreamError> {
         if multipath_config.require_fresh_status_report {
             self.wait_for_initial_egress_status()
                 .await
@@ -746,6 +781,7 @@ impl IngressSessionHandle {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(IngressCommand::OpenTcp {
+                admitted_generation,
                 target,
                 io: Box::new(actor_io),
                 eligible_paths: (!eligible_paths.is_empty()).then_some(eligible_paths),
@@ -1478,6 +1514,7 @@ enum IngressCommand {
     RequestTickets,
     JoinRetries(oneshot::Sender<Vec<Message>>),
     OpenTcp {
+        admitted_generation: Option<u64>,
         target: TargetEndpoint,
         io: BoxedSessionStream,
         eligible_paths: Option<BTreeMap<PathId, u32>>,
@@ -1845,6 +1882,15 @@ struct PathHealth {
     last_status_sent: Instant,
     rtt_ms: u64,
     jitter_ms: u64,
+    frame_received: u64,
+    frame_lost: u64,
+    last_received_seq: Option<u64>,
+    frame_duplicate: u64,
+    last_peer_heartbeat: Option<(u64, Instant)>,
+    downstream_jitter_ms: Option<u64>,
+    upstream_reordering_events: u64,
+    sampled_rtt: bool,
+    sampled_throughput: bool,
     sent_controls: u64,
     retransmitted_controls: u64,
     bytes_since_observation: u64,
@@ -1883,6 +1929,15 @@ impl PathHealth {
             last_status_sent: now.checked_sub(STATUS_REPORT_INTERVAL).unwrap_or(now),
             rtt_ms: 1,
             jitter_ms: 0,
+            frame_received: 0,
+            frame_lost: 0,
+            last_received_seq: None,
+            frame_duplicate: 0,
+            last_peer_heartbeat: None,
+            downstream_jitter_ms: None,
+            upstream_reordering_events: 0,
+            sampled_rtt: false,
+            sampled_throughput: false,
             sent_controls: 0,
             retransmitted_controls: 0,
             bytes_since_observation: 0,
@@ -1940,6 +1995,8 @@ struct SessionActor {
     admission_observer: Option<Box<dyn Fn() + Send + Sync>>,
     attached_paths: watch::Sender<BTreeSet<PathId>>,
     diagnostics: Option<SessionDiagnostics>,
+    control_acked: u64,
+    control_retransmissions: u64,
     session_control_sender: ControlSender<PendingSessionControl>,
     next_session_control: u64,
     queued_session_controls: BTreeMap<u64, (BTreeSet<PathId>, SessionControlEntry)>,
@@ -1952,6 +2009,7 @@ struct SessionActor {
     changed_streams: BTreeSet<StreamId>,
     paths_changed: bool,
     closed_streams: VecDeque<StreamId>,
+    retired_emissions: BTreeMap<StreamId, Arc<Mutex<Vec<AckRange>>>>,
     udp: UdpAssociations,
     role: ActorRole,
     writer_budget: Arc<Semaphore>,
@@ -1993,6 +2051,9 @@ struct SessionActor {
     session_id: SessionId,
     path_id: PathId,
     limits: ProtocolLimits,
+    // Each reader enforces its own Path limits before dispatch. Queued controls
+    // may outlive that Path and retain the encoding accepted at arrival.
+    receive_limits: ProtocolLimits,
     buffer_limit: usize,
     chunk_size: usize,
     next_stream_id: u64,
@@ -2036,7 +2097,8 @@ impl SessionActor {
             target_open_slots,
         } = init;
         let buffer_limit = runtime_buffer_limit(&ready)?;
-        let records = records.into();
+        let mut records = records.into();
+        records.negotiate_limits(&ready)?;
         let uses_tls = matches!(&records, PathRecords::Tls { .. });
         let limits = records.limits();
         let chunk_limit = usize::try_from(ready.max_frame_payload)
@@ -2090,6 +2152,8 @@ impl SessionActor {
             ticket_registration: None,
             admission_observer: None,
             diagnostics,
+            control_acked: 0,
+            control_retransmissions: 0,
             session_control_sender: ControlSender::new(MAX_SESSION_CONTROL_MESSAGES)?,
             next_session_control: 0,
             queued_session_controls: BTreeMap::new(),
@@ -2102,6 +2166,7 @@ impl SessionActor {
             changed_streams: BTreeSet::new(),
             paths_changed: true,
             closed_streams: VecDeque::new(),
+            retired_emissions: BTreeMap::new(),
             udp: UdpAssociations::new(),
             role,
             writer_budget: Arc::new(Semaphore::new(buffer_limit)),
@@ -2146,6 +2211,7 @@ impl SessionActor {
             session_id,
             path_id,
             limits,
+            receive_limits: limits,
             buffer_limit,
             chunk_size,
             next_stream_id: 1,
@@ -2373,6 +2439,22 @@ impl SessionActor {
                 self.handle_runtime_error(error, None).await?;
             }
             self.udp.retire_drained();
+            if self.retired_emissions.len() >= MAX_RETIRED_STREAM_LEDGERS
+                && self.streams.is_empty()
+                && self.opening_tasks.is_empty()
+                && self.pending_ingress.is_empty()
+                && self.udp.is_empty()
+                && !self.is_closing()
+            {
+                self.send_session_control(
+                    Message::SessionClose(SessionClose {
+                        error: ErrorClass::ResourceLimit,
+                        reason: b"retired Stream ledger is full".to_vec(),
+                    }),
+                    None,
+                )
+                .await?;
+            }
             self.publish_snapshot(false);
         }
     }
@@ -2408,7 +2490,7 @@ impl SessionActor {
             }
             return Ok(());
         }
-        if error.is_flow_recoverable() && self.multipath.ready_path_count() > 0 {
+        if error.is_flow_recoverable() && self.multipath.lifecycle().ready_path_count() > 0 {
             self.cancel_unroutable_flows().await?;
             return Ok(());
         }
@@ -2619,12 +2701,17 @@ impl SessionActor {
                 Ok(false)
             }
             IngressCommand::OpenTcp {
+                admitted_generation,
                 target,
                 io,
                 eligible_paths: _requested_paths,
                 multipath_config,
                 reply,
             } => {
+                if self.retired_emissions.len() >= MAX_RETIRED_STREAM_LEDGERS {
+                    let _ = reply.send(Err(OpenStreamError::ResourceLimit));
+                    return Ok(false);
+                }
                 if self.capabilities & CAPABILITY_TCP_STREAM == 0 {
                     let _ = reply.send(Err(OpenStreamError::Rejected {
                         error: ErrorClass::EgressFailure,
@@ -2700,13 +2787,26 @@ impl SessionActor {
                 let mut random = [0_u8; 16];
                 getrandom::fill(&mut random).map_err(|_| SessionRuntimeError::RequestIdRandom)?;
                 let request_id = RequestId::from_be_bytes(random);
-                self.observe_open(stream_id, target.clone(), traffic_class.clone());
                 let request = StreamOpen {
                     stream_id,
                     request_id,
-                    target,
+                    target: target.clone(),
                 };
-                let open = Message::StreamOpen(request);
+                if let Err(error) = self
+                    .send_session_control(Message::StreamOpen(request), None)
+                    .await
+                {
+                    if matches!(error, SessionRuntimeError::Message(_)) {
+                        let _ = reply.send(Err(OpenStreamError::Rejected {
+                            error: ErrorClass::LocalPolicy,
+                            reason: error.to_string().into_bytes(),
+                        }));
+                        return Ok(false);
+                    }
+                    return Err(error);
+                }
+                self.observe_open(stream_id, target, traffic_class.clone())
+                    .admitted_generation = admitted_generation;
                 self.pending_ingress.insert(
                     stream_id,
                     PendingIngressOpen {
@@ -2718,7 +2818,6 @@ impl SessionActor {
                         reply,
                     },
                 );
-                self.send_session_control(open, None).await?;
                 Ok(false)
             }
         }
@@ -2726,7 +2825,7 @@ impl SessionActor {
 
     fn add_erased_path(
         &mut self,
-        path: ErasedAdmittedPath,
+        mut path: ErasedAdmittedPath,
         observation: MultipathPathObservation,
     ) -> Result<(), SessionRuntimeError> {
         if path.capabilities != self.capabilities {
@@ -2740,8 +2839,9 @@ impl SessionActor {
         if path.session_id != self.session_id {
             return Err(SessionRuntimeError::WrongSession);
         }
+        path.records.negotiate_limits(&path.ready)?;
         if matches!(&path.records, PathRecords::Tls { .. }) != self.uses_tls
-            || path.records.limits() != self.limits
+            || path.records.limits().max_control_payload() < self.limits.max_control_payload()
             || path.ready.max_frame_payload < (self.chunk_size + FRAME_OVERHEAD_RESERVE) as u64
             || (self.capabilities & CAPABILITY_UDP_SESSION != 0
                 && path.ready.max_frame_payload < self.udp_limits.max_frame_payload() as u64)
@@ -2749,6 +2849,19 @@ impl SessionActor {
         {
             return Err(SessionRuntimeError::InvalidRuntimeLimit);
         }
+        let path_limits = path.records.limits();
+        let receive_limits = ProtocolLimits::try_new(
+            self.receive_limits
+                .max_frame_payload()
+                .max(path_limits.max_frame_payload()),
+            self.receive_limits
+                .max_control_payload()
+                .max(path_limits.max_control_payload()),
+            self.receive_limits.max_target_name(),
+            self.receive_limits.max_stream_reordering(),
+            self.receive_limits.max_session_buffering(),
+        )
+        .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
         self.paths_changed = true;
         self.multipath.add_path(path.path_id, observation.clone())?;
         let path_id = path.path_id;
@@ -2760,6 +2873,7 @@ impl SessionActor {
             &self.path_event_tx,
         )?;
         let mut health = PathHealth::new(Instant::now(), Arc::clone(&io.progress))?;
+        self.receive_limits = receive_limits;
         self.path_io.insert(path_id, io);
         health.attribution = path.attribution;
         health.relationship_weight_basis_points = observation.weight_basis_points;
@@ -3382,6 +3496,7 @@ impl SessionActor {
             health.upstream_bytes_since_observation = 0;
             health.downstream_bytes_since_observation = 0;
             health.last_observation_at = now;
+            health.sampled_throughput = true;
             let loss_ppm = health
                 .retransmitted_controls
                 .saturating_mul(1_000_000)
@@ -3511,7 +3626,27 @@ impl SessionActor {
         let Some(health) = self.path_health.get_mut(&path_id) else {
             return Ok(());
         };
-        let _new = health.receiver.apply(heartbeat.control_seq)?;
+        let first_delivery = health.receiver.apply(heartbeat.control_seq)?;
+        let now = Instant::now();
+        if first_delivery
+            && health
+                .last_peer_heartbeat
+                .is_none_or(|(seq, _)| heartbeat.control_seq > seq)
+        {
+            if let Some((previous, last_arrival)) = health.last_peer_heartbeat
+                && heartbeat.control_seq == previous.saturating_add(1)
+            {
+                let sample = now
+                    .duration_since(last_arrival)
+                    .abs_diff(HEARTBEAT_INTERVAL)
+                    .as_millis() as u64;
+                health.downstream_jitter_ms =
+                    Some(health.downstream_jitter_ms.map_or(sample, |old| {
+                        old.saturating_mul(3).saturating_add(sample) / 4
+                    }));
+            }
+            health.last_peer_heartbeat = Some((heartbeat.control_seq, now));
+        }
         self.paths_changed = true;
         health.last_heartbeat_received = Instant::now();
         self.multipath.activate_path(path_id)?;
@@ -3533,6 +3668,17 @@ impl SessionActor {
         self.paths_changed = true;
         if let Some(health) = self.path_health.get_mut(&path_id) {
             let now = Instant::now();
+            let selectively_acked = health
+                .sender
+                .pending()
+                .filter(|(seq, _)| {
+                    *seq > ack.highest_contiguous
+                        && ack.ranges.iter().any(|range| range.contains(*seq))
+                })
+                .count();
+            health.upstream_reordering_events = health
+                .upstream_reordering_events
+                .saturating_add(selectively_acked as u64);
             let samples: Vec<_> = health
                 .sender
                 .pending()
@@ -3548,6 +3694,7 @@ impl SessionActor {
                 })
                 .collect();
             for sample in samples {
+                health.sampled_rtt = true;
                 let previous = health.rtt_ms;
                 health.rtt_ms = previous.saturating_mul(7).saturating_add(sample) / 8;
                 let deviation = previous.abs_diff(sample);
@@ -3622,7 +3769,27 @@ impl SessionActor {
         if frame.header().session_id() != self.session_id || frame.header().path_id() != path_id {
             return Err(SessionRuntimeError::WrongPathIdentity);
         }
-        let message = Message::decode(frame.header().frame_type(), frame.payload(), self.limits)?;
+        let message = Message::decode(
+            frame.header().frame_type(),
+            frame.payload(),
+            self.receive_limits,
+        )?;
+        if let Some(health) = self.path_health.get_mut(&path_id) {
+            health.frame_received = health.frame_received.saturating_add(1);
+            let seq = frame.header().frame_seq();
+            if let Some(previous) = health.last_received_seq {
+                if seq <= previous {
+                    health.frame_duplicate = health.frame_duplicate.saturating_add(1);
+                } else {
+                    health.frame_lost = health.frame_lost.saturating_add(seq - previous - 1);
+                }
+            }
+            health.last_received_seq = Some(
+                health
+                    .last_received_seq
+                    .map_or(seq, |previous| previous.max(seq)),
+            );
+        }
         self.trace_frame(
             path_id,
             "receive",
@@ -3670,8 +3837,10 @@ impl SessionActor {
                         return Err(SessionRuntimeError::InvalidRuntimeLimit);
                     }
                 }
-                self.session_control_sender
+                let acknowledged = self
+                    .session_control_sender
                     .acknowledge(ack.highest_contiguous, &ack.ranges);
+                self.control_acked = self.control_acked.saturating_add(acknowledged as u64);
                 Ok(self.local_close_sequence.is_some_and(|sequence| {
                     !self
                         .session_control_sender
@@ -3719,8 +3888,11 @@ impl SessionActor {
                         && flow_open
                         && !control.eligible_paths.is_empty()
                     {
-                        let inner =
-                            Message::decode(control.frame_type, &control.payload, self.limits)?;
+                        let inner = Message::decode(
+                            control.frame_type,
+                            &control.payload,
+                            self.receive_limits,
+                        )?;
                         self.reject_retired_open(path_id, inner).await?;
                     } else {
                         self.note_duplicate_open_path(path_id, &control)?;
@@ -3745,12 +3917,12 @@ impl SessionActor {
                 (SessionControlEntry::Control(a), SessionControlEntry::Control(b)) if a == b => {}
                 (SessionControlEntry::Cancel(a), SessionControlEntry::Cancel(b)) if a == b => {}
                 (SessionControlEntry::Control(a), SessionControlEntry::Cancel(b))
-                    if session_control_flow(a, self.limits)? == Some(b.flow) =>
+                    if session_control_flow(a, self.receive_limits)? == Some(b.flow) =>
                 {
                     *prior = entry
                 }
                 (SessionControlEntry::Cancel(a), SessionControlEntry::Control(b))
-                    if session_control_flow(b, self.limits)? == Some(a.flow) => {}
+                    if session_control_flow(b, self.receive_limits)? == Some(a.flow) => {}
                 _ => return Err(SessionRuntimeError::InvalidRuntimeLimit),
             }
             paths.insert(path_id);
@@ -3769,7 +3941,8 @@ impl SessionActor {
                     false
                 }
                 SessionControlEntry::Control(control) => {
-                    let inner = Message::decode(control.frame_type, &control.payload, self.limits)?;
+                    let inner =
+                        Message::decode(control.frame_type, &control.payload, self.receive_limits)?;
                     self.trace_frame(
                         path,
                         "apply_control",
@@ -3852,7 +4025,7 @@ impl SessionActor {
         if !matches!(self.role, ActorRole::Egress { .. }) {
             return Ok(());
         }
-        let message = Message::decode(control.frame_type, &control.payload, self.limits)?;
+        let message = Message::decode(control.frame_type, &control.payload, self.receive_limits)?;
         let unrestricted = control.eligible_paths.is_empty();
         let paths = if unrestricted {
             self.multipath.ready_path_ids()
@@ -3878,7 +4051,7 @@ impl SessionActor {
         path_id: PathId,
         control: &SessionControl,
     ) -> Result<(), SessionRuntimeError> {
-        let message = Message::decode(control.frame_type, &control.payload, self.limits)?;
+        let message = Message::decode(control.frame_type, &control.payload, self.receive_limits)?;
         let request = match &message {
             Message::StreamOpen(open) => Some((open, None)),
             _ => None,
@@ -3950,6 +4123,11 @@ impl SessionActor {
             Message::PathClose(_) => return self.handle_path_failure(path_id).await,
             Message::SessionClose(_) => return Ok(true),
             Message::StatusReport(report) => {
+                if !matches!(self.role, ActorRole::Ingress) {
+                    return Err(SessionRuntimeError::UnexpectedFrame(
+                        FrameType::StatusReport,
+                    ));
+                }
                 let capacity_bps = if report.effective_capacity_bps > 0 {
                     report.effective_capacity_bps
                 } else {
@@ -4045,7 +4223,17 @@ impl SessionActor {
                 }
             }
         }
-        if self.egress_streams.contains_key(&request.stream_id)
+        if self.multipath.ready_path_count() == 0 || self.is_closing() {
+            return self
+                .send_open_error(
+                    request.stream_id,
+                    ErrorClass::EgressFailure,
+                    b"Session is draining".to_vec(),
+                )
+                .await;
+        }
+        if self.retired_emissions.contains_key(&request.stream_id)
+            || self.egress_streams.contains_key(&request.stream_id)
             || self.streams.contains_key(&request.stream_id)
             || self.opening_tasks.contains_key(&request.stream_id)
         {
@@ -4057,7 +4245,9 @@ impl SessionActor {
                 )
                 .await;
         }
-        if self.streams.len() + self.opening_tasks.len() >= MAX_SESSION_STREAMS {
+        if self.retired_emissions.len() >= MAX_RETIRED_STREAM_LEDGERS
+            || self.streams.len() + self.opening_tasks.len() >= MAX_SESSION_STREAMS
+        {
             return self
                 .send_open_error(
                     request.stream_id,
@@ -4620,6 +4810,7 @@ impl SessionActor {
             if now.duration_since(pending.last_sent_at) >= MIN_RETRANSMISSION_TIMEOUT {
                 pending.last_sent_at = now;
                 pending.retry_round = pending.retry_round.wrapping_add(1);
+                self.control_retransmissions = self.control_retransmissions.saturating_add(1);
                 retry.push((
                     pending.message.clone(),
                     pending.eligible_paths.clone(),
@@ -4749,11 +4940,12 @@ impl SessionActor {
         id: StreamId,
         target: TargetEndpoint,
         traffic_class: Option<TrafficClassConfig>,
-    ) {
+    ) -> &mut StreamSnapshot {
         self.changed_streams.insert(id);
         self.stream_observations
             .entry(id)
             .or_insert(StreamSnapshot {
+                admitted_generation: None,
                 stream_id: id,
                 state: StreamState::Opening,
                 target,
@@ -4767,7 +4959,7 @@ impl SessionActor {
                 opened_at_ms: wall_clock_ms(),
                 closed_at_ms: None,
                 close_reason: None,
-            });
+            })
     }
     fn observe_closed(&mut self, id: StreamId, reason: &str, state: StreamState) {
         self.changed_streams.insert(id);
@@ -4884,6 +5076,7 @@ impl SessionActor {
         for id in complete {
             self.observe_closed(id, "finished", StreamState::Closed);
             if let Some(stream) = self.streams.remove(&id) {
+                self.retired_emissions.insert(id, stream.emitted);
                 stream
                     .task
                     .await
@@ -4976,6 +5169,11 @@ impl SessionActor {
             .iter()
             .map(|(start, end)| (end - start) as usize)
             .sum();
+        if new_bytes == 0
+            && let Some(health) = self.path_health.get_mut(&path_id)
+        {
+            health.frame_duplicate = health.frame_duplicate.saturating_add(1);
+        }
         if end > stream.local_receive_limit
             || self.session_received_total.saturating_add(new_bytes as u64)
                 > self.local_session_limit
@@ -5080,19 +5278,13 @@ impl SessionActor {
     }
 
     async fn handle_stream_ack(&mut self, ack: StreamAck) -> Result<(), SessionRuntimeError> {
-        let Some(stream) = self.streams.get(&ack.stream_id) else {
-            if self
-                .stream_observations
-                .get(&ack.stream_id)
-                .is_some_and(|snapshot| snapshot.closed_at_ms.is_some())
-            {
-                return Ok(());
-            }
-            return Err(SessionRuntimeError::SessionTrustFailure);
-        };
         {
-            let emitted = stream
-                .emitted
+            let emitted = self
+                .streams
+                .get(&ack.stream_id)
+                .map(|stream| &stream.emitted)
+                .or_else(|| self.retired_emissions.get(&ack.stream_id))
+                .ok_or(SessionRuntimeError::SessionTrustFailure)?
                 .lock()
                 .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
             if ack
@@ -5306,6 +5498,7 @@ impl SessionActor {
     async fn discard_stream_io(&mut self, stream_id: StreamId) -> Result<(), SessionRuntimeError> {
         self.multipath.discard_stream(stream_id);
         if let Some(stream) = self.streams.remove(&stream_id) {
+            self.retired_emissions.insert(stream_id, stream.emitted);
             // Every unique byte is either behind next_offset or in the reorder
             // buffer. Delivered events already applied to the window are the only
             // credit previously returned. Late Delivered events find no Stream.
@@ -5490,9 +5683,15 @@ impl SessionActor {
         eligible: Option<&BTreeMap<PathId, u32>>,
         retry_round: usize,
     ) -> Result<(), SessionRuntimeError> {
-        let mut paths: Vec<_> = self
-            .multipath
-            .existing_path_ids()
+        let is_open = matches!(&message, Message::SessionControl(control) if matches!(
+            control.frame_type, FrameType::StreamOpen | FrameType::UdpOpen
+        ));
+        let candidates = if is_open {
+            self.multipath.ready_path_ids()
+        } else {
+            self.multipath.existing_path_ids()
+        };
+        let mut paths: Vec<_> = candidates
             .into_iter()
             .filter(|path| eligible.is_none_or(|eligible| eligible.contains_key(path)))
             .collect();
@@ -5756,6 +5955,15 @@ impl SessionActor {
                 (
                     *path_id,
                     PathQualitySnapshot {
+                        frame_sent: health.write_progress.frames_written.load(AtomicOrdering::Relaxed),
+                        frame_received: health.frame_received,
+                        frame_lost: health.frame_lost,
+                        frame_duplicate: health.frame_duplicate,
+                        downstream_jitter_ms: health.downstream_jitter_ms,
+                        upstream_reordering_events: health.upstream_reordering_events,
+                        sampled_rtt: health.sampled_rtt,
+                        sampled_throughput: health.sampled_throughput,
+                        congestion_window_bytes: health.congestion_window_bytes,
                         attribution: if *path_id == self.path_id {
                             self.diagnostics.as_ref().and_then(|context| context.attribution.clone())
                         } else {
@@ -5766,8 +5974,8 @@ impl SessionActor {
                         loss_ppm,
                         throughput_bps: health.throughput_bps,
                         effective_capacity_bps: health.effective_capacity_bps,
-                        upstream_effective_capacity_bps: health.upstream_effective_capacity_bps,
-                        downstream_effective_capacity_bps: health.downstream_effective_capacity_bps,
+                        upstream_effective_capacity_bps: health.upstream_effective_capacity_bps.or((health.upstream_throughput_bps > 0).then_some(health.upstream_throughput_bps)),
+                        downstream_effective_capacity_bps: health.downstream_effective_capacity_bps.or((health.downstream_throughput_bps > 0).then_some(health.downstream_throughput_bps)),
                         upstream_throughput_bps: health.upstream_throughput_bps,
                         downstream_throughput_bps: health.downstream_throughput_bps,
                         control_pending: health.sender.pending_len(),
@@ -5789,7 +5997,8 @@ impl SessionActor {
             .map(|(id, path)| (*id, path.state))
             .collect();
         let (created_at_ms, last_change_at_ms) = lifecycle.session_timestamps();
-        target.ready_paths = self.multipath.ready_path_count();
+        target.ready_paths = lifecycle.ready_path_count();
+        target.usable_paths = lifecycle.schedulable_path_count();
         target.ready_path_ids = self.multipath.ready_path_ids();
         target.path_states = path_states;
         target.path_lifecycles = path_lifecycles;
@@ -5820,6 +6029,10 @@ impl SessionActor {
         target.active_streams = self.streams.len();
         target.active_udp_associations = self.udp.active_count(&self.role);
         target.pending_session_controls = self.session_control_sender.pending_len();
+        target.control_acked = self.control_acked;
+        target.control_retransmissions = self.control_retransmissions;
+        target.local_replication_used_bps =
+            self.multipath.current_replication_bytes().saturating_mul(8);
         target.egress_status =
             self.latest_egress_status
                 .as_ref()
@@ -6544,6 +6757,24 @@ mod tests {
             .await
             .unwrap();
         assert!(actor.streams[&stream_id].retained.is_empty());
+        actor.discard_stream_io(stream_id).await.unwrap();
+        actor.stream_observations.remove(&stream_id);
+        actor
+            .handle_stream_ack(StreamAck {
+                stream_id,
+                ranges: vec![AckRange { start: 0, end: 4 }],
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            actor
+                .handle_stream_ack(StreamAck {
+                    stream_id,
+                    ranges: vec![AckRange { start: 0, end: 5 }],
+                })
+                .await,
+            Err(SessionRuntimeError::SessionTrustFailure)
+        ));
         actor.cleanup().await;
     }
 
@@ -6765,6 +6996,7 @@ mod tests {
                 session_id,
                 path_id,
                 ready_paths: 1,
+                usable_paths: 1,
                 ready_path_ids: vec![path_id],
                 path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
                 path_lifecycles: BTreeMap::new(),
@@ -6780,6 +7012,9 @@ mod tests {
                 active_streams: 0,
                 active_udp_associations: 0,
                 pending_session_controls: 0,
+                control_acked: 0,
+                control_retransmissions: 0,
+                local_replication_used_bps: 0,
                 egress_status: None,
                 streams: BTreeMap::new(),
                 pending_stream_opens: 0,
@@ -7722,6 +7957,8 @@ mod tests {
             "a draining Path still owns its carrier"
         );
         let drained = ingress.snapshot();
+        assert_eq!((drained.ready_paths, drained.usable_paths), (2, 1));
+        assert_eq!(ingress.admission_summary().ready_paths, 1);
         assert_eq!(drained.created_at_ms, added.created_at_ms);
         let draining_path = drained.path_lifecycles[&PathId::new(2)];
         assert_eq!(draining_path.state, pathchord_core::PathState::Draining);
@@ -7810,6 +8047,7 @@ mod tests {
     fn admission_reads_at_128_paths_and_256_streams() {
         let mut snapshot = SessionSnapshot::initial(SessionId::new(1), PathId::new(1));
         snapshot.ready_paths = 128;
+        snapshot.usable_paths = 128;
         for id in 1..=128 {
             snapshot
                 .path_states
@@ -7821,6 +8059,7 @@ mod tests {
             snapshot.streams.insert(
                 stream_id,
                 StreamSnapshot {
+                    admitted_generation: None,
                     stream_id,
                     state: StreamState::Open,
                     target: target("short-flow.test"),
@@ -9136,6 +9375,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn draining_egress_rejects_new_target_opens() {
+        let (mut actor, _peer, admission, factory) = v2_actor_and_carrier();
+        actor.multipath.drain_path(admission.path_id).unwrap();
+        let request = StreamOpen {
+            stream_id: StreamId::new(7).unwrap(),
+            request_id: RequestId::new(7),
+            target: target("example.test"),
+        };
+        actor
+            .handle_egress_open(admission.path_id, request, None)
+            .await
+            .unwrap();
+        assert_eq!(factory.opened_count(), 0);
+        assert!(actor.opening_tasks.is_empty());
+        actor
+            .handle_udp_message(Message::UdpOpen(pathchord_core::UdpOpen {
+                association_id: 8,
+                target_flags: 1,
+                target: target("example.test"),
+            }))
+            .await
+            .unwrap();
+        let messages: Vec<_> = actor
+            .session_control_sender
+            .pending()
+            .filter_map(|(_, control)| match &control.message {
+                SessionControlEntry::Control(inner) => {
+                    Some(Message::decode(inner.frame_type, &inner.payload, actor.limits).unwrap())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(&messages[..], [Message::StreamOpenErr(tcp), Message::UdpOpenErr(udp)]
+            if tcp.error == ErrorClass::EgressFailure && udp.error == ErrorClass::EgressFailure
+                && tcp.reason == b"Session is draining" && udp.reason == tcp.reason)
+        );
+        actor.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn only_ingress_consumes_egress_health_reports() {
+        let (mut actor, peer, admission, _) = v2_actor_and_carrier();
+        actor.handle_path_health().await.unwrap();
+        let mut reader = crate::TlsRecordStream::new(peer, admission.limits);
+        let report = loop {
+            let frame = reader.receive_frame().await.unwrap().unwrap();
+            if frame.header().frame_type() == FrameType::StatusReport {
+                break Message::decode(FrameType::StatusReport, frame.payload(), admission.limits)
+                    .unwrap();
+            }
+        };
+        assert!(matches!(
+            actor.handle_message(admission.path_id, report).await,
+            Err(SessionRuntimeError::UnexpectedFrame(
+                FrameType::StatusReport
+            ))
+        ));
+        assert!(actor.latest_egress_status.is_none());
+        actor.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn tls_capability_rejection_returns_the_typed_attach_result() {
+        let limits = ProtocolLimits::default();
+        let (client, server) = duplex(2048);
+        let mut client = crate::TlsRecordStream::new(client, limits);
+        let mut server = crate::TlsRecordStream::new(server, limits);
+        let attach = crate::TlsAttach {
+            ingress_id: b"i".to_vec(),
+            egress_id: b"e".to_vec(),
+            session_id: SessionId::new(1),
+            path_id: PathId::new(2),
+            capabilities: 0,
+            replication_budget_bytes_per_second: 0,
+        };
+        attach
+            .reject_capabilities(&mut server, limits)
+            .await
+            .unwrap();
+        assert!(matches!(
+            attach
+                .receive_ready(&mut client, limits, 1, 2)
+                .await
+                .unwrap(),
+            PathAdmissionOutcome::Rejected {
+                error: ErrorClass::EgressFailure,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn reduced_ready_limits_apply_to_runtime_frames() {
+        let (path, _peer) = admitted_pair().await;
+        let ready = path.limits().clone();
+        let mut records = PathRecords::Noise(path.into_transport());
+        records.negotiate_limits(&ready).unwrap();
+        assert_eq!(
+            records.limits().max_control_payload() as u64,
+            ready.max_control_payload
+        );
+        let (carrier, _) = duplex(512);
+        let mut records = PathRecords::Tls {
+            io: carrier,
+            limits: ProtocolLimits::default(),
+            next_frame_seq: 2,
+            preface: Vec::new(),
+            ticket_refill: None,
+        };
+        records.negotiate_limits(&ready).unwrap();
+        assert_eq!(
+            records.limits().max_frame_payload() as u64,
+            ready.max_frame_payload
+        );
+        assert_eq!(
+            records.limits().max_control_payload() as u64,
+            ready.max_control_payload
+        );
+        let oversized = Message::PathClose(PathClose {
+            error: ErrorClass::PathFailure,
+            reason: vec![0; ready.max_control_payload as usize],
+        });
+        assert!(oversized.encode(records.limits()).is_err());
+    }
+
+    #[tokio::test]
     async fn tls_join_and_final_path_loss_follow_owner_order() {
         for join_first in [false, true] {
             let (mut actor, _primary, initial, _) = v2_actor_and_carrier();
@@ -9667,6 +10033,7 @@ mod tests {
                 session_id: id,
                 path_id: path,
                 ready_paths: 1,
+                usable_paths: 1,
                 ready_path_ids: vec![path],
                 path_states: BTreeMap::from([(path, pathchord_core::PathState::Active)]),
                 path_lifecycles: BTreeMap::new(),
@@ -9682,6 +10049,9 @@ mod tests {
                 active_streams: 0,
                 active_udp_associations: 0,
                 pending_session_controls: 0,
+                control_acked: 0,
+                control_retransmissions: 0,
+                local_replication_used_bps: 0,
                 egress_status: None,
                 streams: Default::default(),
                 pending_stream_opens: 0,

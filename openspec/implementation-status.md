@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-10.
+Status snapshot: 2026-12-11.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -29,6 +29,25 @@ TCP/UDP loopback fixture, and interrupted adoption recovery. Windows GNU
 cross-checks for the CLI and Egress compile their platform-specific paths.
 Native package lifecycle and deployed interoperability evidence are recorded
 separately.
+
+## Capability conformance repairs
+
+The [conformance change](changes/archive/2026-12-11-repair-spec-conformance/) covers Session
+trust and admission, Path scaling and negotiated limits, listener and DNS
+behavior, configuration validation, and management observations.
+Each Session maintains a bounded ledger of retired TCP Streams to validate
+late ACKs independently of observation history. At 4,096 retired ledgers it
+rejects new TCP opens and closes once existing work drains.
+
+Linux process checks verified CLI discovery after a rejected probe, managed
+TrafficPolicy restart reporting, typed geodata diagnostics, recovery from an
+out-of-range SSE cursor on Egress, and SOCKS5 UDP source selection. An encoded
+fragment delimiter reached a loopback HTTP target intact. Lost-response
+regressions exercise replay with the original request ID and generation.
+The Linux workspace suite passed 1,256 tests with 114 ignored by default.
+The pinned sing-box v1.14.7 and Gecko relay loopback suite separately passed
+70 tests. Clippy, role artifact checks and all nine documented configuration
+examples passed.
 
 ## Transit interoperability
 

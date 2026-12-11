@@ -161,6 +161,8 @@ pub struct AuthorizationMutationResult {
 
 #[derive(Debug, Error)]
 pub enum AuthorizationStoreError {
+    #[error("local authorization commit deadline expired")]
+    Deadline,
     #[error("authorization store is unavailable")]
     Sql(#[from] rusqlite::Error),
     #[error("authorization metadata does not match the configured Egress identity")]
@@ -510,7 +512,11 @@ impl AuthorizationStore {
                 source,
             ],
         )?;
+        if pathchord_core::management::local_commit_expired() {
+            return Err(AuthorizationStoreError::Deadline);
+        }
         transaction.commit()?;
+        pathchord_core::management::local_commit_completed();
 
         Ok(AuthorizationMutationResult {
             applied_generation,
@@ -1323,6 +1329,29 @@ mod tests {
             ingress_id: IngressId::new("ingress-a"),
             mutation,
         }
+    }
+
+    #[tokio::test]
+    async fn expired_dispatch_cannot_commit_or_consume_the_request_id() {
+        let store = AuthorizationStore::open_in_memory(EgressId::new("egress-a"), [9; 32]).unwrap();
+        let enroll = || {
+            request(
+                "deadline",
+                0,
+                AuthorizationMutation::Enroll {
+                    public_key: [1; 32],
+                    administrator_labels: BTreeMap::new(),
+                },
+            )
+        };
+        let result =
+            pathchord_core::management::dispatch_with_deadline(std::time::Instant::now(), async {
+                store.mutate(enroll())
+            })
+            .await;
+        assert!(matches!(result, Err(AuthorizationStoreError::Deadline)));
+        assert_eq!(store.snapshot().unwrap().generation(), 0);
+        assert_eq!(store.mutate(enroll()).unwrap().applied_generation, 1);
     }
 
     #[test]

@@ -72,6 +72,8 @@ pub enum ListenerRuntimeEvent {
         listener_id: ListenerId,
         connection_id: String,
         target_display: String,
+        target_kind: &'static str,
+        protocol: crate::FlowProtocol,
     },
     ConnectionCompleted {
         listener_id: ListenerId,
@@ -628,6 +630,8 @@ where
                         listener_id: listener_id.clone(),
                         connection_id: connection_id.clone(),
                         target_display,
+                        target_kind: connection.context.target.host.kind(),
+                        protocol: connection.context.protocol,
                     },
                 )
                 .await;

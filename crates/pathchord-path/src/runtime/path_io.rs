@@ -8,8 +8,7 @@ use std::task::Poll;
 
 use pathchord_core::{AckRange, FrameType, PathFrame, PathId, ProtocolLimits, StreamId};
 use pathchord_noise::{
-    MAX_NOISE_MESSAGE_LEN, NoiseTransport, RECORD_ENVELOPE_HEADER_LEN, ReplayAwareFrame,
-    TRANSPORT_TAG_LEN,
+    NoiseTransport, RECORD_ENVELOPE_HEADER_LEN, ReplayAwareFrame, TRANSPORT_TAG_LEN,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -197,6 +196,7 @@ impl Drop for UdpWrite {
 
 pub(super) struct PathWriteProgress {
     pub(super) written_bytes: AtomicU64,
+    pub(super) frames_written: AtomicU64,
     pub(super) next_written_seq: AtomicU64,
     pub(super) failure: OnceLock<(PathTerminationReason, Option<u64>)>,
 }
@@ -213,6 +213,19 @@ pub(super) enum PathRecords<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> PathRecords<S> {
+    pub(super) fn negotiate_limits(
+        &mut self,
+        ready: &pathchord_core::PathReady,
+    ) -> Result<(), SessionRuntimeError> {
+        let negotiated = crate::admission::negotiated_limits(ready, self.limits())
+            .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
+        match self {
+            Self::Noise(records) => records.limits = negotiated,
+            Self::Tls { limits, .. } => *limits = negotiated,
+        }
+        Ok(())
+    }
+
     pub(super) fn limits(&self) -> ProtocolLimits {
         match self {
             Self::Noise(records) => records.limits(),
@@ -286,6 +299,7 @@ impl PathIo {
         let (sender, writes) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let progress = Arc::new(PathWriteProgress {
             written_bytes: AtomicU64::default(),
+            frames_written: AtomicU64::default(),
             next_written_seq: AtomicU64::new(next_frame_seq),
             failure: OnceLock::new(),
         });
@@ -405,11 +419,12 @@ where
         }
         self.io.read_exact(&mut header[1..]).await?;
         let ciphertext_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
-        if !(TRANSPORT_TAG_LEN..=MAX_NOISE_MESSAGE_LEN).contains(&ciphertext_len) {
+        let maximum = crate::max_ciphertext_length(self.limits);
+        if !(TRANSPORT_TAG_LEN..=maximum).contains(&ciphertext_len) {
             return Err(SessionRuntimeError::InvalidCiphertextLength {
                 actual: ciphertext_len,
                 minimum: TRANSPORT_TAG_LEN,
-                maximum: MAX_NOISE_MESSAGE_LEN,
+                maximum,
             });
         }
         let mut encoded = Vec::with_capacity(RECORD_ENVELOPE_HEADER_LEN + ciphertext_len);
@@ -510,6 +525,9 @@ async fn path_writer_loop<W>(
                 .failure
                 .set((error.write_termination_reason(), error.write_elapsed_ms()));
         } else {
+            progress
+                .frames_written
+                .fetch_add(1, AtomicOrdering::Relaxed);
             progress
                 .next_written_seq
                 .store(seq + 1, AtomicOrdering::Release);

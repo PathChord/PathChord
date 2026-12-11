@@ -472,6 +472,11 @@ pub enum ConnectionState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionObservation {
+    pub target_kind: Option<&'static str>,
+    pub protocol: Option<crate::FlowProtocol>,
+    pub opened_at_ms: Option<u64>,
+    pub closed_at_ms: Option<u64>,
+    pub close_reason: Option<&'static str>,
     pub connection_id: String,
     pub session_id: Option<SessionId>,
     pub stream_id: Option<StreamId>,
@@ -485,6 +490,10 @@ pub struct ConnectionObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionObservation {
+    pub ingress_id: Option<String>,
+    pub control_acked: Option<u64>,
+    pub control_retransmissions: Option<u64>,
+    pub reconnect_attempts: Option<u64>,
     pub session_id: SessionId,
     pub egress_id: String,
     pub state: SessionState,
@@ -521,6 +530,7 @@ pub struct SessionObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointStateObservation {
+    pub failure_reason: Option<&'static str>,
     pub state: String,
     pub attempts: u64,
     pub failures: u64,
@@ -528,6 +538,9 @@ pub struct EndpointStateObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamObservation {
+    pub admitted_generation: Option<u64>,
+    pub target_port: u16,
+    pub target_kind: &'static str,
     pub session_id: SessionId,
     pub stream_id: StreamId,
     pub state: pathchord_core::StreamState,
@@ -546,6 +559,16 @@ pub struct StreamObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathObservation {
+    pub downstream_jitter_ms: Option<u64>,
+    pub upstream_reordering_events: Option<u64>,
+    pub frame_sent: Option<u64>,
+    pub frame_received: Option<u64>,
+    pub frame_lost: Option<u64>,
+    pub frame_duplicate: Option<u64>,
+    pub congestion_window_bytes: Option<u64>,
+    pub upstream_effective_capacity_bps: Option<u64>,
+    pub downstream_effective_capacity_bps: Option<u64>,
+    pub establishment_ms: Option<u64>,
     pub path_id: PathId,
     pub session_id: SessionId,
     pub egress_id: Option<String>,
@@ -577,6 +600,8 @@ pub struct ObservationSnapshot {
     pub queued_refreshes: usize,
     pub runtime: RuntimeCounts,
     pub runtime_state: RuntimeSnapshotState,
+    pub data_plane_state: RuntimeSnapshotState,
+    pub listener_state: RuntimeSnapshotState,
     pub resource_limits: BTreeSet<&'static str>,
     pub active_listener_count: usize,
     pub listener_states: BTreeMap<ListenerId, ListenerObservation>,
@@ -609,6 +634,8 @@ struct SharedObservationState {
     generation: u64,
     runtime: RuntimeCounts,
     last_updated_ms: Option<u64>,
+    data_plane_updated_ms: Option<u64>,
+    listener_updated_ms: Option<u64>,
     active_listeners: BTreeSet<ListenerId>,
     listener_states: BTreeMap<ListenerId, ListenerObservation>,
     nodes: BTreeMap<NodeId, NodeObservation>,
@@ -659,6 +686,7 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        state.data_plane_updated_ms = Some(now_ms());
         if !state.egress_runtime.contains_key(&egress_id)
             && state.egress_runtime.len() >= MAX_NODE_COUNT
         {
@@ -780,11 +808,23 @@ impl IngressObservationHandle {
         Ok(())
     }
 
+    /// Confirms that the Listener event consumer is still running while all
+    /// listeners are idle. Data-plane publications have an independent clock.
+    pub fn listener_heartbeat(&self) -> Result<(), ControlError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| ControlError::ObservationUnavailable)?;
+        state.listener_updated_ms = Some(now_ms());
+        Ok(())
+    }
+
     pub fn set_runtime_counts(&self, counts: RuntimeCounts) -> Result<(), ControlError> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        state.data_plane_updated_ms = Some(now_ms());
         // Listener events own the live target-connection count. The data-plane
         // refresh supplies only Session/Path/Stream totals and must not replace
         // that independently observed value with a stream count.
@@ -815,6 +855,7 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        state.data_plane_updated_ms = Some(now_ms());
         touch_observations(&mut state);
         state.publish_sessions_and_paths(sessions, paths);
         Ok(())
@@ -837,6 +878,7 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        state.data_plane_updated_ms = Some(now_ms());
         touch_observations(&mut state);
         state.publish_streams(streams);
         Ok(())
@@ -877,8 +919,9 @@ impl IngressObservationHandle {
             || state.sessions != sessions
             || state.paths != paths
             || state.streams != streams;
-        let first = state.last_updated_ms.is_none();
-        state.last_updated_ms = Some(now_ms());
+        let first = state.data_plane_updated_ms.is_none();
+        state.data_plane_updated_ms = Some(now_ms());
+        state.last_updated_ms = state.data_plane_updated_ms;
         if first || changed {
             state.generation = state.generation.saturating_add(1);
             state.egress_runtime = egress_runtime;
@@ -906,6 +949,7 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        state.listener_updated_ms = Some(now_ms());
         upsert_connection_observation(&mut state, observation)?;
         touch_observations(&mut state);
         refresh_target_connection_count(&mut state);
@@ -920,6 +964,7 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        state.listener_updated_ms = Some(now_ms());
         let removed = state.connections.remove(connection_id);
         if removed.is_some() {
             state.connection_listeners.remove(connection_id);
@@ -940,6 +985,7 @@ impl IngressObservationHandle {
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
+        state.listener_updated_ms = Some(now_ms());
         let mut listener_reset_connections = Vec::new();
         let event_connection_id = match &event {
             crate::runtime::ListenerRuntimeEvent::ConnectionAccepted { connection_id, .. }
@@ -1003,6 +1049,8 @@ impl IngressObservationHandle {
                                 | ConnectionState::HalfClosed
                         ) {
                         connection.state = ConnectionState::Reset;
+                        connection.close_reason = status.reason;
+                        connection.closed_at_ms = Some(now_ms());
                         Some((
                             connection_id.clone(),
                             connection.bytes_sent,
@@ -1022,6 +1070,8 @@ impl IngressObservationHandle {
                 listener_id,
                 connection_id,
                 target_display,
+                target_kind,
+                protocol,
             } => {
                 upsert_connection_observation(
                     &mut state,
@@ -1033,6 +1083,11 @@ impl IngressObservationHandle {
                         bytes_sent: 0,
                         bytes_received: 0,
                         target_display: Some(target_display),
+                        target_kind: Some(target_kind),
+                        protocol: Some(protocol),
+                        opened_at_ms: Some(now_ms()),
+                        closed_at_ms: None,
+                        close_reason: None,
                     },
                 )?;
                 state
@@ -1047,6 +1102,8 @@ impl IngressObservationHandle {
             } => {
                 if let Some(connection) = state.connections.get_mut(&connection_id) {
                     connection.state = ConnectionState::Closed;
+                    connection.close_reason = Some("completed");
+                    connection.closed_at_ms = Some(now_ms());
                     connection.bytes_sent = stats.local_to_target_bytes;
                     connection.bytes_received = stats.target_to_local_bytes;
                     retain_terminal_connection(&mut state, &connection_id);
@@ -1061,6 +1118,8 @@ impl IngressObservationHandle {
             } => {
                 if let Some(connection) = state.connections.get_mut(&connection_id) {
                     connection.state = ConnectionState::Reset;
+                    connection.close_reason = Some("connection_failed");
+                    connection.closed_at_ms = Some(now_ms());
                     retain_terminal_connection(&mut state, &connection_id);
                     true
                 } else {
@@ -1194,7 +1253,16 @@ fn refresh_target_connection_count(state: &mut SharedObservationState) {
 
 impl SharedObservationState {
     fn freshness(&self, captured_at_ms: u64) -> RuntimeSnapshotState {
-        match self.last_updated_ms {
+        let participating = self
+            .data_plane_updated_ms
+            .into_iter()
+            .chain(self.listener_updated_ms)
+            .min();
+        Self::producer_freshness(participating.or(self.last_updated_ms), captured_at_ms)
+    }
+
+    fn producer_freshness(sample: Option<u64>, captured_at_ms: u64) -> RuntimeSnapshotState {
+        match sample {
             None => RuntimeSnapshotState::Unavailable,
             Some(updated)
                 if captured_at_ms.saturating_sub(updated) > DEFAULT_OBSERVATION_STALE_AFTER_MS =>
@@ -2060,6 +2128,9 @@ impl IngressControlService {
             self.persist(None)?;
             return Ok(mutation);
         }
+        if pathchord_core::management::local_commit_expired() {
+            return Err(ControlError::PersistenceUnavailable);
+        }
         self.system_proxy = SystemProxyStatus {
             state: SystemProxyState::Applying,
             enabled: false,
@@ -2071,7 +2142,12 @@ impl IngressControlService {
             error: None,
         };
         let effect = match self.platform_proxy.apply(&request) {
-            Ok(effect) => effect,
+            Ok(effect) => {
+                // The operating-system change is visible. Complete its receipt
+                // and audit even if the transport can no longer deliver them.
+                pathchord_core::management::local_commit_completed();
+                effect
+            }
             Err(_error) => {
                 let message = "platform proxy apply failed";
                 self.system_proxy = SystemProxyStatus {
@@ -2168,9 +2244,17 @@ impl IngressControlService {
             return Ok(mutation);
         }
         let listener_id = self.system_proxy.listener_id.clone();
+        if pathchord_core::management::local_commit_expired() {
+            return Err(ControlError::PersistenceUnavailable);
+        }
         self.system_proxy.state = SystemProxyState::Restoring;
         let effect = match self.platform_proxy.restore() {
-            Ok(effect) => effect,
+            Ok(effect) => {
+                // The operating-system change is visible. Complete its receipt
+                // and audit even if the transport can no longer deliver them.
+                pathchord_core::management::local_commit_completed();
+                effect
+            }
             Err(_error) => {
                 let message = "platform proxy restore failed";
                 self.system_proxy.state = SystemProxyState::Failed;
@@ -2278,6 +2362,14 @@ impl IngressControlService {
             queued_refreshes: self.refresh_queue.len(),
             runtime: observations.runtime,
             runtime_state,
+            data_plane_state: SharedObservationState::producer_freshness(
+                observations.data_plane_updated_ms,
+                captured_at_ms,
+            ),
+            listener_state: SharedObservationState::producer_freshness(
+                observations.listener_updated_ms,
+                captured_at_ms,
+            ),
             resource_limits: observations.resource_limits.clone(),
             active_listener_count: observations.active_listeners.len(),
             listener_states: observations.listener_states.clone(),
@@ -2331,6 +2423,7 @@ impl IngressControlService {
             .map_err(|_| ControlError::ObservationUnavailable)?;
         let id = observation.connection_id.clone();
         upsert_connection_observation(&mut observations, observation)?;
+        observations.listener_updated_ms = Some(now_ms());
         touch_observations(&mut observations);
         refresh_target_connection_count(&mut observations);
         drop(observations);
@@ -2354,6 +2447,7 @@ impl IngressControlService {
             observations
                 .resource_limits
                 .remove("connection_observations");
+            observations.listener_updated_ms = Some(now_ms());
             touch_observations(&mut observations);
             refresh_target_connection_count(&mut observations);
             drop(observations);
@@ -2375,6 +2469,7 @@ impl IngressControlService {
         observations.runtime.sessions = counts.sessions;
         observations.runtime.ready_paths = counts.ready_paths;
         observations.runtime.streams = counts.streams;
+        observations.data_plane_updated_ms = Some(now_ms());
         touch_observations(&mut observations);
         drop(observations);
         self.emit(ControlEventKind::ObservationChanged, "runtime".to_owned())
@@ -3031,6 +3126,10 @@ impl IngressControlService {
         audit: Option<AuditRecord>,
     ) -> Result<(), ControlError> {
         let Some(store) = &self.store else {
+            if pathchord_core::management::local_commit_expired() {
+                return Err(ControlError::PersistenceUnavailable);
+            }
+            pathchord_core::management::local_commit_completed();
             return Ok(());
         };
         store
@@ -3602,6 +3701,11 @@ mod tests {
                 state: ConnectionState::Open,
                 bytes_sent: 10,
                 bytes_received: 20,
+                target_kind: None,
+                protocol: None,
+                opened_at_ms: None,
+                closed_at_ms: None,
+                close_reason: None,
                 target_display: Some("example.test:443".into()),
             })
             .unwrap();
@@ -3653,6 +3757,10 @@ mod tests {
             .replace_data_plane_observations(
                 BTreeMap::new(),
                 [SessionObservation {
+                    ingress_id: None,
+                    control_acked: None,
+                    control_retransmissions: None,
+                    reconnect_attempts: None,
                     session_id,
                     egress_id: "egress-a".into(),
                     state: SessionState::Active,
@@ -3687,6 +3795,16 @@ mod tests {
                     path_endpoints: BTreeMap::new(),
                 }],
                 [PathObservation {
+                    downstream_jitter_ms: None,
+                    upstream_reordering_events: None,
+                    frame_sent: None,
+                    frame_received: None,
+                    frame_lost: None,
+                    frame_duplicate: None,
+                    congestion_window_bytes: None,
+                    upstream_effective_capacity_bps: None,
+                    downstream_effective_capacity_bps: None,
+                    establishment_ms: None,
                     path_id,
                     session_id,
                     egress_id: Some("egress-a".into()),
@@ -3712,6 +3830,9 @@ mod tests {
                     session_id,
                     stream_id: StreamId::new(7).unwrap(),
                     state: pathchord_core::StreamState::Closed,
+                    admitted_generation: Some(1),
+                    target_kind: "hostname",
+                    target_port: 1,
                     target_display: "test:1".into(),
                     bytes_sent: 3,
                     bytes_received: 5,
@@ -3785,6 +3906,8 @@ mod tests {
             .apply_listener_event(crate::ListenerRuntimeEvent::ConnectionAccepted {
                 listener_id: listener_id.clone(),
                 connection_id: "still-live".into(),
+                target_kind: "hostname",
+                protocol: crate::FlowProtocol::Tcp,
                 target_display: "live.example:443".into(),
             })
             .unwrap();
@@ -3794,6 +3917,8 @@ mod tests {
                 .apply_listener_event(crate::ListenerRuntimeEvent::ConnectionAccepted {
                     listener_id: listener_id.clone(),
                     connection_id: id.clone(),
+                    target_kind: "hostname",
+                    protocol: crate::FlowProtocol::Tcp,
                     target_display: "target.example:443".into(),
                 })
                 .unwrap();
@@ -3841,6 +3966,11 @@ mod tests {
             state,
             bytes_sent: 0,
             bytes_received: 0,
+            target_kind: None,
+            protocol: None,
+            opened_at_ms: None,
+            closed_at_ms: None,
+            close_reason: None,
             target_display: None,
         };
         {
@@ -3902,6 +4032,8 @@ mod tests {
             .apply_listener_event(crate::runtime::ListenerRuntimeEvent::ConnectionAccepted {
                 listener_id: listener_id.clone(),
                 connection_id: "local-http-1".to_owned(),
+                target_kind: "hostname",
+                protocol: crate::FlowProtocol::Tcp,
                 target_display: "example.test:443".to_owned(),
             })
             .unwrap();
@@ -3937,15 +4069,50 @@ mod tests {
             stopped.connections["local-http-1"].state,
             ConnectionState::Closed
         );
+        let connection = &stopped.connections["local-http-1"];
+        assert_eq!(connection.protocol, Some(crate::FlowProtocol::Tcp));
+        assert_eq!(connection.target_kind, Some("hostname"));
+        assert_eq!(connection.close_reason, Some("completed"));
+        assert!(connection.closed_at_ms.unwrap() >= connection.opened_at_ms.unwrap());
         assert_eq!(stopped.connections["local-http-1"].bytes_sent, 10);
         assert_eq!(stopped.connections["local-http-1"].bytes_received, 20);
 
-        handle.state.lock().unwrap().last_updated_ms =
+        handle.state.lock().unwrap().listener_updated_ms =
             Some(now_ms().saturating_sub(DEFAULT_OBSERVATION_STALE_AFTER_MS.saturating_add(1)));
         assert_eq!(
             service.observation_snapshot().runtime_state,
             RuntimeSnapshotState::Stale
         );
+    }
+
+    #[test]
+    fn producers_cannot_refresh_each_others_observations() {
+        let service = IngressControlService::default();
+        let handle = service.observation_handle();
+        handle.listener_heartbeat().unwrap();
+        let listener_only = service.observation_snapshot();
+        assert_eq!(listener_only.listener_state, RuntimeSnapshotState::Fresh);
+        assert_eq!(
+            listener_only.data_plane_state,
+            RuntimeSnapshotState::Unavailable
+        );
+        handle
+            .replace_data_plane_observations(BTreeMap::new(), [], [], [])
+            .unwrap();
+        handle.state.lock().unwrap().data_plane_updated_ms = Some(0);
+        handle.listener_heartbeat().unwrap();
+        assert_eq!(
+            service.observation_snapshot().data_plane_state,
+            RuntimeSnapshotState::Stale
+        );
+        handle.state.lock().unwrap().listener_updated_ms = Some(0);
+        handle
+            .replace_data_plane_observations(BTreeMap::new(), [], [], [])
+            .unwrap();
+        let snapshot = service.observation_snapshot();
+        assert_eq!(snapshot.listener_state, RuntimeSnapshotState::Stale);
+        assert_eq!(snapshot.data_plane_state, RuntimeSnapshotState::Fresh);
+        assert_eq!(snapshot.runtime_state, RuntimeSnapshotState::Stale);
     }
 
     fn listener(id: &str, kind: crate::ListenerKind) -> crate::ListenerDescriptor {

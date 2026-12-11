@@ -31,6 +31,10 @@ impl<S> TlsRecordStream<S> {
         Self { io, limits }
     }
 
+    pub(crate) fn set_limits(&mut self, limits: ProtocolLimits) {
+        self.limits = limits;
+    }
+
     pub fn into_inner(self) -> S {
         self.io
     }

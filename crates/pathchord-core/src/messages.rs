@@ -1546,13 +1546,22 @@ impl_simple_codec!(
     reader,
     {
         put_stream_id(this.stream_id, output)?;
+        if this.ranges.is_empty() {
+            return Err(MessageCodecError::InvalidField {
+                field: "stream_ack_ranges",
+            });
+        }
         put_ranges(&this.ranges, output)
     },
     {
-        Ok(Self {
-            stream_id: get_stream_id(reader)?,
-            ranges: get_ranges(reader)?,
-        })
+        let stream_id = get_stream_id(reader)?;
+        let ranges = get_ranges(reader)?;
+        if ranges.is_empty() {
+            return Err(MessageCodecError::InvalidField {
+                field: "stream_ack_ranges",
+            });
+        }
+        Ok(Self { stream_id, ranges })
     }
 );
 
@@ -1864,6 +1873,17 @@ mod tests {
             port: 443,
             resolved_addresses: vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()],
         }
+    }
+
+    #[test]
+    fn stream_ack_requires_a_range_in_both_directions() {
+        let limits = ProtocolLimits::default();
+        let empty = Message::StreamAck(StreamAck {
+            stream_id: StreamId::new(1).unwrap(),
+            ranges: Vec::new(),
+        });
+        assert!(empty.encode(limits).is_err());
+        assert!(Message::decode(FrameType::StreamAck, &[1, 0], limits).is_err());
     }
 
     #[test]

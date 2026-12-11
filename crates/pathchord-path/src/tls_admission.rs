@@ -132,6 +132,26 @@ impl TlsAttach {
         })
     }
 
+    /// Reject a valid protected request before committing its Path.
+    pub async fn reject_capabilities<S: AsyncRead + AsyncWrite + Send + Unpin>(
+        &self,
+        records: &mut TlsRecordStream<S>,
+        limits: ProtocolLimits,
+    ) -> Result<(), PathAdmissionError> {
+        crate::admission::send_message(
+            records,
+            Message::SessionAttachReject(pathchord_core::SessionAttachReject {
+                error: pathchord_core::ErrorClass::EgressFailure,
+                reason: b"required capability is missing".to_vec(),
+            }),
+            self.session_id,
+            self.path_id,
+            0,
+            limits,
+        )
+        .await
+    }
+
     /// Confirm an attach after the Session owner commits it.
     pub async fn send_ready<S: AsyncRead + AsyncWrite + Send + Unpin>(
         &self,
@@ -142,6 +162,10 @@ impl TlsAttach {
         records
             .write_flight(&self.encode_ready(admission, generation)?)
             .await?;
+        records.set_limits(crate::admission::negotiated_limits(
+            &admission.ready,
+            admission.limits,
+        )?);
         Ok(())
     }
 
@@ -221,7 +245,8 @@ impl TlsAttach {
         {
             return Err(PathAdmissionError::InvalidCapabilities);
         }
-        validate_ready_limits(&ready.limits, limits)?;
+        let limits = crate::admission::negotiated_limits(&ready.limits, limits)?;
+        records.set_limits(limits);
         Ok(PathAdmissionOutcome::Ready(TlsPathAdmission {
             session_id: self.session_id,
             path_id: self.path_id,

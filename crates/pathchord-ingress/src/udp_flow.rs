@@ -19,12 +19,22 @@ impl TransitUdpFlowHandle {
 pub enum UdpFlowError {
     #[error("UDP flow opener failed: {0}")]
     Open(String),
+    #[error("UDP protocol error: {0}")]
+    Protocol(String),
+    #[error("UDP response queue is full")]
+    ResponseQueueFull,
     #[error("UDP flow task failed: {0}")]
     Task(String),
 }
 
 #[async_trait]
 pub trait UdpFlowHandle: std::fmt::Debug + Send {
+    /// A local request/response adapter may need to drain a reply before
+    /// accepting more datagrams. The association owner keeps polling receive.
+    fn can_send(&self) -> bool {
+        true
+    }
+
     async fn send(&mut self, payload: Vec<u8>) -> Result<(), UdpFlowError>;
 
     async fn receive(&mut self) -> Option<Vec<u8>>;

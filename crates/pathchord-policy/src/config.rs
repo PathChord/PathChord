@@ -701,6 +701,8 @@ pub enum ConfigError {
     Yaml(#[from] serde_yaml::Error),
     #[error("resource envelope is invalid: {0}")]
     InvalidEnvelope(String),
+    #[error("{path}: {reason}")]
+    InvalidField { path: String, reason: &'static str },
     #[error("unsupported apiVersion: {0}")]
     UnsupportedApiVersion(String),
     #[error("unsupported resource kind: {0}")]
@@ -734,6 +736,104 @@ enum DocumentRole {
     Egress,
 }
 
+/// Decode the resource format before editors or typed deserialization normalize it.
+pub fn decode_resource_yaml(input: &str) -> Result<Vec<Value>, ConfigError> {
+    let values = serde_yaml::from_str_multi::<Value>(input)?;
+    // The regular decoder resolves numbers before Serde sees them. Keep their
+    // spelling through the same YAML parser, including flow collections and aliases.
+    let mut config = noyalib::ParserConfig::serde_yaml_compat();
+    config.no_schema = true;
+    let source = if input.contains('!') {
+        // Explicit core tags still coerce scalars under no_schema. Mask only
+        // tag tokens in the spelling pass, leaving quotes, anchors and aliases intact.
+        let mut source = input.as_bytes().to_vec();
+        let mut rest = source.as_mut_slice();
+        for document in noyalib::cst::parse_stream_with_config(input, &config)
+            .map_err(|err| serde_yaml::Error::from_noyalib_with_input(err, input))?
+        {
+            let (document_source, next) = rest.split_at_mut(document.source().len());
+            mask_yaml_tags(document.syntax(), document_source);
+            rest = next;
+        }
+        std::borrow::Cow::Owned(
+            String::from_utf8(source).expect("complete UTF-8 tokens replaced with spaces"),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
+    let literals = noyalib::load_all_as_with_config::<Value>(&source, &config)
+        .map_err(|err| serde_yaml::Error::from_noyalib_with_input(err, input))?;
+    for (value, literal) in values.iter().zip(&literals) {
+        validate_resource_value(value, literal, "$")?;
+    }
+    Ok(values)
+}
+
+fn mask_yaml_tags(node: &noyalib::cst::GreenNode, mut source: &mut [u8]) {
+    use noyalib::cst::{GreenChild, SyntaxKind};
+    for child in node.children() {
+        let (span, rest) = source.split_at_mut(child.text_len());
+        match child {
+            GreenChild::Node(nested) => mask_yaml_tags(nested, span),
+            GreenChild::Token {
+                kind: SyntaxKind::TagMark,
+                ..
+            } => span.fill(b' '),
+            _ => {}
+        }
+        source = rest;
+    }
+}
+
+fn validate_resource_value(value: &Value, literal: &Value, path: &str) -> Result<(), ConfigError> {
+    let invalid = |reason| ConfigError::InvalidField {
+        path: path.to_owned(),
+        reason,
+    };
+    match value {
+        Value::Mapping(fields) => {
+            if fields.len() > MAX_MAP_ENTRIES {
+                return Err(invalid("too many mapping entries"));
+            }
+            for (key, child) in fields.iter() {
+                if key.len() > MAX_MAP_KEY_BYTES || contains_control(key) {
+                    return Err(invalid("invalid mapping key"));
+                }
+                validate_resource_value(child, &literal[key.as_str()], &format!("{path}.{key}"))?;
+            }
+        }
+        Value::Sequence(items) => {
+            let limit = if path.ends_with(".flowTags") || path.ends_with(".tags") {
+                MAX_MAP_ENTRIES
+            } else {
+                10_000
+            };
+            if items.len() > limit {
+                return Err(invalid("too many sequence entries"));
+            }
+            for (index, child) in items.iter().enumerate() {
+                validate_resource_value(child, &literal[index], &format!("{path}[{index}]"))?;
+            }
+        }
+        Value::Number(number)
+            if literal
+                .as_str()
+                .is_none_or(|text| text != number.to_string()) =>
+        {
+            return Err(invalid("non-canonical number"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Expand validated List envelopes while preserving individual resource values for editors.
+pub fn resource_objects(input: &str) -> Result<Vec<Value>, ConfigError> {
+    let mut values = Vec::new();
+    expand_resource_documents(decode_resource_yaml(input)?, &mut values)?;
+    Ok(values)
+}
+
 impl KubeConfig {
     pub fn from_yaml(input: &str) -> Result<Self, ConfigError> {
         Self::from_documents([input])
@@ -756,7 +856,7 @@ impl KubeConfig {
         inputs: impl IntoIterator<Item = &'a str>,
         role: DocumentRole,
     ) -> Result<Self, ConfigError> {
-        let files = inputs.into_iter().map(serde_yaml::from_str_multi::<Value>);
+        let files = inputs.into_iter().map(decode_resource_yaml);
         let mut values = Vec::new();
         match role {
             DocumentRole::Ingress => {
@@ -1384,6 +1484,7 @@ fn expand_resource_documents(
             if list.kind != "List" {
                 return Err(ConfigError::InvalidEnvelope("kind must be List".into()));
             }
+            validate_metadata(&list.metadata)?;
             values.extend(list.items);
         } else {
             values.push(value);
@@ -2518,6 +2619,31 @@ fn validate_flow_match(
     let Some(matches) = matches else {
         return Ok(());
     };
+    for (field, strings) in [
+        (
+            "authenticationIdentities",
+            &matches.authentication_identities,
+        ),
+        ("processExecutables", &matches.process_executables),
+        ("targetHosts", &matches.target_hosts),
+    ] {
+        if strings.iter().any(|s| s.is_empty() || contains_control(s)) {
+            return Err(invalid_spec(
+                kind,
+                name,
+                format!("match.{field} contains an invalid string"),
+            ));
+        }
+    }
+    validate_tag_set("flowTags", &matches.flow_tags)
+        .map_err(|reason| invalid_spec(kind, name, reason))?;
+    if matches.target_ports.contains(&0) {
+        return Err(invalid_spec(
+            kind,
+            name,
+            "match.targetPorts must be in 1..=65535",
+        ));
+    }
     for (field, values, geosite) in [
         ("targetGeoSites", &matches.target_geo_sites, true),
         ("targetGeoIps", &matches.target_geo_ips, false),
@@ -2894,6 +3020,72 @@ items:
         user: true
         group: true
 "#;
+
+    #[test]
+    fn rejects_invalid_source_literals_and_rule_bounds_before_normalization() {
+        for port in ["0x1bb", "0o673", "+443"] {
+            let invalid = VALID.replace("port: 443", &format!("port: {port}"));
+            assert!(KubeConfig::from_yaml(&invalid).is_err(), "{port}");
+        }
+        assert!(
+            KubeConfig::from_yaml(&VALID.replacen("name: default", "name: BAD_NAME", 1)).is_err()
+        );
+        let excessive_tags = std::iter::repeat_n("same", 257)
+            .collect::<Vec<_>>()
+            .join(",");
+        let excessive_ports = std::iter::repeat_n("80", 10001)
+            .collect::<Vec<_>>()
+            .join(",");
+        for rule in [
+            "targetPorts: [0]".to_owned(),
+            r#"authenticationIdentities: ["user\0id"]"#.into(),
+            format!("flowTags: [{excessive_tags}]"),
+            format!("targetPorts: [{excessive_ports}]"),
+        ] {
+            let input = format!(
+                "{VALID}\n---\napiVersion: pathchord.io/v1\nkind: ProxyRule\nmetadata: {{name: test}}\nspec:\n  order: 1\n  match: {{{rule}}}\n  proxy: direct"
+            );
+            assert!(
+                KubeConfig::from_yaml(&input)
+                    .and_then(KubeConfig::into_policy_config)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn tagged_numbers_keep_their_authored_spelling_across_documents_and_aliases() {
+        for literal in ["!!int 0x10", r#"!!int "0x10""#, "!!int '+16'", "!!int 0o20"] {
+            let input = format!("text: '!!int 0x10'\n---\nports: [&port {literal}, *port]");
+            assert!(
+                matches!(decode_resource_yaml(&input), Err(ConfigError::InvalidField {
+                path, reason: "non-canonical number",
+            }) if path == "$.ports[0]"),
+                "{literal}"
+            );
+        }
+        assert!(KubeConfig::from_yaml(&VALID.replace("port: 443", "port: !!int 443")).is_ok());
+        let docs = decode_resource_yaml(
+            "text: '!!int 0x10'\n---\nports: [&a !!int 16, *a, !!int '16', !!str 0x10]",
+        )
+        .unwrap();
+        assert_eq!(docs[0]["text"].as_str(), Some("!!int 0x10"));
+        for index in 0..3 {
+            assert_eq!(docs[1]["ports"][index].as_u64(), Some(16));
+        }
+        assert_eq!(docs[1]["ports"][3].as_str(), Some("0x10"));
+    }
+
+    #[test]
+    fn referenced_policy_changes_require_restart() {
+        let original = KubeConfig::from_yaml(VALID)
+            .unwrap()
+            .into_policy_config()
+            .unwrap();
+        let mut candidate = original.clone();
+        candidate.traffic_policies[0].session_replication_budget_bps += 8000;
+        assert!(original.requires_restart(&candidate));
+    }
 
     #[test]
     fn reports_missing_ingress_kind_before_errors_in_later_files() {

@@ -1900,6 +1900,25 @@ fn surge_quantumult_and_loon_node_lists_normalize_authentication_and_tls() {
 }
 
 #[test]
+fn auto_detects_loon_positional_credentials_in_sections_and_bare_lists() {
+    let list = r#"SS = Shadowsocks, proxy.test, 8388, aes-256-gcm, "fixture-password""#;
+    for body in [
+        list.to_owned(),
+        format!("[Proxy]\n{list}\n[Rule]\nFINAL,DIRECT"),
+    ] {
+        let nodes = imports(SubscriptionSourceType::Auto, &body);
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].diagnostic.is_none());
+        assert_eq!(nodes[0].config.labels["source.format"], "loon");
+        assert_eq!(nodes[0].credential.field("cipher"), Some("aes-256-gcm"));
+        assert_eq!(
+            nodes[0].credential.field("password"),
+            Some("fixture-password")
+        );
+    }
+}
+
+#[test]
 fn line_formats_preserve_loon_positional_credentials_and_obfs_plugin_parameters() {
     let nodes = imports(
         SubscriptionSourceType::Loon,

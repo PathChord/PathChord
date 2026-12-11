@@ -481,6 +481,9 @@ async fn mixed_source_and_protocol_rejections_never_open_targets() {
             let _ = client.write_all(request).await;
             let mut response = Vec::new();
             let _ = client.read_to_end(&mut response).await;
+            if request.starts_with(b"GET ") {
+                assert!(response.starts_with(b"HTTP/1.1 403"));
+            }
         }
         assert!(proxy.opener.calls.lock().unwrap().is_empty());
         proxy.stop().await;

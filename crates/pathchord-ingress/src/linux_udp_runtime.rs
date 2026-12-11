@@ -216,7 +216,7 @@ where
                 })?;
                 return Ok(key);
             }
-            request = requests.recv() => {
+            request = requests.recv(), if handle.can_send() => {
                 let Some(request) = request else {
                     handle.close().await.map_err(|error| {
                         (key.clone(), TransparentUdpRuntimeError::Task(error.to_string()))

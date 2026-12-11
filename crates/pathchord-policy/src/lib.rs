@@ -30,7 +30,9 @@ pub use compiled::{
     Evaluation, ProxyRoutePlan, RejectReason, RoutePlan, RuntimeCatalog, RuntimeNodeState,
     TransitCandidate, TransitProxyRuntimeStatus,
 };
-pub use config::{ConfigError, KubeConfig, KubeResource, ObjectMeta};
+pub use config::{
+    ConfigError, KubeConfig, KubeResource, ObjectMeta, decode_resource_yaml, resource_objects,
+};
 pub use resource::ResourceIdentity;
 
 macro_rules! id_type {
@@ -147,6 +149,15 @@ impl ProcessMetadataRequest {
 pub enum TargetHost {
     Hostname(String),
     Ip(IpAddr),
+}
+
+impl TargetHost {
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Hostname(_) => "hostname",
+            Self::Ip(_) => "ip",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,6 +628,33 @@ pub struct PolicyConfig {
     pub dns_policy: Option<DnsPolicyConfig>,
     /// `None` is accepted only as an unvalidated input so validation can report it.
     pub fallback: Option<FallbackAction>,
+}
+
+impl PolicyConfig {
+    /// Startup-owned resources include the resolved policy behind each Egress binding.
+    pub fn requires_restart(&self, candidate: &Self) -> bool {
+        if self.ingress_service != candidate.ingress_service
+            || self.egresses != candidate.egresses
+            || self.listeners != candidate.listeners
+            || self.dns_policy != candidate.dns_policy
+        {
+            return true;
+        }
+        let referenced: BTreeSet<_> = self
+            .egresses
+            .iter()
+            .filter_map(|egress| egress.traffic_policy.as_ref())
+            .collect();
+        let bound_policies = |config: &Self| {
+            config
+                .traffic_policies
+                .iter()
+                .filter(|policy| referenced.contains(&policy.id))
+                .map(|policy| (policy.id.clone(), policy.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        bound_policies(self) != bound_policies(candidate)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -357,7 +357,7 @@ where
             reason: b"required capability is unavailable".to_vec(),
         });
     }
-    validate_ready_limits(&limits, config.local_limits)?;
+    records.limits = negotiated_limits(&limits, config.local_limits)?;
     Ok(PathAdmissionOutcome::Ready(IngressAdmittedPath {
         transport: records,
         session_id: config.session_id,
@@ -507,6 +507,7 @@ where
         config.local_limits,
     )
     .await?;
+    records.limits = negotiated_limits(&config.ready_limits, config.local_limits)?;
     Ok(PathAdmissionOutcome::Ready(EgressAdmittedPath {
         transport: records,
         ingress_id: attach.ingress_id,
@@ -651,6 +652,22 @@ pub(crate) fn valid_identifier(value: &[u8]) -> bool {
             .iter()
             .skip(1)
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-'))
+}
+
+pub(crate) fn negotiated_limits(
+    ready: &PathReady,
+    local: ProtocolLimits,
+) -> Result<ProtocolLimits, PathAdmissionError> {
+    validate_ready_limits(ready, local)?;
+    let buffering = ready.max_session_buffering as usize;
+    ProtocolLimits::try_new(
+        ready.max_frame_payload as usize,
+        ready.max_control_payload as usize,
+        local.max_target_name(),
+        local.max_stream_reordering().min(buffering),
+        buffering,
+    )
+    .map_err(|_| PathAdmissionError::ReadyLimitsExceedLocal)
 }
 
 pub(crate) fn validate_ready_limits(

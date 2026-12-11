@@ -313,11 +313,6 @@ async fn handle_client(
     events: Option<crate::ListenerRuntimeEventSender>,
     cancel: watch::Receiver<bool>,
 ) -> Result<Socks5RuntimeReport, Socks5RuntimeError> {
-    if !descriptor.allows_source(source.ip()) {
-        return Err(Socks5RuntimeError::Policy(
-            "source address is not allowed".to_owned(),
-        ));
-    }
     let detected = if descriptor.kind == ListenerKind::Mixed {
         let Some(detected) = until_cancelled(&cancel, crate::mixed::detect_protocol(&stream)).await
         else {
@@ -363,6 +358,11 @@ async fn handle_client(
             &cancel,
         )
         .await;
+    }
+    if !descriptor.allows_source(source.ip()) {
+        return Err(Socks5RuntimeError::Policy(
+            "source address is not allowed".to_owned(),
+        ));
     }
     let handshake = until_cancelled(
         &cancel,
@@ -424,8 +424,14 @@ async fn handle_client(
         }
         SocksCommand::UdpAssociate if config.udp_enabled => {
             let requested_source = associate_source(&request.target, source)?;
-            emit_connection_accepted(&events, &descriptor.id, &connection_id, &request.target)
-                .await;
+            emit_connection_accepted(
+                &events,
+                &descriptor.id,
+                &connection_id,
+                &request.target,
+                crate::FlowProtocol::Udp,
+            )
+            .await;
             match run_udp_association(
                 stream,
                 source,
@@ -488,6 +494,7 @@ async fn bridge_tcp_client(
         &listener_id,
         &connection_id,
         &accepted.context.target,
+        accepted.context.protocol,
     )
     .await;
     let result = until_cancelled(cancel, crate::bridge_connection(accepted, tcp_opener)).await;
@@ -556,6 +563,7 @@ async fn emit_connection_accepted(
     listener_id: &crate::ListenerId,
     connection_id: &str,
     target: &TargetAddress,
+    protocol: crate::FlowProtocol,
 ) {
     emit(
         events,
@@ -563,6 +571,8 @@ async fn emit_connection_accepted(
             listener_id: listener_id.clone(),
             connection_id: connection_id.to_owned(),
             target_display: display_target(target),
+            target_kind: target.host.kind(),
+            protocol,
         },
     )
     .await;
@@ -789,7 +799,7 @@ async fn run_target(
                 handle.close().await?;
                 return Ok(());
             }
-            request = requests.recv() => {
+            request = requests.recv(), if handle.can_send() => {
                 let Some(request) = request else {
                     handle.close().await?;
                     return Ok(());
@@ -904,18 +914,17 @@ fn associate_source(
     target: &TargetAddress,
     control_peer: SocketAddr,
 ) -> Result<Option<SocketAddr>, Socks5RuntimeError> {
-    match &target.host {
-        TargetHost::Ip(address) if address.is_unspecified() && target.port == 0 => Ok(None),
-        TargetHost::Ip(address) if address.is_unspecified() => {
-            Ok(Some(SocketAddr::new(control_peer.ip(), target.port)))
-        }
-        TargetHost::Ip(address) if *address == control_peer.ip() && target.port != 0 => {
-            Ok(Some(SocketAddr::new(*address, target.port)))
-        }
-        _ => Err(Socks5RuntimeError::Protocol(
+    if let TargetHost::Ip(address) = &target.host
+        && !address.is_unspecified()
+        && *address != control_peer.ip()
+    {
+        return Err(Socks5RuntimeError::Protocol(
             "UDP ASSOCIATE source does not match control client".to_owned(),
-        )),
+        ));
     }
+    // A hostname cannot authorize a different peer. Bind the requested port to
+    // the authenticated control socket's IP without doing a DNS lookup.
+    Ok((target.port != 0).then(|| SocketAddr::new(control_peer.ip(), target.port)))
 }
 
 async fn wait_for_cancel(receiver: &mut watch::Receiver<bool>) {
@@ -1089,6 +1098,41 @@ mod tests {
             }
             other => panic!("unexpected address type {other}"),
         }
+    }
+
+    #[test]
+    fn associate_source_pins_only_the_control_peer_and_a_known_port() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        for host in [
+            TargetHost::Ip(peer.ip()),
+            TargetHost::Hostname("client.test".into()),
+        ] {
+            assert_eq!(
+                associate_source(
+                    &TargetAddress {
+                        host: host.clone(),
+                        port: 0
+                    },
+                    peer
+                )
+                .unwrap(),
+                None
+            );
+            assert_eq!(
+                associate_source(&TargetAddress { host, port: 4242 }, peer).unwrap(),
+                Some(SocketAddr::new(peer.ip(), 4242))
+            );
+        }
+        assert!(
+            associate_source(
+                &TargetAddress {
+                    host: TargetHost::Ip("192.0.2.9".parse().unwrap()),
+                    port: 0
+                },
+                peer
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

@@ -3,6 +3,8 @@ members = ["crates/*"]
 resolver = "3"
 
 [patch.crates-io]
+# Validate HTTP request targets before the URI type removes raw fragments.
+httparse = { path = "vendor/httparse" }
 # REALITY needs ClientHello and key-exchange seams not exposed by upstream.
 # See vendor/rustls/PATHCHORD-PATCH.md for the patch and verification scope.
 rustls = { path = "vendor/rustls" }

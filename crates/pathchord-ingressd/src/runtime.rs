@@ -240,7 +240,7 @@ pub async fn run_ingress_service(
         .unwrap_or_else(|| "local-ingress".to_owned());
     let platform = SystemProxyPlatform::current();
     let data_plane = Arc::new(IngressDataPlane::new_with_compiled(
-        IngressDataPlaneConfig::new(ingress_id, identity, policy),
+        IngressDataPlaneConfig::new(ingress_id.clone(), identity, policy),
         (*initial_snapshot.compiled).clone(),
     )?);
     std::fs::create_dir_all(&data_dir)?;
@@ -429,7 +429,15 @@ pub async fn run_ingress_service(
     let observation_handle = dispatcher.service().observation_handle();
     let (runtime_events, mut event_receiver) = tokio::sync::mpsc::channel(256);
     runtime.set_listener_event_sender(runtime_events);
-    let server = LocalControlServer::bind(socket.to_owned(), dispatcher)?;
+    let server =
+        LocalControlServer::bind(socket.to_owned(), dispatcher)?.with_diagnostics(|reason| {
+            log_service_event(
+                DiagnosticRole::Ingress,
+                DiagnosticLevel::Warn,
+                "control_request_failed",
+                Some(reason),
+            )
+        });
     let control_dispatcher = server.shared_dispatcher();
     let node_control = Arc::clone(&control_dispatcher);
     sync_control_nodes(
@@ -513,7 +521,15 @@ pub async fn run_ingress_service(
     let listener_plane = Arc::clone(&observation_plane);
     let listener_observations = observation_handle.clone();
     let listener_events_future = async move {
-        while let Some(event) = event_receiver.recv().await {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            let event = tokio::select! {
+                event = event_receiver.recv() => match event {Some(event) => event, None => break},
+                _ = heartbeat.tick() => {
+                    listener_observations.listener_heartbeat().map_err(|error| ServiceError::Observation(error.to_string()))?;
+                    continue;
+                }
+            };
             listener_plane.log_listener_event(&event);
             listener_observations
                 .apply_listener_event(event)
@@ -550,7 +566,17 @@ pub async fn run_ingress_service(
                         )
                     }).collect();
                     let sessions: Vec<_> = session_snapshots.iter().map(|entry| {
+                        let mut directional = entry.session.path_quality.iter()
+                            .filter(|(id, _)| entry.session.path_states.get(id).is_some_and(|state| matches!(state, pathchord_core::PathState::Active | pathchord_core::PathState::Degraded)))
+                            .map(|(_, path)| path).peekable();
+                        let demand = if directional.peek().is_some() {
+                            directional.try_fold((0_u64, 0_u64), |(up, down), path| path.sampled_throughput.then(|| (up.saturating_add(path.upstream_throughput_bps), down.saturating_add(path.downstream_throughput_bps))))
+                        } else { None };
                         SessionObservation {
+                            ingress_id: Some(ingress_id.clone()),
+                            control_acked: Some(entry.session.control_acked),
+                            control_retransmissions: Some(entry.session.control_retransmissions),
+                            reconnect_attempts: Some(entry.reconnect_attempts),
                             session_id: entry.session.session_id,
                             egress_id: entry.egress_id.clone(),
                             state: entry.session.state,
@@ -573,25 +599,21 @@ pub async fn run_ingress_service(
                             target_shortfall_reason: entry
                                 .target_shortfall_reason
                                 .map(|reason| reason.as_str().to_owned()),
-                            usable_paths: entry
-                                .session
-                                .path_states
-                                .values()
-                                .filter(|state| matches!(state, pathchord_core::PathState::Active | pathchord_core::PathState::Degraded))
-                                .count(),
+                            usable_paths: entry.session.usable_paths,
                             eligible_transit_count: entry.eligible_transit_count,
                             traffic_policy_id: entry.traffic_policy_id.clone(),
-                            traffic_policy_generation: None,
-                            demand_upstream_bps: None,
-                            demand_downstream_bps: None,
+                            traffic_policy_generation: entry.traffic_policy_id.as_ref().map(|_| entry.admission_generation),
+                            demand_upstream_bps: demand.map(|(up, _)| up),
+                            demand_downstream_bps: demand.map(|(_, down)| down),
                             replication_cap_bps: entry.replication_cap_bps,
-                            replication_upstream_used_bps: None,
+                            replication_upstream_used_bps: entry.replication_cap_bps.map(|_| entry.session.local_replication_used_bps),
                             replication_downstream_used_bps: None,
                             endpoint_count: entry.endpoint_states.len(),
                             endpoint_states: entry
                                 .endpoint_states
                                 .iter()
                                 .map(|state| EndpointStateObservation {
+                                    failure_reason: state.failure_reason,
                                     state: state.state.to_owned(),
                                     attempts: state.attempts,
                                     failures: state.failures,
@@ -607,6 +629,16 @@ pub async fn run_ingress_service(
                                 .and_then(|quality| quality.exclusion_reason)
                                 .map(|reason| format!("{reason:?}").to_ascii_lowercase());
                             PathObservation {
+                                downstream_jitter_ms: quality.and_then(|path| path.downstream_jitter_ms),
+                                upstream_reordering_events: quality.map(|path| path.upstream_reordering_events),
+                                frame_sent: quality.map(|path| path.frame_sent),
+                                frame_received: quality.map(|path| path.frame_received),
+                                frame_lost: quality.map(|path| path.frame_lost),
+                                frame_duplicate: quality.map(|path| path.frame_duplicate),
+                                congestion_window_bytes: quality.and_then(|path| path.congestion_window_bytes),
+                                upstream_effective_capacity_bps: quality.and_then(|path| path.upstream_effective_capacity_bps),
+                                downstream_effective_capacity_bps: quality.and_then(|path| path.downstream_effective_capacity_bps),
+                                establishment_ms: quality.and_then(|path| path.attribution.as_ref()?.establishment_ms),
                                 path_id,
                                 session_id: entry.session.session_id,
                                 egress_id: Some(entry.egress_id.clone()),
@@ -616,16 +648,13 @@ pub async fn run_ingress_service(
                                 state: lifecycle.state,
                                 ready_since_ms: lifecycle.ready_since_ms,
                                 last_change_at_ms: Some(lifecycle.last_change_at_ms),
-                                rtt_ms: quality.map(|quality| quality.rtt_ms),
-                                jitter_ms: quality.map(|quality| quality.jitter_ms),
-                                loss_ppm: quality.map(|quality| quality.loss_ppm),
-                                throughput_bps: quality.map(|quality| quality.throughput_bps),
-                                upstream_throughput_bps: quality
-                                    .map(|quality| quality.upstream_throughput_bps),
-                                downstream_throughput_bps: quality
-                                    .map(|quality| quality.downstream_throughput_bps),
-                                available_capacity_bps: quality
-                                    .map(|quality| quality.effective_capacity_bps),
+                                rtt_ms: quality.filter(|path| path.sampled_rtt).map(|path| path.rtt_ms),
+                                jitter_ms: quality.filter(|path| path.sampled_rtt).map(|path| path.jitter_ms),
+                                loss_ppm: quality.filter(|path| path.sampled_rtt).map(|path| path.loss_ppm),
+                                throughput_bps: quality.filter(|path| path.sampled_throughput).map(|path| path.throughput_bps),
+                                upstream_throughput_bps: quality.filter(|path| path.sampled_throughput).map(|path| path.upstream_throughput_bps),
+                                downstream_throughput_bps: quality.filter(|path| path.sampled_throughput).map(|path| path.downstream_throughput_bps),
+                                available_capacity_bps: quality.and_then(|path| path.upstream_effective_capacity_bps.max(path.downstream_effective_capacity_bps)),
                                 reordering_events: quality
                                     .map(|quality| quality.reordering_events),
                                 control_pending: quality
@@ -639,12 +668,16 @@ pub async fn run_ingress_service(
                     let streams: Vec<_> = session_snapshots.iter().flat_map(|entry| {
                         let session_id = entry.session.session_id;
                         entry.session.streams.values().map(move |stream| {
-                            let hostname = String::from_utf8_lossy(&stream.target.hostname);
+                            let (target_kind, target_display) = if stream.target.hostname.is_empty() {
+                                ("ip", stream.target.resolved_addresses.first().map(|ip| std::net::SocketAddr::new(*ip, stream.target.port).to_string()).unwrap_or_default())
+                            } else {
+                                ("hostname", format!("{}:{}", String::from_utf8_lossy(&stream.target.hostname), stream.target.port))
+                            };
                             StreamObservation {
                                 session_id,
                                 stream_id: stream.stream_id,
                                 state: stream.state,
-                                target_display: format!("{hostname}:{}", stream.target.port),
+                                target_display, target_kind, target_port: stream.target.port, admitted_generation: stream.admitted_generation,
                                 bytes_sent: stream.bytes_sent,
                                 bytes_received: stream.bytes_received,
                                 bytes_acked: stream.bytes_acked,

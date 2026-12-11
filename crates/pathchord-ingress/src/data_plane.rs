@@ -157,6 +157,7 @@ pub struct DataPlaneSessionSnapshot {
     pub path_transit: BTreeMap<PathId, String>,
     pub path_endpoint: BTreeMap<PathId, usize>,
     pub endpoint_states: Vec<EgressEndpointRuntimeSnapshot>,
+    pub reconnect_attempts: u64,
     pub minimum_usable_paths: usize,
     pub requested_target_usable_paths: u64,
     pub effective_target_usable_paths: usize,
@@ -259,6 +260,7 @@ struct SessionSlot {
     eligible_transits: Mutex<BTreeMap<TransitProxyId, u32>>,
     path_target: Mutex<PathTargetState>,
     baseline_retry: Mutex<BaselineRetryState>,
+    session_attempts: std::sync::atomic::AtomicU64,
     replication_budget_bytes: Mutex<Option<u64>>,
     session_policy: Mutex<Option<MultipathConfig>>,
     endpoint_cursor: AtomicUsize,
@@ -321,6 +323,7 @@ impl SessionSlot {
                 effective,
                 current: effective,
             }),
+            session_attempts: std::sync::atomic::AtomicU64::default(),
             baseline_retry: Mutex::new(BaselineRetryState {
                 failures: 0,
                 next_attempt: now,
@@ -388,11 +391,16 @@ impl SessionSlot {
             .collect()
     }
 
-    async fn record_endpoint_attempt(&self, endpoint_index: usize, success: bool) {
+    async fn record_endpoint_attempt(
+        &self,
+        endpoint_index: usize,
+        failure_reason: Option<&'static str>,
+    ) {
         let mut states = self.endpoint_states.lock().await;
         if let Some(state) = states.get_mut(endpoint_index) {
             state.attempts = state.attempts.saturating_add(1);
-            if success {
+            state.failure_reason = failure_reason;
+            if failure_reason.is_none() {
                 state.state = "available";
             } else {
                 state.failures = state.failures.saturating_add(1);
@@ -415,6 +423,7 @@ impl SessionSlot {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EgressEndpointRuntimeSnapshot {
+    pub failure_reason: Option<&'static str>,
     pub state: &'static str,
     pub attempts: u64,
     pub failures: u64,
@@ -429,11 +438,14 @@ struct TrustFailureState {
 }
 
 impl TrustFailureState {
-    fn record_for(&mut self, session_id: SessionId, now: Instant) {
-        if self.last_session == Some(session_id) {
+    fn observe(&mut self, session: pathchord_path::SessionAdmissionSummary, now: Instant) {
+        if !session.closed
+            || !session.trust_failure
+            || self.last_session == Some(session.session_id)
+        {
             return;
         }
-        self.last_session = Some(session_id);
+        self.last_session = Some(session.session_id);
         while self
             .failures
             .front()
@@ -458,13 +470,6 @@ impl TrustFailureState {
         }
         self.retry_after
             .is_none_or(|retry_after| now >= retry_after)
-    }
-
-    fn reset(&mut self) {
-        self.failures.clear();
-        self.retry_after = None;
-        self.blocked_until = None;
-        self.last_session = None;
     }
 }
 
@@ -1798,7 +1803,9 @@ impl IngressDataPlane {
                 downstream_demand_bps: directional.map(|values| values.1),
                 upstream_capacity_bps: directional.map(|values| values.2),
                 downstream_capacity_bps: directional.map(|values| values.3),
-                ready_paths: snapshot.as_ref().map_or(0, |snapshot| snapshot.ready_paths),
+                ready_paths: snapshot
+                    .as_ref()
+                    .map_or(0, |snapshot| snapshot.usable_paths),
                 degraded_paths: snapshot
                     .as_ref()
                     .map_or(0, |snapshot| snapshot.degraded_paths),
@@ -1911,7 +1918,7 @@ impl IngressDataPlane {
                 .await
                 .retain(|path_id, _| known_paths.contains(path_id));
             let snapshot = session.snapshot();
-            let usable_paths = usable_path_count(&snapshot);
+            let usable_paths = snapshot.usable_paths;
             input.ready_paths = usable_paths;
             let max_paths = slot.autoscaler.lock().await.config().max_paths;
             let requested = configured_path_baseline(&slot.egress);
@@ -1982,12 +1989,12 @@ impl IngressDataPlane {
         let minimum = configured_minimum_paths(&slot.egress);
         let effective = slot.path_target.lock().await.effective;
         let target = input.target_path_count.unwrap_or(effective).max(effective);
-        let deficit = target.saturating_sub(input.ready_paths);
+        let deficit = effective.saturating_sub(input.ready_paths);
         let below_overhead = input
             .incremental_capacity_bps
             .is_some_and(|capacity| capacity < input.scheduling_overhead_bps);
         if deficit > 0 && input.hard_available && input.admission_allowed && !below_overhead {
-            let added = self.refill_session_paths(slot, target).await;
+            let added = self.refill_session_paths(slot, effective).await;
             return Ok(if added == 0 {
                 AutoscaleDecision::Hold
             } else {
@@ -2017,17 +2024,17 @@ impl IngressDataPlane {
                 if let Some(session) = session {
                     let transit_paths = slot.transit_paths.lock().await.clone();
                     let draining_paths = slot.draining_paths.lock().await.clone();
-                    let ready_paths: BTreeSet<_> = session
-                        .snapshot()
+                    let snapshot = session.snapshot();
+                    let ready_paths: BTreeSet<_> = snapshot
                         .path_states
-                        .into_iter()
+                        .iter()
                         .filter_map(|(path_id, state)| {
                             matches!(
                                 state,
                                 pathchord_core::PathState::Active
                                     | pathchord_core::PathState::Degraded
                             )
-                            .then_some(path_id)
+                            .then_some(*path_id)
                         })
                         .collect();
                     let minimum = if input.hard_available {
@@ -2035,32 +2042,45 @@ impl IngressDataPlane {
                     } else {
                         0
                     };
-                    let mut selected = 0_usize;
-                    let candidates: Vec<_> = transit_paths
-                        .iter()
-                        .flat_map(|(transit_id, path_ids)| {
-                            path_ids
-                                .iter()
-                                .rev()
-                                .map(move |path_id| (*path_id, transit_id.clone()))
-                        })
-                        .rev()
-                        .filter(|(path_id, _)| {
-                            if draining_paths.contains_key(path_id) {
-                                return false;
-                            }
-                            let usable = ready_paths
-                                .iter()
-                                .filter(|candidate| !draining_paths.contains_key(candidate))
-                                .count();
-                            if usable.saturating_sub(selected + 1) < minimum {
-                                return false;
-                            }
-                            selected += 1;
-                            true
-                        })
-                        .take(count)
+                    let mut remaining: BTreeSet<_> = ready_paths
+                        .into_iter()
+                        .filter(|id| !draining_paths.contains_key(id))
                         .collect();
+                    let mut candidates = Vec::new();
+                    for (id, transit_id) in transit_paths
+                        .iter()
+                        .rev()
+                        .flat_map(|(transit, ids)| ids.iter().map(move |id| (*id, transit.clone())))
+                    {
+                        if candidates.len() == count || remaining.len() <= minimum {
+                            break;
+                        }
+                        if !remaining.remove(&id) {
+                            continue;
+                        }
+                        if input.hard_available
+                            && !remaining_capacity_suffices(
+                                remaining
+                                    .iter()
+                                    .filter_map(|id| snapshot.path_quality.get(id))
+                                    .filter(|path| path.exclusion_reason.is_none())
+                                    .map(|path| {
+                                        (
+                                            path.upstream_effective_capacity_bps
+                                                .unwrap_or(path.effective_capacity_bps),
+                                            path.downstream_effective_capacity_bps
+                                                .unwrap_or(path.effective_capacity_bps),
+                                        )
+                                    }),
+                                input,
+                            )
+                        {
+                            remaining.insert(id);
+                            continue;
+                        }
+                        candidates.push((id, transit_id));
+                    }
+                    let count = candidates.len();
                     for (path_id, transit_id) in candidates {
                         session.drain_path(path_id).await?;
                         slot.draining_paths
@@ -2068,7 +2088,13 @@ impl IngressDataPlane {
                             .await
                             .insert(path_id, (transit_id, Instant::now()));
                     }
+                    return Ok(if count == 0 {
+                        AutoscaleDecision::Hold
+                    } else {
+                        AutoscaleDecision::Drain { count }
+                    });
                 }
+                return Ok(AutoscaleDecision::Hold);
             }
             AutoscaleDecision::Hold => {}
         }
@@ -2328,10 +2354,11 @@ impl IngressDataPlane {
                     };
                     let multipath_config = self.session_multipath_config(slot).await;
                     match session
-                        .open_tcp_routed_with_config(
+                        .open_tcp_at_generation(
                             wire_target(&policy_context)?,
                             eligible,
                             multipath_config,
+                            Some(self.policy_generation()),
                         )
                         .await
                     {
@@ -2474,7 +2501,7 @@ impl IngressDataPlane {
                 if session_snapshot.closed {
                     continue;
                 }
-                let usable_paths = usable_path_count(&session_snapshot);
+                let usable_paths = session_snapshot.usable_paths;
                 let (requested, effective, current) = {
                     let target = slot.path_target.lock().await;
                     (target.requested, target.effective, target.current)
@@ -2488,6 +2515,10 @@ impl IngressDataPlane {
                 let connect_failed = slot.baseline_retry.lock().await.failures > 0;
                 snapshots.push(DataPlaneSessionSnapshot {
                     admission_generation: admitted.generation,
+                    reconnect_attempts: slot
+                        .session_attempts
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(1),
                     egress_id: egress_id.as_str().to_owned(),
                     session: session_snapshot,
                     minimum_usable_paths: configured_minimum_paths(&slot.egress),
@@ -2730,19 +2761,15 @@ impl IngressDataPlane {
         // existing eligible Path must remain responsive while a node stalls.
         let _dial = slot.dial_gate.lock().await;
         let existing = slot.session_handle().await;
-        if let Some(session) = existing.as_ref()
-            && let snapshot = session.admission_summary()
-            && snapshot.closed
-            && snapshot.trust_failure
-        {
-            slot.trust_failures
-                .lock()
-                .await
-                .record_for(snapshot.session_id, Instant::now());
+        let now = Instant::now();
+        let mut trust = slot.trust_failures.lock().await;
+        if let Some(session) = existing.as_ref() {
+            trust.observe(session.admission_summary(), now);
         }
-        if !slot.trust_failures.lock().await.can_attempt(Instant::now()) {
+        if !trust.can_attempt(now) {
             return Err(DataPlaneError::NoUsableRoute);
         }
+        drop(trust);
         if let Some(session) = existing.as_ref()
             && !session.admission_summary().closed
         {
@@ -2818,6 +2845,7 @@ impl IngressDataPlane {
         *slot.maintenance_sample.lock().await = (now, 0);
         *slot.last_autoscale_decision.lock().await =
             now.checked_sub(AUTOSCALE_DECISION_INTERVAL).unwrap_or(now);
+        slot.session_attempts.fetch_add(1, Ordering::Relaxed);
         let session_id = SessionId::new(random_u128()?);
         let path_id = PathId::new(random_u128()?);
         let (path, attribution) = self
@@ -2893,7 +2921,7 @@ impl IngressDataPlane {
         {
             return 0;
         }
-        let deficit = target.saturating_sub(usable_path_count(&snapshot));
+        let deficit = target.saturating_sub(snapshot.usable_paths);
         let slots = DEFAULT_MAX_SESSION_PATHS.saturating_sub(live_path_count(&snapshot));
         let count = refill_attempts(deficit, slots);
         if count == 0 {
@@ -3019,6 +3047,7 @@ impl IngressDataPlane {
                     .and_then(|c| c.source.as_ref())
                     .and_then(|source| label(&source.subscription)),
                 transit_protocol: config.and_then(|c| label(&c.protocol)),
+                establishment_ms: None,
                 egress_endpoint_index: None,
             };
             let adapter = adapters.get(transit_id).cloned().ok_or_else(|| {
@@ -3056,6 +3085,7 @@ impl IngressDataPlane {
             if remaining.is_zero() {
                 break;
             }
+            let establishment_started = Instant::now();
             attribution.egress_endpoint_index = Some(endpoint_index);
             let observe = |stage, outcome, started: Instant| {
                 self.diagnostics.log(if outcome == "success" { DiagnosticLevel::Debug } else { DiagnosticLevel::Warn }, "path_establishment", || serde_json::json!({
@@ -3082,13 +3112,15 @@ impl IngressDataPlane {
                 }
                 Ok(Err(error)) => {
                     observe("transit_connect", "error", started);
-                    slot.record_endpoint_attempt(endpoint_index, false).await;
+                    slot.record_endpoint_attempt(endpoint_index, Some("connect_error"))
+                        .await;
                     last_error = Some(DataPlaneError::Transit(error));
                     continue;
                 }
                 Err(_) => {
                     observe("transit_connect", "timeout", started);
-                    slot.record_endpoint_attempt(endpoint_index, false).await;
+                    slot.record_endpoint_attempt(endpoint_index, Some("connect_timeout"))
+                        .await;
                     last_error = Some(DataPlaneError::Transit(TransitError::Connection(
                         "Egress Path connection timed out".into(),
                     )));
@@ -3108,13 +3140,15 @@ impl IngressDataPlane {
             {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(error)) => {
-                    slot.record_endpoint_attempt(endpoint_index, false).await;
+                    slot.record_endpoint_attempt(endpoint_index, Some("admission_error"))
+                        .await;
                     observe("path_admission", "error", started);
                     last_error = Some(DataPlaneError::Admission(error));
                     continue;
                 }
                 Err(_) => {
-                    slot.record_endpoint_attempt(endpoint_index, false).await;
+                    slot.record_endpoint_attempt(endpoint_index, Some("admission_timeout"))
+                        .await;
                     observe("path_admission", "timeout", started);
                     last_error = Some(DataPlaneError::Transit(TransitError::Connection(
                         "Egress Path admission timed out".into(),
@@ -3125,12 +3159,15 @@ impl IngressDataPlane {
             match outcome {
                 PathAdmissionOutcome::Ready(path) => {
                     observe("path_admission", "success", started);
-                    slot.record_endpoint_attempt(endpoint_index, true).await;
+                    slot.record_endpoint_attempt(endpoint_index, None).await;
+                    attribution.establishment_ms =
+                        Some(establishment_started.elapsed().as_millis() as u64);
                     return Ok((path, attribution));
                 }
                 PathAdmissionOutcome::Rejected { .. } => {
                     observe("path_admission", "rejected", started);
-                    slot.record_endpoint_attempt(endpoint_index, false).await;
+                    slot.record_endpoint_attempt(endpoint_index, Some("admission_rejected"))
+                        .await;
                     last_error = Some(DataPlaneError::AdmissionRejected);
                 }
             }
@@ -3251,9 +3288,6 @@ impl IngressDataPlane {
             let slot = &self.sessions[&egress_id];
             let session = slot.session_handle().await;
             let admission = session.as_ref().map(|session| session.admission_summary());
-            if admission.is_some_and(|state| !state.closed && state.fresh_status) {
-                slot.trust_failures.lock().await.reset();
-            }
             let ready_paths = admission.map_or(0, |state| state.ready_paths as u32);
             let ready = ready_paths > 0;
             self.mark_egress(
@@ -3571,19 +3605,6 @@ fn configured_path_baseline(egress: &EgressConfig) -> u64 {
     egress.path_pool.requested_target_usable_paths()
 }
 
-fn usable_path_count(snapshot: &SessionSnapshot) -> usize {
-    snapshot
-        .path_states
-        .values()
-        .filter(|state| {
-            matches!(
-                state,
-                pathchord_core::PathState::Active | pathchord_core::PathState::Degraded
-            )
-        })
-        .count()
-}
-
 fn live_path_count(snapshot: &SessionSnapshot) -> usize {
     snapshot
         .path_states
@@ -3605,6 +3626,17 @@ fn refill_attempts(deficit: usize, slots: usize) -> usize {
     } else {
         deficit.saturating_add(1).min(slots)
     }
+}
+
+fn remaining_capacity_suffices(
+    capacities: impl Iterator<Item = (u64, u64)>,
+    demand: AutoscaleInput,
+) -> bool {
+    let (up, down) = capacities.fold((0_u64, 0_u64), |(up, down), (path_up, path_down)| {
+        (up.saturating_add(path_up), down.saturating_add(path_down))
+    });
+    up >= demand.upstream_demand_bps.unwrap_or(demand.demand_bps)
+        && down >= demand.downstream_demand_bps.unwrap_or(demand.demand_bps)
 }
 
 fn demand_required_path_count(
@@ -3997,8 +4029,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 0]
         );
-        slot.record_endpoint_attempt(0, false).await;
-        slot.record_endpoint_attempt(1, true).await;
+        slot.record_endpoint_attempt(0, Some("connect_error")).await;
+        slot.record_endpoint_attempt(1, None).await;
         slot.record_path_endpoint(PathId::new(7), 1).await;
         assert_eq!(
             slot.path_endpoints.lock().await.get(&PathId::new(7)),
@@ -4051,6 +4083,21 @@ mod tests {
             incremental_capacity_bps: None,
             scheduling_overhead_bps: 0,
         };
+        let mut asymmetric = input;
+        asymmetric.upstream_demand_bps = Some(10);
+        asymmetric.downstream_demand_bps = Some(8);
+        assert!(!remaining_capacity_suffices(
+            [(1, 99)].into_iter(),
+            asymmetric
+        ));
+        assert!(!remaining_capacity_suffices(
+            [(99, 1)].into_iter(),
+            asymmetric
+        ));
+        assert!(remaining_capacity_suffices(
+            [(20, 10)].into_iter(),
+            asymmetric
+        ));
         assert_eq!(demand_required_path_count(input, 2, 8), 3);
         input.downstream_demand_bps = Some(10);
         assert_eq!(demand_required_path_count(input, 2, 8), 1);
@@ -4854,11 +4901,20 @@ mod tests {
         let first = SessionId::new(1);
         let second = SessionId::new(2);
         let third = SessionId::new(3);
-        state.record_for(first, start);
+        let summary = |session_id, closed| pathchord_path::SessionAdmissionSummary {
+            session_id,
+            closed,
+            trust_failure: closed,
+            fresh_status: !closed,
+            ready_paths: usize::from(!closed),
+        };
+        state.observe(summary(first, true), start);
         assert!(!state.can_attempt(start));
         assert!(state.can_attempt(start + Duration::from_secs(1)));
-        state.record_for(second, start + Duration::from_secs(1));
-        state.record_for(third, start + Duration::from_secs(3));
+        state.observe(summary(second, false), start + Duration::from_secs(1));
+        state.observe(summary(second, true), start + Duration::from_secs(1));
+        state.observe(summary(third, false), start + Duration::from_secs(3));
+        state.observe(summary(third, true), start + Duration::from_secs(3));
         assert!(!state.can_attempt(start + Duration::from_secs(4)));
         assert!(state.can_attempt(start + TRUST_FAILURE_COOLDOWN + Duration::from_secs(4)));
     }

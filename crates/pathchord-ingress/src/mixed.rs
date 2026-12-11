@@ -93,11 +93,6 @@ impl IngressListener for MixedListener {
             .accept()
             .await
             .map_err(|error| ListenerError::Accept(error.to_string()))?;
-        if !self.descriptor.allows_source(source.ip()) {
-            return Err(ListenerError::Policy(
-                "source address is not allowed".to_owned(),
-            ));
-        }
         let mut descriptor = self.descriptor.clone();
         match detect_protocol(&stream).await? {
             ProxyProtocol::Http => {

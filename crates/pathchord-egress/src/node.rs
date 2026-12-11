@@ -64,6 +64,13 @@ pub struct EgressNodeConfig {
     pub traffic_multiplier_basis_points: u32,
 }
 
+/// Bounded live resources projected from the same set of Egress Session snapshots.
+pub struct EgressResourceSnapshot {
+    pub paths: Vec<serde_json::Value>,
+    pub streams: Vec<serde_json::Value>,
+    pub sessions: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressNodeSnapshot {
     pub local_addr: SocketAddr,
@@ -92,6 +99,8 @@ pub struct EgressNodeSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressListenerSnapshot {
+    pub accepts: u64,
+    pub failures: u64,
     pub endpoint_index: usize,
     pub state: &'static str,
     pub failure_reason: Option<&'static str>,
@@ -205,6 +214,8 @@ where
                 .iter()
                 .enumerate()
                 .map(|(endpoint_index, _)| EgressListenerSnapshot {
+                    accepts: 0,
+                    failures: 0,
                     endpoint_index,
                     state: "configured",
                     failure_reason: None,
@@ -299,6 +310,11 @@ where
             .diagnostics
             .as_ref()
             .map(|history| history.snapshot())
+    }
+
+    /// Reads the same node-wide capacity and admission producer used by authenticated STATUS_REPORTs.
+    pub fn status_sample(&self) -> EgressStatusSample {
+        self.status_provider.sample()
     }
 
     pub fn snapshot(&self) -> Result<EgressNodeSnapshot, EgressNodeError> {
@@ -396,6 +412,11 @@ where
     pub fn management_resources(
         &self,
     ) -> Result<(Vec<serde_json::Value>, Vec<serde_json::Value>), EgressNodeError> {
+        let snapshot = self.management_resource_snapshot()?;
+        Ok((snapshot.paths, snapshot.streams))
+    }
+
+    pub fn management_resource_snapshot(&self) -> Result<EgressResourceSnapshot, EgressNodeError> {
         let runtime = self
             .runtime
             .lock()
@@ -412,11 +433,21 @@ where
             .collect::<HashMap<_, _>>();
         let mut paths = Vec::new();
         let mut streams = Vec::new();
-        for ((_, session_id), session) in &runtime.sessions {
+        let mut sessions = Vec::new();
+        for ((ingress_id, session_id), session) in &runtime.sessions {
             let Some(controller) = &session.controller else {
                 continue;
             };
             let snapshot = controller.snapshot();
+            sessions.push(serde_json::json!({
+                "session_id": session_id.to_string(), "ingress_id": ingress_id,
+                "egress_id": self.config.egress_id,
+                "state": format!("{:?}", snapshot.state).to_ascii_lowercase(),
+                "ready_path_count": snapshot.ready_paths,
+                "usable_path_count": snapshot.usable_paths,
+                "replication_downstream_used_bps": snapshot.local_replication_used_bps,
+                "replication_upstream_used_bps": serde_json::Value::Null,
+            }));
             for (path_id, quality) in snapshot.path_quality {
                 paths.push(serde_json::json!({
                     "path_id": path_id.to_string(), "session_id": session_id.to_string(),
@@ -424,8 +455,11 @@ where
                     "endpoint_index": endpoint_by_path.get(&path_id).copied(),
                     "state": snapshot.path_states.get(&path_id)
                         .map(|state| format!("{state:?}").to_ascii_lowercase()),
-                    "rtt_ms": quality.rtt_ms, "jitter_ms": quality.jitter_ms,
-                    "loss_ppm": quality.loss_ppm, "throughput_bps": quality.throughput_bps,
+                    "rtt_ms": quality.sampled_rtt.then_some(quality.rtt_ms), "jitter_ms": quality.sampled_rtt.then_some(quality.jitter_ms),
+                    "frame_sent": quality.frame_sent, "frame_received": quality.frame_received,
+                    "frame_lost": quality.frame_lost, "frame_duplicate": quality.frame_duplicate,
+                    "congestion_window": quality.congestion_window_bytes,
+                    "loss_ppm": quality.sampled_rtt.then_some(quality.loss_ppm), "throughput_bps": quality.sampled_throughput.then_some(quality.throughput_bps),
                     "reordering_events": quality.reordering_events,
                     "exclusion_reason": quality.exclusion_reason.map(|value| format!("{value:?}").to_ascii_lowercase()),
                 }));
@@ -443,7 +477,11 @@ where
                 }));
             }
         }
-        Ok((paths, streams))
+        Ok(EgressResourceSnapshot {
+            paths,
+            streams,
+            sessions,
+        })
     }
 
     pub fn reconcile_authorizations(&self) -> Result<AuthorizationCleanup, EgressNodeError> {
@@ -598,12 +636,9 @@ where
                                 break;
                             }
                         }
-                        Err(error) => {
+                        Err(_) => {
                             let _ = accepted_sender
-                                .send(ListenerEvent::Failed {
-                                    endpoint_index,
-                                    reason: error.to_string(),
-                                })
+                                .send(ListenerEvent::Failed { endpoint_index })
                                 .await;
                             break;
                         }
@@ -623,12 +658,14 @@ where
                         ListenerEvent::Accepted {
                             endpoint_index,
                             stream,
-                        } => (endpoint_index, stream),
+                        } => {
+                            self.record_accept(endpoint_index, true)?;
+                            (endpoint_index, stream)
+                        },
                         ListenerEvent::Failed {
                             endpoint_index,
-                            reason,
                         } => {
-                            self.mark_listener_failed(endpoint_index, &reason)?;
+                            self.record_accept(endpoint_index, false)?;
                             continue;
                         }
                     };
@@ -858,18 +895,20 @@ where
         Ok(())
     }
 
-    fn mark_listener_failed(
-        &self,
-        endpoint_index: usize,
-        _reason: &str,
-    ) -> Result<(), EgressNodeError> {
+    fn record_accept(&self, endpoint_index: usize, success: bool) -> Result<(), EgressNodeError> {
         let mut listeners = self
             .listeners_state
             .lock()
             .map_err(|_| EgressNodeError::RuntimeStateLock)?;
         if let Some(listener) = listeners.get_mut(endpoint_index) {
-            listener.state = "failed";
-            listener.failure_reason = Some("accept");
+            if success {
+                listener.state = "available";
+                listener.accepts = listener.accepts.saturating_add(1);
+            } else {
+                listener.state = "failed";
+                listener.failure_reason = Some("accept");
+                listener.failures = listener.failures.saturating_add(1);
+            }
         }
         Ok(())
     }
@@ -945,7 +984,6 @@ enum ListenerEvent {
     },
     Failed {
         endpoint_index: usize,
-        reason: String,
     },
 }
 
@@ -1475,7 +1513,7 @@ async fn accept_tls_candidate(
     stream: TcpStream,
     tls_configs: TlsConfigs,
     config: &EgressPathAdmissionConfig,
-) -> Result<Candidate, pathchord_path::PathAdmissionError> {
+) -> Result<Option<Candidate>, pathchord_path::PathAdmissionError> {
     use pathchord_path::PathAdmissionError;
 
     let (mode, stream) = accept_path_tls(
@@ -1507,7 +1545,10 @@ async fn accept_tls_candidate(
         return Err(PathAdmissionError::InvalidSessionAttach);
     }
     if capabilities & config.required_capabilities != config.required_capabilities {
-        return Err(PathAdmissionError::InvalidCapabilities);
+        request
+            .reject_capabilities(&mut records, config.local_limits)
+            .await?;
+        return Ok(None);
     }
     let admission = TlsPathAdmission {
         session_id: request.session_id,
@@ -1520,14 +1561,14 @@ async fn accept_tls_candidate(
         limits: config.local_limits,
         next_frame_seq: 2,
     };
-    Ok(Candidate::Tls(Box::new(TlsCandidate {
+    Ok(Some(Candidate::Tls(Box::new(TlsCandidate {
         records,
         request,
         admission,
         fingerprint,
         generation: tls_configs.generation,
         mode,
-    })))
+    }))))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1568,9 +1609,7 @@ async fn run_path_task<C>(
             EgressPathIdentity::Tls(credentials) => {
                 let configs =
                     tls_configs.load(credentials, Arc::clone(&tickets), &authorizations)?;
-                accept_tls_candidate(stream, configs, &admission)
-                    .await
-                    .map(Some)
+                accept_tls_candidate(stream, configs, &admission).await
             }
         }
     })
@@ -2302,7 +2341,13 @@ mod tests {
         let _second = dial_ingress_at(addresses[1], &ingress_key, &egress_key, 2, 2).await;
         let snapshot = node.snapshot().unwrap();
         assert!(snapshot.active_paths >= 2);
-        let (path_metrics, _) = node.management_resources().unwrap();
+        let resources = node.management_resource_snapshot().unwrap();
+        assert_eq!(resources.sessions.len(), 2);
+        for row in resources.sessions {
+            assert_eq!(row["replication_downstream_used_bps"], 0);
+            assert!(row["replication_upstream_used_bps"].is_null());
+        }
+        let path_metrics = resources.paths;
         let endpoint_indexes = path_metrics
             .iter()
             .filter_map(|path| {

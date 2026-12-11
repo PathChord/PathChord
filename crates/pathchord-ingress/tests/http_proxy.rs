@@ -507,6 +507,9 @@ async fn rejects_malformed_targets_framing_and_oversized_headers_before_dialing(
             "GET /origin-form HTTP/1.1\r\nHost: origin.test\r\n\r\n".to_owned(),
             "GET https://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n".to_owned(),
             "GET http://user:password@origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n".to_owned(),
+            "GET http://origin.test/path#fragment HTTP/1.1\r\nHost: origin.test\r\n\r\n".to_owned(),
+            "CONNECT user@origin.test:443 HTTP/1.1\r\nHost: origin.test\r\n\r\n".to_owned(),
+            "CONNECT origin.test/path:443 HTTP/1.1\r\nHost: origin.test\r\n\r\n".to_owned(),
             "POST http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxx".to_owned(),
             format!("GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\nX-Large: {}\r\n\r\n", "x".repeat(17 * 1024)),
         ];
@@ -520,6 +523,44 @@ async fn rejects_malformed_targets_framing_and_oversized_headers_before_dialing(
             );
         }
         assert!(proxy.opener.calls.lock().unwrap().is_empty());
+        proxy.stop().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rejects_a_fragment_on_a_reused_client_connection() {
+    bounded(async {
+        let mut origin = Origin::start().await;
+        let proxy = Proxy::start(false, Route::Direct).await;
+        let mut client = BufReader::new(TcpStream::connect(proxy.address).await.unwrap());
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: origin.test\r\n\r\n",
+            origin.url("/a%23b"),
+        );
+        client
+            .get_mut()
+            .write_all(request.as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            read_response(&mut client)
+                .await
+                .0
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_eq!(origin.requests.recv().await.unwrap().uri.path(), "/a%23b");
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: origin.test\r\n\r\n",
+            origin.url("/next#fragment"),
+        );
+        client
+            .get_mut()
+            .write_all(request.as_bytes())
+            .await
+            .unwrap();
+        assert!(read_head(&mut client).await.starts_with("HTTP/1.1 400"));
+        assert_eq!(proxy.opener.calls.lock().unwrap().len(), 1);
         proxy.stop().await;
     })
     .await;

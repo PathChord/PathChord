@@ -123,6 +123,11 @@ where
     }
 }
 
+// Five maximum-width varints and two opaque 16-byte IDs form the frame header.
+fn max_ciphertext_length(limits: pathchord_core::ProtocolLimits) -> usize {
+    (limits.max_frame_payload() + 5 * 8 + 2 * 16 + TRANSPORT_TAG_LEN).min(MAX_NOISE_MESSAGE_LEN)
+}
+
 impl<S> NoiseRecordStream<S>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin,
@@ -160,11 +165,12 @@ where
         }
         self.io.read_exact(&mut header[1..]).await?;
         let ciphertext_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
-        if !(TRANSPORT_TAG_LEN..=MAX_NOISE_MESSAGE_LEN).contains(&ciphertext_len) {
+        let maximum = max_ciphertext_length(self.limits);
+        if !(TRANSPORT_TAG_LEN..=maximum).contains(&ciphertext_len) {
             return Err(NoiseRecordStreamError::InvalidCiphertextLength {
                 actual: ciphertext_len,
                 minimum: TRANSPORT_TAG_LEN,
-                maximum: MAX_NOISE_MESSAGE_LEN,
+                maximum,
             });
         }
         let mut encoded = Vec::with_capacity(RECORD_ENVELOPE_HEADER_LEN + ciphertext_len);

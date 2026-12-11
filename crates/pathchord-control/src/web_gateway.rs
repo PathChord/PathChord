@@ -1302,33 +1302,12 @@ where
             });
         return (status, Json(initial_events)).into_response();
     }
-    let snapshot = dispatch_for_sse(&state, "metrics.snapshot", json!({})).await;
-    if !snapshot.ok {
-        let status = snapshot
-            .error
-            .as_ref()
-            .map_or(StatusCode::INTERNAL_SERVER_ERROR, |error| {
-                error_status(error.code)
-            });
-        return (status, Json(snapshot)).into_response();
-    }
     let heartbeat = state.config.heartbeat_interval;
     let stream_state = state.clone();
     let event_stream = stream! {
         let _permit = permit;
         let mut cursor = cursor;
         let mut initial_events = Some(initial_events);
-        if let Some(result) = snapshot.result {
-            let value = json!({
-                "type": "metrics.snapshot",
-                "generation": snapshot.observed_generation,
-                "emitted_at": now_ms(),
-                "resource_type": "metrics",
-                "resource_id": "runtime",
-                "payload": result,
-            });
-            yield Ok::<Event, Infallible>(Event::default().event("metrics.snapshot").data(value.to_string()));
-        }
         loop {
             let response = match initial_events.take() {
                 Some(response) => response,
@@ -1342,7 +1321,7 @@ where
                 break;
             }
             let result = response.result.unwrap_or(Value::Null);
-            if result.get("reset_required").and_then(Value::as_bool) == Some(true) {
+            if cursor.is_none() || result.get("reset_required").and_then(Value::as_bool) == Some(true) {
                 let boundary = result.get("latest_event_id").and_then(Value::as_u64).unwrap_or(0);
                 let Ok(snapshot) = complete_snapshot_for_sse(&stream_state).await else {
                     // A failed recovery must not acknowledge a cursor whose
@@ -1353,7 +1332,7 @@ where
                     "id": boundary,
                     "type": "metrics.snapshot",
                     "generation": snapshot.get("generation").cloned().unwrap_or(Value::Null),
-                    "emitted_at": snapshot.pointer("/metrics/captured_at").cloned().unwrap_or(Value::Null),
+                    "emitted_at": snapshot.pointer("/metrics/captured_at").or_else(|| snapshot.pointer("/metrics/captured_at_ms")).cloned().unwrap_or_else(|| Value::from(now_ms())),
                     "resource_type": "snapshot",
                     "resource_id": "runtime",
                     "payload": snapshot,
@@ -1433,19 +1412,25 @@ where
     };
     let expected_generation = metrics.observed_generation.clone();
     let mut resources = Map::new();
-    let mut operations = vec![
-        ("nodes", "nodes.list"),
-        ("listeners", "listeners.list"),
-        ("sessions", "sessions.list"),
-        ("connections", "connections.list"),
-        ("subscriptions", "subscriptions.list"),
-        ("paths", "metrics.paths"),
-        ("streams", "metrics.streams"),
-    ];
-    if state.config.authorizations_enabled {
-        operations.push(("authorizations", "authorizations.list"));
-    }
-    for (name, operation) in operations {
+    let operations: &[(&str, &str)] = if state.config.authorizations_enabled {
+        &[
+            ("authorizations", "authorizations.list"),
+            ("sessions", "sessions.list"),
+            ("paths", "metrics.paths"),
+            ("streams", "metrics.streams"),
+        ]
+    } else {
+        &[
+            ("nodes", "nodes.list"),
+            ("listeners", "listeners.list"),
+            ("sessions", "sessions.list"),
+            ("connections", "connections.list"),
+            ("subscriptions", "subscriptions.list"),
+            ("paths", "metrics.paths"),
+            ("streams", "metrics.streams"),
+        ]
+    };
+    for &(name, operation) in operations {
         let mut items = Vec::new();
         let mut token: Option<String> = None;
         let mut complete = false;

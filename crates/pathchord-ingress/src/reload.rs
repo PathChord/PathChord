@@ -80,8 +80,11 @@ pub enum ReloadError {
     Notify,
     #[error("initial configuration is invalid")]
     InvalidInitialConfiguration,
-    #[error("initial geodata configuration is invalid: {field_path}")]
-    InvalidInitialGeodata { field_path: String },
+    #[error("{code}: initial geodata configuration is invalid: {field_path}")]
+    InvalidInitialGeodata {
+        code: &'static str,
+        field_path: String,
+    },
     #[error("control-plane reload transaction was rejected")]
     ControlCommit,
     #[error("configuration reload state lock is unavailable")]
@@ -150,8 +153,12 @@ impl ConfigReloadHandle {
     ) -> Result<Self, ReloadError> {
         let active = compile_candidate_documents(inputs, generation, source_dir.as_deref())
             .map_err(|diagnostic| {
-                if diagnostic.code == "CONFIG_GEODATA_INVALID" {
+                if matches!(
+                    diagnostic.code,
+                    "CONFIG_GEODATA_INVALID" | "CONFIG_GEODATA_LIMIT"
+                ) {
                     ReloadError::InvalidInitialGeodata {
+                        code: diagnostic.code,
                         field_path: diagnostic.field_path,
                     }
                 } else {
@@ -393,7 +400,7 @@ impl ConfigReloadHandle {
                 generation: active_generation,
             };
         }
-        if startup_fields_changed(&state.active.config, &candidate.config) {
+        if state.active.config.requires_restart(&candidate.config) {
             state.pending = None;
             state.status = ReloadStatus {
                 state: ReloadState::RestartRequired,
@@ -856,6 +863,9 @@ fn config_diagnostic(error: ConfigError) -> ReloadDiagnostic {
             "$".to_owned(),
             "configuration document could not be parsed",
         ),
+        ConfigError::InvalidField { path, reason } => {
+            reload_diagnostic("CONFIG_INVALID_FIELD", path, reason)
+        }
         ConfigError::InvalidEnvelope(_) => reload_diagnostic(
             "CONFIG_INVALID_ENVELOPE",
             "$".to_owned(),
@@ -972,33 +982,36 @@ fn validation_diagnostic(error: ValidationError) -> ReloadDiagnostic {
 }
 
 fn compile_diagnostic(error: CompileError) -> ReloadDiagnostic {
-    if let CompileError::InvalidGeodata {
-        database,
-        set,
-        reason,
-    } = &error
-    {
-        let mut field = resource_field("GeoDataDatabase", database, "spec.path");
-        if let Some(set) = set {
-            // Set names have already passed schema validation and are
-            // bounded. Do not expose the database path or pattern contents.
-            field.push_str(" set=");
-            field.push_str(set);
-        }
-        return reload_diagnostic("CONFIG_GEODATA_INVALID", field, *reason);
-    }
-    let (rule_id, field) = match error {
-        CompileError::InvalidSourceNetwork { rule_id, .. } => {
-            (rule_id, "spec.match.sourceNetworks")
-        }
-        CompileError::EmptySelector { rule_id } => (rule_id, "spec.selector"),
-        CompileError::InvalidGeodata { .. } => unreachable!("handled above"),
+    let code = error.diagnostic_code();
+    let (field, message) = match error {
+        CompileError::InvalidSourceNetwork { rule_id, .. } => (
+            resource_field("Rule", &rule_id, "spec.match.sourceNetworks"),
+            "configuration policy compilation failed",
+        ),
+        CompileError::EmptySelector { rule_id } => (
+            resource_field("Rule", &rule_id, "spec.selector"),
+            "configuration policy compilation failed",
+        ),
+        CompileError::InvalidGeodata {
+            database,
+            set,
+            reason,
+        } => (geodata_field(&database, set), reason),
+        CompileError::GeodataLimit { database, set } => (
+            geodata_field(&database, set),
+            "geodata resource limit exceeded",
+        ),
     };
-    reload_diagnostic(
-        "CONFIG_COMPILE_ERROR",
-        resource_field("Rule", &rule_id, field),
-        "configuration policy compilation failed",
-    )
+    reload_diagnostic(code, field, message)
+}
+
+fn geodata_field(database: &str, set: Option<String>) -> String {
+    let mut field = resource_field("GeoDataDatabase", database, "spec.path");
+    if let Some(set) = set {
+        field.push_str(" set=");
+        field.push_str(&set);
+    }
+    field
 }
 
 fn resource_field(kind: &str, name: &str, field: &str) -> String {
@@ -1122,13 +1135,6 @@ fn spec_error_field(kind: &str, reason: &str) -> &'static str {
         }
     }
     "spec"
-}
-
-fn startup_fields_changed(current: &PolicyConfig, candidate: &PolicyConfig) -> bool {
-    current.ingress_service != candidate.ingress_service
-        || current.listeners != candidate.listeners
-        || current.egresses != candidate.egresses
-        || current.dns_policy != candidate.dns_policy
 }
 
 fn failed_lock_status() -> ReloadStatus {

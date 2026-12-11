@@ -250,6 +250,11 @@ impl AuthorizationControlDispatcher {
             "status.get" => self.status(request).await,
             "metrics.snapshot" => self.metrics_snapshot(request).await,
             "diagnostics.get" => self.metrics_snapshot(request).await,
+            "sessions.list" => {
+                self.metric_resources(request, "session_metrics", "session_id")
+                    .await
+            }
+            "sessions.get" => self.session_detail(request).await,
             "metrics.paths" => {
                 self.metric_resources(request, "path_metrics", "path_id")
                     .await
@@ -361,9 +366,55 @@ impl AuthorizationControlDispatcher {
                     "target_connections": runtime.get("active_target_connections")
                 },
                 "path_diagnostics": runtime.get("path_diagnostics"),
+                "egress": runtime.get("egress"),
                 "authorizations": snapshot.records().count()
             }),
         )
+    }
+
+    async fn session_detail(&self, mut request: RequestEnvelope) -> ResponseEnvelope {
+        let Some(id) = request.body.get("session_id").and_then(Value::as_str) else {
+            return failure(
+                request.request_id,
+                self.observed_generation(),
+                ErrorCode::ValidationFailed,
+                "session_id is required",
+                None,
+            );
+        };
+        request.body = json!({"filter": {"session_id": id}, "page_size": 2});
+        let mut response = self
+            .metric_resources(request, "session_metrics", "session_id")
+            .await;
+        if response.ok {
+            let items = response
+                .result
+                .take()
+                .and_then(|mut result| result["items"].as_array_mut().map(std::mem::take))
+                .unwrap_or_default();
+            response.result = match items.len() {
+                1 => items.into_iter().next(),
+                0 => {
+                    return failure(
+                        response.request_id,
+                        response.observed_generation,
+                        ErrorCode::NotFound,
+                        "Session was not found",
+                        None,
+                    );
+                }
+                _ => {
+                    return failure(
+                        response.request_id,
+                        response.observed_generation,
+                        ErrorCode::ValidationFailed,
+                        "Session ID is ambiguous across Ingress identities",
+                        None,
+                    );
+                }
+            };
+        }
+        response
     }
 
     async fn metric_resources(
@@ -372,8 +423,12 @@ impl AuthorizationControlDispatcher {
         resource: &str,
         id_field: &str,
     ) -> ResponseEnvelope {
-        if let Some(response) =
-            require_capability(&request, "metrics:read", self.observed_generation())
+        let capability = if resource == "session_metrics" {
+            "status:read"
+        } else {
+            "metrics:read"
+        };
+        if let Some(response) = require_capability(&request, capability, self.observed_generation())
         {
             return response;
         }
@@ -416,20 +471,12 @@ impl AuthorizationControlDispatcher {
                 .iter()
                 .all(|(key, value)| item.get(key) == Some(value))
         });
-        items.sort_by(|left, right| {
-            let key = |item: &Value, field: &str| {
-                item.get(field)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
-            };
-            key(left, &query.sort)
-                .cmp(&key(right, &query.sort))
-                .then_with(|| key(left, id_field).cmp(&key(right, id_field)))
-        });
-        if query.descending {
-            items.reverse();
-        }
+        sort_resource_rows(
+            &mut items,
+            &query.sort,
+            query.descending,
+            &[id_field, "session_id"],
+        );
         let end = query
             .offset
             .saturating_add(query.page_size)
@@ -520,21 +567,7 @@ impl AuthorizationControlDispatcher {
                 .iter()
                 .all(|(key, expected)| item.get(key) == Some(expected))
         });
-        items.sort_by(|left, right| {
-            let compare = |value: &Value, key: &str| {
-                value
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned()
-            };
-            compare(left, &query.sort)
-                .cmp(&compare(right, &query.sort))
-                .then_with(|| compare(left, "ingress_id").cmp(&compare(right, "ingress_id")))
-        });
-        if query.descending {
-            items.reverse();
-        }
+        sort_resource_rows(&mut items, &query.sort, query.descending, &["ingress_id"]);
         let end = query
             .offset
             .saturating_add(query.page_size)
@@ -883,7 +916,8 @@ impl AuthorizationControlDispatcher {
                 "authorization request is invalid",
                 Some(json!({"field": field})),
             ),
-            AuthorizationStoreError::Sql(_)
+            AuthorizationStoreError::Deadline
+            | AuthorizationStoreError::Sql(_)
             | AuthorizationStoreError::IdentityMismatch
             | AuthorizationStoreError::Snapshot(_)
             | AuthorizationStoreError::Json(_)
@@ -1140,7 +1174,46 @@ impl MetricListQuery {
         };
         let sort = match object.get("sort") {
             None => id_field,
-            Some(Value::String(value)) if allowed(value) => value,
+            Some(Value::String(value))
+                if allowed(value)
+                    || (id_field == "session_id"
+                        && matches!(
+                            value.as_str(),
+                            "ingress_id"
+                                | "ready_path_count"
+                                | "usable_path_count"
+                                | "replication_downstream_used_bps"
+                        ))
+                    || (id_field == "path_id"
+                        && matches!(
+                            value.as_str(),
+                            "endpoint_index"
+                                | "rtt_ms"
+                                | "jitter_ms"
+                                | "loss_ppm"
+                                | "throughput_bps"
+                                | "reordering_events"
+                                | "frame_sent"
+                                | "frame_received"
+                                | "frame_lost"
+                                | "frame_duplicate"
+                                | "congestion_window"
+                        ))
+                    || (id_field == "stream_id"
+                        && matches!(
+                            value.as_str(),
+                            "bytes_sent"
+                                | "bytes_received"
+                                | "bytes_acked"
+                                | "retransmissions"
+                                | "reorder_buffer_bytes"
+                                | "receive_window"
+                                | "opened_at_ms"
+                                | "closed_at_ms"
+                        )) =>
+            {
+                value
+            }
             _ => return Err("invalid metric sort"),
         }
         .to_owned();
@@ -1200,7 +1273,16 @@ impl AuthorizationListQuery {
         let sort = match object.get("sort") {
             None => "ingress_id",
             Some(Value::String(value))
-                if matches!(value.as_str(), "ingress_id" | "egress_id" | "state") =>
+                if matches!(
+                    value.as_str(),
+                    "ingress_id"
+                        | "egress_id"
+                        | "state"
+                        | "public_key"
+                        | "generation"
+                        | "active_path_count"
+                        | "active_session_count"
+                ) =>
             {
                 value
             }
@@ -1221,6 +1303,17 @@ impl AuthorizationListQuery {
             descending,
         })
     }
+}
+
+fn sort_resource_rows(items: &mut [Value], sort: &str, descending: bool, identity: &[&str]) {
+    use pathchord_core::management::compare_resource_values;
+    items.sort_by(|left, right| {
+        let order = compare_resource_values(left.get(sort), right.get(sort));
+        let order = if descending { order.reverse() } else { order };
+        identity.iter().fold(order, |order, key| {
+            order.then_with(|| compare_resource_values(left.get(key), right.get(key)))
+        })
+    });
 }
 
 fn record_value(egress_id: &str, record: &AuthorizationRecord, runtime: Option<&Value>) -> Value {

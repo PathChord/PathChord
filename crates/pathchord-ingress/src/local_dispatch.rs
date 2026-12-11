@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use pathchord_core::management::{ManagementDispatcher, ManagementSource};
+use pathchord_core::management::{ManagementDispatcher, ManagementSource, compare_resource_values};
 use serde_json::{Value, json};
 
 use crate::{
@@ -295,11 +295,13 @@ impl LocalControlDispatcher {
                 None,
             );
         };
-        self.success(
+        let generation = self.service.observation_snapshot().generation;
+        Self::observed_success(
+            generation,
             request.request_id,
             json!({
                 "diagnostics": plane.diagnostic_snapshot().path_summary(),
-                "observation_generation": self.service.observation_snapshot().generation,
+                "observation_generation": generation,
             }),
         )
     }
@@ -314,7 +316,7 @@ impl LocalControlDispatcher {
             crate::control::RuntimeSnapshotState::Stale => "stale",
             crate::control::RuntimeSnapshotState::Unavailable => "unavailable",
         };
-        let data_path_summary = match snapshot.runtime_state {
+        let data_path_summary = match snapshot.data_plane_state {
             crate::control::RuntimeSnapshotState::Unavailable => "down",
             crate::control::RuntimeSnapshotState::Stale => "degraded",
             crate::control::RuntimeSnapshotState::Fresh
@@ -341,12 +343,13 @@ impl LocalControlDispatcher {
         } else {
             None
         };
-        self.success(
+        Self::observed_success(
+            snapshot.generation,
             request.request_id,
             json!({
                 "ingress": {"state": "running"},
                 "control_plane": {"state": if self.service.audit_degraded() {"degraded"} else {"running"}},
-                "runtime_snapshot": {"state": runtime_state, "generation": snapshot.generation},
+                "runtime_snapshot": {"state": runtime_state, "generation": snapshot.generation, "data_plane": format!("{:?}", snapshot.data_plane_state).to_ascii_lowercase(), "listeners": format!("{:?}", snapshot.listener_state).to_ascii_lowercase()},
                 "observations": {
                     "state": if snapshot.resource_limits.is_empty() {"running"} else {"degraded"},
                     "resource_limits": snapshot.resource_limits,
@@ -430,7 +433,8 @@ impl LocalControlDispatcher {
             })
             .collect();
         let (items, next_page_token) = query.page(items);
-        self.success(
+        Self::observed_success(
+            observations.generation,
             request.request_id,
             json!({"items": items, "next_page_token": next_page_token}),
         )
@@ -480,7 +484,8 @@ impl LocalControlDispatcher {
             })
             .collect();
         let (items, next_page_token) = query.page(items);
-        self.success(
+        Self::observed_success(
+            observations.generation,
             request.request_id,
             json!({"items": items, "next_page_token": next_page_token}),
         )
@@ -510,7 +515,8 @@ impl LocalControlDispatcher {
             );
         };
         let observations = self.service.observation_snapshot();
-        self.success(
+        Self::observed_success(
+            observations.generation,
             request.request_id,
             node_value(
                 id,
@@ -963,7 +969,8 @@ impl LocalControlDispatcher {
             })
             .collect();
         let (items, next_page_token) = query.page(items);
-        self.success(
+        Self::observed_success(
+            observations.generation,
             request.request_id,
             json!({"items": items, "next_page_token": next_page_token}),
         )
@@ -982,6 +989,13 @@ impl LocalControlDispatcher {
                 "egress_id",
                 "state",
                 "ready_path_count",
+                "minimum_usable_paths",
+                "usable_path_count",
+                "requested_target_usable_paths",
+                "effective_target_usable_paths",
+                "target_path_count",
+                "target_shortfall",
+                "target_shortfall_reason",
                 "admission_generation",
                 "created_at",
                 "last_change_at",
@@ -1010,11 +1024,13 @@ impl LocalControlDispatcher {
                     session,
                     snapshot.egress_runtime.get(&session.egress_id),
                     snapshot.generation,
+                    snapshot.data_plane_state,
                 )
             })
             .collect();
         let (items, next_page_token) = query.page(items);
-        self.success(
+        Self::observed_success(
+            snapshot.generation,
             request.request_id,
             json!({"items": items, "next_page_token": next_page_token}),
         )
@@ -1047,12 +1063,14 @@ impl LocalControlDispatcher {
                 None,
             );
         };
-        self.success(
+        Self::observed_success(
+            snapshot.generation,
             request.request_id,
             session_value(
                 session,
                 snapshot.egress_runtime.get(&session.egress_id),
                 snapshot.generation,
+                snapshot.data_plane_state,
             ),
         )
     }
@@ -1110,9 +1128,13 @@ impl LocalControlDispatcher {
                     "session_id": connection.session_id.map(|id| id.to_string()),
                     "stream_id": connection.stream_id.map(|id| id.get()),
                     "listener_id": snapshot.connection_listeners.get(&connection.connection_id).map(ListenerId::as_str),
-                    "protocol": snapshot.connection_listeners.get(&connection.connection_id).map(|_| "tcp"),
-                    "target_kind": Value::Null,
-                    "close_reason": Value::Null,
+                    "protocol": connection.protocol,
+                    "target_kind": connection.target_kind,
+                    "opened_at": connection.opened_at_ms.map(rfc3339_utc),
+                    "closed_at": connection.closed_at_ms.map(rfc3339_utc),
+                    "opened_at_ms": connection.opened_at_ms,
+                    "closed_at_ms": connection.closed_at_ms,
+                    "close_reason": connection.close_reason,
                     "generation": snapshot.generation,
                     "state": format!("{:?}", connection.state).to_ascii_lowercase(),
                     "bytes_sent": connection.bytes_sent,
@@ -1128,7 +1150,8 @@ impl LocalControlDispatcher {
             })
             .collect();
         let (items, next_page_token) = query.page(items);
-        self.success(
+        Self::observed_success(
+            snapshot.generation,
             request.request_id,
             json!({"items": items, "next_page_token": next_page_token}),
         )
@@ -1211,7 +1234,8 @@ impl LocalControlDispatcher {
             .map(|stream| stream.retransmissions)
             .sum();
         let control = self.service.snapshot();
-        let measured = snapshot.runtime_state != crate::control::RuntimeSnapshotState::Unavailable;
+        let measured =
+            snapshot.data_plane_state != crate::control::RuntimeSnapshotState::Unavailable;
         let session_count = |wanted| {
             snapshot
                 .sessions
@@ -1241,12 +1265,14 @@ impl LocalControlDispatcher {
                     && value.refresh_state == crate::SubscriptionRefreshState::Healthy
             })
             .count();
+        let plane_fresh = snapshot.data_plane_state == crate::control::RuntimeSnapshotState::Fresh;
         let egress_state_count = |wanted| {
             snapshot
                 .egress_runtime
                 .values()
                 .filter(|entry| {
-                    entry.fresh
+                    plane_fresh
+                        && entry.fresh
                         && entry
                             .report
                             .as_ref()
@@ -1254,10 +1280,28 @@ impl LocalControlDispatcher {
                 })
                 .count()
         };
+        let current_capacity = |report: &pathchord_core::StatusReport| {
+            matches!(
+                report.capacity_state,
+                pathchord_core::CapacityState::Provisional
+                    | pathchord_core::CapacityState::Measured
+            )
+        };
+        let complete_reports = plane_fresh
+            && !snapshot.egress_runtime.is_empty()
+            && snapshot
+                .egress_runtime
+                .values()
+                .all(|entry| entry.fresh && entry.report.is_some());
+        let complete_capacity = complete_reports
+            && snapshot
+                .egress_runtime
+                .values()
+                .all(|entry| entry.report.as_ref().is_some_and(current_capacity));
         let egress_reports: Vec<_> = snapshot.egress_runtime.iter().filter_map(|(id, entry)| entry.report.as_ref().map(|report| json!({
             "egress_id": id,
-            "state": if entry.fresh {format!("{:?}", report.service_state).to_ascii_lowercase()} else {"stale".to_owned()},
-            "freshness": if entry.fresh {"fresh"} else {"stale"},
+            "state": if plane_fresh && entry.fresh {format!("{:?}", report.service_state).to_ascii_lowercase()} else {"stale".to_owned()},
+            "freshness": if plane_fresh && entry.fresh {"fresh"} else {"stale"},
             "load_ratio": f64::from(report.load_basis_points) / 10_000.0,
             "connection_utilization_ratio": f64::from(report.connection_utilization_basis_points) / 10_000.0,
             "bandwidth_utilization_ratio": f64::from(report.bandwidth_utilization_basis_points) / 10_000.0,
@@ -1265,8 +1309,8 @@ impl LocalControlDispatcher {
             "active_streams": report.active_streams,
             "active_target_connections": report.active_target_connections,
             "configured_capacity_bps": report.configured_capacity_bps,
-            "effective_capacity_bps": report.effective_capacity_bps,
-            "current_wire_rate_bps": report.current_wire_rate_bps,
+            "effective_capacity_bps": (plane_fresh && entry.fresh && current_capacity(report)).then_some(report.effective_capacity_bps),
+            "current_wire_rate_bps": (plane_fresh && entry.fresh).then_some(report.current_wire_rate_bps),
             "replication_allowance_bps": report.replication_allowance_bps,
             "capacity_state": format!("{:?}", report.capacity_state).to_ascii_lowercase(),
             "admission_allowed": report.admission_allowed,
@@ -1301,7 +1345,9 @@ impl LocalControlDispatcher {
                     totals
                         .4
                         .saturating_add(u64::from(!report.admission_allowed)),
-                    totals.5.saturating_add(u64::from(!entry.fresh)),
+                    totals
+                        .5
+                        .saturating_add(u64::from(!plane_fresh || !entry.fresh)),
                 )
             },
         );
@@ -1334,11 +1380,11 @@ impl LocalControlDispatcher {
                     "degraded": measured.then(|| egress_state_count(pathchord_core::EgressServiceState::Degraded)),
                     "draining": measured.then(|| egress_state_count(pathchord_core::EgressServiceState::Draining)),
                     "down": measured.then(|| egress_state_count(pathchord_core::EgressServiceState::Down)),
-                    "configured_capacity_bps": measured.then_some(egress_configured_capacity_bps),
-                    "effective_capacity_bps": measured.then_some(egress_effective_capacity_bps),
-                    "current_wire_rate_bps": measured.then_some(egress_current_wire_rate_bps),
-                    "replication_allowance_bps": measured.then_some(egress_replication_allowance_bps),
-                    "admission_denied": measured.then_some(egress_admission_denied),
+                    "configured_capacity_bps": complete_reports.then_some(egress_configured_capacity_bps),
+                    "effective_capacity_bps": complete_capacity.then_some(egress_effective_capacity_bps),
+                    "current_wire_rate_bps": complete_reports.then_some(egress_current_wire_rate_bps),
+                    "replication_allowance_bps": complete_reports.then_some(egress_replication_allowance_bps),
+                    "admission_denied": complete_reports.then_some(egress_admission_denied),
                     "stale_reports": measured.then_some(egress_stale_reports),
                 },
                 "egress_reports": measured.then_some(egress_reports),
@@ -1346,7 +1392,7 @@ impl LocalControlDispatcher {
                     "sessions": measured.then_some(snapshot.runtime.sessions),
                     "ready_paths": measured.then_some(snapshot.runtime.ready_paths),
                     "streams": measured.then_some(snapshot.runtime.streams),
-                    "target_connections": measured.then_some(snapshot.runtime.target_connections),
+                    "target_connections": (snapshot.listener_state != crate::control::RuntimeSnapshotState::Unavailable).then_some(snapshot.runtime.target_connections),
                 },
                 "nodes": snapshot.nodes.len(),
                 "node_health": node_health,
@@ -1367,7 +1413,7 @@ impl LocalControlDispatcher {
                     "retransmissions": stream_retransmissions,
                 },
                 "observed_connections": snapshot.connections.len(),
-                "connections": {"targets": measured.then_some(snapshot.runtime.target_connections)},
+                "connections": {"targets": (snapshot.listener_state != crate::control::RuntimeSnapshotState::Unavailable).then_some(snapshot.runtime.target_connections)},
                 "sessions": {
                     "configured": measured.then_some(snapshot.egress_runtime.len()),
                     "active": measured.then_some(snapshot.runtime.sessions),
@@ -1453,13 +1499,17 @@ impl LocalControlDispatcher {
             .paths
             .values()
             .map(|path| {
-                json!({
+                let mut row = json!({
                     "path_id": path.path_id.to_string(),
                     "session_id": path.session_id.to_string(),
                     "egress_id": path.egress_id.as_ref().or_else(|| snapshot.sessions.get(&path.session_id).map(|session| &session.egress_id)),
                     "transit_proxy_id": path.transit_proxy_id,
                     "transit": path.transit.as_ref().map(|value| value.fields()),
                     "endpoint_index": path.endpoint_index,
+                    "freshness": format!("{:?}", snapshot.data_plane_state).to_ascii_lowercase(),
+                    "establishment_ms": path.establishment_ms,
+                    "upstream_effective_capacity_bps": path.upstream_effective_capacity_bps,
+                    "downstream_effective_capacity_bps": path.downstream_effective_capacity_bps,
                     "generation": snapshot.generation,
                     "state": format!("{:?}", path.state).to_ascii_lowercase(),
                     "ready_since_ms": path.ready_since_ms,
@@ -1477,11 +1527,28 @@ impl LocalControlDispatcher {
                     "control_pending": path.control_pending,
                     "control_retransmissions": path.control_retransmissions,
                     "exclusion_reason": path.exclusion_reason,
-                })
+                });
+                row["frame_sent"] = json!(path.frame_sent);
+                row["frame_received"] = json!(path.frame_received);
+                row["frame_duplicate"] = json!(path.frame_duplicate);
+                row["frame_lost"] = json!(path.frame_lost);
+                row["upstream_rtt_ms"] = json!(path.rtt_ms);
+                row["upstream_jitter_ms"] = json!(path.jitter_ms);
+                row["upstream_loss_ppm"] = json!(path.loss_ppm);
+                row["downstream_rtt_ms"] = Value::Null;
+                row["downstream_jitter_ms"] = json!(path.downstream_jitter_ms);
+                row["downstream_loss_ppm"] = json!(path.frame_lost.zip(path.frame_received).and_then(|(lost, received)| lost.saturating_mul(1_000_000).checked_div(lost.saturating_add(received))));
+                row["congestion_window"] = json!(path.congestion_window_bytes);
+                row["upstream_reordering_events"] = json!(path.upstream_reordering_events);
+                row["downstream_reordering_events"] = json!(path.reordering_events);
+                row["loss_rate"] = json!(path.loss_ppm.map(|ppm| f64::from(ppm) / 1_000_000.0));
+                row["reorder_count"] = json!(path.reordering_events);
+                row
             })
             .collect();
         let (items, next_page_token) = query.page(items);
-        self.success(
+        Self::observed_success(
+            snapshot.generation,
             request.request_id,
             json!({"items": items, "next_page_token": next_page_token}),
         )
@@ -1536,18 +1603,25 @@ impl LocalControlDispatcher {
                         "egress_id": snapshot.sessions.get(&stream.session_id).map(|session| &session.egress_id),
                         "generation": snapshot.generation,
                         "state": format!("{:?}", stream.state).to_ascii_lowercase(),
+                        "admitted_generation": stream.admitted_generation,
+                        "direction_state": stream_direction_state(stream.state),
+                        "target_kind": stream.target_kind,
+                        "target_port": reveal_targets.then_some(stream.target_port),
                         "target": if reveal_targets {
                             Some(stream.target_display.clone())
                         } else {
                             None
                         },
                         "target_redacted": !reveal_targets,
+                        "target_redaction_reason": (!reveal_targets).then_some("capability_required"),
                         "bytes_sent": stream.bytes_sent,
                         "bytes_received": stream.bytes_received,
                         "bytes_acked": stream.bytes_acked,
                         "retransmissions": stream.retransmissions,
                         "reorder_buffer_bytes": stream.reorder_buffer_bytes,
                         "receive_window": stream.receive_window,
+                        "opened_at": rfc3339_utc(stream.opened_at_ms),
+                        "closed_at": stream.closed_at_ms.map(rfc3339_utc),
                         "opened_at_ms": stream.opened_at_ms,
                         "closed_at_ms": stream.closed_at_ms,
                         "close_reason": stream.close_reason,
@@ -1556,7 +1630,8 @@ impl LocalControlDispatcher {
                 .collect()
         };
         let (items, next_page_token) = query.page(items);
-        self.success(
+        Self::observed_success(
+            snapshot.generation,
             request.request_id,
             json!({"items": items, "next_page_token": next_page_token}),
         )
@@ -1873,6 +1948,17 @@ impl LocalControlDispatcher {
         system_proxy_status_value(&self.service.system_proxy_status())
     }
 
+    fn observed_success(generation: u64, request_id: String, result: Value) -> ResponseEnvelope {
+        ResponseEnvelope::success(
+            request_id,
+            GenerationExpectation {
+                scope: "observation".to_owned(),
+                value: generation,
+            },
+            result,
+        )
+    }
+
     fn success(&self, request_id: String, result: Value) -> ResponseEnvelope {
         ResponseEnvelope::success(request_id, self.observed_generation(), result)
     }
@@ -2038,12 +2124,32 @@ fn is_node_admin_mutation(operation: &str) -> bool {
     matches!(operation, "nodes.patch_labels" | "nodes.patch_tags")
 }
 
+fn stream_direction_state(state: pathchord_core::StreamState) -> Value {
+    use pathchord_core::StreamState;
+    let (upstream, downstream) = match state {
+        StreamState::New => ("new", "new"),
+        StreamState::Opening => ("opening", "opening"),
+        StreamState::Open => ("open", "open"),
+        StreamState::IngressHalfClosed => ("closed", "open"),
+        StreamState::EgressHalfClosed => ("open", "closed"),
+        StreamState::Closed => ("closed", "closed"),
+        StreamState::Reset => ("reset", "reset"),
+    };
+    json!({"upstream": upstream, "downstream": downstream})
+}
+
 fn session_value(
     session: &crate::SessionObservation,
     runtime: Option<&crate::control::EgressRuntimeObservation>,
     generation: u64,
+    freshness: crate::control::RuntimeSnapshotState,
 ) -> Value {
-    json!({
+    let mut row = json!({
+        "freshness": format!("{freshness:?}").to_ascii_lowercase(),
+        "ingress_id": session.ingress_id,
+        "control_acked": session.control_acked,
+        "control_retransmissions": session.control_retransmissions,
+        "reconnect_attempts": session.reconnect_attempts,
         "session_id": session.session_id.to_string(),
         "egress_id": session.egress_id,
         "state": format!("{:?}", session.state).to_ascii_lowercase(),
@@ -2063,16 +2169,10 @@ fn session_value(
         "target_shortfall": session.target_shortfall,
         "target_shortfall_reason": session.target_shortfall_reason,
         "eligible_transit_count": session.eligible_transit_count,
-        "traffic_policy_id": session.traffic_policy_id,
-        "traffic_policy_generation": session.traffic_policy_generation,
-        "demand_upstream_bps": session.demand_upstream_bps,
-        "demand_downstream_bps": session.demand_downstream_bps,
-        "replication_cap_bps": session.replication_cap_bps,
-        "replication_upstream_used_bps": session.replication_upstream_used_bps,
-        "replication_downstream_used_bps": session.replication_downstream_used_bps,
         "endpoint_count": session.endpoint_count,
         "endpoint_states": session.endpoint_states.iter().map(|state| json!({
             "state": state.state,
+            "failure_reason": state.failure_reason,
             "attempts": state.attempts,
             "failures": state.failures,
         })).collect::<Vec<_>>(),
@@ -2089,7 +2189,15 @@ fn session_value(
         "retained_outbound_bytes": session.retained_outbound_bytes,
         "bytes_sent": session.bytes_sent,
         "bytes_received": session.bytes_received,
-    })
+    });
+    row["traffic_policy_id"] = json!(session.traffic_policy_id);
+    row["traffic_policy_generation"] = session.traffic_policy_generation.into();
+    row["demand_upstream_bps"] = session.demand_upstream_bps.into();
+    row["demand_downstream_bps"] = session.demand_downstream_bps.into();
+    row["replication_cap_bps"] = session.replication_cap_bps.into();
+    row["replication_upstream_used_bps"] = session.replication_upstream_used_bps.into();
+    row["replication_downstream_used_bps"] = session.replication_downstream_used_bps.into();
+    row
 }
 
 fn listener_value(
@@ -2288,7 +2396,7 @@ impl ListQuery {
             })
         });
         items.sort_by(|left, right| {
-            let ordering = compare_values(
+            let ordering = compare_resource_values(
                 query_value(left, &self.sort),
                 query_value(right, &self.sort),
             );
@@ -2333,28 +2441,6 @@ fn sum_observed(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
         result = Some(result.unwrap_or(0_u64).saturating_add(value));
     }
     result
-}
-
-fn compare_values(left: Option<&Value>, right: Option<&Value>) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (left, right) {
-        (Some(Value::Number(left)), Some(Value::Number(right))) => {
-            match (left.as_u64(), right.as_u64(), left.as_i64(), right.as_i64()) {
-                (Some(a), Some(b), _, _) => a.cmp(&b),
-                (_, _, Some(a), Some(b)) => a.cmp(&b),
-                _ => left
-                    .as_f64()
-                    .partial_cmp(&right.as_f64())
-                    .unwrap_or(Ordering::Equal),
-            }
-        }
-        (Some(Value::String(left)), Some(Value::String(right))) => left.cmp(right),
-        (Some(Value::Bool(left)), Some(Value::Bool(right))) => left.cmp(right),
-        (None | Some(Value::Null), None | Some(Value::Null)) => Ordering::Equal,
-        (None | Some(Value::Null), _) => Ordering::Less,
-        (_, None | Some(Value::Null)) => Ordering::Greater,
-        _ => Ordering::Equal,
-    }
 }
 
 fn resource_id(item: &Value) -> String {
@@ -2745,6 +2831,11 @@ mod tests {
                     state: crate::ConnectionState::Closed,
                     bytes_sent: 0,
                     bytes_received: 0,
+                    target_kind: None,
+                    protocol: None,
+                    opened_at_ms: None,
+                    closed_at_ms: None,
+                    close_reason: None,
                     target_display: None,
                 })
                 .unwrap();
@@ -2905,6 +2996,10 @@ mod tests {
         observations
             .replace_session_observations(
                 [crate::SessionObservation {
+                    ingress_id: None,
+                    control_acked: None,
+                    control_retransmissions: None,
+                    reconnect_attempts: None,
                     session_id,
                     egress_id: "egress-a".into(),
                     state: pathchord_core::SessionState::Active,
@@ -2936,6 +3031,7 @@ mod tests {
                     replication_downstream_used_bps: None,
                     endpoint_count: 2,
                     endpoint_states: vec![crate::EndpointStateObservation {
+                        failure_reason: None,
                         state: "failed".into(),
                         attempts: 2,
                         failures: 1,
@@ -2943,6 +3039,16 @@ mod tests {
                     path_endpoints: std::collections::BTreeMap::from([(path_id, 1)]),
                 }],
                 [crate::PathObservation {
+                    downstream_jitter_ms: None,
+                    upstream_reordering_events: None,
+                    frame_sent: None,
+                    frame_received: None,
+                    frame_lost: None,
+                    frame_duplicate: None,
+                    congestion_window_bytes: None,
+                    upstream_effective_capacity_bps: None,
+                    downstream_effective_capacity_bps: None,
+                    establishment_ms: None,
                     path_id,
                     session_id,
                     egress_id: Some("egress-a".into()),
@@ -2982,6 +3088,9 @@ mod tests {
         assert_eq!(path["rtt_ms"], 12);
         assert_eq!(path["endpoint_index"], 1);
         assert_eq!(path["loss_ppm"], 4_000);
+        assert_eq!(path["loss_rate"], 0.004);
+        assert!(path["downstream_rtt_ms"].is_null());
+        assert_eq!(path["downstream_reordering_events"], 6);
         assert_eq!(path["reordering_events"], 6);
         assert!(path["exclusion_reason"].is_null());
 
@@ -2998,6 +3107,9 @@ mod tests {
                 session_id,
                 stream_id: pathchord_core::StreamId::new(53).expect("stream id"),
                 state: pathchord_core::StreamState::Open,
+                admitted_generation: Some(1),
+                target_kind: "hostname",
+                target_port: 443,
                 target_display: "private.example:443".into(),
                 bytes_sent: 10,
                 bytes_received: 11,
@@ -3368,7 +3480,7 @@ mod tests {
             expires_after_ms: 1000,
         };
         handle
-            .set_egress_runtime("egress-a".into(), Some(report), 25, true, 4, 3)
+            .set_egress_runtime("egress-a".into(), Some(report.clone()), 25, true, 4, 3)
             .unwrap();
         let response =
             dispatcher.dispatch(request("metrics.snapshot", &["metrics:read"], json!({})));
@@ -3377,6 +3489,28 @@ mod tests {
         assert_eq!(result["egress_reports"][0]["load_ratio"], 0.25);
         assert_eq!(result["egress_reports"][0]["status_report_age_ms"], 25);
         assert_eq!(result["udp"]["associations"], 4);
+        let mut unknown = report;
+        unknown.capacity_state = pathchord_core::CapacityState::Unknown;
+        unknown.effective_capacity_bps = 0;
+        handle
+            .set_egress_runtime("egress-a".into(), Some(unknown), 25, true, 4, 3)
+            .unwrap();
+        let unknown = dispatcher
+            .dispatch(request("metrics.snapshot", &["metrics:read"], json!({})))
+            .result
+            .unwrap();
+        assert!(unknown["egress"]["effective_capacity_bps"].is_null());
+        assert!(unknown["egress_reports"][0]["effective_capacity_bps"].is_null());
+        assert_eq!(unknown["egress"]["current_wire_rate_bps"], 100);
+        handle
+            .set_egress_runtime("missing-report".into(), None, 0, false, 0, 0)
+            .unwrap();
+        let partial = dispatcher
+            .dispatch(request("metrics.snapshot", &["metrics:read"], json!({})))
+            .result
+            .unwrap();
+        assert!(partial["egress"]["configured_capacity_bps"].is_null());
+        assert!(partial["egress"]["current_wire_rate_bps"].is_null());
         assert!(result["captured_at"].as_str().unwrap().ends_with('Z'));
     }
 
@@ -3388,6 +3522,10 @@ mod tests {
         handle
             .replace_session_observations(
                 [crate::SessionObservation {
+                    ingress_id: None,
+                    control_acked: None,
+                    control_retransmissions: None,
+                    reconnect_attempts: None,
                     session_id,
                     egress_id: "egress-a".into(),
                     state: pathchord_core::SessionState::Active,
@@ -3424,6 +3562,16 @@ mod tests {
                 [],
             )
             .unwrap();
+        let sorted = dispatcher.dispatch(request(
+            "sessions.list",
+            &["status:read"],
+            json!({"sort":"target_shortfall"}),
+        ));
+        assert!(sorted.ok);
+        assert_eq!(
+            sorted.result.unwrap()["items"][0]["generation"],
+            sorted.observed_generation.value
+        );
         let first = dispatcher.dispatch(request("events.subscribe", &["metrics:read"], json!({})));
         let event = first.result.unwrap()["items"]
             .as_array()

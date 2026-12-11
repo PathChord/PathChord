@@ -30,12 +30,33 @@ pub enum LocalServerError {
     Io(#[source] std::io::Error),
     #[error("local control protocol failed: {0}")]
     Protocol(#[from] LocalProtocolError),
+    #[error("local response delivery failed")]
+    ResponseDelivery,
     #[error("max concurrent control requests must be greater than zero")]
     InvalidConcurrency,
     #[error("local control dispatcher is already shared")]
     DispatcherShared,
     #[error("local control request task failed: {0}")]
     Task(String),
+}
+
+impl LocalServerError {
+    fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::Protocol(LocalProtocolError::Deadline(stage)) => stage,
+            Self::ResponseDelivery => "response_delivery_failed",
+            _ => "invalid_local_request",
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl<D> LocalControlServer<D> {
+    #[must_use]
+    pub fn with_diagnostics(mut self, diagnostic: fn(&'static str)) -> Self {
+        self.diagnostic = diagnostic;
+        self
+    }
 }
 
 pub const DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS: usize = 64;
@@ -50,6 +71,7 @@ pub struct LocalControlServer<D = NullManagementDispatcher> {
     dispatcher: Arc<Mutex<D>>,
     path: PathBuf,
     ownership: SocketOwnership,
+    diagnostic: fn(&'static str),
 }
 
 #[cfg(unix)]
@@ -100,6 +122,7 @@ where
         Ok(Self {
             listener,
             dispatcher: Arc::new(Mutex::new(dispatcher)),
+            diagnostic: |_| {},
             path,
             ownership,
         })
@@ -169,11 +192,14 @@ where
                 }
             };
             let dispatcher = Arc::clone(&self.dispatcher);
+            let diagnostic = self.diagnostic;
             match Arc::clone(&permits).try_acquire_owned() {
                 Ok(permit) => {
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let _ = serve_connection(stream, dispatcher).await;
+                        if let Err(error) = serve_connection(stream, dispatcher).await {
+                            diagnostic(error.diagnostic_code());
+                        }
                     });
                 }
                 Err(_) => {
@@ -184,7 +210,9 @@ where
                     };
                     tasks.spawn(async move {
                         let _permit = rejection_permit;
-                        let _ = serve_rejected_connection(stream).await;
+                        if let Err(error) = serve_rejected_connection(stream).await {
+                            diagnostic(error.diagnostic_code());
+                        }
                     });
                 }
             }
@@ -213,6 +241,7 @@ pub struct LocalControlServer<D = NullManagementDispatcher> {
     listener: WindowsPipeListener,
     name: PathBuf,
     dispatcher: Arc<Mutex<D>>,
+    diagnostic: fn(&'static str),
 }
 
 #[cfg(windows)]
@@ -250,6 +279,7 @@ where
             listener,
             name,
             dispatcher: Arc::new(Mutex::new(dispatcher)),
+            diagnostic: |_| {},
         })
     }
 
@@ -316,11 +346,14 @@ where
                 }
             };
             let dispatcher = Arc::clone(&self.dispatcher);
+            let diagnostic = self.diagnostic;
             match Arc::clone(&permits).try_acquire_owned() {
                 Ok(permit) => {
                     tasks.spawn(async move {
                         let _permit = permit;
-                        let _ = serve_connection(connected, dispatcher).await;
+                        if let Err(error) = serve_connection(connected, dispatcher).await {
+                            diagnostic(error.diagnostic_code());
+                        }
                     });
                 }
                 Err(_) => {
@@ -331,7 +364,9 @@ where
                     };
                     tasks.spawn(async move {
                         let _permit = rejection_permit;
-                        let _ = serve_rejected_connection(connected).await;
+                        if let Err(error) = serve_rejected_connection(connected).await {
+                            diagnostic(error.diagnostic_code());
+                        }
                     });
                 }
             }
@@ -368,6 +403,11 @@ where
         Err(LocalServerError::Unsupported {
             platform: std::env::consts::OS,
         })
+    }
+
+    #[must_use]
+    pub fn with_diagnostics(self, _diagnostic: fn(&'static str)) -> Self {
+        self
     }
 
     pub fn dispatcher_mut(&mut self) -> Result<&mut D, LocalServerError> {
@@ -415,22 +455,58 @@ where
     )
     .await?;
     request.actor = trusted_local_actor();
-    let response = timeout(CONTROL_DISPATCH_DEADLINE, async {
-        dispatcher
-            .lock()
-            .await
-            .dispatch_from(request, pathchord_core::management::ManagementSource::Local)
-            .await
-    })
-    .await
-    .map_err(|_| LocalProtocolError::Io("dispatcher deadline exceeded".into()))?;
+    let response = dispatch_until(
+        dispatcher,
+        request,
+        tokio::time::Instant::now() + CONTROL_DISPATCH_DEADLINE,
+    )
+    .await?;
     timeout(
         CONTROL_RESPONSE_WRITE_DEADLINE,
         write_object(&mut stream, &response),
     )
     .await
-    .map_err(|_| LocalProtocolError::Io("response write deadline exceeded".into()))??;
+    .map_err(|_| LocalProtocolError::Deadline("response_write_timeout"))?
+    .map_err(|_| LocalServerError::ResponseDelivery)?;
     Ok(())
+}
+
+async fn dispatch_until<D: ManagementDispatcher>(
+    dispatcher: Arc<Mutex<D>>,
+    request: RequestEnvelope,
+    deadline: tokio::time::Instant,
+) -> Result<ResponseEnvelope, LocalServerError> {
+    let timed_out = || LocalProtocolError::Deadline("dispatcher_timeout");
+    // Only the owner of the dispatcher may start a worker. Requests waiting for
+    // the lock occupy bounded transport slots and never queue blocking jobs.
+    let mut dispatcher = tokio::time::timeout_at(deadline, dispatcher.lock_owned())
+        .await
+        .map_err(|_| timed_out())?;
+    let runtime = tokio::runtime::Handle::current();
+    let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+    // A synchronous commit or a platform operation can occupy the current
+    // poll. Keep the socket, its deadline and its permit independent of it.
+    let worker = tokio::task::spawn_blocking(move || {
+        runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => None,
+                () = tokio::time::sleep_until(deadline) => None,
+                result = pathchord_core::management::dispatch_with_deadline(deadline.into_std(),
+                    dispatcher.dispatch_from(request, pathchord_core::management::ManagementSource::Local)
+                ) => Some(result),
+            }
+        })
+    });
+    let result = tokio::time::timeout_at(deadline, worker).await;
+    drop(cancel);
+    if tokio::time::Instant::now() >= deadline {
+        return Err(timed_out().into());
+    }
+    result
+        .map_err(|_| timed_out())?
+        .map_err(|_| LocalServerError::Task("control dispatcher stopped".into()))?
+        .ok_or_else(|| timed_out().into())
 }
 
 async fn serve_rejected_connection<S>(mut stream: S) -> Result<(), LocalServerError>
@@ -460,7 +536,8 @@ where
         write_object(&mut stream, &response),
     )
     .await
-    .map_err(|_| LocalProtocolError::Io("response write deadline exceeded".into()))??;
+    .map_err(|_| LocalProtocolError::Deadline("response_write_timeout"))?
+    .map_err(|_| LocalServerError::ResponseDelivery)?;
     Ok(())
 }
 
@@ -808,6 +885,38 @@ mod tests {
         shutdown.send(()).expect("shutdown receiver");
         task.await.expect("server task").expect("server shutdown");
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn blocked_precommit_work_cannot_hold_a_timed_out_socket() {
+        let (started, running) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marker = Arc::clone(&published);
+        let mut started = Some(started);
+        let dispatcher = Arc::new(Mutex::new(move |request: RequestEnvelope| {
+            started.take().unwrap().send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(5)).unwrap();
+            if !pathchord_core::management::local_commit_expired() {
+                marker.store(true, Ordering::SeqCst);
+            }
+            success_response(request)
+        }));
+        let task = tokio::spawn(dispatch_until(
+            Arc::clone(&dispatcher),
+            request("patch", &[], json!({})),
+            tokio::time::Instant::now() + Duration::from_secs(1),
+        ));
+        running.await.unwrap();
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(LocalServerError::Protocol(LocalProtocolError::Deadline(
+                "dispatcher_timeout"
+            )))
+        ));
+        release.send(()).unwrap();
+        drop(dispatcher.lock().await);
+        assert!(!published.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

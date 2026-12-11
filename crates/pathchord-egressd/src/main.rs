@@ -240,17 +240,30 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
             let restart_required = Arc::clone(&restart_required);
             async move {
                 let snapshot = node.snapshot().map_err(|error| error.to_string())?;
+                let sample = node.status_sample();
+                let capacity_available = matches!(sample.capacity_state, pathchord_core::CapacityState::Measured | pathchord_core::CapacityState::Provisional);
                 let activity = node
                     .authorization_activity()
                     .map_err(|error| error.to_string())?;
                 Ok(serde_json::json!({
                     "running": snapshot.running,
+                    "egress": {
+                        "configured_capacity_bps": sample.configured_capacity_bps,
+                        "effective_capacity_bps": capacity_available.then_some(sample.effective_capacity_bps),
+                        "current_wire_rate_bps": sample.current_wire_rate_bps,
+                        "capacity_state": format!("{:?}", sample.capacity_state).to_ascii_lowercase(),
+                        "admission_allowed": sample.admission_allowed,
+                        "admission_reason": format!("{:?}", sample.admission_reason).to_ascii_lowercase(),
+                        "service_state": format!("{:?}", sample.service_state).to_ascii_lowercase(),
+                        "replication_allowance_bps": sample.replication_allowance_bps,
+                    },
                     "local_addr": snapshot.local_addr.to_string(),
                     "local_addrs": snapshot.local_addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
                     "listeners": snapshot.listeners.iter().map(|listener| serde_json::json!({
                         "endpoint_index": listener.endpoint_index,
                         "state": listener.state,
                         "failure_reason": listener.failure_reason,
+                        "accepts": listener.accepts, "failures": listener.failures,
                     })).collect::<Vec<_>>(),
                     "accepted_paths": snapshot.accepted_paths,
                     "admitted_paths": snapshot.admitted_paths,
@@ -276,17 +289,26 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
         .with_resources_hook(move || {
             let node = Arc::clone(&resources_node);
             async move {
-                let (path_metrics, stream_metrics) = node
-                    .management_resources()
+                let resources = node
+                    .management_resource_snapshot()
                     .map_err(|error| error.to_string())?;
                 Ok(serde_json::json!({
-                    "path_metrics": path_metrics,
-                    "stream_metrics": stream_metrics
+                    "path_metrics": resources.paths,
+                    "stream_metrics": resources.streams,
+                    "session_metrics": resources.sessions
                 }))
             }
         });
 
-    let server = LocalControlServer::bind(args.control_socket, dispatcher)?;
+    let server =
+        LocalControlServer::bind(args.control_socket, dispatcher)?.with_diagnostics(|reason| {
+            log_service_event(
+                DiagnosticRole::Egress,
+                DiagnosticLevel::Warn,
+                "control_request_failed",
+                Some(reason),
+            )
+        });
     let web_dispatcher = server.shared_dispatcher();
     let web_gateway = match args.web_bind {
         Some(bind) => Some(

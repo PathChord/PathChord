@@ -13,6 +13,7 @@ orion.workspace = true
 prost.workspace = true
 regex.workspace = true
 serde.workspace = true
+noyalib = "=0.0.64"
 serde_yaml.workspace = true
 thiserror.workspace = true
 url.workspace = true

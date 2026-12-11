@@ -59,6 +59,7 @@ pub struct PathAttribution {
     pub transit_subscription_id: Option<String>,
     pub transit_protocol: Option<String>,
     pub egress_endpoint_index: Option<usize>,
+    pub establishment_ms: Option<u64>,
 }
 
 impl PathAttribution {

@@ -169,12 +169,27 @@ pub enum CompileError {
     InvalidSourceNetwork { rule_id: String, network: String },
     #[error("rule {rule_id} contains an empty selector")]
     EmptySelector { rule_id: String },
-    #[error("geodata database {database} {reason}")]
+    #[error("geodata database {database}{set_label} {reason}", set_label = set.as_ref().map(|s| format!(" set {s}")).unwrap_or_default())]
     InvalidGeodata {
         database: String,
         set: Option<String>,
         reason: &'static str,
     },
+    #[error("geodata database {database}{set_label} exceeds a geodata resource limit", set_label = set.as_ref().map(|s| format!(" set {s}")).unwrap_or_default())]
+    GeodataLimit {
+        database: String,
+        set: Option<String>,
+    },
+}
+
+impl CompileError {
+    pub fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::GeodataLimit { .. } => "CONFIG_GEODATA_LIMIT",
+            Self::InvalidGeodata { .. } => "CONFIG_GEODATA_INVALID",
+            _ => "CONFIG_COMPILE_ERROR",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -355,10 +370,13 @@ fn geodata_error(database: &str, set: Option<&str>, reason: &'static str) -> Com
     }
 }
 
-fn geodata_failure_reason(error: &GeodataError) -> &'static str {
-    match error {
+fn geodata_decode_error(database: &str, set: Option<&str>, error: &GeodataError) -> CompileError {
+    let reason = match error {
         GeodataError::DatabaseTooLarge | GeodataError::LimitExceeded(_) => {
-            "exceeds a geodata resource limit"
+            return CompileError::GeodataLimit {
+                database: database.to_owned(),
+                set: set.map(str::to_owned),
+            };
         }
         GeodataError::Malformed => "contains malformed or unsupported geodata",
         GeodataError::DuplicateSet(_) => "contains duplicate geodata sets",
@@ -367,7 +385,8 @@ fn geodata_failure_reason(error: &GeodataError) -> &'static str {
         GeodataError::UnknownAttribute { .. } => "does not contain the referenced attribute",
         GeodataError::UnsupportedAttribute { .. } => "contains an unsupported attribute",
         GeodataError::InvalidRegex(_) => "contains an unsupported regular expression",
-    }
+    };
+    geodata_error(database, set, reason)
 }
 
 /// Resolve the containing directory to a stable watch target, while keeping
@@ -413,7 +432,10 @@ fn read_geodata(path: &Path, database: &str) -> Result<Vec<u8>, CompileError> {
         return Err(error());
     }
     if before.len() > MAX_DATABASE_BYTES as u64 {
-        return Err(geodata_error(database, None, "exceeds the file limit"));
+        return Err(CompileError::GeodataLimit {
+            database: database.to_owned(),
+            set: None,
+        });
     }
     let file = std::fs::File::open(path).map_err(|_| error())?;
     let opened = file.metadata().map_err(|_| error())?;
@@ -424,7 +446,10 @@ fn read_geodata(path: &Path, database: &str) -> Result<Vec<u8>, CompileError> {
     let mut reader = file.take(MAX_DATABASE_BYTES as u64 + 1);
     reader.read_to_end(&mut bytes).map_err(|_| error())?;
     if bytes.len() > MAX_DATABASE_BYTES {
-        return Err(geodata_error(database, None, "exceeds the file limit"));
+        return Err(CompileError::GeodataLimit {
+            database: database.to_owned(),
+            set: None,
+        });
     }
     let after_handle = reader.into_inner().metadata().map_err(|_| error())?;
     let after_path = std::fs::symlink_metadata(path).map_err(|_| error())?;
@@ -475,13 +500,11 @@ impl CompiledGeodata {
                 digest.as_ref().try_into().expect("SHA-256 length"),
             );
             let data = GeoSiteDatabase::decode(&bytes)
-                .map_err(|error| geodata_error(id, None, geodata_failure_reason(&error)))?;
+                .map_err(|error| geodata_decode_error(id, None, &error))?;
             for set in sets {
                 let matcher = data
                     .compile_with_budget(set, &mut budget)
-                    .map_err(|error| {
-                        geodata_error(id, Some(set), geodata_failure_reason(&error))
-                    })?;
+                    .map_err(|error| geodata_decode_error(id, Some(set), &error))?;
                 result
                     .sites
                     .insert((database.id.namespace().to_owned(), set.clone()), matcher);
@@ -501,13 +524,11 @@ impl CompiledGeodata {
                 digest.as_ref().try_into().expect("SHA-256 length"),
             );
             let data = GeoIpDatabase::decode(&bytes)
-                .map_err(|error| geodata_error(id, None, geodata_failure_reason(&error)))?;
+                .map_err(|error| geodata_decode_error(id, None, &error))?;
             for set in sets {
                 let matcher = data
                     .compile_with_budget(set, &mut budget)
-                    .map_err(|error| {
-                        geodata_error(id, Some(set), geodata_failure_reason(&error))
-                    })?;
+                    .map_err(|error| geodata_decode_error(id, Some(set), &error))?;
                 result
                     .ips
                     .insert((database.id.namespace().to_owned(), set.clone()), matcher);

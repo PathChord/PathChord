@@ -90,12 +90,17 @@ Authorization management SHALL remain Egress-local, use its owning durable store
 
 ### Requirement: Local request stages are time-bounded
 
-The Unix socket and Named Pipe adapters SHALL bound prefix read, envelope read, dispatcher execution, and response write. A timeout SHALL close the connection, release its request permit, publish a sanitized diagnostic, and publish no mutation.
+Unix socket and Named Pipe adapters SHALL bound prefix reads, payload reads, dispatch and response writes. A deadline SHALL close the connection, release its permit and emit a sanitized diagnostic. A deadline before durable commit SHALL publish no mutation. A lost response after commit SHALL allow idempotent recovery at the original endpoint.
 
 #### Scenario: A client sends a partial length prefix
 
 - **WHEN** a local client stops sending before a complete canonical length prefix arrives
 - **THEN** the adapter times out and releases the concurrency slot without blocking later management requests
+
+#### Scenario: Mutation response is lost after commit
+
+- **WHEN** the service durably commits a mutation and response delivery fails
+- **THEN** the client can inspect the resource or replay the same request, including its original generation precondition, to the same endpoint and recover the outcome without applying a second change
 
 ### Requirement: Local resource exhaustion is typed
 
@@ -550,7 +555,9 @@ a retry hint, and publishes no mutation.
 Unix socket and Named Pipe request handling MUST apply independent bounded
 deadlines to length-prefix read, envelope/payload read, dispatcher execution,
 and response write. A deadline closes the connection, releases its concurrency
-permit, emits a sanitized diagnostic, and publishes no mutation.
+permit and emits a sanitized diagnostic. Mutation visibility follows the durable
+commit boundary. Clients recovering an uncertain result use the original endpoint,
+actor, request ID, body, and generation precondition.
 
 ### REST and SSE contract
 

@@ -195,6 +195,9 @@ reads the Egress ID and current authorization generation from the selected
 service. Explicit `--egress-id` and `--expected-generation` remain available.
 Review a generation conflict before retrying. Revocation and deletion prompt
 for confirmation. Use `--yes` for unattended operations.
+After an uncertain response, inspect the resource or repeat the original mutation
+with the same arguments, the reported socket, and `--retry-request REQUEST_ID:GENERATION`.
+The retry uses the original idempotency key and generation precondition.
 
 ```sh
 pathchordctl --socket /tmp/pathchord-egress.sock enroll add \

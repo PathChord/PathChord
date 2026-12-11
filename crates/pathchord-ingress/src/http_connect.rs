@@ -140,6 +140,9 @@ impl HttpConnectListener {
             return Err(reject(reader, "malformed HTTP proxy request line").await);
         }
         let authority = authority.expect("checked above");
+        if authority.contains('#') {
+            return Err(reject(reader, "HTTP request target contains a fragment").await);
+        }
         let is_connect = method == Some("CONNECT");
         let target = match if is_connect {
             parse_authority(authority)
@@ -361,11 +364,23 @@ pub(crate) fn parse_authority(authority: &str) -> Result<TargetEndpoint, String>
     if host.len() > 255 {
         return Err("CONNECT authority host is too long".to_owned());
     }
+    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("CONNECT authority port is invalid".to_owned());
+    }
     let port = port
         .parse::<u16>()
         .map_err(|_| "CONNECT authority port is invalid".to_owned())?;
     if port == 0 {
         return Err("CONNECT authority port must be non-zero".to_owned());
+    }
+    if !bracketed
+        && host.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(byte, b'@' | b'/' | b'\\' | b'#' | b'?' | b'[' | b']' | b'%')
+        })
+    {
+        return Err("invalid CONNECT authority hostname".to_owned());
     }
     let host = if let Ok(address) = host.parse::<IpAddr>() {
         TargetHost::Ip(address)
@@ -389,7 +404,7 @@ async fn reject_policy<S>(mut stream: S, reason: &str) -> ListenerError
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = stream.write_all(BAD_REQUEST_RESPONSE).await;
+    let _ = stream.write_all(crate::flow::HTTP_FORBIDDEN).await;
     let _ = stream.flush().await;
     crate::listener_rejection::finish(&mut stream).await;
     ListenerError::Policy(reason.to_owned())
@@ -538,7 +553,7 @@ mod tests {
             .unwrap();
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
-        assert!(response.starts_with(b"HTTP/1.1 400"));
+        assert!(response.starts_with(b"HTTP/1.1 403"));
         assert!(matches!(task.await.unwrap(), Err(ListenerError::Policy(_))));
     }
 
@@ -685,6 +700,7 @@ mod tests {
     fn rejects_invalid_authority() {
         assert!(parse_authority("example.com").is_err());
         assert!(parse_authority("example.com:0").is_err());
+        assert!(parse_authority("example.com:+80").is_err());
         assert!(parse_authority("[2001:db8::1]").is_err());
         assert!(SocketAddr::from_str("127.0.0.1:1").is_ok());
     }

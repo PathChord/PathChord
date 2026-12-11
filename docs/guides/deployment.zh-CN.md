@@ -157,6 +157,8 @@ pathchord-egressd --egress-id exit --identity egress.key.json \
 
 在 Egress 主机上登记独立核验过的 Ingress 公钥。CLI 从所选服务读取 Egress ID 和当前授权代次。
 也可以显式传入 `--egress-id` 和 `--expected-generation`。代次冲突后请先检查再重试。
+如果响应结果未知，可以查询资源，或用原参数、提示中的 socket 和
+`--retry-request REQUEST_ID:GENERATION` 重试。重试沿用原请求的幂等键和代次前置条件。
 撤销和删除会要求确认。无人值守时可传入 `--yes`。
 
 ```sh

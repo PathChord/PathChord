@@ -89,12 +89,17 @@
 
 ### Requirement: Local request stages are time-bounded
 
-Unix socket 和 Named Pipe 适配器 SHALL 分别限制前缀读取、envelope/payload 读取、dispatcher 执行和响应写入。超时 SHALL 关闭连接、释放 request permit、发布脱敏诊断且不得产生 mutation。
+Unix socket 和 Named Pipe 适配器 SHALL 分别限制前缀读取、envelope/payload 读取、dispatcher 执行和响应写入。超时 SHALL 关闭连接、释放 request permit 并发布脱敏诊断。持久提交前到期 SHALL 不产生变更。提交后响应丢失时，客户端看到的结果 SHALL 为未知。同一 actor 向原端点以相同请求 ID 重试相同变更，SHALL 得到已提交的结果且不得重复执行。
 
 #### Scenario: A client sends a partial length prefix
 
 - **WHEN** 本地客户端在完整规范长度前缀到达前停止发送
 - **THEN** 适配器超时并释放并发槽位，不阻塞后续管理请求
+
+#### Scenario: Mutation response is lost after commit
+
+- **WHEN** 服务已持久提交变更但响应交付失败
+- **THEN** 客户端可以查询资源，或向原端点重放带原代次前置条件的同一请求，取回结果且不重复变更
 
 ### Requirement: Local resource exhaustion is typed
 
@@ -483,6 +488,10 @@ target_resource, expected_generation, applied_generation, result, reason
 本地服务和 Web Gateway 必须限制每个 actor 及全局并发请求数、封装/请求/响应大小、刷新频率
 和工作器数量、SSE 连接数和重放积压、分页大小、label/tag 基数以及键和值长度。超限返回
 `RESOURCE_LIMIT`/HTTP `429` 并附带重试提示，且不得发布任何变更。
+
+Unix socket 和 Named Pipe 分别限制长度前缀读取、载荷读取、调度执行和响应写入的时限。
+超时关闭连接、释放并发槽并产生脱敏诊断。变更的可见性以持久提交点为界。
+结果未知时，客户端重试使用相同端点、actor、请求 ID、请求体和原代次前置条件。
 
 ### REST 和 SSE 合同
 

@@ -1,6 +1,6 @@
 //! Transport-independent local management envelopes and framing.
 
-use std::fmt;
+use std::{cell::Cell, fmt, future::Future, time::Instant};
 
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
@@ -9,6 +9,68 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{VarIntError, decode_varint, encode_varint};
+
+thread_local! {
+    static COMMIT_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Runs each poll of a local dispatch with its commit deadline. Synchronous
+/// stores can check it immediately before committing even if lock acquisition
+/// or SQLite writes occupied the worker across the transport deadline.
+pub async fn dispatch_with_deadline<T>(deadline: Instant, dispatch: impl Future<Output = T>) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMMIT_DEADLINE.set(self.0);
+        }
+    }
+    let mut dispatch = std::pin::pin!(dispatch);
+    let mut pending = Some(deadline);
+    std::future::poll_fn(|context| {
+        let _restore = Restore(COMMIT_DEADLINE.replace(pending));
+        let outcome = dispatch.as_mut().poll(context);
+        pending = COMMIT_DEADLINE.get();
+        outcome
+    })
+    .await
+}
+
+/// No deadline applies to background writers, completed transaction cleanup,
+/// or requests made through another transport.
+pub fn local_commit_expired() -> bool {
+    COMMIT_DEADLINE
+        .get()
+        .is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+/// The mutation receipt is durable. The same dispatch may finish recording
+/// its response and audit even if the client deadline has now elapsed.
+pub fn local_commit_completed() {
+    COMMIT_DEADLINE.set(None);
+}
+
+/// Orders bounded scalar fields in typed management queries. Nulls sort first.
+pub fn compare_resource_values(left: Option<&Value>, right: Option<&Value>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (Some(Value::Number(left)), Some(Value::Number(right))) => {
+            match (left.as_u64(), right.as_u64(), left.as_i64(), right.as_i64()) {
+                (Some(a), Some(b), _, _) => a.cmp(&b),
+                (_, _, Some(a), Some(b)) => a.cmp(&b),
+                _ => left
+                    .as_f64()
+                    .partial_cmp(&right.as_f64())
+                    .unwrap_or(Ordering::Equal),
+            }
+        }
+        (Some(Value::String(left)), Some(Value::String(right))) => left.cmp(right),
+        (Some(Value::Bool(left)), Some(Value::Bool(right))) => left.cmp(right),
+        (None | Some(Value::Null), None | Some(Value::Null)) => Ordering::Equal,
+        (None | Some(Value::Null), _) => Ordering::Less,
+        (_, None | Some(Value::Null)) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
 
 /// Maximum number of UTF-8 JSON bytes in one management envelope.
 pub const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
@@ -34,6 +96,8 @@ pub enum LocalProtocolError {
     NotObject,
     #[error("local envelope JSON is invalid: {0}")]
     Json(String),
+    #[error("local protocol deadline exceeded: {0}")]
+    Deadline(&'static str),
     #[error("local protocol I/O failed: {0}")]
     Io(String),
 }

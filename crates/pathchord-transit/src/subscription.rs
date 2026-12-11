@@ -31,6 +31,7 @@ pub const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SUBSCRIPTION_NODES: usize = 10_000;
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const CACHE_ENVELOPE_VERSION: u8 = 4;
+const AUTO_LINE_FORMAT_VERSION: u8 = 1;
 const CACHE_INCOMPATIBLE_CODE: &str = "cache_incompatible";
 const MAX_BACKOFF_SECONDS: u64 = 3_600;
 
@@ -1303,6 +1304,29 @@ impl SubscriptionManager {
             }
             Some(_) => {}
         }
+        // Before positional Loon detection, auto could cache Loon nodes as
+        // failed Surge imports. Normalized entries lack their original fields.
+        if config.source.source_type == SubscriptionSourceType::Auto
+            && cached.auto_line_format_version != Some(AUTO_LINE_FORMAT_VERSION)
+            && cached.nodes.iter().any(|node| {
+                node.config
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.source_type == "surge")
+                    && !import::loon_credential_fields(&node.protocol).is_empty()
+                    && node.diagnostic.as_ref().is_some_and(|diagnostic| {
+                        diagnostic.code == NodeUnavailableReason::InvalidNode
+                            || diagnostic
+                                .fields
+                                .iter()
+                                .any(|field| field == "positional_parameter")
+                    })
+            })
+        {
+            return Ok(CacheLoadOutcome::Incompatible {
+                code: CACHE_INCOMPATIBLE_CODE,
+            });
+        }
         let now = unix_seconds()?;
         if now.saturating_sub(cached.published_at_unix_seconds) > cache.max_age_seconds {
             return Ok(CacheLoadOutcome::Expired);
@@ -1655,6 +1679,8 @@ impl SubscriptionManager {
             .collect();
         let envelope = CacheEnvelope {
             version: CACHE_ENVELOPE_VERSION,
+            auto_line_format_version: (config.source.source_type == SubscriptionSourceType::Auto)
+                .then_some(AUTO_LINE_FORMAT_VERSION),
             published_at_unix_seconds: unix_seconds()?,
             subscription_id: config.id.clone(),
             source_fingerprint: Some(subscription_source_fingerprint(config)),
@@ -1692,6 +1718,8 @@ struct PendingSubscriptionNodes {
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheEnvelope {
     version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_line_format_version: Option<u8>,
     published_at_unix_seconds: u64,
     subscription_id: SubscriptionId,
     #[serde(default)]
@@ -2821,6 +2849,82 @@ proxies:
         assert_eq!(
             expired.load_cache(&subscription).await.unwrap(),
             CacheLoadOutcome::Expired
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_auto_loon_cache_requires_source_refresh() {
+        let directory = temp_directory("auto-loon-cache");
+        let cache = SubscriptionCache {
+            path: "auto.snapshot".into(),
+            max_age_seconds: 3600,
+        };
+        let explicit = config(SubscriptionSourceType::Surge, Some(cache.clone()));
+        let auto = config(SubscriptionSourceType::Auto, Some(cache.clone()));
+        let path = directory.join(&cache.path);
+        let source = b"[Proxy]\nGood = http, proxy.test, 80\nSS = Shadowsocks, proxy.test, 8388, aes-256-gcm, old-password";
+        let mut manager = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new([
+                Ok(source.to_vec()),
+                Ok(source.to_vec()),
+            ])),
+            &directory,
+            BTreeSet::from(["ss".into()]),
+        );
+        // Explicit Surge still uses the original parser. Its normalized rows
+        // reproduce the previous automatic detector's cache contents.
+        assert!(matches!(
+            manager.refresh(&explicit).await,
+            RefreshOutcome::Published { .. }
+        ));
+        assert!(matches!(
+            manager.load_cache(&explicit).await.unwrap(),
+            CacheLoadOutcome::Loaded { .. }
+        ));
+        let mut stored: CacheEnvelope =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(stored.auto_line_format_version.is_none());
+        let rejected = stored.nodes.pop().unwrap();
+        assert!(rejected.diagnostic.is_some());
+        stored.source_fingerprint = Some(subscription_source_fingerprint(&auto));
+        assert!(stored.nodes.iter().all(|node| node.diagnostic.is_none()));
+        atomic_write(&path, serde_json::to_vec(&stored).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager.load_cache(&auto).await.unwrap(),
+            CacheLoadOutcome::Loaded { .. }
+        ));
+        stored.nodes.push(rejected);
+        atomic_write(&path, serde_json::to_vec(&stored).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.load_cache(&auto).await.unwrap(),
+            CacheLoadOutcome::Incompatible {
+                code: CACHE_INCOMPATIBLE_CODE
+            }
+        );
+        assert!(matches!(
+            manager.refresh(&auto).await,
+            RefreshOutcome::Published { .. }
+        ));
+        assert!(matches!(
+            manager.load_cache(&auto).await.unwrap(),
+            CacheLoadOutcome::Loaded { .. }
+        ));
+        let refreshed: CacheEnvelope =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            refreshed.auto_line_format_version,
+            Some(AUTO_LINE_FORMAT_VERSION)
+        );
+        assert!(
+            refreshed
+                .nodes
+                .iter()
+                .all(|node| node.diagnostic.is_none()
+                    && node.config.labels["source.format"] == "loon")
         );
     }
 

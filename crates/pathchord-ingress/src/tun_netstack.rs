@@ -925,7 +925,7 @@ async fn run_udp_association(args: UdpAssociationArgs) -> Result<(), TunFlowRunt
                 handle.close().await.map_err(|error| TunFlowRuntimeError::Task(error.to_string()))?;
                 return Ok(());
             }
-            request = requests.recv() => {
+            request = requests.recv(), if handle.can_send() => {
                 let Some(request) = request else {
                     handle.close().await.map_err(|error| TunFlowRuntimeError::Task(error.to_string()))?;
                     return Ok(());

@@ -266,6 +266,8 @@ fn migrate_audit_schema(connection: &Connection) -> Result<(), IngressControlSto
 
 #[derive(Debug, Error)]
 pub enum IngressControlStoreError {
+    #[error("local control commit deadline expired")]
+    Deadline,
     #[error("Ingress control SQLite operation failed")]
     Sql(#[from] rusqlite::Error),
     #[error("Ingress control state contains an invalid field")]
@@ -795,7 +797,15 @@ impl IngressControlStore {
     }
 
     pub(crate) fn commit(&self, state: StoreCommit<'_>) -> Result<(), IngressControlStoreError> {
-        self.write_transaction(|transaction| state.write(transaction))
+        self.write_transaction(|transaction| {
+            state.write(transaction)?;
+            if pathchord_core::management::local_commit_expired() {
+                return Err(IngressControlStoreError::Deadline);
+            }
+            Ok(())
+        })?;
+        pathchord_core::management::local_commit_completed();
+        Ok(())
     }
 
     pub fn audit_count(&self) -> Result<u64, IngressControlStoreError> {

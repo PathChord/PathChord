@@ -289,9 +289,9 @@ pub(super) fn normalize(
         SubscriptionSourceType::Sip008 => ("sip008", sip008(body)?),
         SubscriptionSourceType::Uri => ("uri", uris(body)?),
         SubscriptionSourceType::SingBox => ("sing_box", sing_box(body)?),
-        SubscriptionSourceType::Surge => ("surge", lines(body, "surge")?),
-        SubscriptionSourceType::Quantumult => ("quantumult", lines(body, "quantumult")?),
-        SubscriptionSourceType::Loon => ("loon", lines(body, "loon")?),
+        SubscriptionSourceType::Surge => lines(body, "surge")?,
+        SubscriptionSourceType::Quantumult => lines(body, "quantumult")?,
+        SubscriptionSourceType::Loon => lines(body, "loon")?,
         SubscriptionSourceType::Auto => detect(body)?,
     };
     if nodes.len() > MAX_SUBSCRIPTION_NODES {
@@ -349,10 +349,10 @@ fn detect(body: &[u8]) -> Result<(&'static str, Vec<Node>), SubscriptionError> {
         .lines()
         .any(|line| line.trim() == "[Proxy]" || line.trim() == "[proxy]")
     {
-        return Ok(("surge", lines(body, "surge")?));
+        return lines(body, "auto");
     }
     if text.lines().any(|line| line.trim() == "[server_local]") {
-        return Ok(("quantumult", lines(body, "quantumult")?));
+        return lines(body, "quantumult");
     }
     if text.contains("://")
         || decode_base64(text)
@@ -364,7 +364,7 @@ fn detect(body: &[u8]) -> Result<(&'static str, Vec<Node>), SubscriptionError> {
         .lines()
         .any(|line| line.contains('=') && line.contains(','))
     {
-        return Ok(("surge", lines(body, "surge")?));
+        return lines(body, "auto");
     }
     Err(malformed("auto"))
 }
@@ -2245,7 +2245,10 @@ fn split_csv(line: &str) -> Option<Vec<String>> {
     Some(fields)
 }
 
-fn lines(body: &[u8], format: &'static str) -> Result<Vec<Node>, SubscriptionError> {
+fn lines(
+    body: &[u8],
+    format: &'static str,
+) -> Result<(&'static str, Vec<Node>), SubscriptionError> {
     let text = std::str::from_utf8(body).map_err(|_| malformed(format))?;
     let has_sections = text.lines().any(|line| line.trim().starts_with('['));
     let mut enabled = !has_sections;
@@ -2274,11 +2277,40 @@ fn lines(body: &[u8], format: &'static str) -> Result<Vec<Node>, SubscriptionErr
     if candidates.is_empty() {
         return Err(malformed(format));
     }
-    Ok(candidates
+    // Surge and Loon share the [Proxy] section name. Positional credentials
+    // distinguish Loon in both bare lists and complete configuration files.
+    let format = if format == "auto" {
+        if candidates.iter().any(|line| {
+            line.split_once('=')
+                .and_then(|(_, value)| split_csv(value))
+                .is_some_and(|fields| {
+                    fields.get(3).is_some_and(|value| !value.contains('='))
+                        && !loon_credential_fields(&canonical_protocol(&fields[0])).is_empty()
+                })
+        }) {
+            "loon"
+        } else {
+            "surge"
+        }
+    } else {
+        format
+    };
+    let nodes = candidates
         .into_iter()
         .enumerate()
         .map(|(index, line)| line_node(line, format, index))
-        .collect())
+        .collect();
+    Ok((format, nodes))
+}
+
+pub(super) fn loon_credential_fields(protocol: &str) -> &'static [&'static str] {
+    match protocol {
+        "ss" => &["cipher", "password"],
+        "http" | "https" | "socks5" => &["username", "password"],
+        "trojan" | "hysteria2" => &["password"],
+        "vmess" | "vless" | "xtls" => &["uuid"],
+        _ => &[],
+    }
 }
 
 fn line_node(line: &str, format: &str, index: usize) -> Node {
@@ -2318,13 +2350,7 @@ fn line_node(line: &str, format: &str, index: usize) -> Node {
             .and_then(|value| value.parse().ok())
             .unwrap_or_default();
         if format == "loon" && parts.get(3).is_some_and(|field| !field.contains('=')) {
-            let names: &[&str] = match node.protocol.as_str() {
-                "ss" => &["cipher", "password"],
-                "http" | "https" | "socks5" => &["username", "password"],
-                "trojan" | "hysteria2" => &["password"],
-                "vmess" | "vless" | "xtls" => &["uuid"],
-                _ => &[],
-            };
+            let names = loon_credential_fields(&node.protocol);
             for (offset, name) in names.iter().enumerate() {
                 if let Some(value) = parts.get(3 + offset) {
                     fields.insert((*name).to_owned(), Value::String(value.clone()));

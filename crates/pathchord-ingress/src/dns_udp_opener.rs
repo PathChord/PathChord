@@ -57,20 +57,26 @@ struct DnsUdpHandle {
 
 #[async_trait]
 impl UdpFlowHandle for DnsUdpHandle {
+    fn can_send(&self) -> bool {
+        self.responses_tx.capacity() > 0
+    }
+
     async fn send(&mut self, payload: Vec<u8>) -> Result<(), UdpFlowError> {
+        let slot = self
+            .responses_tx
+            .try_reserve()
+            .map_err(|_| UdpFlowError::ResponseQueueFull)?;
         let response = match self.dns.resolve(&payload).await {
             Ok(response) => response,
             Err(DnsError::MalformedQuery) => {
-                return Err(UdpFlowError::Task("DNS query is malformed".to_owned()));
+                return Err(UdpFlowError::Protocol("DNS query is malformed".to_owned()));
             }
             Err(error) => servfail_response(&payload).map_err(|_| {
                 UdpFlowError::Task(format!("DNS failure could not be encoded: {error}"))
             })?,
         };
-        self.responses_tx
-            .send(response)
-            .await
-            .map_err(|_| UdpFlowError::Task("DNS response queue is closed".to_owned()))
+        slot.send(response);
+        Ok(())
     }
 
     async fn receive(&mut self) -> Option<Vec<u8>> {
@@ -200,6 +206,31 @@ mod tests {
         let response = Message::from_vec(&handle.receive().await.unwrap()).unwrap();
         assert_eq!(response.metadata.response_code, ResponseCode::Refused);
         assert_eq!(response.metadata.id, 7);
+    }
+
+    #[tokio::test]
+    async fn full_response_queue_drains_before_accepting_another_query() {
+        let dns = Arc::new(
+            DnsRuntime::new(
+                policy(DnsRoute::Blocked, DnsBlockedResponse::Refused),
+                DnsAdapters::default(),
+            )
+            .unwrap(),
+        );
+        let opener = DnsAwareUdpFlowOpener::new(dns, Arc::new(RejectDelegate));
+        let mut handle = opener.open_udp(&context(53)).await.unwrap();
+        for _ in 0..8 {
+            assert!(handle.can_send());
+            handle.send(query()).await.unwrap();
+        }
+        assert!(!handle.can_send());
+        assert_eq!(
+            handle.send(query()).await,
+            Err(UdpFlowError::ResponseQueueFull)
+        );
+        assert!(handle.receive().await.is_some());
+        assert!(handle.can_send());
+        handle.send(query()).await.unwrap();
     }
 
     #[tokio::test]
