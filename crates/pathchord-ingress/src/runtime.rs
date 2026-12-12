@@ -83,7 +83,7 @@ pub enum ListenerRuntimeEvent {
     ConnectionFailed {
         listener_id: ListenerId,
         connection_id: Option<String>,
-        error: String,
+        error: crate::ListenerFailure,
     },
     ListenerFailed {
         listener_id: ListenerId,
@@ -673,7 +673,7 @@ where
                                 ListenerRuntimeEvent::ConnectionFailed {
                                     listener_id: flow_listener_id.clone(),
                                     connection_id: Some(flow_connection_id.clone()),
-                                    error: error.to_string(),
+                                    error: error.into(),
                                 },
                             )
                             .await;
@@ -752,7 +752,11 @@ async fn drain_completed_flows(
                 ListenerRuntimeEvent::ConnectionFailed {
                     listener_id: listener_id.clone(),
                     connection_id: None,
-                    error: error.to_string(),
+                    error: crate::ListenerFailure::new(if error.is_cancelled() {
+                        "task_cancelled"
+                    } else {
+                        "task_panicked"
+                    }),
                 },
             )
             .await;

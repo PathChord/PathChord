@@ -102,6 +102,21 @@ Session and Path IDs. Ingress includes the Transit Proxy ID, display name,
 subscription ID, protocol, and chosen Egress endpoint index when available.
 Egress can identify its local listener index.
 
+For a slow download, match DEBUG `stream_progress` samples on both roles by
+`session_id` and `stream_id`. Samples are at least one second apart. Compare
+the Egress sender's contiguous ACK prefix and dispatch limit with the Ingress
+receiver's delivered offset and peak reorder buffer since the last sample.
+The cumulative microsecond counters `read_us`, `window_wait_us` and
+`budget_wait_us` measure completed reads, waits for dispatch credit and
+send reservations respectively. A wait still in progress appears only after
+it completes. Compare deltas over the same Stream. A full window alone
+does not identify the slow Path.
+
+For interrupted transfers, check WARN `stream_reset` for the initiating side,
+reason and I/O error kind, then check `path_error` and listener failures.
+A peer reset can propagate as a local connection reset. A missing peer
+reason or an unrecognized reason cannot establish the original cause.
+
 JSON records go to stderr. The process exposes `log_drops` in its diagnostic
 summary and emits `diagnostic_log_loss` when the sink can report queue loss.
 The service's log manager controls retention. Detailed logs contain metadata

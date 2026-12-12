@@ -89,6 +89,18 @@ DEBUG 记录监听器、策略和 DNS 的处理结果、订阅刷新、Path 建�
 ID 关联两端记录。Ingress 在信息可用时包含 Transit Proxy ID、显示名、
 订阅 ID、协议和选中的 Egress 端点索引。Egress 可以标识本地监听器索引。
 
+下载缓慢时，用 `session_id` 和 `stream_id` 对齐两端 DEBUG 级别的
+`stream_progress` 采样。采样间隔至少一秒。将 Egress 发送侧的连续 ACK
+边界和发送上限与 Ingress 接收侧的连续交付偏移及本次采样区间内的乱序
+缓冲峰值对照。累计微秒计数器 `read_us`、`window_wait_us` 和
+`budget_wait_us` 分别记录已完成的读取、等待发送窗口和预留发送额度的耗时。
+等待结束后才会计入耗时。请在同一 Stream 内比较计数增量。仅凭窗口用满
+无法判断哪条 Path 较慢。
+
+传输中断时，先检查 WARN 级别的 `stream_reset` 中的发起端、原因和 I/O
+错误类型，再检查 `path_error` 和监听器失败记录。对端重置可以传播为本地
+连接重置。若对端原因缺失或无法识别，则无法据此判定最初的触发原因。
+
 JSON 记录输出到 stderr。诊断摘要通过 `log_drops` 报告日志丢弃数，日志
 输出可用时还会发出 `diagnostic_log_loss`。日志保留由服务的日志管理器负责。
 详细日志记录元数据，并省略凭据、密钥、流量正文和对端原始错误文本。

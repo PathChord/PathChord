@@ -1085,8 +1085,14 @@ async fn cancellation_replaces_deferred_controls_without_leaving_a_sequence_gap(
     fill_control_window(&mut actor, &mut peer, id, window).await;
     let flow = SessionControlFlow::Stream(id);
     actor.reset_stream(id, true, Vec::new()).await.unwrap();
-    actor.cancel_flow_local(flow).await.unwrap();
-    actor.cancel_flow_local(flow).await.unwrap();
+    actor
+        .cancel_flow_local(flow, ResetOrigin::Peer)
+        .await
+        .unwrap();
+    actor
+        .cancel_flow_local(flow, ResetOrigin::Peer)
+        .await
+        .unwrap();
     assert!(!apply_receipt(&mut actor, admission.path_id, window as u64 - 1).await);
     let frame = tokio::time::timeout(Duration::from_secs(2), peer.receive_frame())
         .await

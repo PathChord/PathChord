@@ -92,8 +92,8 @@ pub use dns::{
 };
 pub use dns_udp_opener::DnsAwareUdpFlowOpener;
 pub use flow::{
-    FixedTargetDialer, FlowBridgeError, FlowBridgeStats, IngressTargetDialer, TcpFlowOpener,
-    bridge_connection,
+    FixedTargetDialer, FlowBridgeError, FlowBridgeStats, IngressTargetDialer, ListenerFailure,
+    TcpFlowOpener, bridge_connection,
 };
 pub use http_connect::{HttpConnectListener, MAX_HEADER_BYTES as HTTP_MAX_HEADER_BYTES};
 #[cfg(target_os = "linux")]

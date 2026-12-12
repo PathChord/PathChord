@@ -26,12 +26,16 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 mod control_pressure;
+mod failure_diagnostics;
+use failure_diagnostics::ResetOrigin;
 mod path_io;
 #[cfg(test)]
 mod test_path;
 #[cfg(test)]
 use test_path::{TestPath, admit_duplex_pair, attachment, run_egress_session};
+mod flow_diagnostics;
 mod stream_lifetime;
+use flow_diagnostics::{FlowDiagnostics, ReaderWait};
 mod udp_associations;
 
 use path_io::{
@@ -1474,6 +1478,7 @@ struct SendBudget {
 }
 
 struct StreamSendBudget {
+    waits: Option<Arc<ReaderWait>>,
     dispatch_limit: watch::Receiver<u64>,
     session: SendBudget,
     bytes: Arc<Semaphore>,
@@ -1509,6 +1514,7 @@ impl SendBudget {
     // when it produces only short reads or its peer grants no credit.
     fn with_dispatch_limit(&self, dispatch_limit: watch::Receiver<u64>) -> StreamSendBudget {
         StreamSendBudget {
+            waits: None,
             dispatch_limit,
             session: self.clone(),
             bytes: Arc::new(Semaphore::new(self.byte_limit.div_ceil(2))),
@@ -1589,6 +1595,7 @@ struct InboundPermit {
 }
 
 struct ActiveStream {
+    flow: Option<FlowDiagnostics>,
     traffic_class: Option<TrafficClassConfig>,
     demand_key: Option<DemandKey>,
     replication_budget: FlowReplicationBudget,
@@ -1630,13 +1637,16 @@ impl ActiveStream {
     // peer grants extra credit, don't advance more than one reorder window
     // past the oldest gap. Retransmissions can always fill that gap.
     fn dispatch_limit(&self, limits: ProtocolLimits) -> u64 {
-        let prefix = self
-            .acknowledged
-            .first()
-            .filter(|r| r.start == 0)
-            .map_or(0, |r| r.end + 1);
+        let prefix = self.ack_prefix();
         self.remote_receive_limit
             .min(prefix + limits.max_stream_reordering() as u64)
+    }
+
+    fn ack_prefix(&self) -> u64 {
+        self.acknowledged
+            .first()
+            .filter(|r| r.start == 0)
+            .map_or(0, |r| r.end + 1)
     }
 }
 
@@ -2203,6 +2213,7 @@ impl SessionActor {
                             }
                             PathEvent::Failed { path_id, error } => {
                                 if self.remote_closing { return Ok(()); }
+                                self.log_path_error(path_id, "read", &error);
                                 let reason = if matches!(&error, SessionRuntimeError::Io(_)) { PathTerminationReason::ReadError } else { PathTerminationReason::ProtocolError };
                                 if self.retire_path(path_id, false, reason, None).await? {
                                     return Err(error);
@@ -2294,6 +2305,7 @@ impl SessionActor {
             let closed = if error.failed_path().is_some() {
                 self.retire_write_failure(path_id, &error).await?
             } else {
+                self.log_path_error(path_id, "handle_frame", &error);
                 self.retire_path(path_id, false, PathTerminationReason::ProtocolError, None)
                     .await?
             };
@@ -2776,6 +2788,7 @@ impl SessionActor {
         path_id: PathId,
         error: &SessionRuntimeError,
     ) -> Result<bool, SessionRuntimeError> {
+        self.log_path_error(path_id, "write", error);
         self.retire_path(
             path_id,
             false,
@@ -3010,7 +3023,10 @@ impl SessionActor {
                 )?;
                 if now.duration_since(retained.last_sent_at) >= Duration::from_millis(timeout_ms) {
                     if retained.attempts >= MAX_RETRANSMISSION_ATTEMPTS {
-                        exhausted.push(*stream_id);
+                        // Retained chunks are ordered by offset within each Stream.
+                        if exhausted.last().is_none_or(|(id, _, _)| id != stream_id) {
+                            exhausted.push((*stream_id, *offset, timeout_ms));
+                        }
                     } else {
                         due.push((
                             *stream_id,
@@ -3022,9 +3038,9 @@ impl SessionActor {
                 }
             }
         }
-        exhausted.sort_unstable();
-        exhausted.dedup();
-        for stream_id in exhausted {
+        exhausted.sort_unstable_by_key(|(id, _, _)| *id);
+        for (stream_id, offset, timeout_ms) in exhausted {
+            self.log_exhausted_range(stream_id, offset, timeout_ms, now);
             self.reset_stream(
                 stream_id,
                 true,
@@ -3179,6 +3195,9 @@ impl SessionActor {
         let now = Instant::now();
         self.paths_changed = true;
         self.rotate_demand(now);
+        if crate::diagnostics::debug_enabled() {
+            self.log_flow_progress(now);
+        }
         let ingress = matches!(self.role, ActorRole::Ingress);
         let egress = !ingress;
         let mut outgoing = Vec::new();
@@ -3733,7 +3752,10 @@ impl SessionActor {
                         self.note_duplicate_open_path(path_id, &control)?;
                     }
                 }
-                SessionControlEntry::Cancel(cancel) => self.cancel_flow_local(cancel.flow).await?,
+                SessionControlEntry::Cancel(cancel) => {
+                    self.cancel_flow_local(cancel.flow, ResetOrigin::Peer)
+                        .await?
+                }
             }
             self.ack_session_controls(path_id).await?;
             return Ok(false);
@@ -3783,7 +3805,8 @@ impl SessionActor {
             let path = *paths.first().expect("a received control has a Path");
             let close = match entry {
                 SessionControlEntry::Cancel(cancel) => {
-                    self.cancel_flow_local(cancel.flow).await?;
+                    self.cancel_flow_local(cancel.flow, ResetOrigin::Peer)
+                        .await?;
                     false
                 }
                 SessionControlEntry::Control(control) => {
@@ -4372,7 +4395,10 @@ impl SessionActor {
             ActorRole::Ingress => self.limits.max_stream_reordering() as u64,
         };
         let (reader_limit, limit) = watch::channel(remote_receive_limit);
-        let budget = self.send_budget.with_dispatch_limit(limit);
+        let mut budget = self.send_budget.with_dispatch_limit(limit);
+        let flow = (self.diagnostics.is_some() && crate::diagnostics::debug_enabled())
+            .then(FlowDiagnostics::new);
+        budget.waits = flow.as_ref().map(|f| f.waits.clone());
         let chunk_size = self.chunk_size;
         let task = tokio::spawn(run_stream_io(
             stream_id,
@@ -4386,6 +4412,7 @@ impl SessionActor {
         self.streams.insert(
             stream_id,
             ActiveStream {
+                flow,
                 traffic_class,
                 demand_key: None,
                 replication_budget,
@@ -4468,8 +4495,13 @@ impl SessionActor {
                     ActorRole::Egress { .. } => ErrorClass::TargetFailure,
                     ActorRole::Ingress => ErrorClass::PathFailure,
                 };
-                self.reset_stream_with_error(stream_id, true, error, reason.into_bytes())
-                    .await?;
+                self.reset_stream_with_error(
+                    stream_id,
+                    ResetOrigin::Io { operation, kind },
+                    error,
+                    reason.into_bytes(),
+                )
+                .await?;
             }
             StreamEvent::Delivered { stream_id, bytes } => {
                 if let Some(diagnostics) = &self.diagnostics {
@@ -4692,10 +4724,12 @@ impl SessionActor {
     async fn cancel_flow_local(
         &mut self,
         flow: SessionControlFlow,
+        origin: ResetOrigin,
     ) -> Result<(), SessionRuntimeError> {
         self.cancel_pending_flow_controls(flow)?;
         match flow {
             SessionControlFlow::Stream(id) => {
+                self.log_stream_reset(id, origin, ErrorClass::PathFailure, None);
                 self.observe_closed(id, "path_failure", StreamState::Reset);
                 if let Some(pending) = self.pending_ingress.remove(&id) {
                     let _ = pending.reply.send(Err(OpenStreamError::Rejected {
@@ -4753,7 +4787,7 @@ impl SessionActor {
         }
         self.udp.collect_unroutable(unavailable, &mut flows);
         for flow in flows {
-            self.cancel_flow_local(flow).await?;
+            self.cancel_flow_local(flow, ResetOrigin::Local).await?;
         }
         Ok(())
     }
@@ -5055,6 +5089,7 @@ impl SessionActor {
                 }
             }
         };
+        let expected = stream.receive.next_offset();
         let result = stream.receive.insert(data.offset, &data.data)?;
         for (start, end) in missing {
             let part = permit
@@ -5067,6 +5102,11 @@ impl SessionActor {
                 .push(InboundPermit { end, permit: part });
         }
         let next_offset = stream.receive.next_offset();
+        if let Some(flow) = &mut stream.flow {
+            flow.peak_reorder = flow.peak_reorder.max(stream.receive.buffered_bytes());
+            flow.data_frames += 1;
+            flow.out_of_order += u64::from(data.offset > expected);
+        }
         let mut permits = Vec::new();
         let mut remaining = Vec::new();
         for entry in std::mem::take(&mut stream.inbound_permits) {
@@ -5293,7 +5333,7 @@ impl SessionActor {
     }
 
     async fn handle_stream_rst(&mut self, rst: StreamRst) -> Result<(), SessionRuntimeError> {
-        self.reset_stream_with_error(rst.stream_id, false, rst.error, rst.reason)
+        self.reset_stream_with_error(rst.stream_id, ResetOrigin::Peer, rst.error, rst.reason)
             .await
     }
 
@@ -5303,17 +5343,24 @@ impl SessionActor {
         notify_peer: bool,
         reason: Vec<u8>,
     ) -> Result<(), SessionRuntimeError> {
-        self.reset_stream_with_error(stream_id, notify_peer, ErrorClass::PathFailure, reason)
+        let origin = if notify_peer {
+            ResetOrigin::Local
+        } else {
+            ResetOrigin::Peer
+        };
+        self.reset_stream_with_error(stream_id, origin, ErrorClass::PathFailure, reason)
             .await
     }
 
     async fn reset_stream_with_error(
         &mut self,
         stream_id: StreamId,
-        notify_peer: bool,
+        origin: ResetOrigin,
         error: ErrorClass,
         mut reason: Vec<u8>,
     ) -> Result<(), SessionRuntimeError> {
+        self.log_stream_reset(stream_id, origin, error, Some(&reason));
+        let notify_peer = !matches!(origin, ResetOrigin::Peer);
         reason.truncate(self.limits.max_control_payload());
         let close_reason = if error == ErrorClass::TargetFailure {
             "target_failure"
@@ -6289,6 +6336,7 @@ async fn stream_read_loop(
     let mut offset = 0_u64;
     loop {
         let mut data = vec![0_u8; chunk_size];
+        let start = send_budget.waits.as_ref().map(|_| Instant::now());
         let read_count = match read.read(&mut data).await {
             Ok(count) => count,
             Err(error) => {
@@ -6303,6 +6351,9 @@ async fn stream_read_loop(
                 return Err(());
             }
         };
+        if let (Some(w), Some(t)) = (&send_budget.waits, start) {
+            ReaderWait::record(&w.read_us, t);
+        }
         if read_count == 0 {
             let _ = events.send(StreamEvent::LocalFin { stream_id }).await;
             return Ok(());
@@ -6312,13 +6363,21 @@ async fn stream_read_loop(
         // bytes compete for Session slots, including after a partial WINDOW.
         let mut consumed = 0;
         while consumed < read_count {
+            let start = send_budget.waits.as_ref().map(|_| Instant::now());
             let end = *send_budget
                 .dispatch_limit
                 .wait_for(|end| *end > offset)
                 .await
                 .map_err(|_| ())?;
             let len = (end - offset).min((read_count - consumed) as u64) as usize;
+            if let (Some(w), Some(t)) = (&send_budget.waits, start) {
+                ReaderWait::record(&w.window_us, t);
+            }
+            let start = send_budget.waits.as_ref().map(|_| Instant::now());
             let permit = send_budget.reserve(len).await.map_err(|_| ())?;
+            if let (Some(w), Some(t)) = (&send_budget.waits, start) {
+                ReaderWait::record(&w.budget_us, t);
+            }
             let mut chunk = if len == data.len() {
                 std::mem::take(&mut data)
             } else {

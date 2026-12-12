@@ -7,9 +7,12 @@
 
 use async_trait::async_trait;
 use pathchord_core::ErrorClass;
+use std::io::{self, ErrorKind};
+use std::pin::Pin;
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional};
 
 use crate::{AcceptedConnection, BoxedLocalConnection, ConnectionContext, ConnectionResponse};
 
@@ -38,6 +41,95 @@ pub enum FlowBridgeError {
     Reply(String),
     #[error("TCP flow copy failed: {0}")]
     Copy(String),
+    #[error("TCP flow copy failed: {0:?}")]
+    CopyIo(ListenerFailure),
+}
+
+/// Bounded diagnostic fields. Never copy dialer errors, remote reason bytes,
+/// or arbitrary I/O error messages into listener diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenerFailure {
+    pub(crate) class: &'static str,
+    pub(crate) io_side: Option<&'static str>,
+    pub(crate) io_operation: Option<&'static str>,
+    pub(crate) io_kind: Option<ErrorKind>,
+    pub(crate) abort_kind: Option<ErrorKind>,
+}
+
+impl ListenerFailure {
+    pub(crate) fn new(class: &'static str) -> Self {
+        Self {
+            class,
+            io_side: None,
+            io_operation: None,
+            io_kind: None,
+            abort_kind: None,
+        }
+    }
+}
+
+impl From<&FlowBridgeError> for ListenerFailure {
+    fn from(error: &FlowBridgeError) -> Self {
+        Self::new(match error {
+            FlowBridgeError::PolicyRejected => "policy_rejected",
+            FlowBridgeError::NoUsableRoute => "no_usable_route",
+            FlowBridgeError::SessionUnavailable => "session_unavailable",
+            FlowBridgeError::EgressRejected { .. } => "egress_rejected",
+            FlowBridgeError::ResourceLimit => "resource_limit",
+            FlowBridgeError::ShuttingDown => "shutting_down",
+            FlowBridgeError::Dial(_) => "dial",
+            FlowBridgeError::Reply(_) => "reply",
+            FlowBridgeError::Copy(_) => "copy",
+            FlowBridgeError::CopyIo(failure) => return *failure,
+        })
+    }
+}
+
+// copy_bidirectional returns a single I/O error for both sides. Record only the
+// operation that failed, preserving the original socket and half-close behavior.
+struct CopyEndpoint<T> {
+    io: T,
+    failed: Option<&'static str>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for CopyEndpoint<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf).map_err(|e| {
+            self.failed = Some("read");
+            e
+        })
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for CopyEndpoint<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf).map_err(|e| {
+            self.failed = Some("write");
+            e
+        })
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx).map_err(|e| {
+            self.failed = Some("flush");
+            e
+        })
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx).map_err(|e| {
+            self.failed = Some("shutdown");
+            e
+        })
+    }
 }
 
 /// Opens one TCP flow using the complete policy and target context.
@@ -91,18 +183,34 @@ where
             return Err(error);
         }
     };
-    let (local_to_target_bytes, target_to_local_bytes) = copy_bidirectional(&mut io, &mut target)
-        .await
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::ConnectionReset
-                && let Err(abort) = io.abort()
-            {
-                return FlowBridgeError::Copy(format!(
-                    "{error}, propagating reset failed: {abort}"
-                ));
-            }
-            FlowBridgeError::Copy(error.to_string())
-        })?;
+    let mut client = CopyEndpoint {
+        io: &mut io,
+        failed: None,
+    };
+    let mut route = CopyEndpoint {
+        io: &mut target,
+        failed: None,
+    };
+    let (local_to_target_bytes, target_to_local_bytes) =
+        copy_bidirectional(&mut client, &mut route)
+            .await
+            .map_err(|error| {
+                let abort_kind = if error.kind() == ErrorKind::ConnectionReset {
+                    client.io.abort().err().map(|e| e.kind())
+                } else {
+                    None
+                };
+                FlowBridgeError::CopyIo(ListenerFailure {
+                    class: "copy",
+                    io_side: client
+                        .failed
+                        .map(|_| "client")
+                        .or(route.failed.map(|_| "route")),
+                    io_operation: client.failed.or(route.failed),
+                    io_kind: Some(error.kind()),
+                    abort_kind,
+                })
+            })?;
     Ok(FlowBridgeStats {
         local_to_target_bytes,
         target_to_local_bytes,
@@ -235,6 +343,65 @@ mod tests {
             },
             response: crate::ConnectionResponse::None,
         }
+    }
+
+    #[tokio::test]
+    async fn reset_diagnostic_identifies_route_read_and_omits_io_message() {
+        struct Reset;
+        impl AsyncRead for Reset {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::Error::new(
+                    ErrorKind::ConnectionReset,
+                    "private target",
+                )))
+            }
+        }
+
+        let (_peer, stream) = duplex(64);
+        let dialer = FixedTargetDialer::new(|_| Ok(tokio::io::join(Reset, tokio::io::sink())));
+        let error = bridge_connection(accepted(stream), &dialer)
+            .await
+            .unwrap_err();
+        let failure = ListenerFailure::from(&error);
+        assert_eq!(failure.class, "copy");
+        assert_eq!(failure.io_side, Some("route"));
+        assert_eq!(failure.io_operation, Some("read"));
+        assert_eq!(failure.io_kind, Some(ErrorKind::ConnectionReset));
+        assert_eq!(failure.abort_kind, None);
+        assert!(!error.to_string().contains("private target"));
+    }
+
+    #[tokio::test]
+    async fn broken_client_write_is_distinct_from_a_route_reset() {
+        let (peer, stream) = duplex(64);
+        drop(peer);
+        let dialer =
+            FixedTargetDialer::new(|_| Ok(tokio::io::join(&b"reply"[..], tokio::io::sink())));
+        let error = bridge_connection(accepted(stream), &dialer)
+            .await
+            .unwrap_err();
+        let failure = ListenerFailure::from(&error);
+        assert_eq!(failure.io_side, Some("client"));
+        assert_eq!(failure.io_operation, Some("write"));
+        assert_eq!(failure.io_kind, Some(ErrorKind::BrokenPipe));
+    }
+
+    #[test]
+    fn listener_failure_strips_untrusted_details() {
+        let dial = FlowBridgeError::Dial("private target".to_owned());
+        let rejected = FlowBridgeError::EgressRejected {
+            error: ErrorClass::TargetFailure,
+            reason: b"private reason".to_vec(),
+        };
+        assert_eq!(ListenerFailure::from(&dial), ListenerFailure::new("dial"));
+        assert_eq!(
+            ListenerFailure::from(&rejected),
+            ListenerFailure::new("egress_rejected")
+        );
     }
 
     #[tokio::test]

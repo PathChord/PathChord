@@ -462,7 +462,13 @@ async fn handle_client(
                     Ok(report)
                 }
                 Err(error) => {
-                    emit_connection_failed(&events, descriptor.id, connection_id, &error).await;
+                    emit_connection_failed(
+                        &events,
+                        descriptor.id,
+                        connection_id,
+                        crate::ListenerFailure::new("udp_flow"),
+                    )
+                    .await;
                     Err(Socks5RuntimeError::Flow(error.to_string()))
                 }
             }
@@ -503,7 +509,7 @@ async fn bridge_tcp_client(
             events,
             listener_id,
             connection_id,
-            &crate::FlowBridgeError::ShuttingDown,
+            (&crate::FlowBridgeError::ShuttingDown).into(),
         )
         .await;
         return Ok(Socks5RuntimeReport::default());
@@ -525,7 +531,7 @@ async fn bridge_tcp_client(
             })
         }
         Err(error) => {
-            emit_connection_failed(events, listener_id, connection_id, &error).await;
+            emit_connection_failed(events, listener_id, connection_id, (&error).into()).await;
             Err(Socks5RuntimeError::Flow(error.to_string()))
         }
     }
@@ -582,14 +588,14 @@ async fn emit_connection_failed(
     events: &Option<crate::ListenerRuntimeEventSender>,
     listener_id: crate::ListenerId,
     connection_id: String,
-    error: &impl std::fmt::Display,
+    error: crate::ListenerFailure,
 ) {
     emit(
         events,
         crate::ListenerRuntimeEvent::ConnectionFailed {
             listener_id,
             connection_id: Some(connection_id),
-            error: error.to_string(),
+            error,
         },
     )
     .await;

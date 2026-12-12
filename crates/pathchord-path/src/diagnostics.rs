@@ -140,6 +140,15 @@ struct DiagnosticLog {
 
 static LOG: OnceLock<DiagnosticLog> = OnceLock::new();
 
+pub(crate) fn debug_enabled() -> bool {
+    LOG.get().is_some_and(|log| {
+        log.sender.is_some()
+            && log
+                .level
+                .is_some_and(|level| level >= DiagnosticLevel::Debug)
+    })
+}
+
 fn parse_log_level(value: &str) -> std::io::Result<Option<DiagnosticLevel>> {
     if value.eq_ignore_ascii_case("off") {
         return Ok(None);

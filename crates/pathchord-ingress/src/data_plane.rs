@@ -659,7 +659,12 @@ impl IngressDataPlane {
             PolicyRejected { listener_id, .. } => serde_json::json!({"outcome":"policy_rejected","listener_id":listener_id.as_str()}),
             ListenerFailed { listener_id, .. } => serde_json::json!({"outcome":"listener_failed","listener_id":listener_id.as_str()}),
             ConnectionAccepted { listener_id, connection_id, .. } => serde_json::json!({"outcome":"accepted","listener_id":listener_id.as_str(),"connection_id":connection_id}),
-            ConnectionFailed { listener_id, connection_id, .. } => serde_json::json!({"outcome":"failed","listener_id":listener_id.as_str(),"connection_id":connection_id}),
+            ConnectionFailed { listener_id, connection_id, error } => serde_json::json!({
+                "outcome":"failed","listener_id":listener_id.as_str(),"connection_id":connection_id,
+                "error_class":error.class,"io_side":error.io_side,"io_operation":error.io_operation,
+                "io_kind":error.io_kind.map(|kind| format!("{kind:?}")),
+                "abort_io_kind":error.abort_kind.map(|kind| format!("{kind:?}"))
+            }),
             ConnectionCompleted { listener_id, connection_id, stats } => serde_json::json!({
                 "outcome":"completed","listener_id":listener_id.as_str(),"connection_id":connection_id,
                 "local_to_target_bytes":stats.local_to_target_bytes,"target_to_local_bytes":stats.target_to_local_bytes
