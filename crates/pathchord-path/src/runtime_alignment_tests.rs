@@ -1,6 +1,6 @@
 use super::tests::{
     EchoFactory, EchoUdpFactory, admitted_pair_for, authorization, egress_config, ingress_config,
-    keys, target,
+    keys, target, v2_actor_and_carrier,
 };
 use super::*;
 use crate::{CompleteFrameTransport, PathAdmissionOutcome, accept_path, dial_path};
@@ -579,4 +579,51 @@ async fn opens_use_random_request_ids_and_retries_preserve_them() {
             })
         ));
     }
+}
+
+#[tokio::test]
+async fn server_greeting_waits_for_the_openers_window_across_paths() {
+    let (mut actor, _peer, admission, _) = v2_actor_and_carrier();
+    let id = StreamId::new(1).unwrap();
+    let mut other = admission.clone();
+    other.path_id = PathId::new(77);
+    let (_other_peer, carrier) = duplex(64 * 1024);
+    actor
+        .add_erased_path(
+            ErasedAdmittedPath::from_tls(Box::new(carrier), other, None, Vec::new()),
+            MultipathPathObservation::default(),
+        )
+        .unwrap();
+    let (io, mut target) = duplex(64);
+    actor
+        .spawn_active_stream(
+            id,
+            Box::new(io),
+            None,
+            None,
+            FlowReplicationBudget::unlimited(0),
+        )
+        .unwrap();
+    target.write_all(b"greeting").await.unwrap();
+    target.shutdown().await.unwrap();
+    for _ in 0..2 {
+        let event = actor.stream_events.recv().await.unwrap();
+        actor.handle_stream_event(event).await.unwrap();
+    }
+    // OPEN_OK is in flight. DATA on the second Path could overtake it.
+    actor.flush_business().await.unwrap();
+    assert_eq!(actor.session_sent_total, 0);
+    assert!(!actor.business_ready());
+    let window = StreamWindow {
+        stream_id: id,
+        stream_limit: 8,
+        session_limit: actor.remote_session_limit,
+    };
+    actor.handle_stream_window(window.clone()).await.unwrap();
+    actor.handle_stream_window(window).await.unwrap();
+    actor.flush_business().await.unwrap();
+    actor.flush_business().await.unwrap();
+    assert_eq!(actor.session_sent_total, 8);
+    assert_eq!(actor.streams[&id].retained[&0].data, b"greeting");
+    actor.cleanup().await;
 }

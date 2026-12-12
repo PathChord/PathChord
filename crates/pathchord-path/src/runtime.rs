@@ -4530,7 +4530,13 @@ impl SessionActor {
                 acknowledged: Vec::new(),
                 pending: VecDeque::new(),
                 retained: BTreeMap::new(),
-                remote_receive_limit: self.limits.max_stream_reordering() as u64,
+                // A server may greet the client immediately. Independent
+                // DATA scheduling can overtake OPEN_OK on a different Path.
+                // Only the opener's first WINDOW confirms it installed the Stream.
+                remote_receive_limit: match self.role {
+                    ActorRole::Egress { .. } => 0,
+                    ActorRole::Ingress => self.limits.max_stream_reordering() as u64,
+                },
                 local_receive_limit: self.limits.max_stream_reordering() as u64,
                 local_fin: false,
                 remote_fin: false,
@@ -9311,7 +9317,8 @@ mod tests {
         }
     }
 
-    fn v2_actor_and_carrier() -> (SessionActor, DuplexStream, TlsPathAdmission, EchoFactory) {
+    pub(super) fn v2_actor_and_carrier()
+    -> (SessionActor, DuplexStream, TlsPathAdmission, EchoFactory) {
         let limits = ProtocolLimits::default();
         let admission = TlsPathAdmission {
             session_id: SessionId::new(123),
