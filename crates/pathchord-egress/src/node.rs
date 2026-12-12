@@ -117,6 +117,8 @@ pub enum EgressNodeError {
     Authorization(#[from] AuthorizationStoreError),
     #[error("Egress node configuration is invalid: {0}")]
     InvalidConfig(&'static str),
+    #[error("all Egress listeners stopped accepting connections")]
+    ListenersStopped,
     #[error("Egress node is already running")]
     AlreadyRunning,
     #[error("Egress runtime state lock is unavailable")]
@@ -592,28 +594,7 @@ where
         for (endpoint_index, listener) in self.listeners.iter().cloned().enumerate() {
             let accepted_sender = accepted_sender.clone();
             acceptors.spawn(async move {
-                loop {
-                    match listener.accept().await {
-                        Ok((stream, _)) => {
-                            if accepted_sender
-                                .send(ListenerEvent::Accepted {
-                                    endpoint_index,
-                                    stream,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(_) => {
-                            let _ = accepted_sender
-                                .send(ListenerEvent::Failed { endpoint_index })
-                                .await;
-                            break;
-                        }
-                    }
-                }
+                accept_connections(endpoint_index, accepted_sender, || listener.accept()).await;
             });
         }
         drop(accepted_sender);
@@ -623,7 +604,7 @@ where
             tokio::select! {
                 () = shutdown.as_mut() => break,
                 event = accepted.recv() => {
-                    let Some(event) = event else { break };
+                    let event = event.ok_or(EgressNodeError::ListenersStopped)?;
                     let (endpoint_index, stream) = match event {
                         ListenerEvent::Accepted {
                             endpoint_index,
@@ -866,6 +847,7 @@ where
         if let Some(listener) = listeners.get_mut(endpoint_index) {
             if success {
                 listener.state = "available";
+                listener.failure_reason = None;
                 listener.accepts = listener.accepts.saturating_add(1);
             } else {
                 listener.state = "failed";
@@ -938,6 +920,52 @@ fn path_safety_ceiling(config: &EgressNodeConfig) -> usize {
 struct NodeRuntimeState {
     paths: HashMap<u64, PathControl>,
     sessions: HashMap<(String, SessionId), SessionRegistration>,
+}
+
+async fn accept_connections<F>(
+    endpoint_index: usize,
+    sender: mpsc::Sender<ListenerEvent>,
+    mut accept: impl FnMut() -> F,
+) where
+    F: Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send,
+{
+    use std::io::ErrorKind;
+    const INITIAL_DELAY: Duration = Duration::from_millis(10);
+    let mut delay = INITIAL_DELAY;
+    loop {
+        match accept().await {
+            Ok((stream, _)) => {
+                delay = INITIAL_DELAY;
+                if sender
+                    .send(ListenerEvent::Accepted {
+                        endpoint_index,
+                        stream,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(error) => {
+                if sender
+                    .send(ListenerEvent::Failed { endpoint_index })
+                    .await
+                    .is_err()
+                    || matches!(
+                        error.kind(),
+                        ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::Unsupported
+                    )
+                {
+                    return;
+                }
+                // Aborted connections and descriptor pressure need not outlive
+                // the listener. Avoid spinning while resources are scarce.
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+        }
+    }
 }
 
 enum ListenerEvent {
@@ -2199,6 +2227,73 @@ mod tests {
             admission,
             client,
         })
+    }
+
+    #[tokio::test]
+    async fn listener_recovers_after_transient_errors_and_reports_terminal_loss() {
+        use std::io::ErrorKind;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut attempts = 0;
+        let run = accept_connections(0, tx, || {
+            attempts += 1;
+            let attempt = attempts;
+            let listener = &listener;
+            async move {
+                match attempt {
+                    1 => Err(ErrorKind::ConnectionAborted.into()),
+                    2 => Err(std::io::Error::other("descriptor pressure")),
+                    3 => listener.accept().await,
+                    _ => Err(ErrorKind::InvalidInput.into()),
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), run)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(ListenerEvent::Failed { .. })
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(ListenerEvent::Failed { .. })
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(ListenerEvent::Accepted { .. })
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(ListenerEvent::Failed { .. })
+        ));
+        assert!(rx.recv().await.is_none());
+
+        let key = Arc::new(test_identity());
+        let store = AuthorizationStore::open(
+            ":memory:",
+            EgressId::new("runtime-egress"),
+            key.fingerprint().unwrap(),
+        )
+        .unwrap();
+        let mut node =
+            EgressNode::bind(node_config(key, Arc::new(store)), EchoConnector::default())
+                .await
+                .unwrap();
+        node.record_accept(0, false).unwrap();
+        node.record_accept(0, true).unwrap();
+        let snapshot = node.snapshot().unwrap();
+        assert_eq!(snapshot.listeners[0].failures, 1);
+        assert_eq!(snapshot.listeners[0].failure_reason, None);
+        node.listeners.clear();
+        assert!(matches!(
+            node.run_until_shutdown(std::future::pending()).await,
+            Err(EgressNodeError::ListenersStopped)
+        ));
+        assert!(!node.snapshot().unwrap().running);
     }
 
     #[tokio::test]
