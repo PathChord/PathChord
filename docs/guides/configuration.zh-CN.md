@@ -276,7 +276,8 @@ endpoint 拓扑属于启动配置，变化后需要重启。
 ## 检查订阅节点资格
 
 如果升级后 `subscriptions.list` 返回的 `cache_metadata.cache_diagnostic` 为
-`cache_path_conflict`，受影响的订阅可在线刷新，但不能使用该共享文件。为声明式订阅
+`cache_path_conflict`，受影响的订阅可在线刷新，但不能使用该共享文件。
+先以 `dataDir` 下的 `subscriptions` 子目录为基准解析相对路径，再与绝对路径比较。为声明式订阅
 分别设置不同的缓存路径。对于仅通过管理接口创建的来源，先确认已保存原始 URL 和凭据引用，
 再使用 `subscriptions.delete` 和 `subscriptions.create` 为多余的所有者逐个重建订阅并分配唯一路径。
 订阅列表会隐藏 URL。刷新受影响的订阅，确认冲突诊断已消失。

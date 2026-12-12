@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -306,10 +307,32 @@ impl SubscriptionSpec {
                     .unwrap_or(pathchord_policy::DEFAULT_SUBSCRIPTION_USER_AGENT)
     }
 
-    fn cache_key(&self) -> Option<&std::path::Path> {
-        self.cache
-            .as_ref()
-            .map(|cache| pathchord_policy::subscription_cache_key(&cache.path))
+    fn cache_key(&self, root: &Path) -> Option<PathBuf> {
+        let path = root.join(pathchord_policy::subscription_cache_key(
+            &self.cache.as_ref()?.path,
+        ));
+        // Atomic publication can create a missing subtree. Resolve existing
+        // directory aliases first, then normalize the missing suffix without
+        // creating or rewriting anything in the cache.
+        for ancestor in path.ancestors() {
+            if let Ok(mut resolved) = std::fs::canonicalize(ancestor) {
+                for component in path
+                    .strip_prefix(ancestor)
+                    .expect("path ancestor")
+                    .components()
+                {
+                    match component {
+                        Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        Component::CurDir => {}
+                        other => resolved.push(other),
+                    }
+                }
+                return Some(resolved);
+            }
+        }
+        Some(path)
     }
 
     pub(crate) fn validate(&self) -> Result<(), ControlError> {
@@ -458,11 +481,11 @@ pub struct IngressControlSnapshot {
 impl IngressControlSnapshot {
     // Legacy management rows can already share a cache. Suppress all reads
     // and writes for that file until exactly one subscription owns it.
-    fn mark_cache_conflicts(&mut self) -> Vec<SubscriptionId> {
+    fn mark_cache_conflicts(&mut self, root: &Path) -> Vec<SubscriptionId> {
         let mut owners = BTreeMap::new();
         let mut conflicts = BTreeSet::new();
         for (id, state) in &self.subscriptions {
-            if let Some(path) = state.spec.cache_key()
+            if let Some(path) = state.spec.cache_key(root)
                 && let Some(other) = owners.insert(path, id)
             {
                 conflicts.insert(other.clone());
@@ -1651,6 +1674,7 @@ impl CachedCommand {
 #[derive(Debug)]
 pub struct IngressControlService {
     started: std::time::Instant,
+    cache_root: PathBuf,
     snapshot: IngressControlSnapshot,
     declarative_nodes: BTreeSet<NodeId>,
     // Per-source epochs fence async work, including disable/enable or delete/create
@@ -1813,6 +1837,7 @@ impl IngressControlService {
         };
         Self {
             started: std::time::Instant::now(),
+            cache_root: PathBuf::new(),
             snapshot: IngressControlSnapshot {
                 generation: 0,
                 nodes: BTreeMap::new(),
@@ -1845,12 +1870,23 @@ impl IngressControlService {
         store: Arc<IngressControlStore>,
         platform_proxy: Arc<dyn PlatformProxyAdapter>,
     ) -> Result<Self, ControlError> {
+        Self::open_with_cache_root(store, platform_proxy, PathBuf::new())
+    }
+
+    /// Bind cache ownership validation to the same directory as the
+    /// subscription manager, before recovering the persisted inventory.
+    pub fn open_with_cache_root(
+        store: Arc<IngressControlStore>,
+        platform_proxy: Arc<dyn PlatformProxyAdapter>,
+        cache_root: PathBuf,
+    ) -> Result<Self, ControlError> {
         let durable = store
             .load()
             .map_err(|_| ControlError::PersistenceUnavailable)?;
         let mut service = Self::with_platform_proxy(platform_proxy);
         service.snapshot = durable.snapshot;
-        service.snapshot.mark_cache_conflicts();
+        service.cache_root = cache_root;
+        service.snapshot.mark_cache_conflicts(&service.cache_root);
         service.declarative_nodes = durable.declarative_nodes;
         service.declarative_subscriptions = durable.declarative_subscriptions;
         service.declarative_initialized = durable.declarative_initialized;
@@ -2066,11 +2102,13 @@ impl IngressControlService {
         }
         // Only unchanged, pre-existing collisions may survive reconciliation.
         // Declarations and management edits cannot add a new claimant.
-        self.snapshot.mark_cache_conflicts();
+        self.snapshot.mark_cache_conflicts(&self.cache_root);
         if self.snapshot.subscriptions.iter().any(|(id, state)| {
             state.cache_conflict
                 && checkpoint.snapshot.subscriptions.get(id).is_none_or(|old| {
-                    !old.cache_conflict || old.spec.cache_key() != state.spec.cache_key()
+                    !old.cache_conflict
+                        || old.spec.cache_key(&self.cache_root)
+                            != state.spec.cache_key(&self.cache_root)
                 })
         }) {
             self.restore_checkpoint(checkpoint);
@@ -3002,12 +3040,12 @@ impl IngressControlService {
                 resource: "subscriptions",
             });
         }
-        if let Some(key) = spec.cache_key()
+        if let Some(key) = spec.cache_key(&self.cache_root)
             && self
                 .snapshot
                 .subscriptions
                 .values()
-                .any(|state| state.spec.cache_key() == Some(key))
+                .any(|state| state.spec.cache_key(&self.cache_root).as_ref() == Some(&key))
         {
             return Err(ControlError::InvalidSubscription {
                 field: "cache.path",
@@ -3085,7 +3123,7 @@ impl IngressControlService {
         if let Some(baseline) = self.declarative_subscriptions.get_mut(id) {
             baseline.deleted = true;
         }
-        let restored = self.snapshot.mark_cache_conflicts();
+        let restored = self.snapshot.mark_cache_conflicts(&self.cache_root);
         self.refresh_queue.retain(|queued| queued != id);
         self.snapshot.generation += 1;
         let receipt = self.emit(ControlEventKind::SubscriptionChanged, id.0.clone());

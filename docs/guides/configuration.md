@@ -342,8 +342,9 @@ symlink sources reject the node instead of downgrading its transport.
 
 If `subscriptions.list` reports `cache_metadata.cache_diagnostic` as
 `cache_path_conflict` after an upgrade, the affected subscriptions can
-refresh online but cannot use the shared file. Assign distinct cache paths
-in the declarations. For management-only sources, confirm you have the
+refresh online but cannot use the shared file. Resolve relative paths under
+the `subscriptions` subdirectory of `dataDir` before comparing them with
+absolute paths. Assign distinct cache paths in the declarations. For management-only sources, confirm you have the
 original URL and credential reference before using `subscriptions.delete`
 and `subscriptions.create` to recreate each extra claimant with a unique
 path. The list redacts the URL. Refresh the affected subscriptions and check

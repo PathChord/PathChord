@@ -245,9 +245,11 @@ pub async fn run_ingress_service(
     let control_store = Arc::new(IngressControlStore::open(
         data_dir.join("ingress-control.db"),
     )?);
-    let mut control_service = IngressControlService::open_with_platform_proxy(
+    let cache_root = data_dir.join("subscriptions");
+    let mut control_service = IngressControlService::open_with_cache_root(
         control_store,
         platform_proxy_adapter(&data_dir),
+        cache_root.clone(),
     )?;
     control_service.set_reload_handle(reload_handle.clone());
     control_service.reconcile_policy_resources(1, &policy_config)?;
@@ -298,11 +300,8 @@ pub async fn run_ingress_service(
     let fetcher = Arc::new(HttpSubscriptionFetcher::with_credentials(
         subscription_credentials,
     )?);
-    let mut subscription_manager = SubscriptionManager::new(
-        fetcher,
-        data_dir.join("subscriptions"),
-        adapter_registry.available_protocols(),
-    );
+    let mut subscription_manager =
+        SubscriptionManager::new(fetcher, cache_root, adapter_registry.available_protocols());
     subscription_manager.reconcile(&effective_subscriptions);
     for subscription in &effective_subscriptions {
         let id = ControlSubscriptionId::new(subscription.id.as_str())?;

@@ -1547,6 +1547,100 @@ mod tests {
     }
 
     #[test]
+    fn cache_aliases_share_ownership_before_and_after_legacy_recovery() {
+        let dir = database_path();
+        std::fs::create_dir_all(dir.join("cfg")).unwrap();
+        let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+        let open = || {
+            IngressControlService::open_with_cache_root(
+                store.clone(),
+                Arc::new(crate::FakePlatformProxyAdapter::new()),
+                dir.join("cfg/../subscriptions"),
+            )
+            .unwrap()
+        };
+        let first = subscription();
+        let mut second = first.clone();
+        second.id = SubscriptionId::new("provider-b").unwrap();
+        let mut third = first.clone();
+        third.id = SubscriptionId::new("provider-c").unwrap();
+        let absolute = dir.join("subscriptions/provider-a.snapshot");
+        third.cache.as_mut().unwrap().path = absolute.to_str().unwrap().into();
+        let mut service = open();
+        service
+            .add_subscription("admin", RequestId::new(1), 0, first.clone())
+            .unwrap();
+        assert!(
+            service
+                .add_subscription("admin", RequestId::new(2), 1, third.clone())
+                .is_err()
+        );
+        assert!(
+            service
+                .reconcile_declarative_resources(2, [], [third.clone()])
+                .is_err()
+        );
+        assert!(!dir.join("subscriptions").exists());
+
+        // Recreate a database where A and B already share a relative path
+        // and C refers to their file through an absolute path.
+        for (index, mut spec) in [second.clone(), third.clone()].into_iter().enumerate() {
+            spec.cache.as_mut().unwrap().path = format!("other-{index}.snapshot");
+            service
+                .add_subscription(
+                    "admin",
+                    RequestId::new(10 + index as u128),
+                    1 + index as u64,
+                    spec,
+                )
+                .unwrap();
+        }
+        drop(service);
+        for spec in [&second, &third] {
+            store
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE subscriptions SET cache_path = ?1 WHERE subscription_id = ?2",
+                    params![spec.cache.as_ref().unwrap().path, spec.id.as_str()],
+                )
+                .unwrap();
+        }
+        let mut service = open();
+        service.reconcile_declarative_resources(3, [], []).unwrap();
+        assert_eq!(service.current_snapshot().subscriptions.len(), 3);
+        for state in service.current_snapshot().subscriptions.values() {
+            assert!(state.runtime_config().unwrap().cache.is_none());
+            assert_eq!(
+                state.reported_cache_metadata()["cache_diagnostic"],
+                "cache_path_conflict"
+            );
+        }
+        service
+            .delete_subscription("admin", RequestId::new(20), 3, &second.id)
+            .unwrap();
+        assert!(
+            service
+                .current_snapshot()
+                .subscriptions
+                .values()
+                .all(|state| state.cache_conflict)
+        );
+        service
+            .delete_subscription("admin", RequestId::new(21), 4, &third.id)
+            .unwrap();
+        assert!(
+            service.current_snapshot().subscriptions[&first.id]
+                .runtime_config()
+                .unwrap()
+                .cache
+                .is_some()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn legacy_duplicate_cache_paths_keep_management_available_until_repaired() {
         let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
         let first = subscription();

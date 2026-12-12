@@ -810,9 +810,11 @@ spec:
 `5` and is in `1..=3600`; `maxAgeSeconds` defaults to `86400` and is in
 `60..=2592000`. `source.userAgent` is optional, defaults to `clash.meta`, and
 must be a nonblank printable ASCII value of at most 1024 bytes. URLs MUST NOT
-contain credentials. `cache.path` is relative to
-the service data directory unless an administrator explicitly supplies an
-absolute path. The cache is written atomically with restrictive permissions.
+contain credentials. Relative `cache.path` values resolve under the
+`subscriptions` subdirectory of the service data directory. Ingress compares
+them with absolute paths using that same root, including for files that
+do not yet exist and subscriptions whose cache access is suspended.
+The cache is written atomically with restrictive permissions.
 Each subscription MUST have exclusive use of its configured cache file.
 Validation rejects newly introduced duplicate cache paths across declarations and control
 overrides, including paths differing only by redundant separators or `.`
