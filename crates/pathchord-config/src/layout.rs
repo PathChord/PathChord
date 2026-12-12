@@ -76,6 +76,21 @@ fn account() -> (bool, Option<PathBuf>) {
 }
 
 impl RoleLayout {
+    /// Retained package bundles may predate IngressService. Use the package
+    /// directories only for the installed resource root. An unrelated user
+    /// configuration must never start reading the system credentials.
+    pub fn ingress_storage_defaults(&self, base: &Path) -> (&Path, &Path) {
+        #[cfg(unix)]
+        if let Some(paths) = installed_ingress_storage(base, cfg!(target_os = "freebsd"))
+            && paths.0.is_dir()
+        {
+            return paths;
+        }
+        #[cfg(not(unix))]
+        let _ = base;
+        (&self.state, &self.credentials)
+    }
+
     pub fn current(role: Role) -> Result<Self, crate::ConfigurationError> {
         #[cfg(windows)]
         if let Some(root) = absolute_env("ProgramData").map(|path| path.join("PathChord"))
@@ -183,9 +198,54 @@ impl RoleLayout {
     }
 }
 
+#[cfg(unix)]
+fn installed_ingress_storage(base: &Path, freebsd: bool) -> Option<(&'static Path, &'static Path)> {
+    let (root, state, credentials) = if freebsd {
+        (
+            "/usr/local/etc/pathchord/ingress",
+            "/var/db/pathchord-ingress",
+            "/var/db/pathchord-ingress/credentials",
+        )
+    } else {
+        (
+            "/etc/pathchord/ingress",
+            "/var/lib/pathchord-ingress",
+            "/var/lib/pathchord-ingress/credentials",
+        )
+    };
+    (base == Path::new(root)).then_some((Path::new(state), Path::new(credentials)))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_ingress_bundle_uses_installed_directories_only_for_package_sources() {
+        for (freebsd, root, state) in [
+            (
+                false,
+                "/etc/pathchord/ingress",
+                "/var/lib/pathchord-ingress",
+            ),
+            (
+                true,
+                "/usr/local/etc/pathchord/ingress",
+                "/var/db/pathchord-ingress",
+            ),
+        ] {
+            let base = Path::new(root);
+            let (data, credentials) = installed_ingress_storage(base, freebsd).unwrap();
+            assert_eq!(RoleLayout::resolve_path(base, None, data), Path::new(state));
+            assert_eq!(credentials, Path::new(state).join("credentials"));
+            assert_eq!(
+                RoleLayout::resolve_path(base, Some(Path::new("/chosen")), credentials),
+                Path::new("/chosen")
+            );
+            assert!(installed_ingress_storage(Path::new("/tmp/ingress"), freebsd).is_none());
+            assert!(installed_ingress_storage(&base.join("nested"), freebsd).is_none());
+        }
+    }
 
     #[test]
     fn regular_user_paths_and_socket_candidates() {

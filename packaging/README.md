@@ -35,9 +35,11 @@ FreeBSD). Set the intended network bind in the selected configuration before
 serving another machine.
 
 The service resolves runtime paths from its role configuration. When an upgrade
-preserves a customized Ingress bundle, set `IngressService.spec.dataDir` and
-`credentialsDir` to the directories previously passed to the daemon before
-restarting it. Linux role packages use `/var/lib/pathchord-ingress` and its
+preserves an Ingress bundle in the package configuration root, missing
+`IngressService.spec.dataDir` and `credentialsDir` use the existing package
+directories. Explicit fields win. Set both fields for custom installations
+and verify them with `pathchordctl config paths --role ingress` before
+restarting. Linux role packages use `/var/lib/pathchord-ingress` and its
 `credentials` directory. FreeBSD packages use `/var/db/pathchord-ingress`
 and its `credentials` directory. On Windows the packaged Ingress resource uses
 `../../data/ingress` and `../../credentials/ingress` relative to its configuration

@@ -20,6 +20,14 @@ service fields into the existing role resource. Inspect paths with
 `pathchordctl config paths`. Use command-line options for source selection,
 control endpoints and temporary identities. Egress requires one `EgressService`.
 
+For a retained Ingress bundle in the standard package directory, the daemon
+and CLI use the existing package state directory and its `credentials`
+subdirectory for omitted fields. Linux packages use
+`/var/lib/pathchord-ingress`, FreeBSD packages use `/var/db/pathchord-ingress`.
+For a custom directory, explicitly set `dataDir` and `credentialsDir` before
+upgrading. Run `pathchordctl config paths --role ingress` with the same
+configuration source as the service and check both entries before restarting.
+
 ## Configuration directory and overrides
 
 With no explicit configuration option, Ingress loads

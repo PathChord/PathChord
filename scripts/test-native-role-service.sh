@@ -35,6 +35,11 @@ if [ "$role" = egress ]; then
     fi
 fi
 config="/etc/pathchord/$role/$role.yaml"
+if [ "$role" = ingress ] && grep -q '^kind: IngressService$' "$config"; then
+    # Simulate the old template, which lacked the leading service document.
+    sed -i '1,/^---$/d' "$config"
+    grep -q '^kind: Listener$' "$config"
+fi
 printf '\n# native-service-operator-sentinel\n' >> "$config"
 if [ "$ID" = alpine ]; then
     mkdir -p /run/openrc
@@ -112,6 +117,13 @@ ready
 install_package "$newer"
 if [ "$role" = egress ]; then expected_capabilities=0000000000000400; fi
 ready
+if [ "$role" = ingress ]; then
+    sha256sum -c /tmp/pathchord-active-config.sha256
+    pathchordctl -o json -C /etc/pathchord/ingress config paths --role ingress > /tmp/pathchord-ingress-paths.json
+    grep -Fq '"/var/lib/pathchord-ingress"' /tmp/pathchord-ingress-paths.json
+    grep -Fq '"/var/lib/pathchord-ingress/credentials"' /tmp/pathchord-ingress-paths.json
+    [ -s /var/lib/pathchord-ingress/ingress-control.db ]
+fi
 [ "$(service_pid)" != "$before" ]
 if [ "$role" = egress ]; then
     stop_service

@@ -372,9 +372,16 @@ fn paths(
             let policy = validate(role, source, &loaded.documents)?.expect("Ingress policy");
             let settings = policy.ingress_service.unwrap_or_default();
             result["identity"] = report(settings.identity.as_deref(), &layout.identity);
-            result["state"] = report(settings.data_dir.as_deref(), &layout.state);
-            result["credentials"] =
-                report(settings.credentials_dir.as_deref(), &layout.credentials);
+            let (data, credentials) = layout.ingress_storage_defaults(base);
+            result["state"] = report(settings.data_dir.as_deref(), data);
+            result["credentials"] = report(settings.credentials_dir.as_deref(), credentials);
+            if data != layout.state {
+                for key in ["state", "credentials"] {
+                    if result[key]["origin"] == "role default" {
+                        result[key]["origin"] = json!("package default");
+                    }
+                }
+            }
             if let Some(token) = settings.web.and_then(|web| web.token_file) {
                 result["web_token"] = report(Some(&token), Path::new(""));
             }

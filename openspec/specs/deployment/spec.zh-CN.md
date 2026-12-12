@@ -419,3 +419,12 @@ Egress 配置编辑必须只操作唯一的 `EgressService`。Egress 授权由�
 
 - **WHEN** 操作者登记、启用、禁用、撤销或删除 Ingress 授权
 - **THEN** `pathchordctl` 使用现有 Egress 控制操作。授权记录由数据库持有
+
+### Requirement: Retained package state paths
+
+软件包升级时，若旧资源文件没有启动目录字段，Ingress SHALL 继续使用软件包的状态和凭据路径。资源中的显式字段 SHALL 优先。
+
+#### Scenario: An operator retains a customized package configuration
+
+- **WHEN** 软件包升级移除了旧守护进程的目录参数，且保留的资源未指定这些路径
+- **THEN** 守护进程和本地路径查询都解析到原有的软件包目录

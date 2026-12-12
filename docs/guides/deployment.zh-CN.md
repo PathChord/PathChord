@@ -15,6 +15,12 @@
 将新模板中的服务字段合并到同一角色资源。使用 `pathchordctl config paths` 检查生效路径。
 命令行可选择配置源、控制端点或临时身份。Egress 启动需要一份 `EgressService`。
 
+保留的 Ingress 资源位于标准软件包配置目录时，守护进程与 CLI 对未指定的目录字段
+使用已有的软件包状态目录及其 `credentials` 子目录。Linux 软件包使用
+`/var/lib/pathchord-ingress`，FreeBSD 软件包使用 `/var/db/pathchord-ingress`。
+自定义目录请在升级前显式设置 `dataDir` 和 `credentialsDir`。重启前，用与服务相同的
+配置源执行 `pathchordctl config paths --role ingress`，核对这两个目录。
+
 ## 配置目录与覆写
 
 没有显式配置选项时，Ingress 为普通账号加载 `~/.config/pathchord/ingress`，为软件包服务账号加载
