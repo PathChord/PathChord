@@ -168,9 +168,9 @@ pub use tun_netstack::{
 };
 pub use udp_flow::{BoxedUdpFlowHandle, UdpFlowError, UdpFlowHandle, UdpFlowOpener};
 
-pub trait LocalConnection: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any {}
+pub trait LocalConnection: AsyncRead + AsyncWrite + Send + Unpin {}
 
-impl<T> LocalConnection for T where T: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
+impl<T> LocalConnection for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
 
 pub type BoxedLocalConnection = Box<dyn LocalConnection>;
 
@@ -284,8 +284,27 @@ impl ConnectionContext {
     }
 }
 
+/// A listener owns the local transport and knows how to terminate it on a
+/// target reset. Wrappers must forward that operation to their socket owner.
+pub trait ListenerConnection: LocalConnection {
+    fn abort(&self) -> std::io::Result<()>;
+}
+
+impl ListenerConnection for tokio::net::TcpStream {
+    fn abort(&self) -> std::io::Result<()> {
+        self.set_zero_linger()
+    }
+}
+
+impl ListenerConnection for tokio::io::DuplexStream {
+    fn abort(&self) -> std::io::Result<()> {
+        // TUN owns the TCP socket and applies the bridge error in its reactor.
+        Ok(())
+    }
+}
+
 pub struct AcceptedConnection {
-    pub io: BoxedLocalConnection,
+    pub io: Box<dyn ListenerConnection>,
     pub context: ConnectionContext,
     pub(crate) response: ConnectionResponse,
 }

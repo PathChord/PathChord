@@ -6,6 +6,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
@@ -16,7 +17,7 @@ use tokio::net::TcpListener;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    AcceptedConnection, BoxedLocalConnection, ConnectionContext, IngressListener,
+    AcceptedConnection, ConnectionContext, IngressListener, ListenerConnection,
     ListenerCredentialVerifier, ListenerDescriptor, ListenerError, ListenerKind,
     RejectListenerCredentials,
 };
@@ -27,39 +28,52 @@ const PROXY_AUTHENTICATION_REQUIRED_RESPONSE: &[u8] = b"HTTP/1.1 407 Proxy Authe
 
 // Replay the sanitized request without splitting ownership of the socket.
 // An upgraded tunnel can still propagate a target reset to the TCP peer.
-pub(crate) struct HttpClientIo<S>(tokio::io::Chain<std::io::Cursor<Vec<u8>>, BufReader<S>>);
+struct HttpClientIo<S: ListenerConnection> {
+    stream: tokio::io::Chain<std::io::Cursor<Vec<u8>>, BufReader<S>>,
+    reset: Arc<AtomicBool>,
+}
 
-impl<S: AsyncRead + Unpin> HttpClientIo<S> {
-    pub(crate) fn inner(&self) -> &S {
-        self.0.get_ref().1.get_ref()
+impl<S: ListenerConnection> ListenerConnection for HttpClientIo<S> {
+    fn abort(&self) -> std::io::Result<()> {
+        self.stream.get_ref().1.get_ref().abort()
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for HttpClientIo<S> {
+impl<S: ListenerConnection> Drop for HttpClientIo<S> {
+    fn drop(&mut self) {
+        // Hyper owns upgraded I/O. The tunnel signals a reset before dropping
+        // its handle so the underlying listener can abort before socket close.
+        if self.reset.load(Ordering::Acquire) {
+            let _ = self.abort();
+        }
+    }
+}
+
+impl<S: ListenerConnection> AsyncRead for HttpClientIo<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HttpClientIo<S> {
+impl<S: ListenerConnection> AsyncWrite for HttpClientIo<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(self.0.get_mut().1).poll_write(cx, buf)
+        Pin::new(self.stream.get_mut().1).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(self.0.get_mut().1).poll_flush(cx)
+        Pin::new(self.stream.get_mut().1).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(self.0.get_mut().1).poll_shutdown(cx)
+        Pin::new(self.stream.get_mut().1).poll_shutdown(cx)
     }
 }
 
@@ -126,7 +140,7 @@ impl HttpConnectListener {
         source: SocketAddr,
     ) -> Result<AcceptedConnection, ListenerError>
     where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        S: ListenerConnection + 'static,
     {
         Self::accept_stream_with_verifier(
             descriptor,
@@ -144,7 +158,7 @@ impl HttpConnectListener {
         credential_verifier: Arc<dyn ListenerCredentialVerifier>,
     ) -> Result<AcceptedConnection, ListenerError>
     where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        S: ListenerConnection + 'static,
     {
         if descriptor.kind != ListenerKind::Http {
             return Err(ListenerError::InvalidDescriptor(
@@ -251,12 +265,16 @@ impl HttpConnectListener {
             None
         };
 
-        let io: BoxedLocalConnection =
-            Box::new(HttpClientIo(std::io::Cursor::new(prefix).chain(reader)));
+        let reset = Arc::new(AtomicBool::new(false));
+        let io = Box::new(HttpClientIo {
+            stream: std::io::Cursor::new(prefix).chain(reader),
+            reset: Arc::clone(&reset),
+        });
         let response = if is_connect {
             crate::ConnectionResponse::HttpConnect
         } else {
             crate::ConnectionResponse::HttpForward(crate::http_forward::HttpForwardConfig {
+                reset,
                 authentication_required: descriptor.authentication_required,
                 credential_verifier,
             })

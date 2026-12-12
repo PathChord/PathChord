@@ -26,6 +26,7 @@ type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HttpForwardConfig {
+    pub reset: Arc<AtomicBool>,
     pub authentication_required: bool,
     pub credential_verifier: Arc<dyn ListenerCredentialVerifier>,
 }
@@ -102,15 +103,13 @@ where
 async fn bridge_upgrade(
     client: hyper::upgrade::Upgraded,
     mut target: impl AsyncRead + AsyncWrite + Unpin,
+    reset: Arc<AtomicBool>,
 ) {
     let mut client = TokioIo::new(client);
     if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut target).await
         && error.kind() == std::io::ErrorKind::ConnectionReset
-        && let Ok(parts) = client
-            .into_inner()
-            .downcast::<TokioIo<BoxedLocalConnection>>()
     {
-        let _ = crate::flow::abort_local_tcp(parts.io.inner().as_ref());
+        reset.store(true, Ordering::Release);
     }
 }
 
@@ -180,9 +179,10 @@ where
     };
     if is_connect {
         let client = hyper::upgrade::on(&mut request);
+        let reset = Arc::clone(&config.reset);
         owner.spawn(async move {
             if let Ok(client) = client.await {
-                bridge_upgrade(client, target).await;
+                bridge_upgrade(client, target, reset).await;
             }
         });
         return Ok(Response::new(empty_body()));
@@ -247,9 +247,10 @@ where
             return Ok(error_response(StatusCode::BAD_GATEWAY));
         }
         let target_upgrade = hyper::upgrade::on(&mut response);
+        let reset = Arc::clone(&config.reset);
         owner.spawn(async move {
             if let Ok((client, target)) = tokio::try_join!(client_upgrade, target_upgrade) {
-                bridge_upgrade(client, TokioIo::new(target)).await;
+                bridge_upgrade(client, TokioIo::new(target), reset).await;
             }
         });
         strip_hop_headers(response.headers_mut(), Some(response_upgrade));

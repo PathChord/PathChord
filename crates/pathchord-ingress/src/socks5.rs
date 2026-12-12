@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::{
-    AcceptedConnection, BoxedLocalConnection, ConnectionContext, FlowProtocol, IngressListener,
+    AcceptedConnection, ConnectionContext, FlowProtocol, IngressListener,
     ListenerCredentialVerifier, ListenerDescriptor, ListenerError, ListenerKind,
     RejectListenerCredentials, TargetAddress, TargetHost,
 };
@@ -129,7 +129,7 @@ impl Socks5Listener {
         descriptor: &ListenerDescriptor,
     ) -> Result<AcceptedConnection, ListenerError>
     where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        S: crate::ListenerConnection + 'static,
     {
         Self::accept_stream_with_verifier(
             stream,
@@ -147,7 +147,7 @@ impl Socks5Listener {
         credential_verifier: Arc<dyn ListenerCredentialVerifier>,
     ) -> Result<AcceptedConnection, ListenerError>
     where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        S: crate::ListenerConnection + 'static,
     {
         Self::validate_descriptor(descriptor)?;
         if !descriptor.allows_source(source.ip()) {
@@ -174,7 +174,7 @@ impl Socks5Listener {
             return Err(error("SOCKS command is not CONNECT"));
         }
         Ok(AcceptedConnection {
-            io: Box::new(stream) as BoxedLocalConnection,
+            io: Box::new(stream),
             context: ConnectionContext {
                 flow_tags: descriptor.flow_tags.clone(),
                 listener_id: descriptor.id.clone(),
