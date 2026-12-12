@@ -73,7 +73,7 @@ enum Command {
     #[command(
         after_help = "Examples:\n  pathchordctl describe status\n  pathchordctl describe path SESSION_ID:PATH_ID"
     )]
-    Describe(ReadArgs),
+    Describe(ReadSelector),
     /// Show service health and connectivity (alias for get status).
     Status {
         /// Refresh the snapshot every second.
@@ -128,11 +128,17 @@ enum Output {
 }
 
 #[derive(Debug, Args, Default, Clone)]
-struct ReadArgs {
+struct ReadSelector {
     /// Resource type or TYPE/NAME. Use SESSION_ID:ID for Paths and Streams.
     resource: String,
     /// Case-sensitive resource name.
     name: Option<String>,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+struct ReadArgs {
+    #[command(flatten)]
+    selector: ReadSelector,
     /// Refresh a get snapshot once per second.
     #[arg(short, long)]
     watch: bool,
@@ -393,41 +399,32 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
             "--retry-request requires a management mutation".into(),
         ));
     }
+    let alias = |resource: &str, name: Option<String>, watch| ReadArgs {
+        selector: ReadSelector {
+            resource: resource.into(),
+            name,
+        },
+        watch,
+        ..Default::default()
+    };
     let read = match &command {
         Command::Get(args) => Some((args.clone(), false)),
-        Command::Describe(args) => Some((args.clone(), true)),
-        Command::Status { watch } => Some((
+        Command::Describe(selector) => Some((
             ReadArgs {
-                resource: "status".into(),
-                watch: *watch,
+                selector: selector.clone(),
                 ..Default::default()
             },
-            false,
+            true,
         )),
-        Command::Diagnostics => Some((
-            ReadArgs {
-                resource: "diagnostics".into(),
-                ..Default::default()
-            },
-            false,
-        )),
+        Command::Status { watch } => Some((alias("status", None, *watch), false)),
+        Command::Diagnostics => Some((alias("diagnostics", None, false), false)),
         Command::Enroll(EnrollmentArgs {
             command: EnrollmentCommand::List,
-        }) => Some((
-            ReadArgs {
-                resource: "enrollments".into(),
-                ..Default::default()
-            },
-            false,
-        )),
+        }) => Some((alias("enrollments", None, false), false)),
         Command::Enroll(EnrollmentArgs {
             command: EnrollmentCommand::Get(a),
         }) => Some((
-            ReadArgs {
-                resource: "enrollment".into(),
-                name: Some(a.ingress_id.clone()),
-                ..Default::default()
-            },
+            alias("enrollment", Some(a.ingress_id.clone()), false),
             false,
         )),
         _ => None,
@@ -453,12 +450,28 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
             use clap_complete::Generator;
             let mut command = Cli::command().bin_name("pathchordctl");
             command.build();
+            if !matches!(output, Output::Human) {
+                let mut script = Vec::new();
+                shell
+                    .try_generate(&command, &mut script)
+                    .map_err(|e| CliError::Config(e.to_string()))?;
+                let script =
+                    String::from_utf8(script).map_err(|e| CliError::Config(e.to_string()))?;
+                return reads::document(
+                    &serde_json::json!({"shell":shell.to_string(),"script":script}),
+                    output,
+                );
+            }
             return shell
                 .try_generate(&command, &mut std::io::stdout().lock())
                 .or_else(output_error);
         }
         Command::Version => {
-            println!("pathchordctl {}", env!("CARGO_PKG_VERSION"));
+            let version = env!("CARGO_PKG_VERSION");
+            if !matches!(output, Output::Human) {
+                return reads::document(&serde_json::json!({"version":version}), output);
+            }
+            println!("pathchordctl {version}");
             return Ok(());
         }
         Command::ApiResources => return reads::catalog(selected, output),
@@ -660,7 +673,7 @@ async fn discover(
     }
     let mut first_rejection = None;
     for socket in candidates {
-        match call_local(&socket, status_request(actor)).await {
+        match call_endpoint(&socket, status_request(actor), Some(role)).await {
             Ok(status) if !status.ok => {
                 let reason = status.error.as_ref().map(|error| error.code);
                 failures.push(format!(
@@ -673,7 +686,7 @@ async fn discover(
                 return Ok((socket, status));
             }
             Ok(_) => failures.push(format!("{}: unexpected service role", socket.display())),
-            Err(error) => failures.push(format!("{}: {error}", socket.display())),
+            Err(error) => failures.push(error.to_string()),
         }
     }
     let error = CliError::Discovery {
@@ -1039,14 +1052,22 @@ fn write_identity(path: &Path) -> Result<String, CliError> {
 }
 
 async fn call_local(socket: &Path, request: RequestEnvelope) -> Result<ResponseEnvelope, CliError> {
+    call_endpoint(socket, request, None).await
+}
+
+async fn call_endpoint(
+    socket: &Path,
+    request: RequestEnvelope,
+    role: Option<Role>,
+) -> Result<ResponseEnvelope, CliError> {
     let id = request.request_id.clone();
     let response = tokio::time::timeout(Duration::from_secs(5), exchange(socket, request))
         .await
         .unwrap_or(Err(CliError::Timeout))
         .map_err(|e| {
             CliError::Config(format!(
-                "{}: {e}. Check service state, endpoint permissions and pathchordctl config paths",
-                socket.display()
+                "{}: {e}. Check service state, endpoint permissions and pathchordctl config paths{}",
+                socket.display(), role.map_or_else(String::new, |r|format!(" --role {}", r.name()))
             ))
         })?;
     if response.request_id != id || response.api_version != pathchord_control::LOCAL_API_VERSION {

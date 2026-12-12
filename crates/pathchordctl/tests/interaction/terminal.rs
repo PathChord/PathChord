@@ -274,3 +274,33 @@ async fn typed_yaml_failure_keeps_remediation_out_of_the_envelope() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("current generation 4") && stderr.contains("Read the resource again"));
 }
+
+#[test]
+fn describe_help_excludes_get_only_options_and_errors_preserve_role() {
+    let f = Fixture::new();
+    let help = f.run(&["describe", "--help"]);
+    success(&help);
+    for option in ["--page-size", "--page-token", "--watch"] {
+        assert!(!String::from_utf8_lossy(&help.stdout).contains(option));
+    }
+    let failed = f.run(&["--role", "egress", "--socket", "missing.sock", "status"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("config paths --role egress"));
+}
+
+#[test]
+fn offline_commands_honor_structured_output() {
+    let f = Fixture::new();
+    let raw = f.run(&["completion", "bash"]);
+    success(&raw);
+    let wrapped = f.run(&["completion", "bash", "-o", "json"]);
+    success(&wrapped);
+    let document: Value = serde_json::from_slice(&wrapped.stdout).unwrap();
+    assert_eq!(document["script"], String::from_utf8(raw.stdout).unwrap());
+    let version = f.run(&["-o", "yaml", "version"]);
+    success(&version);
+    assert_eq!(
+        serde_yaml::from_slice::<Value>(&version.stdout).unwrap()["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+}

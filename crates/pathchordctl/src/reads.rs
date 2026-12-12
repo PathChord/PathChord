@@ -141,7 +141,7 @@ impl Target {
             if required.is_none() && self.selected.is_none() {
                 return Ok((socket.clone(), None));
             }
-            let status = call_local(socket, status_request(&self.actor)).await?;
+            let status = call_endpoint(socket, status_request(&self.actor), Some(role)).await?;
             if status.ok && (field(&status, "egress_id").is_some() != (role == Role::Egress)) {
                 return Err(CliError::Config(format!(
                     "{} is not a {} endpoint, check --socket",
@@ -238,7 +238,7 @@ pub(super) async fn run(
     output: Output,
     no_headers: bool,
 ) -> Result<(), CliError> {
-    let (kind, name) = split_selector(&args.resource, args.name.as_deref())?;
+    let (kind, name) = split_selector(&args.selector.resource, args.selector.name.as_deref())?;
     let kind = ["status", "diagnostics", "enrollments"]
         .into_iter()
         .chain(RUNTIME_RESOURCES.map(|r| r.kind))
@@ -307,7 +307,7 @@ pub(super) async fn run(
     loop {
         let response = match probe.take() {
             Some(s) if kind == "status" => s,
-            _ => call_local(&socket, req.clone()).await?,
+            _ => call_endpoint(&socket, req.clone(), required.or(target.selected)).await?,
         };
         if !response.ok
             && args.watch
