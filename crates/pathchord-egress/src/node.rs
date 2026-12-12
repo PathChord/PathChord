@@ -546,13 +546,11 @@ where
                 if owns_session {
                     self.tickets.retire_session(metadata.session_id);
                     cleanup.sessions += 1;
-                    let target_count = metadata
-                        .controller
-                        .as_ref()
-                        .map(|controller| controller.active_stream_count() as u64)
-                        .unwrap_or_else(|| metadata.active_targets.load(Ordering::Relaxed));
-                    cleanup.streams += target_count;
-                    cleanup.target_connections += target_count;
+                    if let Some(controller) = &metadata.controller {
+                        cleanup.streams += controller.active_stream_count() as u64;
+                    }
+                    // The Session counter also includes UDP target sockets.
+                    cleanup.target_connections += metadata.active_targets.load(Ordering::Relaxed);
                     targets.push(Arc::clone(&metadata.active_targets));
                 }
                 let Some(controller) = &metadata.controller else {
@@ -3374,6 +3372,15 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_disables_existing_and_new_sessions() {
+        exercise_authorization_cleanup(false).await;
+    }
+
+    #[tokio::test]
+    async fn authorization_cleanup_counts_udp_targets_separately_from_tcp_streams() {
+        exercise_authorization_cleanup(true).await;
+    }
+
+    async fn exercise_authorization_cleanup(with_udp: bool) {
         let ingress_key = test_identity();
         let egress_key = Arc::new(test_identity());
         let database = database_path();
@@ -3425,6 +3432,26 @@ mod tests {
             )
             .await
             .expect("add second cleanup Path");
+        let _udp = if with_udp {
+            let local = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = local.local_addr().unwrap();
+            let association = ingress
+                .open_udp(TargetEndpoint {
+                    hostname: Vec::new(),
+                    port: address.port(),
+                    resolved_addresses: vec![address.ip()],
+                })
+                .await
+                .unwrap();
+            Some((local, association))
+        } else {
+            None
+        };
+        let expected_targets = 1 + u64::from(with_udp);
+        assert_eq!(
+            node.snapshot().unwrap().active_target_connections,
+            expected_targets
+        );
         store
             .mutate(AuthorizationMutationRequest {
                 actor_id: "test-admin".to_owned(),
@@ -3441,7 +3468,8 @@ mod tests {
         assert_eq!(cleanup.paths, 2);
         assert_eq!(cleanup.sessions, 1);
         assert_eq!(cleanup.streams, 1);
-        assert_eq!(cleanup.target_connections, 1);
+        assert_eq!(cleanup.target_connections, expected_targets);
+        assert_eq!(node.snapshot().unwrap().active_target_connections, 0);
         assert!(
             dial_ingress(&node, &ingress_key, &egress_key, 6, 6)
                 .await
