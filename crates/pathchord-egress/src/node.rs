@@ -548,6 +548,7 @@ where
                     self.tickets.retire_session(metadata.session_id);
                     cleanup.sessions += 1;
                     if let Some(controller) = &metadata.controller {
+                        cleanup.paths += controller.attached_path_count() as u64;
                         cleanup.streams += controller.active_stream_count() as u64;
                         revoked_sessions.push(controller);
                     }
@@ -555,11 +556,7 @@ where
                     cleanup.target_connections += metadata.active_targets.load(Ordering::Relaxed);
                     targets.push(Arc::clone(&metadata.active_targets));
                 }
-                if let Some(controller) = &metadata.controller {
-                    if controller.is_path_attached(metadata.path_id) {
-                        cleanup.paths += 1;
-                    }
-                } else {
+                if metadata.controller.is_none() {
                     // Bootstrap admission has not registered its actor yet.
                     control.abort.abort();
                 }
@@ -3374,15 +3371,20 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_disables_existing_and_new_sessions() {
-        exercise_authorization_cleanup(false).await;
+        exercise_authorization_cleanup(false, false).await;
     }
 
     #[tokio::test]
     async fn authorization_cleanup_counts_udp_targets_separately_from_tcp_streams() {
-        exercise_authorization_cleanup(true).await;
+        exercise_authorization_cleanup(true, false).await;
     }
 
-    async fn exercise_authorization_cleanup(with_udp: bool) {
+    #[tokio::test]
+    async fn authorization_cleanup_does_not_count_pending_duplicate_join() {
+        exercise_authorization_cleanup(false, true).await;
+    }
+
+    async fn exercise_authorization_cleanup(with_udp: bool, duplicate_join: bool) {
         let ingress_key = test_identity();
         let egress_key = Arc::new(test_identity());
         let database = database_path();
@@ -3454,6 +3456,56 @@ mod tests {
             node.snapshot().unwrap().active_target_connections,
             expected_targets
         );
+        // Pause after Claim registered a duplicate PathID, before the
+        // actor rejects the Join. Its token still belongs in the barrier.
+        if duplicate_join {
+            let token = u64::MAX;
+            let guard = PathTaskGuard {
+                token,
+                runtime: Arc::clone(&node.runtime),
+            };
+            let (reply, claimed) = oneshot::channel();
+            let event = {
+                let mut runtime = node.runtime.lock().unwrap();
+                let metadata = runtime
+                    .paths
+                    .values()
+                    .find_map(|c| c.metadata.as_ref())
+                    .unwrap();
+                let path_id = metadata.path_id;
+                let event = NodeEvent::Claim {
+                    token,
+                    ingress_id: metadata.ingress_id.clone(),
+                    ingress_public_key: metadata.ingress_public_key,
+                    session_id: metadata.session_id,
+                    path_id,
+                    active_targets: Arc::default(),
+                    mode: PathTlsMode::Join,
+                    reply,
+                };
+                let pending = tokio::spawn(async move {
+                    let _guard = guard;
+                    if let Ok(ClaimDecision::Existing(controller)) = claimed.await {
+                        controller.wait_path_closed(path_id).await;
+                    }
+                });
+                runtime.paths.insert(
+                    token,
+                    PathControl {
+                        abort: pending.abort_handle(),
+                        endpoint_index: 0,
+                        metadata: None,
+                    },
+                );
+                event
+            };
+            node.handle_event(event).unwrap();
+            assert!(
+                node.runtime.lock().unwrap().paths[&token]
+                    .metadata
+                    .is_some()
+            );
+        }
         store
             .mutate(AuthorizationMutationRequest {
                 actor_id: "test-admin".to_owned(),

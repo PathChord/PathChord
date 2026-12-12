@@ -1055,6 +1055,12 @@ impl EgressSessionController {
         self.attached_paths.borrow().contains(&path_id)
     }
 
+    /// Count installed Paths once, independently of pending Join attempts.
+    #[must_use]
+    pub fn attached_path_count(&self) -> usize {
+        self.attached_paths.borrow().len()
+    }
+
     pub async fn wait_path_closed(&self, path_id: PathId) {
         let _ = self
             .attached_paths
