@@ -408,6 +408,15 @@ impl DnsCache {
         let Some(ttl) = cache_ttl(&message).filter(|ttl| *ttl > 0) else {
             return;
         };
+        // Age the negative response from its effective lifetime. Otherwise
+        // a downstream resolver can restart the SOA MINIMUM on every hit.
+        if message.metadata.response_code == ResponseCode::NXDomain || message.answers.is_empty() {
+            for record in &mut message.authorities {
+                if matches!(record.data, RData::SOA(_)) {
+                    record.ttl = ttl;
+                }
+            }
+        }
         message.metadata.id = 0;
         self.remove(&key);
         while self.entries.len() >= self.max_entries {
@@ -935,6 +944,23 @@ mod tests {
         assert_eq!(cached.metadata.response_code, ResponseCode::NXDomain);
         assert_eq!(cached.metadata.id, 13);
         assert_eq!(negative.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn negative_cache_hits_return_only_the_remaining_soa_lifetime() {
+        let wire = query(1, RecordType::AAAA);
+        let key = canonical_query_key(&Message::from_vec(&wire).unwrap()).unwrap();
+        for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+            let mut message = Message::from_vec(&negative_answer(&wire, 60, 30)).unwrap();
+            message.metadata.response_code = code;
+            let now = Instant::now();
+            let mut cache = DnsCache::new(true, 1, 300);
+            cache.insert(key.clone(), message, now);
+            let hit = cache.get(&key, 2, now + Duration::from_secs(29)).unwrap();
+            let hit = Message::from_vec(&hit).unwrap();
+            assert_eq!(hit.authorities[0].ttl, 1);
+            assert!(cache.get(&key, 3, now + Duration::from_secs(30)).is_none());
+        }
     }
 
     #[test]
