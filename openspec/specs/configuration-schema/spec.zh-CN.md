@@ -227,13 +227,18 @@ Egress 必须先选择显式命令行资源来源，其次选择 `PATHCHORD_CONF
 
 #### Scenario: Two subscriptions select equivalent cache paths
 
-- **WHEN** 去掉多余的分隔符和 `.` 路径分量后，生效的声明和管理覆盖项中存在重复的缓存路径
+- **WHEN** 去掉多余的分隔符和 `.` 路径分量后，声明或管理变更新增重复的缓存路径
 - **THEN** 校验拒绝候选配置并保留先前的配置
 
 #### Scenario: Refresh discovers a cache alias
 
 - **WHEN** 刷新时发现选定的文件属于另一个活跃的 Subscription
 - **THEN** 刷新失败并保留另一个 Subscription 的缓存
+
+#### Scenario: A legacy control database contains duplicate cache paths
+
+- **WHEN** 启动时已有多个持久化管理订阅配置同一缓存路径
+- **THEN** Ingress 保留管理访问能力，在该文件只剩一个所有者前暂停所有冲突订阅对缓存的读写
 
 ### Requirement: Validated adapter options
 
@@ -715,7 +720,7 @@ spec:
 maxAgeSeconds 默认 86400 且范围 `60..=2592000`。`source.userAgent` 可选，默认 `clash.meta`，
 必须是非空白且不超过 1024 字节的可打印 ASCII 值。URL 不得包含凭据。
 除非管理员显式提供绝对路径，否则 `cache.path` 相对于服务数据目录解析。缓存以受限权限原子写入。
-每个订阅 MUST 独占其配置的缓存文件。校验会拒绝声明和控制面覆盖项之间重复的缓存路径，
+每个订阅 MUST 独占其配置的缓存文件。校验会拒绝声明和控制面覆盖项之间新增的重复缓存路径，
 包括仅有多余分隔符或 `.` 路径分量差异的路径。如果刷新时发现不同路径指向同一个缓存文件，
 刷新 MUST 失败并保留其他活跃订阅的缓存。原订阅迁移到另一条路径或移除缓存配置后，
 遗留的快照或中断的事务不再占用该文件。新订阅可在刷新成功后替换文件，但不得恢复原订阅的节点。

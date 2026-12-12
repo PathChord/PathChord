@@ -957,7 +957,7 @@ impl LocalControlDispatcher {
                         "path": cache.path,
                         "max_age_seconds": cache.max_age_seconds,
                     })),
-                    "cache_metadata": subscription.cache_metadata,
+                    "cache_metadata": subscription.reported_cache_metadata(),
                     "enabled": subscription.spec.enabled,
                     "revision": subscription.revision,
                     "state": subscription_state_name(subscription),

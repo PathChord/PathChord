@@ -628,6 +628,7 @@ impl IngressControlStore {
                     last_error: error,
                     cache_metadata,
                     cache_commit,
+                    cache_conflict: false,
                     last_refresh_at_ms: last.map(to_u64).transpose()?,
                 },
             );
@@ -1491,6 +1492,87 @@ mod tests {
                 max_age_seconds: 86_400,
             }),
         }
+    }
+
+    #[test]
+    fn legacy_duplicate_cache_paths_keep_management_available_until_repaired() {
+        let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+        let first = subscription();
+        let mut other = first.clone();
+        other.id = SubscriptionId::new("provider-b").unwrap();
+        other.cache.as_mut().unwrap().path = "other.snapshot".into();
+        {
+            let mut service = IngressControlService::open(store.clone()).unwrap();
+            service
+                .add_subscription("admin", RequestId::new(1), 0, first.clone())
+                .unwrap();
+            service
+                .add_subscription("admin", RequestId::new(2), 1, other.clone())
+                .unwrap();
+        }
+        // Pre-validation databases allowed these two API-only rows.
+        store.connection.lock().unwrap().execute(
+            "UPDATE subscriptions SET cache_path = './provider-a.snapshot' WHERE subscription_id = ?1",
+            [other.id.as_str()]).unwrap();
+        other.cache.as_mut().unwrap().path = "./provider-a.snapshot".into();
+        let mut service = IngressControlService::open(store.clone()).unwrap();
+        service.reconcile_declarative_resources(2, [], []).unwrap();
+        for spec in [&first, &other] {
+            let state = &service.current_snapshot().subscriptions[&spec.id];
+            assert_eq!(state.spec, *spec);
+            let config = state.runtime_config().unwrap();
+            assert!(config.enabled && config.cache.is_none());
+            assert_eq!(
+                state.reported_cache_metadata()["cache_diagnostic"],
+                "cache_path_conflict"
+            );
+        }
+        service
+            .complete_subscription_refresh(&first.id, true, None)
+            .unwrap();
+        let mut third = first.clone();
+        third.id = SubscriptionId::new("provider-c").unwrap();
+        let generation = service.current_snapshot().generation;
+        assert!(
+            service
+                .add_subscription("admin", RequestId::new(3), generation, third.clone())
+                .is_err()
+        );
+        assert!(
+            service
+                .reconcile_declarative_resources(generation, [], [third])
+                .is_err()
+        );
+        drop(service);
+        let mut service = IngressControlService::open(store.clone()).unwrap();
+        assert_eq!(
+            service.current_snapshot().subscriptions[&other.id].spec,
+            other
+        );
+        assert!(
+            service.current_snapshot().subscriptions[&first.id]
+                .runtime_config()
+                .unwrap()
+                .cache
+                .is_none()
+        );
+        let epoch = service.subscription_epoch(&first.id);
+        service
+            .delete_subscription("admin", RequestId::new(4), generation, &other.id)
+            .unwrap();
+        assert_ne!(service.subscription_epoch(&first.id), epoch);
+        let state = &service.current_snapshot().subscriptions[&first.id];
+        assert_eq!(
+            state.runtime_config().unwrap(),
+            first.runtime_config().unwrap()
+        );
+        assert!(
+            !state
+                .reported_cache_metadata()
+                .contains_key("cache_diagnostic")
+        );
+        let service = IngressControlService::open(store).unwrap();
+        assert!(!service.current_snapshot().subscriptions[&first.id].cache_conflict);
     }
 
     #[test]

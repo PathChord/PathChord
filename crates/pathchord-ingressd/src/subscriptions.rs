@@ -139,7 +139,7 @@ impl SubscriptionWorker {
             || current
                 .subscriptions
                 .get(&id)
-                .and_then(|s| s.spec.runtime_config().ok())
+                .and_then(|s| s.runtime_config().ok())
                 .as_ref()
                 != Some(&config)
         {
@@ -178,7 +178,7 @@ impl SubscriptionWorker {
         let latest = snapshot
             .subscriptions
             .values()
-            .map(|s| s.spec.runtime_config())
+            .map(|s| s.runtime_config())
             .collect::<Result<Vec<_>, _>>()?;
         let observations = service.observation_handle();
         let mut changed = Vec::new();
@@ -246,7 +246,7 @@ impl SubscriptionWorker {
             let current = dispatcher.service().current_snapshot();
             if dispatcher.service().subscription_epoch(&id) != Some(epoch)
                 || !current.subscriptions.get(&id).is_some_and(|state| {
-                    state.spec.runtime_config().ok().as_ref() == Some(config)
+                    state.runtime_config().ok().as_ref() == Some(config)
                         && state.cache_commit() == receipt
                 })
             {

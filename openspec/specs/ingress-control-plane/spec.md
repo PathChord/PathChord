@@ -175,6 +175,15 @@ Ingress SHALL restore cached nodes only with evidence that the current subscript
 - **WHEN** an administrator deletes and recreates a subscription with identical settings and the provider cannot refresh
 - **THEN** previously cached nodes cannot admit new traffic
 
+### Requirement: Legacy cache conflict reporting
+
+Ingress SHALL preserve the configured subscription settings and report `cache_metadata.cache_diagnostic` as `cache_path_conflict` in `subscriptions.list` for each persisted conflicting owner.
+
+#### Scenario: The operator resolves a legacy collision
+
+- **WHEN** removal or reconfiguration leaves only one owner of a previously shared cache
+- **THEN** the remaining owner resumes normal cache handling subject to receipt verification and no longer reports the conflict
+
 ## Detailed contract
 
 This document defines the local control plane used to operate Ingress and the

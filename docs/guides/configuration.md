@@ -340,6 +340,15 @@ symlink sources reject the node instead of downgrading its transport.
 
 ## Check subscription eligibility
 
+If `subscriptions.list` reports `cache_metadata.cache_diagnostic` as
+`cache_path_conflict` after an upgrade, the affected subscriptions can
+refresh online but cannot use the shared file. Assign distinct cache paths
+in the declarations. For management-only sources, confirm you have the
+original URL and credential reference before using `subscriptions.delete`
+and `subscriptions.create` to recreate each extra claimant with a unique
+path. The list redacts the URL. Refresh the affected subscriptions and check
+that the diagnostic clears.
+
 Use a local `ProxyRule` with `proxy: direct` for an intentional direct route,
 or a local `TransitProxy` with `protocol: direct` for a Path to Egress.
 A subscription cannot grant direct access. Check node diagnostics if the

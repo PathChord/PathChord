@@ -264,7 +264,7 @@ pub async fn run_ingress_service(
     let effective_subscriptions = control_snapshot
         .subscriptions
         .values()
-        .map(|subscription| subscription.spec.runtime_config())
+        .map(|subscription| subscription.runtime_config())
         .collect::<Result<Vec<_>, _>>()?;
     let mut subscription_ids = BTreeSet::new();
     subscription_ids.extend(
@@ -1300,7 +1300,7 @@ fn sync_control_nodes_locked(
         let current = control_snapshot
             .subscriptions
             .get(&source)
-            .and_then(|state| state.spec.runtime_config().ok());
+            .and_then(|state| state.runtime_config().ok());
         if expected.is_none() || current.as_ref() != expected {
             continue;
         }

@@ -275,6 +275,12 @@ endpoint 拓扑属于启动配置，变化后需要重启。
 
 ## 检查订阅节点资格
 
+如果升级后 `subscriptions.list` 返回的 `cache_metadata.cache_diagnostic` 为
+`cache_path_conflict`，受影响的订阅可在线刷新，但不能使用该共享文件。为声明式订阅
+分别设置不同的缓存路径。对于仅通过管理接口创建的来源，先确认已保存原始 URL 和凭据引用，
+再使用 `subscriptions.delete` 和 `subscriptions.create` 为多余的所有者逐个重建订阅并分配唯一路径。
+订阅列表会隐藏 URL。刷新受影响的订阅，确认冲突诊断已消失。
+
 需要有意直连目标时，在本地 `ProxyRule` 设置 `proxy: direct`。
 需要直接建立到 Egress 的 Path 时，在本地 `TransitProxy` 设置 `protocol: direct`。
 订阅不能授予直连资格。如果 provider 包含直连条目或超过 TLS 选项上限，请检查节点诊断。

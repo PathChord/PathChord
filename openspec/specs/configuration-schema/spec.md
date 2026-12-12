@@ -260,13 +260,18 @@ Each Subscription SHALL have exclusive use of its configured cache file.
 
 #### Scenario: Two subscriptions select equivalent cache paths
 
-- **WHEN** the effective declarations and management overrides contain duplicate cache paths after removing redundant separators and dot components
+- **WHEN** a declaration or management edit introduces duplicate cache paths after removing redundant separators and dot components
 - **THEN** validation rejects the candidate and preserves the prior configuration
 
 #### Scenario: Refresh discovers a cache alias
 
 - **WHEN** refresh finds that the selected file belongs to another active Subscription
 - **THEN** refresh fails without replacing the other Subscription's cache
+
+#### Scenario: A legacy control database contains duplicate cache paths
+
+- **WHEN** stored management subscriptions already share a cache path at startup
+- **THEN** Ingress preserves management access and suspends cache reads and writes for all claimants until ownership is unique
 
 ### Requirement: Validated adapter options
 
@@ -809,7 +814,7 @@ contain credentials. `cache.path` is relative to
 the service data directory unless an administrator explicitly supplies an
 absolute path. The cache is written atomically with restrictive permissions.
 Each subscription MUST have exclusive use of its configured cache file.
-Validation rejects duplicate cache paths across declarations and control
+Validation rejects newly introduced duplicate cache paths across declarations and control
 overrides, including paths differing only by redundant separators or `.`
 components. If a file alias is detected during refresh, the refresh MUST
 fail without overwriting another active subscription's cache. Neither a snapshot

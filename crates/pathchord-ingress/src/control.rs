@@ -251,22 +251,6 @@ impl fmt::Debug for SubscriptionSpec {
     }
 }
 
-fn validate_cache_paths<'a>(
-    specs: impl IntoIterator<Item = &'a SubscriptionSpec>,
-) -> Result<(), ControlError> {
-    let mut paths = BTreeSet::new();
-    for spec in specs {
-        if let Some(cache) = &spec.cache
-            && !paths.insert(pathchord_policy::subscription_cache_key(&cache.path))
-        {
-            return Err(ControlError::InvalidSubscription {
-                field: "cache.path",
-            });
-        }
-    }
-    Ok(())
-}
-
 impl TryFrom<&PolicySubscriptionConfig> for SubscriptionSpec {
     type Error = ControlError;
 
@@ -308,6 +292,12 @@ pub(crate) struct SubscriptionVisibility {
 }
 
 impl SubscriptionSpec {
+    fn cache_key(&self) -> Option<&std::path::Path> {
+        self.cache
+            .as_ref()
+            .map(|cache| pathchord_policy::subscription_cache_key(&cache.path))
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ControlError> {
         if SubscriptionSourceType::from_name(&self.source_type).is_none() {
             return Err(ControlError::InvalidSubscription {
@@ -415,10 +405,29 @@ pub struct SubscriptionState {
     pub last_error: Option<String>,
     pub cache_metadata: BTreeMap<String, String>,
     pub(crate) cache_commit: Option<String>,
+    // Derived on open and after inventory changes. Never rewrite a user's
+    // cache settings to repair a conflict in a legacy control database.
+    pub(crate) cache_conflict: bool,
     pub last_refresh_at_ms: Option<u64>,
 }
 
 impl SubscriptionState {
+    pub fn runtime_config(&self) -> Result<PolicySubscriptionConfig, ControlError> {
+        let mut config = self.spec.runtime_config()?;
+        if self.cache_conflict {
+            config.cache = None;
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn reported_cache_metadata(&self) -> BTreeMap<String, String> {
+        let mut metadata = self.cache_metadata.clone();
+        if self.cache_conflict {
+            metadata.insert("cache_diagnostic".into(), "cache_path_conflict".into());
+        }
+        metadata
+    }
+
     #[must_use]
     pub fn cache_commit(&self) -> Option<&str> {
         self.cache_commit.as_deref()
@@ -430,6 +439,32 @@ pub struct IngressControlSnapshot {
     pub generation: u64,
     pub nodes: BTreeMap<NodeId, NodeAdminState>,
     pub subscriptions: BTreeMap<SubscriptionId, SubscriptionState>,
+}
+
+impl IngressControlSnapshot {
+    // Legacy management rows can already share a cache. Suppress all reads
+    // and writes for that file until exactly one subscription owns it.
+    fn mark_cache_conflicts(&mut self) -> Vec<SubscriptionId> {
+        let mut owners = BTreeMap::new();
+        let mut conflicts = BTreeSet::new();
+        for (id, state) in &self.subscriptions {
+            if let Some(path) = state.spec.cache_key()
+                && let Some(other) = owners.insert(path, id)
+            {
+                conflicts.insert(other.clone());
+                conflicts.insert(id.clone());
+            }
+        }
+        let mut changed = Vec::new();
+        for (id, state) in &mut self.subscriptions {
+            let conflict = conflicts.contains(id);
+            if state.cache_conflict != conflict {
+                state.cache_conflict = conflict;
+                changed.push(id.clone());
+            }
+        }
+        changed
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1808,6 +1843,7 @@ impl IngressControlService {
             .map_err(|_| ControlError::PersistenceUnavailable)?;
         let mut service = Self::with_platform_proxy(platform_proxy);
         service.snapshot = durable.snapshot;
+        service.snapshot.mark_cache_conflicts();
         service.declarative_nodes = durable.declarative_nodes;
         service.declarative_subscriptions = durable.declarative_subscriptions;
         service.declarative_initialized = durable.declarative_initialized;
@@ -1989,6 +2025,7 @@ impl IngressControlService {
                             last_error: None,
                             cache_metadata: BTreeMap::new(),
                             cache_commit: None,
+                            cache_conflict: false,
                             last_refresh_at_ms: None,
                         },
                     );
@@ -2031,15 +2068,19 @@ impl IngressControlService {
             self.restore_checkpoint(checkpoint);
             return Err(ControlError::ResourceLimit { resource: "nodes" });
         }
-        // Runtime overrides and API-only sources share the same cache root.
-        if let Err(error) = validate_cache_paths(
-            self.snapshot
-                .subscriptions
-                .values()
-                .map(|state| &state.spec),
-        ) {
+        // Only unchanged, pre-existing collisions may survive reconciliation.
+        // Declarations and management edits cannot add a new claimant.
+        self.snapshot.mark_cache_conflicts();
+        if self.snapshot.subscriptions.iter().any(|(id, state)| {
+            state.cache_conflict
+                && checkpoint.snapshot.subscriptions.get(id).is_none_or(|old| {
+                    !old.cache_conflict || old.spec.cache_key() != state.spec.cache_key()
+                })
+        }) {
             self.restore_checkpoint(checkpoint);
-            return Err(error);
+            return Err(ControlError::InvalidSubscription {
+                field: "cache.path",
+            });
         }
         self.snapshot.generation = self
             .snapshot
@@ -2070,7 +2111,9 @@ impl IngressControlService {
             );
         }
         for (id, state) in current {
-            let spec_changed = previous.get(id).is_none_or(|old| old.spec != state.spec);
+            let spec_changed = previous.get(id).is_none_or(|old| {
+                old.spec != state.spec || old.cache_conflict != state.cache_conflict
+            });
             if spec_changed {
                 self.subscription_epochs
                     .insert(id.clone(), self.snapshot.generation);
@@ -2952,13 +2995,17 @@ impl IngressControlService {
                 resource: "subscriptions",
             });
         }
-        validate_cache_paths(
-            self.snapshot
+        if let Some(key) = spec.cache_key()
+            && self
+                .snapshot
                 .subscriptions
                 .values()
-                .map(|state| &state.spec)
-                .chain(std::iter::once(&spec)),
-        )?;
+                .any(|state| state.spec.cache_key() == Some(key))
+        {
+            return Err(ControlError::InvalidSubscription {
+                field: "cache.path",
+            });
+        }
         let checkpoint = self.durable_checkpoint();
         let id = spec.id.clone();
         if let Some(baseline) = self.declarative_subscriptions.get_mut(&id) {
@@ -2973,6 +3020,7 @@ impl IngressControlService {
                 last_error: None,
                 cache_metadata: BTreeMap::new(),
                 cache_commit: None,
+                cache_conflict: false,
                 last_refresh_at_ms: None,
             },
         );
@@ -3030,6 +3078,7 @@ impl IngressControlService {
         if let Some(baseline) = self.declarative_subscriptions.get_mut(id) {
             baseline.deleted = true;
         }
+        let restored = self.snapshot.mark_cache_conflicts();
         self.refresh_queue.retain(|queued| queued != id);
         self.snapshot.generation += 1;
         let receipt = self.emit(ControlEventKind::SubscriptionChanged, id.0.clone());
@@ -3044,6 +3093,9 @@ impl IngressControlService {
                 receipt.generation,
             ),
         )?;
+        for owner in restored {
+            self.subscription_epochs.insert(owner, receipt.generation);
+        }
         self.subscription_epochs.remove(id);
         Ok(receipt)
     }

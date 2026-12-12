@@ -174,6 +174,15 @@ Ingress SHALL 仅在有证据证明当前订阅实例拥有该次发布时才恢
 - **WHEN** 管理员删除并以相同配置重建订阅，且提供方无法刷新
 - **THEN** 旧缓存节点不能接纳新流量
 
+### Requirement: Legacy cache conflict reporting
+
+Ingress SHALL 保留订阅原始配置，并在 `subscriptions.list` 中为每个持久化配置冲突的订阅返回值为 `cache_path_conflict` 的 `cache_metadata.cache_diagnostic`。
+
+#### Scenario: The operator resolves a legacy collision
+
+- **WHEN** 删除或修改配置使先前共享的缓存只剩下一个所有者
+- **THEN** 剩余所有者在遵守回执校验要求的前提下恢复正常的缓存处理，不再报告该冲突
+
 ## Detailed contract
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
