@@ -2056,6 +2056,23 @@ proxies:
 
 #[tokio::test]
 async fn malformed_cached_labels_cannot_admit_a_node_with_a_valid_receipt() {
+    assert_cached_labels_rejected(|labels| {
+        labels.insert("source.name".into(), "x".repeat(257));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cached_nodes_cannot_supply_reserved_labels() {
+    for key in ["admin.group", "observed.rtt", "quota.remaining"] {
+        assert_cached_labels_rejected(|labels| {
+            labels.insert(key.into(), "local".into());
+        })
+        .await;
+    }
+}
+
+async fn assert_cached_labels_rejected(mutate: impl FnOnce(&mut BTreeMap<String, String>)) {
     let directory = temp_directory("cache-labels");
     let mut config = config(SubscriptionSourceType::Clash);
     config.cache = Some(pathchord_policy::SubscriptionCache {
@@ -2085,9 +2102,7 @@ async fn malformed_cached_labels_cannot_admit_a_node_with_a_valid_receipt() {
         .find(|node| node.config.endpoint.port == 8081)
         .unwrap();
     let id = bad.config.id.clone();
-    bad.config
-        .labels
-        .insert("source.name".into(), "x".repeat(257));
+    mutate(&mut bad.config.labels);
     std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
     let mut restored =
         SubscriptionManager::new(Arc::new(ScriptedFetcher::new([])), &directory, available);

@@ -85,6 +85,10 @@ pub(super) fn sanitize_cached_metadata(config: &mut TransitProxyConfig) -> Optio
     // Do not prepare an adapter whose identity or labels cannot be
     // represented by the control plane. Keep valid siblings available.
     if !pathchord_policy::valid_node_labels(&config.labels)
+        || config
+            .labels
+            .keys()
+            .any(|key| pathchord_policy::is_reserved_imported_namespace(key))
         || (config.labels.contains_key("source.provider")
             && !config.labels.contains_key("source.name"))
     {

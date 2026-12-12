@@ -1280,7 +1280,9 @@ fn validate_port(kind: &'static str, id: &str, port: u16) -> Result<(), Validati
     Ok(())
 }
 
-fn is_reserved_imported_namespace(label: &str) -> bool {
+/// Imported labels must not override administrator or runtime metadata.
+#[must_use]
+pub fn is_reserved_imported_namespace(label: &str) -> bool {
     ["admin.", "observed.", "quota."]
         .iter()
         .any(|prefix| label.starts_with(prefix))
