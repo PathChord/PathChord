@@ -320,7 +320,7 @@ pub(crate) struct StoreCommit<'a> {
     pub(crate) refresh_queue: &'a VecDeque<SubscriptionId>,
     pub(crate) request_cache: &'a HashMap<(String, RequestId), CachedCommand>,
     pub(crate) next_event_id: u64,
-    pub(crate) audit: Option<AuditRecord>,
+    pub(crate) audits: &'a [AuditRecord],
 }
 
 impl AuditRecord {
@@ -836,7 +836,7 @@ impl StoreCommit<'_> {
             refresh_queue,
             request_cache,
             next_event_id,
-            audit,
+            audits,
         } = self;
         if snapshot.nodes.len() > MAX_NODE_COUNT
             || snapshot.subscriptions.len() > MAX_SUBSCRIPTION_COUNT
@@ -891,7 +891,7 @@ impl StoreCommit<'_> {
         }
 
         append_events(transaction, events)?;
-        if let Some(audit) = audit {
+        for audit in audits {
             transaction.execute(
                 "INSERT INTO control_audit(timestamp_ms, actor, request_id, operation, resource_id, generation, event_id, source, expected_scope, expected_value, applied_scope, applied_value, result, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
@@ -911,6 +911,8 @@ impl StoreCommit<'_> {
                     audit.reason,
                 ],
             )?;
+        }
+        if !audits.is_empty() {
             transaction.execute(
                 "DELETE FROM control_audit WHERE audit_id <= (SELECT audit_id FROM control_audit ORDER BY audit_id DESC LIMIT 1 OFFSET ?1)",
                 [to_i64(MAX_AUDIT_ROWS as u64)?],
@@ -1188,6 +1190,31 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_DATABASE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn node_batches_write_one_checkpoint_and_retain_individual_audits() {
+        let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+        let mut service = IngressControlService::open(store.clone()).unwrap();
+        let ids: Vec<_> = (0..128)
+            .map(|n| NodeId::new(format!("import-{n}")).unwrap())
+            .collect();
+        let changes = || store.connection.lock().unwrap().total_changes();
+        let before = changes();
+        service.add_nodes(ids.clone()).unwrap();
+        assert_eq!(
+            changes() - before,
+            1 + 2 * 128,
+            "one checkpoint plus node and audit rows"
+        );
+        assert_eq!(store.audit_count().unwrap(), 128);
+        store.fail_next_commit();
+        assert!(service.remove_nodes(ids.clone()).is_err());
+        assert_eq!(service.snapshot().nodes.len(), 128);
+        assert_eq!(store.audit_count().unwrap(), 128);
+        service.remove_nodes(ids).unwrap();
+        assert!(store.load().unwrap().snapshot.nodes.is_empty());
+        assert_eq!(store.audit_count().unwrap(), 256);
+    }
 
     #[test]
     fn flushing_observations_and_patching_one_node_write_only_changed_rows() {

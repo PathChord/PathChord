@@ -2676,27 +2676,35 @@ impl IngressControlService {
     }
 
     pub fn add_node(&mut self, node_id: NodeId) -> Result<(), ControlError> {
-        if self.snapshot.nodes.contains_key(&node_id) {
+        self.add_nodes([node_id])
+    }
+
+    /// One inventory checkpoint and SQLite transaction per publication. Keep
+    /// per-node audit rows and skip unchanged IDs before cloning the checkpoint.
+    pub fn add_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>) -> Result<(), ControlError> {
+        let added = ids
+            .into_iter()
+            .filter(|id| !self.snapshot.nodes.contains_key(id))
+            .collect::<BTreeSet<_>>();
+        if added.is_empty() {
             return Ok(());
         }
-        if self.snapshot.nodes.len() >= MAX_NODE_COUNT {
+        if self.snapshot.nodes.len().saturating_add(added.len()) > MAX_NODE_COUNT {
             return Err(ControlError::ResourceLimit { resource: "nodes" });
         }
         let checkpoint = self.durable_checkpoint();
-        let resource_id = node_id.0.clone();
-        self.snapshot
-            .nodes
-            .insert(node_id, NodeAdminState::default());
-        if let Err(error) = self.persist_changes(
-            Some(&checkpoint),
-            Some(AuditRecord::new(
+        let mut audits = Vec::with_capacity(added.len());
+        for id in added {
+            audits.push(AuditRecord::new(
                 "runtime",
                 None,
                 "node.add",
-                resource_id,
+                id.0.clone(),
                 self.snapshot.generation,
-            )),
-        ) {
+            ));
+            self.snapshot.nodes.insert(id, NodeAdminState::default());
+        }
+        if let Err(error) = self.persist_batch(Some(&checkpoint), &audits) {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
@@ -2704,30 +2712,51 @@ impl IngressControlService {
     }
 
     pub fn remove_node(&mut self, node_id: &NodeId) -> Result<(), ControlError> {
-        if !self.snapshot.nodes.contains_key(node_id) {
+        self.remove_nodes([node_id.clone()])
+    }
+
+    pub fn remove_nodes(
+        &mut self,
+        ids: impl IntoIterator<Item = NodeId>,
+    ) -> Result<(), ControlError> {
+        let removed: Vec<_> = ids
+            .into_iter()
+            .filter(|id| self.snapshot.nodes.contains_key(id))
+            .collect();
+        if removed.is_empty() {
             return Ok(());
         }
         let checkpoint = self.durable_checkpoint();
-        self.snapshot.nodes.remove(node_id);
         self.snapshot.generation = self.snapshot.generation.saturating_add(1);
-        if let Ok(mut observations) = self.observations.lock() {
-            observations.nodes.remove(node_id);
-            touch_observations(&mut observations);
-        }
-        if let Err(error) = self.persist_changes(
-            Some(&checkpoint),
-            Some(AuditRecord::new(
+        let mut audits = Vec::with_capacity(removed.len());
+        for id in &removed {
+            self.snapshot.nodes.remove(id);
+            audits.push(AuditRecord::new(
                 "runtime",
                 None,
                 "node.remove",
-                node_id.0.clone(),
+                id.0.clone(),
                 self.snapshot.generation,
-            )),
-        ) {
+            ));
+        }
+        if let Err(error) = self.persist_batch(Some(&checkpoint), &audits) {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
+        self.forget_node_observations(&removed);
         Ok(())
+    }
+
+    fn forget_node_observations(&self, removed: &[NodeId]) {
+        if !removed.is_empty()
+            && let Ok(mut observations) = self.observations.lock()
+        {
+            for id in removed {
+                observations.nodes.remove(id);
+                observations.node_metadata.remove(id);
+            }
+            touch_observations(&mut observations);
+        }
     }
 
     pub fn add_subscription(
@@ -3157,6 +3186,14 @@ impl IngressControlService {
         before: Option<&DurableCheckpoint>,
         audit: Option<AuditRecord>,
     ) -> Result<(), ControlError> {
+        self.persist_batch(before, audit.as_slice())
+    }
+
+    fn persist_batch(
+        &mut self,
+        before: Option<&DurableCheckpoint>,
+        audits: &[AuditRecord],
+    ) -> Result<(), ControlError> {
         let Some(store) = &self.store else {
             if pathchord_core::management::local_commit_expired() {
                 return Err(ControlError::PersistenceUnavailable);
@@ -3174,7 +3211,7 @@ impl IngressControlService {
                 refresh_queue: &self.refresh_queue,
                 request_cache: &self.request_cache,
                 next_event_id: self.next_event_id,
-                audit,
+                audits,
             })
             .map_err(|_| ControlError::PersistenceUnavailable)?;
         for cached in self.request_cache.values_mut() {

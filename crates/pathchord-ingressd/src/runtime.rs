@@ -1592,6 +1592,7 @@ async fn sync_control_nodes(
             node.labels.clone(),
         )?;
     }
+    let mut live = Vec::with_capacity(snapshot.nodes.len());
     for node in snapshot.nodes.values() {
         // The worker's last snapshot can outlive deletion or replacement
         // of its source. Check and register under the same control lock.
@@ -1610,7 +1611,12 @@ async fn sync_control_nodes(
         if node.state == DynamicNodeState::Draining && !control_snapshot.nodes.contains_key(&id) {
             continue;
         }
-        dispatcher.service_mut().add_node(id.clone())?;
+        live.push((id, node));
+    }
+    dispatcher
+        .service_mut()
+        .add_nodes(live.iter().map(|(id, _)| id.clone()))?;
+    for (id, node) in live {
         let same_source =
             previous_sources.get(&id) == Some(&configured_node_identity(&node.config));
         let mut observation = previous
