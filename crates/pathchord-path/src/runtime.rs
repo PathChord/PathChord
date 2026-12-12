@@ -1479,6 +1479,21 @@ struct ActiveStream {
     eligible_paths: Option<BTreeMap<PathId, u32>>,
 }
 
+impl ActiveStream {
+    // Bound sparse emission and ACK histories before writing. Even if the
+    // peer grants extra credit, don't advance more than one reorder window
+    // past the oldest gap. Retransmissions can always fill that gap.
+    fn dispatch_limit(&self, limits: ProtocolLimits) -> u64 {
+        let prefix = self
+            .acknowledged
+            .first()
+            .filter(|r| r.start == 0)
+            .map_or(0, |r| r.end + 1);
+        self.remote_receive_limit
+            .min(prefix + limits.max_stream_reordering() as u64)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PendingHeartbeat {
     first_sent_at: Instant,
@@ -4355,7 +4370,7 @@ impl SessionActor {
                 return Ok(());
             };
             let end = front.offset + front.data.len() as u64;
-            if end > stream.remote_receive_limit
+            if end > stream.dispatch_limit(self.limits)
                 || self.session_sent_total + front.data.len() as u64 > self.remote_session_limit
             {
                 if let Some(diagnostics) = &self.diagnostics {
@@ -4363,9 +4378,9 @@ impl SessionActor {
                         "session_id":self.session_id.to_string(),"stream_id":stream_id.to_string(),
                         "direction":match direction { ScheduleDirection::Upstream => "upstream", ScheduleDirection::Downstream => "downstream" },
                         "pending_chunks":stream.pending.len(),"next_chunk_bytes":front.data.len(),
-                        "stream_end":end,"stream_limit":stream.remote_receive_limit,
+                        "stream_end":end,"stream_limit":stream.dispatch_limit(self.limits),
                         "session_sent":self.session_sent_total,"session_limit":self.remote_session_limit,
-                        "stream_blocked":end > stream.remote_receive_limit,
+                        "stream_blocked":end > stream.dispatch_limit(self.limits),
                         "session_blocked":self.session_sent_total + front.data.len() as u64 > self.remote_session_limit,
                     }));
                 }
@@ -4632,7 +4647,7 @@ impl SessionActor {
         let mut ready = Vec::new();
         for (id, stream) in &self.streams {
             if let Some(front) = stream.pending.front()
-                && front.offset + front.data.len() as u64 <= stream.remote_receive_limit
+                && front.offset + front.data.len() as u64 <= stream.dispatch_limit(self.limits)
                 && self.session_sent_total + front.data.len() as u64 <= self.remote_session_limit
             {
                 ready.push((
@@ -4967,14 +4982,18 @@ impl SessionActor {
                 .retired
                 .apply_late_ack(&ack, &mut self.session_sent_total);
         };
-        self.multipath.acknowledge(&ack);
-        let acked = merge_acks(&mut stream.acknowledged, &ack.ranges)?;
+        let acked = merge_acks(&mut stream.acknowledged, &ack.ranges);
+        // Both retention stores must retire a chunk even when its ACK was
+        // split across several frames.
         stream.retained.retain(|offset, chunk| {
-            let end = *offset + chunk.data.len() as u64 - 1;
-            !stream
-                .acknowledged
-                .iter()
-                .any(|range| range.contains(*offset) && range.contains(end))
+            let index = stream.acknowledged.partition_point(|r| r.end < *offset);
+            let complete = stream.acknowledged.get(index).is_some_and(|r| {
+                r.start <= *offset && r.end >= *offset + chunk.data.len() as u64 - 1
+            });
+            if complete {
+                self.multipath.forget_retained(ack.stream_id, *offset);
+            }
+            !complete
         });
         self.changed_streams.insert(ack.stream_id);
         if let Some(snapshot) = self.stream_observations.get_mut(&ack.stream_id) {

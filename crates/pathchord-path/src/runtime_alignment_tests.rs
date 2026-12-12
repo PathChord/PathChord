@@ -1341,3 +1341,46 @@ async fn quality_pause_preserves_pending_bytes_and_fin_order() {
     assert!(actor.streams[&id].fin_sequence.is_none());
     actor.cleanup().await;
 }
+
+#[tokio::test]
+async fn sparse_single_range_acks_span_multiple_wire_limits() {
+    let (path, _peer) = pair_with_capabilities(CAPABILITY_TCP_STREAM).await;
+    let mut actor = writer_test_actor(path);
+    let id = StreamId::new(1).unwrap();
+    let _app = spawn_delivery_stream(&mut actor, id, 64);
+    let count = ProtocolLimits::HARD_MAX_ACK_RANGES as u64 + 1;
+    let stream = actor.streams.get_mut(&id).unwrap();
+    stream.remote_receive_limit = u64::MAX;
+    stream.emitted.lock().unwrap().push(AckRange {
+        start: 0,
+        end: 2 * count - 1,
+    });
+    let window = actor.limits.max_stream_reordering() as u64;
+    for parity in [1, 0] {
+        for n in 0..count {
+            let start = 2 * n + parity;
+            actor
+                .handle_stream_ack(StreamAck {
+                    stream_id: id,
+                    ranges: vec![AckRange { start, end: start }],
+                })
+                .await
+                .unwrap();
+        }
+        let stream = &actor.streams[&id];
+        if parity == 1 {
+            assert_eq!(stream.acknowledged.len(), count as usize);
+            assert_eq!(stream.dispatch_limit(actor.limits), window);
+        } else {
+            assert_eq!(
+                stream.acknowledged,
+                [AckRange {
+                    start: 0,
+                    end: 2 * count - 1
+                }]
+            );
+            assert_eq!(stream.dispatch_limit(actor.limits), window + 2 * count);
+        }
+    }
+    actor.cleanup().await;
+}

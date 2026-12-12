@@ -134,31 +134,7 @@ where
 
 impl StreamEmission {
     fn record(&self, intervals: &mut Vec<AckRange>) -> Result<(), SessionRuntimeError> {
-        let first =
-            intervals.partition_point(|range| range.end.saturating_add(1) < self.range.start);
-        let stop = first
-            + intervals[first..]
-                .partition_point(|range| range.start <= self.range.end.saturating_add(1));
-        if first == stop && intervals.len() == ProtocolLimits::HARD_MAX_ACK_RANGES {
-            return Err(SessionRuntimeError::InvalidRuntimeLimit);
-        }
-        let merged = AckRange {
-            start: intervals
-                .get(first)
-                .filter(|_| first != stop)
-                .map_or(self.range.start, |range| range.start.min(self.range.start)),
-            end: if first == stop {
-                self.range.end
-            } else {
-                self.range.end.max(intervals[stop - 1].end)
-            },
-        };
-        let prior: u64 = intervals[first..stop]
-            .iter()
-            .map(|r| r.end - r.start + 1)
-            .sum();
-        let new_bytes = merged.end - merged.start + 1 - prior;
-        intervals.splice(first..stop, [merged]);
+        let new_bytes = super::stream_lifetime::insert_range(intervals, self.range);
         if new_bytes != 0 {
             let mut completed = self
                 .completed_bytes
@@ -469,5 +445,40 @@ async fn path_writer_loop<W>(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_emissions_merge_after_the_slow_path_catches_up() {
+        let count = ProtocolLimits::HARD_MAX_ACK_RANGES as u64 + 1;
+        let mut emission = StreamEmission {
+            stream_id: StreamId::new(1).unwrap(),
+            completed_bytes: Arc::default(),
+            intervals: Arc::default(),
+            range: AckRange { start: 0, end: 0 },
+        };
+        let mut intervals = emission.intervals.lock().unwrap();
+        for parity in [1, 0, 1] {
+            for n in 0..count {
+                let start = 2 * n + parity;
+                emission.range = AckRange { start, end: start };
+                emission.record(&mut intervals).unwrap();
+            }
+        }
+        assert_eq!(
+            *intervals,
+            [AckRange {
+                start: 0,
+                end: 2 * count - 1
+            }]
+        );
+        assert_eq!(
+            emission.completed_bytes.lock().unwrap()[&emission.stream_id],
+            2 * count
+        );
     }
 }

@@ -9,7 +9,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
-use pathchord_core::{AckRange, ProtocolLimits, StreamAck, StreamId};
+use pathchord_core::{AckRange, StreamAck, StreamId};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
 use super::{MAX_SESSION_CONTROL_MESSAGES, SessionRuntimeError};
@@ -70,26 +70,38 @@ impl AsyncWrite for IngressStream {
     }
 }
 
-pub(super) fn merge_acks(
-    received: &mut Vec<AckRange>,
-    ranges: &[AckRange],
-) -> Result<u64, SessionRuntimeError> {
-    let mut merged = Vec::with_capacity(received.len() + ranges.len());
-    merged.extend_from_slice(received);
-    merged.extend_from_slice(ranges);
-    merged.sort_unstable_by_key(|range| range.start);
-    merged.dedup_by(|next, prior| {
-        if next.start > prior.end.saturating_add(1) {
-            return false;
-        }
-        prior.end = prior.end.max(next.end);
-        true
-    });
-    if merged.len() > ProtocolLimits::HARD_MAX_ACK_RANGES {
-        return Err(SessionRuntimeError::InvalidRuntimeLimit);
+// Local histories span many frames. The wire range count limits only a
+// single ACK. Keep a contiguous prefix plus holes in the dispatch window.
+pub(super) fn insert_range(intervals: &mut Vec<AckRange>, incoming: AckRange) -> u64 {
+    let first = intervals.partition_point(|range| range.end.saturating_add(1) < incoming.start);
+    let stop = first
+        + intervals[first..].partition_point(|range| range.start <= incoming.end.saturating_add(1));
+    let merged = AckRange {
+        start: intervals
+            .get(first)
+            .filter(|_| first != stop)
+            .map_or(incoming.start, |range| range.start.min(incoming.start)),
+        end: if first == stop {
+            incoming.end
+        } else {
+            incoming.end.max(intervals[stop - 1].end)
+        },
+    };
+    let prior: u64 = intervals[first..stop]
+        .iter()
+        .map(|r| r.end - r.start + 1)
+        .sum();
+    let new_bytes = merged.end - merged.start + 1 - prior;
+    intervals.splice(first..stop, [merged]);
+
+    new_bytes
+}
+
+pub(super) fn merge_acks(received: &mut Vec<AckRange>, ranges: &[AckRange]) -> u64 {
+    for &range in ranges {
+        insert_range(received, range);
     }
-    *received = merged;
-    Ok(acked_bytes(received))
+    acked_bytes(received)
 }
 
 fn acked_bytes(ranges: &[AckRange]) -> u64 {
@@ -213,7 +225,7 @@ impl RetiredStreams {
             return Ok(());
         };
         let prior = acked_bytes(&credit.acknowledged);
-        let total = merge_acks(&mut credit.acknowledged, &ack.ranges)?;
+        let total = merge_acks(&mut credit.acknowledged, &ack.ranges);
         if credit.refunded {
             *session_sent += total - prior;
         }
