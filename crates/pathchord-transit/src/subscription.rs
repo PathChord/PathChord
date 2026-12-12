@@ -792,6 +792,18 @@ pub enum CacheLoadOutcome {
     Disabled { diff: SnapshotDiff },
 }
 
+/// A private cache read. Dropping it cannot revoke existing adapter admissions.
+pub struct PreparedCacheLoad<'a> {
+    config: &'a SubscriptionConfig,
+    fingerprint: String,
+    result: Result<CacheRead, SubscriptionError>,
+}
+
+enum CacheRead {
+    Skipped(CacheLoadOutcome),
+    Nodes(Vec<NormalizedNode>),
+}
+
 enum CacheOwner<'a> {
     Standalone,
     ControlStore(Option<&'a str>),
@@ -1337,12 +1349,15 @@ impl SubscriptionManager {
     }
 
     /// For standalone refreshes without a durable control store. Ingress
-    /// always uses `load_cache_with_commit`, including on first creation.
+    /// requires a durable receipt, including on first creation.
     pub async fn load_cache(
         &mut self,
         config: &SubscriptionConfig,
     ) -> Result<CacheLoadOutcome, SubscriptionError> {
-        self.restore_cache(config, CacheOwner::Standalone).await
+        let prepared = self
+            .prepare_cache_load(config, CacheOwner::Standalone)
+            .await;
+        self.commit_cache_load(prepared)
     }
 
     pub async fn load_cache_with_commit(
@@ -1350,15 +1365,71 @@ impl SubscriptionManager {
         config: &SubscriptionConfig,
         committed: Option<&str>,
     ) -> Result<CacheLoadOutcome, SubscriptionError> {
-        self.restore_cache(config, CacheOwner::ControlStore(committed))
+        let prepared = self.prepare_cache_load_with_commit(config, committed).await;
+        self.commit_cache_load(prepared)
+    }
+
+    /// Read and normalize outside the control lock. Before committing, the
+    /// caller must recheck the source epoch, configuration and durable receipt.
+    pub async fn prepare_cache_load_with_commit<'a>(
+        &self,
+        config: &'a SubscriptionConfig,
+        committed: Option<&str>,
+    ) -> PreparedCacheLoad<'a> {
+        self.prepare_cache_load(config, CacheOwner::ControlStore(committed))
             .await
     }
 
-    async fn restore_cache(
+    async fn prepare_cache_load<'a>(
+        &self,
+        config: &'a SubscriptionConfig,
+        owner: CacheOwner<'_>,
+    ) -> PreparedCacheLoad<'a> {
+        let fingerprint = subscription_source_fingerprint(config);
+        let result = self.read_cache(config, owner, &fingerprint).await;
+        PreparedCacheLoad {
+            config,
+            fingerprint,
+            result,
+        }
+    }
+
+    pub fn commit_cache_load(
         &mut self,
+        prepared: PreparedCacheLoad<'_>,
+    ) -> Result<CacheLoadOutcome, SubscriptionError> {
+        let PreparedCacheLoad {
+            config,
+            fingerprint,
+            result,
+        } = prepared;
+        // Invalid configuration cannot change the source. For a valid
+        // replacement, even a missing or damaged cache must drain old nodes.
+        if matches!(result, Err(SubscriptionError::InvalidUserAgent)) {
+            return Err(SubscriptionError::InvalidUserAgent);
+        }
+        if !config.enabled {
+            return Ok(CacheLoadOutcome::Disabled {
+                diff: self.retire_source(&config.id),
+            });
+        }
+        self.set_current_source(config, &fingerprint);
+        match result? {
+            CacheRead::Skipped(outcome) => Ok(outcome),
+            CacheRead::Nodes(nodes) => {
+                self.validate_candidate(&config.id, &nodes)?;
+                let diff = self.publish_validated(&config.id, &fingerprint, nodes);
+                Ok(CacheLoadOutcome::Loaded { diff })
+            }
+        }
+    }
+
+    async fn read_cache(
+        &self,
         config: &SubscriptionConfig,
         owner: CacheOwner<'_>,
-    ) -> Result<CacheLoadOutcome, SubscriptionError> {
+        source_fingerprint: &str,
+    ) -> Result<CacheRead, SubscriptionError> {
         if config
             .source
             .user_agent
@@ -1367,15 +1438,8 @@ impl SubscriptionManager {
         {
             return Err(SubscriptionError::InvalidUserAgent);
         }
-        if !config.enabled {
-            return Ok(CacheLoadOutcome::Disabled {
-                diff: self.retire_source(&config.id),
-            });
-        }
-        let source_fingerprint = subscription_source_fingerprint(config);
-        self.set_current_source(config, &source_fingerprint);
-        let Some(cache) = &config.cache else {
-            return Ok(CacheLoadOutcome::NotConfigured);
+        let Some(cache) = config.cache.as_ref().filter(|_| config.enabled) else {
+            return Ok(CacheRead::Skipped(CacheLoadOutcome::NotConfigured));
         };
         let path = resolve_cache_path(&self.cache_root, &cache.path)?;
         let committed = match owner {
@@ -1384,7 +1448,7 @@ impl SubscriptionManager {
         };
         let Some(encoded) = cache_transaction::read_committed(&path, &config.id, committed).await?
         else {
-            return Ok(CacheLoadOutcome::Missing);
+            return Ok(CacheRead::Skipped(CacheLoadOutcome::Missing));
         };
         let envelope: serde_json::Value =
             serde_json::from_slice(&encoded).map_err(|_| SubscriptionError::InvalidCache)?;
@@ -1400,14 +1464,14 @@ impl SubscriptionManager {
             return Err(SubscriptionError::InvalidCache);
         }
         if version == 1 {
-            return Ok(CacheLoadOutcome::UnverifiedSource);
+            return Ok(CacheRead::Skipped(CacheLoadOutcome::UnverifiedSource));
         }
         if version != u64::from(CACHE_ENVELOPE_VERSION)
             || has_retired_native_option_fields(&envelope)
         {
-            return Ok(CacheLoadOutcome::Incompatible {
+            return Ok(CacheRead::Skipped(CacheLoadOutcome::Incompatible {
                 code: CACHE_INCOMPATIBLE_CODE,
-            });
+            }));
         }
         let cached: CacheEnvelope =
             serde_json::from_value(envelope).map_err(|_| SubscriptionError::InvalidCache)?;
@@ -1416,25 +1480,25 @@ impl SubscriptionManager {
         if let CacheOwner::ControlStore(receipt) = owner
             && (receipt.is_none() || receipt != cached.cache_commit.as_deref())
         {
-            return Ok(CacheLoadOutcome::UnverifiedSource);
+            return Ok(CacheRead::Skipped(CacheLoadOutcome::UnverifiedSource));
         }
         match cached.source_fingerprint.as_deref() {
-            None => return Ok(CacheLoadOutcome::UnverifiedSource),
+            None => return Ok(CacheRead::Skipped(CacheLoadOutcome::UnverifiedSource)),
             Some(fingerprint) if fingerprint != source_fingerprint => {
-                return Ok(CacheLoadOutcome::SourceMismatch);
+                return Ok(CacheRead::Skipped(CacheLoadOutcome::SourceMismatch));
             }
             Some(_) => {}
         }
         if config.source.source_type == SubscriptionSourceType::Auto
             && cached.needs_line_redetection()
         {
-            return Ok(CacheLoadOutcome::Incompatible {
+            return Ok(CacheRead::Skipped(CacheLoadOutcome::Incompatible {
                 code: CACHE_INCOMPATIBLE_CODE,
-            });
+            }));
         }
         let now = unix_seconds()?;
         if now.saturating_sub(cached.published_at_unix_seconds) > cache.max_age_seconds {
-            return Ok(CacheLoadOutcome::Expired);
+            return Ok(CacheRead::Skipped(CacheLoadOutcome::Expired));
         }
         if cached.nodes.len() > MAX_SUBSCRIPTION_NODES {
             return Err(SubscriptionError::InvalidCache);
@@ -1481,9 +1545,7 @@ impl SubscriptionManager {
             })
             .collect();
         providers::assign_provider_ids(&config.id, &mut nodes)?;
-        self.validate_candidate(&config.id, &nodes)?;
-        let diff = self.publish_validated(&config.id, &source_fingerprint, nodes);
-        Ok(CacheLoadOutcome::Loaded { diff })
+        Ok(CacheRead::Nodes(nodes))
     }
 
     pub fn reconcile(&mut self, configured: &[SubscriptionConfig]) -> SnapshotDiff {

@@ -239,9 +239,11 @@ impl SubscriptionWorker {
                 config.enabled && config.source.source_type == SubscriptionSourceType::Static;
             // Invalidate in-flight work even if two edits restored the same spec.
             schedule.sources.remove(&config.id);
-            set_subscription_node_inventory(&mut self.manager, &snapshot, &id);
             let receipt = snapshot.subscriptions[&id].cache_commit();
-            let loaded = self.manager.load_cache_with_commit(config, receipt).await;
+            let prepared = self
+                .manager
+                .prepare_cache_load_with_commit(config, receipt)
+                .await;
             let mut dispatcher = self.control.lock().await;
             let current = dispatcher.service().current_snapshot();
             if dispatcher.service().subscription_epoch(&id) != Some(epoch)
@@ -250,12 +252,12 @@ impl SubscriptionWorker {
                         && state.cache_commit() == receipt
                 })
             {
-                // The cache reader has already installed a candidate in its
-                // private manager. Retire that candidate before the next pass
-                // even if an identical source is immediately re-created.
-                self.manager.retire_source(&config.id);
+                // A stale read has no authority to change the live snapshot.
+                // The next reconciliation handles any source retirement.
                 return Ok(false);
             }
+            set_subscription_node_inventory(&mut self.manager, current, &id);
+            let loaded = self.manager.commit_cache_load(prepared);
             if matches!(loaded, Ok(CacheLoadOutcome::Loaded { .. })) {
                 dispatcher
                     .service_mut()
@@ -559,6 +561,66 @@ mod tests {
         ));
         std::fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn changing_schedule_during_a_cache_read_keeps_live_admissions() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                // Neither a cache miss nor a successful stale read may
+                // publish a generation or revoke the current admission.
+                for missing in [true, false] {
+                    let dir = directory("schedule-change");
+                    let mut worker = fixture(&dir).await;
+                    let mut schedule = Schedule::default();
+                    worker.advance(&mut schedule, None).await.unwrap();
+                    let refresh = schedule.jobs.join_next().await.unwrap().unwrap();
+                    worker.advance(&mut schedule, Some(refresh)).await.unwrap();
+                    assert_eq!(worker.manager.snapshot().selectable_nodes().count(), 1);
+                    let control = Arc::clone(&worker.control);
+                    let mut config = worker.configs[0].clone();
+                    let generation = worker.manager.snapshot().generation;
+                    if missing {
+                        std::fs::remove_file(dir.join("source.json")).unwrap();
+                    }
+                    config.refresh.interval_seconds += 1;
+                    declare_subscription(&control, &config).await;
+                    let (release, hold) = tokio::sync::oneshot::channel::<()>();
+                    let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
+                    {
+                        let mut reading = std::pin::pin!(worker.reconcile(&mut schedule));
+                        std::future::poll_fn(|cx| {
+                            assert!(reading.as_mut().poll(cx).is_pending());
+                            std::task::Poll::Ready(())
+                        })
+                        .await;
+                        config.refresh.interval_seconds += 1;
+                        declare_subscription(&control, &config).await;
+                        release.send(()).unwrap();
+                        blocker.await.unwrap().unwrap();
+                        assert!(!reading.await.unwrap());
+                    }
+                    assert_eq!(worker.manager.snapshot().generation, generation);
+                    assert_eq!(worker.manager.snapshot().selectable_nodes().count(), 1);
+                    assert!(worker.reconcile(&mut schedule).await.unwrap());
+                    worker.publish(&mut schedule).await.unwrap();
+                    assert_eq!(worker.manager.snapshot().selectable_nodes().count(), 1);
+                    assert_eq!(
+                        worker
+                            .dynamic_snapshot
+                            .read()
+                            .await
+                            .selectable_nodes()
+                            .count(),
+                        1
+                    );
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+            });
     }
 
     #[test]

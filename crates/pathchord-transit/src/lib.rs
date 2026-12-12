@@ -65,8 +65,8 @@ pub use subscription::{
     AdmissionRevocation, CacheLoadOutcome, DynamicNodeState, DynamicTransitNode,
     DynamicTransitSnapshot, HttpSubscriptionFetcher, MAX_SUBSCRIPTION_BYTES,
     MAX_SUBSCRIPTION_NODES, NoSubscriptionCredentials, NodeDiagnostic, NodeUnavailableReason,
-    PreparedDynamicSnapshot, PreparedSubscriptionRefresh, RefreshOutcome, SnapshotDiff,
-    SubscriptionCredential, SubscriptionCredentialProvider, SubscriptionDocument,
+    PreparedCacheLoad, PreparedDynamicSnapshot, PreparedSubscriptionRefresh, RefreshOutcome,
+    SnapshotDiff, SubscriptionCredential, SubscriptionCredentialProvider, SubscriptionDocument,
     SubscriptionDownloadBudget, SubscriptionError, SubscriptionFetchRequest, SubscriptionFetcher,
     SubscriptionManager, SubscriptionUsage, ValidatedTransitAdapter,
 };
