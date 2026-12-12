@@ -286,6 +286,60 @@ async fn subscription_sync_preserves_probes_and_probe_updates_preserve_diagnosti
 }
 
 #[tokio::test]
+async fn rejected_dynamic_node_cannot_replace_static_metadata_or_probe_health() {
+    let control = observation_test_control();
+    let (subscription, snapshot) = observation_test_subscription().await;
+    let node = snapshot.nodes.values().next().unwrap();
+    let id = NodeId::new(node.config.id.as_str()).unwrap();
+    let mut declared = node.config.clone();
+    declared.source = None;
+    declared.endpoint.port = 9090;
+    let policy = PolicyConfig {
+        transit_proxies: vec![declared],
+        subscriptions: vec![subscription.clone()],
+        ..Default::default()
+    };
+    let mut dispatcher = control.lock().await;
+    dispatcher
+        .service_mut()
+        .reconcile_policy_resources(1, &policy)
+        .unwrap();
+    let generation = dispatcher.service().current_snapshot().generation;
+    let diagnostics = BTreeMap::from([(
+        node.config.id.clone(),
+        pathchord_transit::NodeDiagnostic {
+            code: pathchord_transit::NodeUnavailableReason::AdapterUnavailable,
+            fields: Vec::new(),
+            message: "static conflict".into(),
+        },
+    )]);
+    let sync = |dispatcher: &mut LocalControlDispatcher| {
+        sync_control_nodes_locked(
+            dispatcher,
+            &policy,
+            &snapshot,
+            &diagnostics,
+            std::slice::from_ref(&subscription),
+            generation,
+        )
+        .unwrap();
+    };
+    sync(&mut dispatcher);
+    let mut healthy = empty_node_observation();
+    healthy.state = NodeHealthState::Up;
+    dispatcher
+        .service_mut()
+        .set_node_observation(id.clone(), healthy.clone())
+        .unwrap();
+    sync(&mut dispatcher);
+    let observed = dispatcher.service().observation_snapshot();
+    let metadata = &observed.node_metadata[&id];
+    assert_eq!(metadata.endpoint.as_deref(), Some("127.0.0.1:9090"));
+    assert_eq!(metadata.source_subscription, None);
+    assert_eq!(observed.nodes[&id], healthy);
+}
+
+#[tokio::test]
 async fn stale_subscription_registration_cannot_follow_deletion() {
     let control = observation_test_control();
     let (subscription, snapshot) = observation_test_subscription().await;

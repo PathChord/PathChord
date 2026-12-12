@@ -1237,8 +1237,14 @@ fn sync_control_nodes_locked(
             node.labels.clone(),
         )?;
     }
+    // The data plane rejects colliding dynamic adapters. Keep the same
+    // ownership here even when the rejected node has a diagnostic or drains.
+    let declared: BTreeSet<_> = policy.transit_proxies.iter().map(|node| &node.id).collect();
     let mut live = Vec::with_capacity(snapshot.nodes.len());
     for node in snapshot.nodes.values() {
+        if declared.contains(&node.config.id) {
+            continue;
+        }
         // The worker's last snapshot can outlive deletion or replacement
         // of its source. Check and register under the same control lock.
         let source = ControlSubscriptionId::new(node.source_subscription.as_str())?;
