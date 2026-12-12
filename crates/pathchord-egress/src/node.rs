@@ -16,12 +16,12 @@ use pathchord_path::diagnostics::{
     DiagnosticHistory, DiagnosticLevel, DiagnosticRole, DiagnosticSnapshot, PathAttribution,
 };
 use pathchord_path::{
-    BoxedSessionStream, BoxedUdpTargetSocket, EgressSessionController, EgressSessionHandle,
-    EgressStatusConfig, EgressStatusProvider, EgressStatusSample, EgressStreamFactory,
-    EgressStreamOpenError, MultipathPathObservation, PathTlsCredentials, PathTlsMode, PathTlsPins,
-    SessionDiagnostics, SessionRuntimeError, SessionTicketStore, TlsAttach, TlsPathAdmission,
-    TlsRecordStream, UdpTargetError, UdpTargetFactory, UdpTargetSocket, WireBudget, WirePriority,
-    accept_path_tls,
+    AuthorizationClose, BoxedSessionStream, BoxedUdpTargetSocket, EgressSessionController,
+    EgressSessionHandle, EgressStatusConfig, EgressStatusProvider, EgressStatusSample,
+    EgressStreamFactory, EgressStreamOpenError, MultipathPathObservation, PathTlsCredentials,
+    PathTlsMode, PathTlsPins, SessionDiagnostics, SessionRuntimeError, SessionTicketStore,
+    TlsAttach, TlsPathAdmission, TlsRecordStream, UdpTargetError, UdpTargetFactory,
+    UdpTargetSocket, WireBudget, WirePriority, accept_path_tls,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -83,6 +83,7 @@ pub struct EgressNodeSnapshot {
     pub target_open_failures: u64,
     pub last_target_open: Option<TargetOpenObservation>,
     pub last_session_end: Option<&'static str>,
+    pub last_session_end_generation: Option<u64>,
     pub running: bool,
     pub quota_remaining: Option<u64>,
     pub traffic_multiplier_basis_points: u32,
@@ -301,6 +302,11 @@ where
             .runtime
             .lock()
             .map_err(|_| EgressNodeError::RuntimeStateLock)?;
+        let last_end = *self
+            .observations
+            .last_session_end
+            .lock()
+            .map_err(|_| EgressNodeError::RuntimeStateLock)?;
         Ok(EgressNodeSnapshot {
             local_addr: self.local_addr,
             local_addrs: self.local_addrs.clone(),
@@ -353,11 +359,8 @@ where
                 .lock()
                 .map_err(|_| EgressNodeError::RuntimeStateLock)?
                 .clone(),
-            last_session_end: *self
-                .observations
-                .last_session_end
-                .lock()
-                .map_err(|_| EgressNodeError::RuntimeStateLock)?,
+            last_session_end: last_end.map(|end| end.reason),
+            last_session_end_generation: last_end.and_then(|end| end.generation),
             running: self.running.load(Ordering::Relaxed),
             quota_remaining: self.config.quota_remaining,
             traffic_multiplier_basis_points: self.config.traffic_multiplier_basis_points,
@@ -536,7 +539,7 @@ where
             };
             let ingress = IngressId::new(metadata.ingress_id.clone());
             let decision = snapshot.authorize(&ingress, &metadata.ingress_public_key);
-            if !matches!(decision, AuthorizationDecision::Authorized { .. }) {
+            if let AuthorizationDecision::Denied(denial) = decision {
                 tokens.insert(*token);
                 // The owner alone holds the Session's target counter and
                 // remains part of the barrier after bootstrap retirement.
@@ -550,7 +553,21 @@ where
                     if let Some(controller) = &metadata.controller {
                         cleanup.paths += controller.attached_path_count() as u64;
                         cleanup.streams += controller.active_stream_count() as u64;
-                        revoked_sessions.push(controller);
+                        let generation = snapshot
+                            .records
+                            .get(&ingress)
+                            .map_or(snapshot.generation(), |record| record.record_generation);
+                        let cause = match denial {
+                            crate::DenialReason::Disabled => {
+                                AuthorizationClose::Disabled { generation }
+                            }
+                            crate::DenialReason::Revoked
+                            | crate::DenialReason::KeyMismatch
+                            | crate::DenialReason::NotEnrolled => {
+                                AuthorizationClose::Revoked { generation }
+                            }
+                        };
+                        revoked_sessions.push((controller, cause));
                     }
                     // The Session counter also includes UDP target sockets.
                     cleanup.target_connections += metadata.active_targets.load(Ordering::Relaxed);
@@ -565,8 +582,8 @@ where
         // Count before waking any actor. Terminate each Session once, even
         // if its bootstrap Path retired or the Path command queue is full.
         // Pending joins unwind when the actor drops its command receiver.
-        for controller in revoked_sessions {
-            controller.revoke_authorization();
+        for (controller, cause) in revoked_sessions {
+            controller.revoke_authorization(cause);
         }
         Ok(CleanupBarrier {
             cleanup,
@@ -995,6 +1012,12 @@ struct ActivePathMetadata {
     controller: Option<EgressSessionController>,
 }
 
+#[derive(Clone, Copy)]
+struct SessionEnd {
+    reason: &'static str,
+    generation: Option<u64>,
+}
+
 #[derive(Default)]
 struct NodeObservations {
     diagnostics: Option<Arc<DiagnosticHistory>>,
@@ -1009,7 +1032,7 @@ struct NodeObservations {
     target_open_successes: AtomicU64,
     target_open_failures: AtomicU64,
     last_target_open: Mutex<Option<TargetOpenObservation>>,
-    last_session_end: Mutex<Option<&'static str>>,
+    last_session_end: Mutex<Option<SessionEnd>>,
 }
 
 impl NodeObservations {
@@ -1680,15 +1703,24 @@ async fn run_path_task<C>(
             controller.wait_path_closed(path_id).await;
             drop(path_permit);
             match handle.wait().await {
-                Ok(_) => {
+                Ok(snapshot) => {
+                    let close = snapshot.authorization_close;
                     if let Ok(mut last) = observations.last_session_end.lock() {
-                        *last = Some("completed");
+                        *last = Some(SessionEnd {
+                            reason: close.map_or("completed", |cause| cause.reason().as_str()),
+                            generation: close.map(AuthorizationClose::generation),
+                        });
                     }
-                    let _ = events.send(NodeEvent::Completed);
+                    if close.is_none() {
+                        let _ = events.send(NodeEvent::Completed);
+                    }
                 }
                 Err(error) => {
                     if let Ok(mut last) = observations.last_session_end.lock() {
-                        *last = Some(session_end_reason(&error));
+                        *last = Some(SessionEnd {
+                            reason: session_end_reason(&error),
+                            generation: None,
+                        });
                     }
                     let _ = events.send(NodeEvent::Failed);
                 }
@@ -3371,20 +3403,35 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_disables_existing_and_new_sessions() {
-        exercise_authorization_cleanup(false, false).await;
+        exercise_authorization_cleanup(false, false, AuthorizationMutation::Disable).await;
     }
 
     #[tokio::test]
     async fn authorization_cleanup_counts_udp_targets_separately_from_tcp_streams() {
-        exercise_authorization_cleanup(true, false).await;
+        exercise_authorization_cleanup(true, false, AuthorizationMutation::Disable).await;
     }
 
     #[tokio::test]
     async fn authorization_cleanup_does_not_count_pending_duplicate_join() {
-        exercise_authorization_cleanup(false, true).await;
+        exercise_authorization_cleanup(false, true, AuthorizationMutation::Disable).await;
     }
 
-    async fn exercise_authorization_cleanup(with_udp: bool, duplicate_join: bool) {
+    #[tokio::test]
+    async fn authorization_cleanup_records_revocation_generation() {
+        exercise_authorization_cleanup(false, false, AuthorizationMutation::Revoke).await;
+    }
+
+    async fn exercise_authorization_cleanup(
+        with_udp: bool,
+        duplicate_join: bool,
+        mutation: AuthorizationMutation,
+    ) {
+        use pathchord_path::diagnostics::{DiagnosticDetail, DiagnosticOutcome, DiagnosticReason};
+        let expected_reason = match mutation {
+            AuthorizationMutation::Disable => DiagnosticReason::AuthorizationDisabled,
+            AuthorizationMutation::Revoke => DiagnosticReason::AuthorizationRevoked,
+            _ => unreachable!(),
+        };
         let ingress_key = test_identity();
         let egress_key = Arc::new(test_identity());
         let database = database_path();
@@ -3506,15 +3553,15 @@ mod tests {
                     .is_some()
             );
         }
-        store
+        let receipt = store
             .mutate(AuthorizationMutationRequest {
                 actor_id: "test-admin".to_owned(),
                 request_id: "disable-1".to_owned(),
                 expected_generation: 1,
                 ingress_id: IngressId::new("runtime-ingress"),
-                mutation: AuthorizationMutation::Disable,
+                mutation,
             })
-            .expect("disable Ingress");
+            .expect("withdraw authorization");
         let cleanup = node
             .reconcile_authorizations_until(Duration::from_secs(2))
             .await
@@ -3523,6 +3570,28 @@ mod tests {
         assert_eq!(cleanup.sessions, 1);
         assert_eq!(cleanup.streams, 1);
         assert_eq!(cleanup.target_connections, expected_targets);
+        let snapshot = node.snapshot().unwrap();
+        assert_eq!(snapshot.last_session_end, Some(expected_reason.as_str()));
+        assert_eq!(
+            snapshot.last_session_end_generation,
+            Some(receipt.applied_generation)
+        );
+        assert_eq!(snapshot.completed_sessions, 0);
+        let diagnostics = node.diagnostic_snapshot().unwrap();
+        assert!(diagnostics.records.iter().any(|record| record.detail
+            == DiagnosticDetail::SessionTermination {
+                outcome: DiagnosticOutcome::Cancelled,
+                reason: Some(expected_reason),
+                authorization_generation: Some(receipt.applied_generation),
+            }));
+        assert_eq!(
+            diagnostics.path_summary()["last_path_termination"]["reason"],
+            expected_reason.as_str()
+        );
+        assert_eq!(
+            diagnostics.path_summary()["last_path_termination"]["authorization_generation"],
+            receipt.applied_generation
+        );
         assert_eq!(node.snapshot().unwrap().active_target_connections, 0);
         assert!(
             dial_ingress(&node, &ingress_key, &egress_key, 6, 6)

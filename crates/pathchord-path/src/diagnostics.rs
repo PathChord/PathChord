@@ -39,12 +39,14 @@ diagnostic_codes!(DiagnosticOutcome {
 });
 diagnostic_codes!(PathTerminationReason {
     WriteTimeout => "write_timeout", WriteError => "write_error",
+    AuthorizationDisabled => "authorization_disabled", AuthorizationRevoked => "authorization_revoked",
     ReadError => "read_error", PeerEof => "peer_eof",
     HeartbeatTimeout => "heartbeat_timeout", ProtocolError => "protocol_error",
     Drained => "drained", AdministrativeClose => "administrative_close",
     SessionClosed => "session_closed", Unknown => "unknown",
 });
 diagnostic_codes!(DiagnosticReason {
+    AuthorizationDisabled => "authorization_disabled", AuthorizationRevoked => "authorization_revoked",
     Rejected => "rejected", NoRoute => "no_route", InvalidInput => "invalid_input",
     Unavailable => "unavailable", Io => "io", Timeout => "timeout",
     Authentication => "authentication", Protocol => "protocol",
@@ -100,8 +102,10 @@ pub enum DiagnosticDetail {
         reason: PathTerminationReason,
         write_elapsed_ms: Option<u64>,
         heartbeat_age_ms: Option<u64>,
+        authorization_generation: Option<u64>,
     },
     SessionTermination {
+        authorization_generation: Option<u64>,
         outcome: DiagnosticOutcome,
         reason: Option<DiagnosticReason>,
     },
@@ -326,6 +330,7 @@ impl DiagnosticSnapshot {
                 reason,
                 write_elapsed_ms,
                 heartbeat_age_ms,
+                authorization_generation,
             } = record.detail
             else {
                 return None;
@@ -343,6 +348,7 @@ impl DiagnosticSnapshot {
                 "reason": reason.as_str(),
                 "write_elapsed_ms": write_elapsed_ms,
                 "heartbeat_age_ms": heartbeat_age_ms,
+                "authorization_generation": authorization_generation,
             }))
         });
         let counters: serde_json::Map<_, _> = self
@@ -517,6 +523,8 @@ impl DiagnosticHistory {
             DiagnosticDetail::PathTermination {
                 reason:
                     PathTerminationReason::Drained
+                    | PathTerminationReason::AuthorizationDisabled
+                    | PathTerminationReason::AuthorizationRevoked
                     | PathTerminationReason::AdministrativeClose
                     | PathTerminationReason::SessionClosed,
                 ..
@@ -673,6 +681,7 @@ mod tests {
             reason,
             write_elapsed_ms: None,
             heartbeat_age_ms: None,
+            authorization_generation: None,
         }
     }
 
@@ -743,6 +752,7 @@ mod tests {
                 reason: PathTerminationReason::WriteTimeout,
                 write_elapsed_ms: Some(1000),
                 heartbeat_age_ms: Some(3000),
+                authorization_generation: None,
             },
         );
         let snapshot = history.snapshot();

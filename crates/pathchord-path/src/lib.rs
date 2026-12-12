@@ -32,10 +32,10 @@ pub use multipath::{
     ScheduleDirection, StreamRetransmission,
 };
 pub use runtime::{
-    BoxedSessionStream, DemandSnapshot, EgressSessionController, EgressSessionHandle,
-    EgressStatusConfig, EgressStatusObservation, EgressStatusProvider, EgressStatusSample,
-    EgressStreamFactory, EgressStreamOpenError, IngressSessionHandle, IngressUdpHandle,
-    OpenStreamError, OpenUdpError, PathExclusionReason, PathQualitySnapshot,
+    AuthorizationClose, BoxedSessionStream, DemandSnapshot, EgressSessionController,
+    EgressSessionHandle, EgressStatusConfig, EgressStatusObservation, EgressStatusProvider,
+    EgressStatusSample, EgressStreamFactory, EgressStreamOpenError, IngressSessionHandle,
+    IngressUdpHandle, OpenStreamError, OpenUdpError, PathExclusionReason, PathQualitySnapshot,
     SessionAdmissionSummary, SessionDiagnostics, SessionRuntimeError, SessionSnapshot,
     SessionStream, StreamSnapshot, TlsPathAdmission,
 };

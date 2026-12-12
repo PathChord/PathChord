@@ -242,6 +242,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                     "active_streams": snapshot.active_streams,
                     "active_target_connections": snapshot.active_target_connections,
                     "last_session_end": snapshot.last_session_end,
+                    "last_session_end_generation": snapshot.last_session_end_generation,
                     "path_diagnostics": node.diagnostic_snapshot().map(|snapshot| snapshot.path_summary()),
                     "authorization_activity": activity,
                     "quota_remaining": snapshot.quota_remaining,

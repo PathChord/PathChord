@@ -385,6 +385,7 @@ pub struct SessionSnapshot {
     pub bytes_received: u64,
     pub closed: bool,
     pub trust_failure: bool,
+    pub authorization_close: Option<AuthorizationClose>,
 }
 
 impl SessionSnapshot {
@@ -420,6 +421,7 @@ impl SessionSnapshot {
             bytes_received: 0,
             closed: false,
             trust_failure: false,
+            authorization_close: None,
         }
     }
 }
@@ -990,9 +992,31 @@ pub struct EgressSessionHandle {
     task: Option<JoinHandle<Result<SessionSnapshot, SessionRuntimeError>>>,
 }
 
+/// Authorization transition that ended a live Egress Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationClose {
+    Disabled { generation: u64 },
+    Revoked { generation: u64 },
+}
+
+impl AuthorizationClose {
+    pub fn generation(self) -> u64 {
+        match self {
+            Self::Disabled { generation } | Self::Revoked { generation } => generation,
+        }
+    }
+
+    pub fn reason(self) -> DiagnosticReason {
+        match self {
+            Self::Disabled { .. } => DiagnosticReason::AuthorizationDisabled,
+            Self::Revoked { .. } => DiagnosticReason::AuthorizationRevoked,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EgressSessionController {
-    revocation: Arc<tokio::sync::Notify>,
+    revocation: watch::Sender<Option<AuthorizationClose>>,
     attached_paths: watch::Receiver<BTreeSet<PathId>>,
     commands: mpsc::Sender<IngressCommand>,
     snapshots: watch::Receiver<SessionSnapshot>,
@@ -1011,8 +1035,16 @@ impl EgressSessionController {
     /// Withdraw authorization for the whole Session independently of the
     /// bounded queue used by individual Path operations. The owning handle
     /// completes only after terminal cleanup.
-    pub fn revoke_authorization(&self) {
-        self.revocation.notify_one();
+    pub fn revoke_authorization(&self, cause: AuthorizationClose) {
+        // Reconciliation can be retried before the actor wakes. Preserve
+        // the first transition that withdrew this Session's authorization.
+        self.revocation.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(cause);
+            true
+        });
     }
 
     /// Install an authorized replacement within the existing v2 Session.
@@ -1165,8 +1197,16 @@ impl EgressSessionHandle {
         actor.ticket_registration = ticket_registration;
         actor.publish_snapshot(false);
         let attached_paths = actor.attached_paths.subscribe();
-        let revocation = Arc::new(tokio::sync::Notify::new());
-        let task = tokio::spawn(actor.run_until(revocation.clone().notified_owned()));
+        let (revocation, mut revoked) = watch::channel(None);
+        let task = tokio::spawn(actor.run_until(async move {
+            // The owning handle holds a sender for the actor's lifetime.
+            if revoked.changed().await.is_err() {
+                return pending().await;
+            }
+            revoked
+                .borrow_and_update()
+                .expect("authorization close signalled")
+        }));
         Ok(Self {
             controller: EgressSessionController {
                 revocation,
@@ -1796,6 +1836,7 @@ struct SessionActor {
     next_status_report_seq: u64,
     status_provider: Arc<dyn EgressStatusProvider>,
     trust_failure: bool,
+    authorization_close: Option<AuthorizationClose>,
     target_path_count: u64,
     egress_aggregate_capacity_bps: u64,
     commands: Option<mpsc::Receiver<IngressCommand>>,
@@ -1961,6 +2002,7 @@ impl SessionActor {
             next_status_report_seq: 0,
             status_provider,
             trust_failure: false,
+            authorization_close: None,
             target_path_count: 1,
             egress_aggregate_capacity_bps: 0,
             commands,
@@ -2038,14 +2080,14 @@ impl SessionActor {
 
     async fn run_until(
         mut self,
-        revoked: impl Future<Output = ()>,
+        revoked: impl Future<Output = AuthorizationClose>,
     ) -> Result<SessionSnapshot, SessionRuntimeError> {
         self.publish_snapshot(false);
         // Stop polling the data plane on revocation, including any pending
         // join. Never cancel the cleanup itself in response to this signal.
         let result = tokio::select! {
             biased;
-            () = revoked => Ok(()),
+            cause = revoked => { self.authorization_close = Some(cause); Ok(()) },
             result = self.run_loop() => result,
         };
         self.ticket_registration.take();
@@ -2055,7 +2097,7 @@ impl SessionActor {
         self.terminate_paths().await;
         if let Some(diagnostics) = &self.diagnostics {
             let reason = match &result {
-                Ok(()) => None,
+                Ok(()) => self.authorization_close.map(AuthorizationClose::reason),
                 Err(SessionRuntimeError::SessionTrustFailure) => Some(DiagnosticReason::Protocol),
                 Err(SessionRuntimeError::PathClosed | SessionRuntimeError::EgressHardFailure) => {
                     Some(DiagnosticReason::Unavailable)
@@ -2076,7 +2118,12 @@ impl SessionActor {
                     attempt_id: None,
                 },
                 DiagnosticDetail::SessionTermination {
-                    outcome: if reason.is_some() {
+                    authorization_generation: self
+                        .authorization_close
+                        .map(AuthorizationClose::generation),
+                    outcome: if self.authorization_close.is_some() {
+                        DiagnosticOutcome::Cancelled
+                    } else if reason.is_some() {
                         DiagnosticOutcome::Failure
                     } else {
                         DiagnosticOutcome::Success
@@ -2717,6 +2764,9 @@ impl SessionActor {
                 reason,
                 write_elapsed_ms,
                 heartbeat_age_ms: Some(health.last_heartbeat_received.elapsed().as_millis() as u64),
+                authorization_generation: self
+                    .authorization_close
+                    .map(AuthorizationClose::generation),
             },
         );
     }
@@ -4747,6 +4797,7 @@ impl SessionActor {
                 diagnostics.history.log(DiagnosticLevel::Debug, "stream_closed", || serde_json::json!({
                     "session_id":self.session_id.to_string(),"stream_id":id.to_string(),
                     "state":format!("{state:?}"),"reason":reason,
+                    "authorization_generation":self.authorization_close.map(AuthorizationClose::generation),
                     "bytes_sent":snapshot.bytes_sent,"bytes_received":snapshot.bytes_received,
                     "bytes_acked":snapshot.bytes_acked,"retransmissions":snapshot.retransmissions,
                 }));
@@ -5847,6 +5898,7 @@ impl SessionActor {
         target.bytes_received = self.bytes_received;
         target.closed = closed;
         target.trust_failure = self.trust_failure;
+        target.authorization_close = self.authorization_close;
     }
 
     #[cfg(test)]
@@ -5970,6 +6022,15 @@ impl SessionActor {
                 .get()
                 .copied()
                 .unwrap_or((PathTerminationReason::SessionClosed, None));
+            let (reason, elapsed) = match self.authorization_close {
+                Some(AuthorizationClose::Disabled { .. }) => {
+                    (PathTerminationReason::AuthorizationDisabled, None)
+                }
+                Some(AuthorizationClose::Revoked { .. }) => {
+                    (PathTerminationReason::AuthorizationRevoked, None)
+                }
+                None => (reason, elapsed),
+            };
             self.record_path_termination(path_id, &health, true, reason, elapsed);
         }
     }
@@ -5985,7 +6046,10 @@ impl SessionActor {
 
     async fn cleanup(&mut self) {
         for id in self.stream_observations.keys().copied().collect::<Vec<_>>() {
-            self.observe_closed(id, "session_closed", StreamState::Closed);
+            let reason = self
+                .authorization_close
+                .map_or("session_closed", |cause| cause.reason().as_str());
+            self.observe_closed(id, reason, StreamState::Closed);
         }
         self.udp.fail_pending_writes();
         for (_, pending) in self.pending_ingress.drain() {
@@ -6764,6 +6828,7 @@ mod tests {
                 bytes_received: 0,
                 closed: false,
                 trust_failure: false,
+                authorization_close: None,
             };
             let (snapshots, _) = watch::channel(initial);
             let mut actor = SessionActor::new(
@@ -9569,6 +9634,7 @@ mod tests {
                 bytes_received: 0,
                 closed: false,
                 trust_failure: false,
+                authorization_close: None,
             };
             let (snapshots, _) = watch::channel(initial);
             let mut actor = SessionActor::new(
