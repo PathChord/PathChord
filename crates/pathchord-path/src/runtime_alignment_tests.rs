@@ -573,10 +573,11 @@ async fn server_greeting_waits_for_the_openers_window_across_paths() {
         .unwrap();
     target.write_all(b"greeting").await.unwrap();
     target.shutdown().await.unwrap();
-    for _ in 0..2 {
-        let event = actor.stream_events.recv().await.unwrap();
-        actor.handle_stream_event(event).await.unwrap();
-    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), actor.stream_events.recv())
+            .await
+            .is_err()
+    );
     // OPEN_OK is in flight. DATA on the second Path could overtake it.
     actor.flush_business().await.unwrap();
     assert_eq!(actor.session_sent_total, 0);
@@ -588,6 +589,10 @@ async fn server_greeting_waits_for_the_openers_window_across_paths() {
     };
     actor.handle_stream_window(window.clone()).await.unwrap();
     actor.handle_stream_window(window).await.unwrap();
+    for _ in 0..2 {
+        let event = actor.stream_events.recv().await.unwrap();
+        actor.handle_stream_event(event).await.unwrap();
+    }
     actor.flush_business().await.unwrap();
     actor.flush_business().await.unwrap();
     assert_eq!(actor.session_sent_total, 8);
@@ -1368,6 +1373,10 @@ async fn sparse_single_range_acks_span_multiple_wire_limits() {
                 .unwrap();
         }
         let stream = &actor.streams[&id];
+        assert_eq!(
+            *stream.reader_limit.borrow(),
+            stream.dispatch_limit(actor.limits)
+        );
         if parity == 1 {
             assert_eq!(stream.acknowledged.len(), count as usize);
             assert_eq!(stream.dispatch_limit(actor.limits), window);
@@ -1476,34 +1485,40 @@ async fn short_reads_use_exact_storage_and_wait_for_chunk_credit() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stalled_stream_leaves_chunk_and_byte_credit_for_another_stream() {
-    for read_size in [1, 1024] {
+async fn stalled_streams_leave_chunk_and_byte_credit_for_another_stream() {
+    for read_size in [1, MAX_DATA_CHUNK] {
         let (path, mut peer) = pair_with_capabilities(CAPABILITY_TCP_STREAM).await;
         let mut actor = writer_test_actor(path);
-        let stalled = StreamId::new(1).unwrap();
-        let live = StreamId::new(2).unwrap();
-        let mut first = spawn_delivery_stream(&mut actor, stalled, read_size);
-        let mut second = spawn_delivery_stream(&mut actor, live, 64);
-        actor
-            .streams
-            .get_mut(&stalled)
-            .unwrap()
-            .remote_receive_limit = 0;
+        let read_size = read_size.min(actor.chunk_size);
+        let live = StreamId::new(3).unwrap();
+        let mut live_app = spawn_delivery_stream(&mut actor, live, 64);
         let slots = actor.send_budget.stream_chunks.available_permits();
-        let limit = (slots / 2).min(actor.buffer_limit / 2 / read_size);
-        let payload = vec![1; read_size];
-        for _ in 0..limit {
-            first.write_all(&payload).await.unwrap();
-            let event = actor.stream_events.recv().await.unwrap();
-            actor.handle_stream_event(event).await.unwrap();
+        let mut blocked = Vec::new();
+        for n in 1..=2 {
+            let id = StreamId::new(n).unwrap();
+            let mut app = spawn_delivery_stream(&mut actor, id, read_size);
+            let stream = actor.streams.get_mut(&id).unwrap();
+            stream.remote_receive_limit = 0;
+            stream.update_reader_limit(actor.limits);
+            app.write_all(&vec![1; read_size]).await.unwrap();
+            // The second write completes once the reader has consumed the first.
+            tokio::time::timeout(Duration::from_secs(1), app.write_all(&vec![2; read_size]))
+                .await
+                .unwrap()
+                .unwrap();
+            blocked.push(app);
         }
-        first.write_all(&payload).await.unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(1), actor.stream_events.recv())
                 .await
                 .is_err()
         );
-        second.write_all(b"live").await.unwrap();
+        assert_eq!(actor.send_budget.stream_chunks.available_permits(), slots);
+        assert_eq!(
+            actor.send_budget.bytes.available_permits(),
+            actor.buffer_limit
+        );
+        live_app.write_all(b"live").await.unwrap();
         let event = tokio::time::timeout(Duration::from_secs(1), actor.stream_events.recv())
             .await
             .unwrap()
@@ -1525,7 +1540,34 @@ async fn stalled_stream_leaves_chunk_and_byte_credit_for_another_stream() {
         };
         assert_eq!(data.stream_id, live);
         assert_eq!(data.data, b"live");
-        assert_eq!(actor.streams[&stalled].pending.len(), limit);
+        let stalled = StreamId::new(1).unwrap();
+        for limit in [1, 2 * read_size] {
+            actor
+                .handle_stream_window(StreamWindow {
+                    stream_id: stalled,
+                    stream_limit: limit as u64,
+                    session_limit: actor.remote_session_limit,
+                })
+                .await
+                .unwrap();
+            while actor.streams[&stalled].next_send_offset < limit as u64 {
+                let event =
+                    tokio::time::timeout(Duration::from_secs(1), actor.stream_events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                actor.handle_stream_event(event).await.unwrap();
+            }
+            let actual: Vec<_> = actor.streams[&stalled]
+                .pending
+                .iter()
+                .flat_map(|chunk| chunk.data.iter().copied())
+                .collect();
+            assert_eq!(
+                actual,
+                [vec![1; read_size], vec![2; read_size]].concat()[..limit]
+            );
+        }
         actor.discard_stream_io(stalled, None).await.unwrap();
         assert_eq!(
             actor.send_budget.stream_chunks.available_permits(),

@@ -1428,6 +1428,7 @@ struct SendBudget {
 }
 
 struct StreamSendBudget {
+    dispatch_limit: watch::Receiver<u64>,
     session: SendBudget,
     bytes: Arc<Semaphore>,
     chunks: Arc<Semaphore>,
@@ -1453,10 +1454,16 @@ impl SendBudget {
         }
     }
 
+    #[cfg(test)]
+    fn for_stream(&self) -> StreamSendBudget {
+        self.with_dispatch_limit(watch::channel(u64::MAX).1)
+    }
+
     // A single stalled reader must leave room for another Stream, even
     // when it produces only short reads or its peer grants no credit.
-    fn for_stream(&self) -> StreamSendBudget {
+    fn with_dispatch_limit(&self, dispatch_limit: watch::Receiver<u64>) -> StreamSendBudget {
         StreamSendBudget {
+            dispatch_limit,
             session: self.clone(),
             bytes: Arc::new(Semaphore::new(self.byte_limit.div_ceil(2))),
             chunks: Arc::new(Semaphore::new(
@@ -1552,6 +1559,7 @@ struct ActiveStream {
     acknowledged: Vec<AckRange>,
     pending: VecDeque<OutboundChunk>,
     retained: BTreeMap<u64, RetainedChunk>,
+    reader_limit: watch::Sender<u64>,
     remote_receive_limit: u64,
     local_receive_limit: u64,
     local_fin: bool,
@@ -1561,6 +1569,17 @@ struct ActiveStream {
 }
 
 impl ActiveStream {
+    fn update_reader_limit(&self, limits: ProtocolLimits) {
+        let limit = self.dispatch_limit(limits);
+        self.reader_limit.send_if_modified(|current| {
+            if *current == limit {
+                return false;
+            }
+            *current = limit;
+            true
+        });
+    }
+
     // Bound sparse emission and ACK histories before writing. Even if the
     // peer grants extra credit, don't advance more than one reorder window
     // past the oldest gap. Retransmissions can always fill that gap.
@@ -4289,7 +4308,15 @@ impl SessionActor {
         let receive = StreamReceiveBuffer::new(self.limits.max_stream_reordering())?;
         let (commands, command_rx) = mpsc::channel(STREAM_COMMAND_QUEUE_CAPACITY);
         let events = self.stream_event_tx.clone();
-        let budget = self.send_budget.for_stream();
+        // A server may greet the client immediately. Independent
+        // DATA scheduling can overtake OPEN_OK on a different Path.
+        // Only the opener's first WINDOW confirms it installed the Stream.
+        let remote_receive_limit = match self.role {
+            ActorRole::Egress { .. } => 0,
+            ActorRole::Ingress => self.limits.max_stream_reordering() as u64,
+        };
+        let (reader_limit, limit) = watch::channel(remote_receive_limit);
+        let budget = self.send_budget.with_dispatch_limit(limit);
         let chunk_size = self.chunk_size;
         let task = tokio::spawn(run_stream_io(
             stream_id,
@@ -4319,13 +4346,8 @@ impl SessionActor {
                 acknowledged: Vec::new(),
                 pending: VecDeque::new(),
                 retained: BTreeMap::new(),
-                // A server may greet the client immediately. Independent
-                // DATA scheduling can overtake OPEN_OK on a different Path.
-                // Only the opener's first WINDOW confirms it installed the Stream.
-                remote_receive_limit: match self.role {
-                    ActorRole::Egress { .. } => 0,
-                    ActorRole::Ingress => self.limits.max_stream_reordering() as u64,
-                },
+                remote_receive_limit,
+                reader_limit,
                 local_receive_limit: self.limits.max_stream_reordering() as u64,
                 local_fin: false,
                 remote_fin: false,
@@ -5077,6 +5099,7 @@ impl SessionActor {
                 .apply_late_ack(&ack, &mut self.session_sent_total);
         };
         let acked = merge_acks(&mut stream.acknowledged, &ack.ranges);
+        stream.update_reader_limit(self.limits);
         // Both retention stores must retire a chunk even when its ACK was
         // split across several frames.
         stream.retained.retain(|offset, chunk| {
@@ -5117,6 +5140,7 @@ impl SessionActor {
         }
         self.changed_streams.insert(window.stream_id);
         stream.remote_receive_limit = window.stream_limit;
+        stream.update_reader_limit(self.limits);
         self.remote_session_limit = self.remote_session_limit.max(window.session_limit);
         Ok(())
     }
@@ -6188,10 +6212,11 @@ async fn stream_read_loop(
     stream_id: StreamId,
     mut read: ReadHalf<BoxedSessionStream>,
     events: mpsc::Sender<StreamEvent>,
-    send_budget: StreamSendBudget,
+    mut send_budget: StreamSendBudget,
     chunk_size: usize,
 ) -> Result<(), ()> {
     let chunk_size = chunk_size.min(send_budget.session.byte_limit.div_ceil(2));
+    let mut offset = 0_u64;
     loop {
         let mut data = vec![0_u8; chunk_size];
         let read_count = match read.read(&mut data).await {
@@ -6213,20 +6238,33 @@ async fn stream_read_loop(
             return Ok(());
         }
         data.truncate(read_count);
-        data.shrink_to_fit();
-        let Ok(used) = send_budget.reserve(read_count).await else {
-            return Err(());
-        };
-        if events
-            .send(StreamEvent::Data {
-                stream_id,
-                data,
-                permit: used,
-            })
-            .await
-            .is_err()
-        {
-            return Err(());
+        // Keep at most one local read while blocked. Only dispatchable
+        // bytes compete for Session slots, including after a partial WINDOW.
+        let mut consumed = 0;
+        while consumed < read_count {
+            let end = *send_budget
+                .dispatch_limit
+                .wait_for(|end| *end > offset)
+                .await
+                .map_err(|_| ())?;
+            let len = (end - offset).min((read_count - consumed) as u64) as usize;
+            let permit = send_budget.reserve(len).await.map_err(|_| ())?;
+            let mut chunk = if len == data.len() {
+                std::mem::take(&mut data)
+            } else {
+                data[consumed..consumed + len].to_vec()
+            };
+            chunk.shrink_to_fit();
+            events
+                .send(StreamEvent::Data {
+                    stream_id,
+                    data: chunk,
+                    permit,
+                })
+                .await
+                .map_err(|_| ())?;
+            offset += len as u64;
+            consumed += len;
         }
     }
 }
