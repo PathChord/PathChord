@@ -643,10 +643,10 @@ where
                     let guard = PathTaskGuard {
                         token,
                         runtime: Arc::clone(&self.runtime),
-                        _permit: permit,
                     };
                     let task = tasks.spawn(run_path_task(
                         guard,
+                        permit,
                         endpoint_index,
                         stream,
                         Arc::clone(&self.config),
@@ -1340,7 +1340,6 @@ enum ClaimDecision {
 struct PathTaskGuard {
     token: u64,
     runtime: Arc<Mutex<NodeRuntimeState>>,
-    _permit: OwnedSemaphorePermit,
 }
 
 #[derive(Clone)]
@@ -1522,6 +1521,7 @@ async fn accept_tls_candidate(
 #[allow(clippy::too_many_arguments)]
 async fn run_path_task<C>(
     guard: PathTaskGuard,
+    path_permit: OwnedSemaphorePermit,
     endpoint_index: usize,
     stream: TcpStream,
     config: Arc<EgressNodeConfig>,
@@ -1661,12 +1661,16 @@ async fn run_path_task<C>(
                     token,
                     ingress_id,
                     session_id,
-                    controller,
+                    controller: controller.clone(),
                 })
                 .is_err()
             {
                 return;
             }
+            // This task owns the Session registration until its actor exits,
+            // but the admission slot belongs only to the bootstrap Path.
+            controller.wait_path_closed(path_id).await;
+            drop(path_permit);
             match handle.wait().await {
                 Ok(_) => {
                     if let Ok(mut last) = observations.last_session_end.lock() {
@@ -2733,7 +2737,6 @@ mod tests {
             let guard = PathTaskGuard {
                 token,
                 runtime: Arc::clone(&runtime),
-                _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             };
             let task = tokio::spawn(async move {
                 let _guard = guard;
@@ -3445,6 +3448,15 @@ mod tests {
 
     #[tokio::test]
     async fn node_attaches_a_second_path_to_the_existing_session() {
+        exercise_path_loss(8).await;
+    }
+
+    #[tokio::test]
+    async fn lost_bootstrap_path_frees_a_slot_for_its_replacement() {
+        exercise_path_loss(7).await;
+    }
+
+    async fn exercise_path_loss(lost_path: u128) {
         let ingress_key = test_identity();
         let egress_key = Arc::new(test_identity());
         let database = database_path();
@@ -3458,13 +3470,12 @@ mod tests {
         );
         enroll(&store, &ingress_key);
         let connector = EchoConnector::default();
+        let mut config = node_config(Arc::clone(&egress_key), Arc::clone(&store));
+        config.max_concurrent_paths = 2;
         let node = Arc::new(
-            EgressNode::bind(
-                node_config(Arc::clone(&egress_key), Arc::clone(&store)),
-                connector.clone(),
-            )
-            .await
-            .expect("bind Egress node"),
+            EgressNode::bind(config, connector.clone())
+                .await
+                .expect("bind Egress node"),
         );
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
@@ -3487,9 +3498,10 @@ mod tests {
         probe.read_exact(&mut echoed).await.unwrap();
         drop(probe);
 
-        let second_path = dial_ingress_at(node.local_addr(), client, PathTlsMode::Join, 7, 8)
-            .await
-            .unwrap();
+        let second_path =
+            dial_ingress_at(node.local_addr(), client.clone(), PathTlsMode::Join, 7, 8)
+                .await
+                .unwrap();
         first
             .add_tls_path(
                 second_path.stream,
@@ -3517,7 +3529,7 @@ mod tests {
         assert_eq!(status.active_streams, 1);
         assert_eq!(status.configured_capacity_bps, 1_000_000_000);
         first
-            .close_path(pathchord_core::PathId::new(8))
+            .close_path(pathchord_core::PathId::new(lost_path))
             .await
             .unwrap();
         stream.write_all(b"after-path-loss").await.unwrap();
@@ -3525,12 +3537,34 @@ mod tests {
         stream.read_exact(&mut after_loss).await.unwrap();
         assert_eq!(&after_loss, b"after-path-loss");
         assert_eq!(first.snapshot().ready_paths, 1);
+        if lost_path == 7 {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while node.snapshot().unwrap().active_paths != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Egress observes bootstrap retirement");
+            let replacement = dial_ingress_at(node.local_addr(), client, PathTlsMode::Join, 7, 9)
+                .await
+                .expect("admit replacement at the two-Path ceiling");
+            first
+                .add_tls_path(
+                    replacement.stream,
+                    replacement.admission,
+                    MultipathPathObservation::default(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.snapshot().ready_paths, 2);
+        }
         stream.shutdown().await.unwrap();
         first.shutdown().await.expect("first Session shutdown");
         shutdown.send(()).expect("node shutdown");
         let snapshot = runner.await.expect("node task").expect("node runtime");
         assert_eq!(snapshot.duplicate_sessions, 0);
-        assert_eq!(snapshot.admitted_paths, 2);
+        assert_eq!(snapshot.admitted_paths, if lost_path == 7 { 3 } else { 2 });
         connector.join().await;
         drop(node);
         drop(store);
