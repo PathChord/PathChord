@@ -524,6 +524,7 @@ where
         let mut cleanup = AuthorizationCleanup::default();
         let mut tokens = HashSet::new();
         let mut targets = Vec::new();
+        let mut revoked_sessions = Vec::new();
         for (token, control) in &runtime.paths {
             let Some(metadata) = &control.metadata else {
                 // Its identity is not known yet. Abort and join the pending
@@ -548,26 +549,27 @@ where
                     cleanup.sessions += 1;
                     if let Some(controller) = &metadata.controller {
                         cleanup.streams += controller.active_stream_count() as u64;
+                        revoked_sessions.push(controller);
                     }
                     // The Session counter also includes UDP target sockets.
                     cleanup.target_connections += metadata.active_targets.load(Ordering::Relaxed);
                     targets.push(Arc::clone(&metadata.active_targets));
                 }
-                let Some(controller) = &metadata.controller else {
-                    control.abort.abort();
-                    continue;
-                };
-                if controller.is_path_attached(metadata.path_id) {
-                    cleanup.paths += 1;
-                } else if owns_session {
-                    // No replacement can use this retired bootstrap ID.
-                    continue;
-                }
-                // A joining task may still have an attachment in flight.
-                if controller.try_close_path(metadata.path_id).is_err() {
+                if let Some(controller) = &metadata.controller {
+                    if controller.is_path_attached(metadata.path_id) {
+                        cleanup.paths += 1;
+                    }
+                } else {
+                    // Bootstrap admission has not registered its actor yet.
                     control.abort.abort();
                 }
             }
+        }
+        // Count before waking any actor. Terminate each Session once, even
+        // if its bootstrap Path retired or the Path command queue is full.
+        // Pending joins unwind when the actor drops its command receiver.
+        for controller in revoked_sessions {
+            controller.revoke_authorization();
         }
         Ok(CleanupBarrier {
             cleanup,
@@ -3505,10 +3507,16 @@ mod tests {
         exercise_path_loss(7, ShutdownOrder::RevokeAuthorization).await;
     }
 
+    #[tokio::test]
+    async fn authorization_cleanup_bypasses_a_full_command_queue_after_bootstrap_loss() {
+        exercise_path_loss(7, ShutdownOrder::RevokeWithFullQueue).await;
+    }
+
     enum ShutdownOrder {
         IngressFirst,
         EgressFirst,
         RevokeAuthorization,
+        RevokeWithFullQueue,
     }
 
     async fn exercise_path_loss(lost_path: u128, order: ShutdownOrder) {
@@ -3621,7 +3629,27 @@ mod tests {
                 shutdown.send(()).expect("node shutdown");
                 runner.await.expect("node task").expect("node runtime")
             }
-            ShutdownOrder::RevokeAuthorization => {
+            ShutdownOrder::RevokeAuthorization | ShutdownOrder::RevokeWithFullQueue => {
+                if matches!(order, ShutdownOrder::RevokeWithFullQueue) {
+                    // On the current-thread runtime the actor cannot drain
+                    // these redundant commands before cleanup takes its lock.
+                    let runtime = node.runtime.lock().unwrap();
+                    let controller = runtime
+                        .sessions
+                        .values()
+                        .next()
+                        .unwrap()
+                        .controller
+                        .as_ref()
+                        .unwrap();
+                    let retired = pathchord_core::PathId::new(lost_path);
+                    assert!(!controller.is_path_attached(retired));
+                    let mut queued = 0;
+                    while controller.try_close_path(retired).is_ok() {
+                        queued += 1;
+                    }
+                    assert!(queued > 0);
+                }
                 store
                     .mutate(AuthorizationMutationRequest {
                         actor_id: "test-admin".to_owned(),
@@ -3639,7 +3667,10 @@ mod tests {
                 assert_eq!(cleanup.sessions, 1);
                 assert_eq!(cleanup.streams, 1);
                 assert_eq!(cleanup.target_connections, 1);
-                assert_eq!(node.snapshot().unwrap().active_target_connections, 0);
+                let stopped = node.snapshot().unwrap();
+                assert_eq!(stopped.active_target_connections, 0);
+                assert_eq!(stopped.active_sessions, 0);
+                assert_eq!(stopped.active_paths, 0);
                 drop(stream);
                 drop(first);
                 shutdown.send(()).unwrap();

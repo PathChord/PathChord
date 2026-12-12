@@ -992,6 +992,7 @@ pub struct EgressSessionHandle {
 
 #[derive(Clone)]
 pub struct EgressSessionController {
+    revocation: Arc<tokio::sync::Notify>,
     attached_paths: watch::Receiver<BTreeSet<PathId>>,
     commands: mpsc::Sender<IngressCommand>,
     snapshots: watch::Receiver<SessionSnapshot>,
@@ -1007,6 +1008,13 @@ impl std::fmt::Debug for EgressSessionController {
 }
 
 impl EgressSessionController {
+    /// Withdraw authorization for the whole Session independently of the
+    /// bounded queue used by individual Path operations. The owning handle
+    /// completes only after terminal cleanup.
+    pub fn revoke_authorization(&self) {
+        self.revocation.notify_one();
+    }
+
     /// Install an authorized replacement within the existing v2 Session.
     pub async fn add_tls_path(
         &self,
@@ -1151,9 +1159,11 @@ impl EgressSessionHandle {
         actor.ticket_registration = ticket_registration;
         actor.publish_snapshot(false);
         let attached_paths = actor.attached_paths.subscribe();
-        let task = tokio::spawn(actor.run());
+        let revocation = Arc::new(tokio::sync::Notify::new());
+        let task = tokio::spawn(actor.run_until(revocation.clone().notified_owned()));
         Ok(Self {
             controller: EgressSessionController {
+                revocation,
                 attached_paths,
                 commands,
                 snapshots,
@@ -1998,9 +2008,22 @@ impl SessionActor {
         ))
     }
 
-    async fn run(mut self) -> Result<SessionSnapshot, SessionRuntimeError> {
+    async fn run(self) -> Result<SessionSnapshot, SessionRuntimeError> {
+        self.run_until(pending()).await
+    }
+
+    async fn run_until(
+        mut self,
+        revoked: impl Future<Output = ()>,
+    ) -> Result<SessionSnapshot, SessionRuntimeError> {
         self.publish_snapshot(false);
-        let result = self.run_loop().await;
+        // Stop polling the data plane on revocation, including any pending
+        // join. Never cancel the cleanup itself in response to this signal.
+        let result = tokio::select! {
+            biased;
+            () = revoked => Ok(()),
+            result = self.run_loop() => result,
+        };
         self.ticket_registration.take();
         if matches!(result, Err(SessionRuntimeError::SessionTrustFailure)) {
             self.trust_failure = true;
