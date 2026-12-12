@@ -1513,7 +1513,6 @@ enum StreamIoCommand {
         permits: Vec<OwnedSemaphorePermit>,
     },
     Fin,
-    Reset,
 }
 
 struct OutboundChunk {
@@ -5945,6 +5944,15 @@ impl SessionActor {
         }
     }
 
+    fn abort_stream_tasks(&self) {
+        for task in self.opening_tasks.values() {
+            task.abort();
+        }
+        for stream in self.streams.values() {
+            stream.task.abort();
+        }
+    }
+
     async fn cleanup(&mut self) {
         for id in self.stream_observations.keys().copied().collect::<Vec<_>>() {
             self.observe_closed(id, "session_closed", StreamState::Closed);
@@ -5954,13 +5962,13 @@ impl SessionActor {
             let _ = pending.reply.send(Err(OpenStreamError::SessionClosed));
         }
         self.udp.shutdown_associations();
+        // Dropping a drain at an await detaches all remaining handles.
+        // Request cancellation of every child before the first join.
+        self.abort_stream_tasks();
         for (_, task) in self.opening_tasks.drain() {
-            task.abort();
             let _ = task.await;
         }
         for (_, stream) in self.streams.drain() {
-            let _ = stream.commands.try_send(StreamIoCommand::Reset);
-            stream.task.abort();
             let _ = stream.task.await;
         }
         for (_, path) in self.path_io.drain() {
@@ -5971,12 +5979,7 @@ impl SessionActor {
 
 impl Drop for SessionActor {
     fn drop(&mut self) {
-        for task in self.opening_tasks.values() {
-            task.abort();
-        }
-        for stream in self.streams.values() {
-            stream.task.abort();
-        }
+        self.abort_stream_tasks();
     }
 }
 
@@ -6143,7 +6146,6 @@ async fn run_stream_io(
                     };
                     ("shutdown", result)
                 }
-                StreamIoCommand::Reset => return Err(()),
             };
             if let Err(error) = result {
                 let _ = events

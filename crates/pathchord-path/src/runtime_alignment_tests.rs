@@ -1538,3 +1538,48 @@ async fn stalled_stream_leaves_chunk_and_byte_credit_for_another_stream() {
         actor.cleanup().await;
     }
 }
+
+#[tokio::test]
+async fn cancellation_during_cleanup_aborts_all_openers_and_blocked_streams() {
+    for opening in [true, false] {
+        let (mut actor, _carrier, _, _) = v2_actor_and_carrier();
+        let mut handles = Vec::new();
+        let mut apps = Vec::new();
+        for n in 1..=3 {
+            let id = StreamId::new(n).unwrap();
+            if opening {
+                let task = tokio::spawn(std::future::pending::<()>());
+                handles.push(task.abort_handle());
+                actor.opening_tasks.insert(id, task);
+            } else {
+                let mut app = spawn_delivery_stream(&mut actor, id, 1);
+                let stream = &actor.streams[&id];
+                handles.push(stream.task.abort_handle());
+                stream
+                    .commands
+                    .send(StreamIoCommand::Data {
+                        bytes: vec![1, 2, 3],
+                        permits: Vec::new(),
+                    })
+                    .await
+                    .unwrap();
+                // Leave the writer blocked even after its command channel closes.
+                assert_eq!(app.read_u8().await.unwrap(), 1);
+                apps.push(app);
+            }
+        }
+        tokio::select! {
+            biased;
+            () = actor.cleanup() => panic!("cleanup did not wait for the first child"),
+            () = std::future::ready(()) => {}
+        }
+        drop(actor);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while handles.iter().any(|task| !task.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancellation detached a Stream task");
+    }
+}
