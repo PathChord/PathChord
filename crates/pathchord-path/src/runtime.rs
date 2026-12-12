@@ -38,7 +38,7 @@ use path_io::{
 };
 #[cfg(test)]
 use path_io::{RecordReader, record_reader_loop};
-use stream_lifetime::IngressStream;
+use stream_lifetime::{IngressStream, RetiredStreams, merge_acks};
 use udp_associations::UdpAssociations;
 
 use crate::udp::UdpTargetEvent;
@@ -83,9 +83,6 @@ const PATH_DEGRADED_AFTER: Duration = Duration::from_secs(3);
 const PATH_FAILED_AFTER: Duration = Duration::from_secs(6);
 const STATUS_REPORT_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_EGRESS_REQUEST_CACHE: usize = 256;
-// A retired Stream can still receive ACKs over another Path. Bound its lifetime
-// accounting independently of the shorter diagnostic history.
-const MAX_RETIRED_STREAM_LEDGERS: usize = 4096;
 const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const TARGET_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const TARGET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1804,7 +1801,7 @@ struct ActiveStream {
     traffic_class: Option<TrafficClassConfig>,
     demand_key: Option<DemandKey>,
     replication_budget: FlowReplicationBudget,
-    fin_sent: bool,
+    fin_sequence: Option<u64>,
     ingress_reset: Option<Arc<std::sync::atomic::AtomicBool>>,
     io_finished: bool,
     commands: mpsc::Sender<StreamIoCommand>,
@@ -1812,6 +1809,7 @@ struct ActiveStream {
     receive: StreamReceiveBuffer,
     inbound_permits: Vec<InboundPermit>,
     next_send_offset: u64,
+    charged_bytes: u64,
     emitted: Arc<Mutex<Vec<AckRange>>>,
     acknowledged: Vec<AckRange>,
     pending: VecDeque<OutboundChunk>,
@@ -1999,7 +1997,8 @@ struct SessionActor {
     changed_streams: BTreeSet<StreamId>,
     paths_changed: bool,
     closed_streams: VecDeque<StreamId>,
-    retired_emissions: BTreeMap<StreamId, Arc<Mutex<Vec<AckRange>>>>,
+    retired: RetiredStreams,
+    highest_egress_open: Option<StreamId>,
     udp: UdpAssociations,
     role: ActorRole,
     writer_budget: Arc<Semaphore>,
@@ -2155,7 +2154,8 @@ impl SessionActor {
             changed_streams: BTreeSet::new(),
             paths_changed: true,
             closed_streams: VecDeque::new(),
-            retired_emissions: BTreeMap::new(),
+            retired: RetiredStreams::default(),
+            highest_egress_open: None,
             udp: UdpAssociations::new(),
             role,
             writer_budget: Arc::new(Semaphore::new(buffer_limit)),
@@ -2424,22 +2424,6 @@ impl SessionActor {
                 self.handle_runtime_error(error, None).await?;
             }
             self.udp.retire_drained();
-            if self.retired_emissions.len() >= MAX_RETIRED_STREAM_LEDGERS
-                && self.streams.is_empty()
-                && self.opening_tasks.is_empty()
-                && self.pending_ingress.is_empty()
-                && self.udp.is_empty()
-                && !self.is_closing()
-            {
-                self.send_session_control(
-                    Message::SessionClose(SessionClose {
-                        error: ErrorClass::ResourceLimit,
-                        reason: b"retired Stream ledger is full".to_vec(),
-                    }),
-                    None,
-                )
-                .await?;
-            }
             self.publish_snapshot(false);
         }
     }
@@ -2692,10 +2676,6 @@ impl SessionActor {
                 multipath_config,
                 reply,
             } => {
-                if self.retired_emissions.len() >= MAX_RETIRED_STREAM_LEDGERS {
-                    let _ = reply.send(Err(OpenStreamError::ResourceLimit));
-                    return Ok(false);
-                }
                 if self.capabilities & CAPABILITY_TCP_STREAM == 0 {
                     let _ = reply.send(Err(OpenStreamError::Rejected {
                         error: ErrorClass::EgressFailure,
@@ -3824,6 +3804,11 @@ impl SessionActor {
                         return Err(SessionRuntimeError::InvalidRuntimeLimit);
                     }
                 }
+                self.retired.confirm_controls(
+                    &ack,
+                    self.next_session_control,
+                    &mut self.session_sent_total,
+                )?;
                 let acknowledged = self
                     .session_control_sender
                     .acknowledge(ack.highest_contiguous, &ack.ranges);
@@ -3965,6 +3950,7 @@ impl SessionActor {
                 .next_session_control
                 .checked_add(1)
                 .ok_or(SessionRuntimeError::FrameSequenceExhausted)?;
+            self.retired.expire(self.next_session_control);
             if close {
                 self.remote_closing = true;
                 break;
@@ -4089,7 +4075,7 @@ impl SessionActor {
             Message::StreamAck(ack) => self.handle_stream_ack(ack).await?,
             Message::StreamWindow(window) => self.handle_stream_window(window).await?,
             Message::StreamFin(fin) => self.handle_stream_fin(fin, None).await?,
-            Message::StreamRst(rst) => self.handle_stream_rst(rst).await,
+            Message::StreamRst(rst) => self.handle_stream_rst(rst).await?,
             Message::PathDrain(drain) => {
                 self.paths_changed = true;
                 self.multipath.drain_path(path_id)?;
@@ -4209,7 +4195,11 @@ impl SessionActor {
                 )
                 .await;
         }
-        if self.retired_emissions.contains_key(&request.stream_id)
+        // New OPENs are applied in Session control order. A cached retry was
+        // handled above. Retiring emission records must never permit redial.
+        if self
+            .highest_egress_open
+            .is_some_and(|high| request.stream_id <= high)
             || self.egress_streams.contains_key(&request.stream_id)
             || self.streams.contains_key(&request.stream_id)
             || self.opening_tasks.contains_key(&request.stream_id)
@@ -4222,9 +4212,8 @@ impl SessionActor {
                 )
                 .await;
         }
-        if self.retired_emissions.len() >= MAX_RETIRED_STREAM_LEDGERS
-            || self.streams.len() + self.opening_tasks.len() >= MAX_SESSION_STREAMS
-        {
+        self.highest_egress_open = Some(request.stream_id);
+        if self.streams.len() + self.opening_tasks.len() >= MAX_SESSION_STREAMS {
             return self
                 .send_open_error(
                     request.stream_id,
@@ -4513,7 +4502,7 @@ impl SessionActor {
                 traffic_class,
                 demand_key: None,
                 replication_budget,
-                fin_sent: false,
+                fin_sequence: None,
                 ingress_reset: None,
                 io_finished: false,
                 commands,
@@ -4521,6 +4510,7 @@ impl SessionActor {
                 receive,
                 inbound_permits: Vec::new(),
                 next_send_offset: 0,
+                charged_bytes: 0,
                 emitted: Arc::default(),
                 acknowledged: Vec::new(),
                 pending: VecDeque::new(),
@@ -4751,6 +4741,7 @@ impl SessionActor {
         }
         self.session_sent_total += length as u64;
         if let Some(stream) = self.streams.get_mut(&stream_id) {
+            stream.charged_bytes += length as u64;
             stream.retained.insert(
                 chunk.offset,
                 RetainedChunk {
@@ -4873,7 +4864,7 @@ impl SessionActor {
                         reason: b"no eligible Path remains".to_vec(),
                     };
                 }
-                self.discard_stream_io(id).await?;
+                self.discard_stream_io(id, None).await?;
                 self.remove_egress_request_for_stream(id);
             }
             SessionControlFlow::Udp(id) => {
@@ -5029,7 +5020,7 @@ impl SessionActor {
             .iter()
             .filter_map(|(id, stream)| {
                 (stream.local_fin
-                    && !stream.fin_sent
+                    && stream.fin_sequence.is_none()
                     && stream.pending.is_empty()
                     && stream.retained.is_empty()
                     && self
@@ -5040,6 +5031,7 @@ impl SessionActor {
             })
             .collect();
         for id in finished {
+            let sequence = self.session_control_sender.next_sequence();
             self.send_stream_message(
                 id,
                 Message::StreamFin(StreamFin {
@@ -5049,7 +5041,7 @@ impl SessionActor {
             )
             .await?;
             if let Some(stream) = self.streams.get_mut(&id) {
-                stream.fin_sent = true;
+                stream.fin_sequence = Some(sequence);
             }
         }
         let complete: Vec<_> = self
@@ -5057,7 +5049,7 @@ impl SessionActor {
             .iter()
             .filter_map(|(id, stream)| {
                 (stream.io_finished
-                    && stream.fin_sent
+                    && stream.fin_sequence.is_some()
                     && stream.pending.is_empty()
                     && stream.retained.is_empty())
                 .then_some(*id)
@@ -5066,7 +5058,17 @@ impl SessionActor {
         for id in complete {
             self.observe_closed(id, "finished", StreamState::Closed);
             if let Some(stream) = self.streams.remove(&id) {
-                self.retired_emissions.insert(id, stream.emitted);
+                let wait_for = stream
+                    .fin_sequence
+                    .filter(|&seq| self.session_control_sender.get_pending(seq).is_some());
+                self.retired.retire(
+                    id,
+                    stream.emitted,
+                    None,
+                    wait_for,
+                    self.next_session_control,
+                    &mut self.session_sent_total,
+                )?;
                 stream
                     .task
                     .await
@@ -5102,6 +5104,10 @@ impl SessionActor {
             return Ok(());
         }
         let Some(stream) = self.streams.get_mut(&data.stream_id) else {
+            if self.retired.emitted(data.stream_id).is_some() {
+                // A late duplicate cannot reopen a retired Stream or earn credit.
+                return Ok(());
+            }
             self.send_message(Message::StreamRst(StreamRst {
                 stream_id: data.stream_id,
                 error: ErrorClass::PathFailure,
@@ -5131,6 +5137,11 @@ impl SessionActor {
             .offset
             .checked_add(data.data.len() as u64)
             .ok_or(SessionRuntimeError::InvalidRuntimeLimit)?;
+        if stream.remote_fin && end <= stream.receive.next_offset() {
+            // A previously acknowledged duplicate on a slow Path can arrive
+            // after FIN. It cannot change this half-close or earn fresh credit.
+            return Ok(());
+        }
         if stream.remote_fin_offset.is_some_and(|offset| end > offset)
             || (stream.remote_fin && stream.remote_fin_offset.is_none())
         {
@@ -5273,7 +5284,7 @@ impl SessionActor {
                 .streams
                 .get(&ack.stream_id)
                 .map(|stream| &stream.emitted)
-                .or_else(|| self.retired_emissions.get(&ack.stream_id))
+                .or_else(|| self.retired.emitted(ack.stream_id))
                 .ok_or(SessionRuntimeError::SessionTrustFailure)?
                 .lock()
                 .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
@@ -5286,27 +5297,13 @@ impl SessionActor {
                 return Err(SessionRuntimeError::SessionTrustFailure);
             }
         }
-        self.multipath.acknowledge(&ack);
         let Some(stream) = self.streams.get_mut(&ack.stream_id) else {
-            return Ok(());
+            return self
+                .retired
+                .apply_late_ack(&ack, &mut self.session_sent_total);
         };
-        stream.acknowledged.extend(ack.ranges.iter().copied());
-        stream.acknowledged.sort_by_key(|range| range.start);
-        let mut merged: Vec<AckRange> = Vec::new();
-        for range in std::mem::take(&mut stream.acknowledged) {
-            if let Some(last) = merged.last_mut()
-                && range.start <= last.end.saturating_add(1)
-            {
-                last.end = last.end.max(range.end);
-            } else {
-                merged.push(range);
-            }
-        }
-        if merged.len() > ProtocolLimits::HARD_MAX_ACK_RANGES {
-            return Err(SessionRuntimeError::InvalidRuntimeLimit);
-        }
-        let acked = merged.iter().map(|range| range.end - range.start + 1).sum();
-        stream.acknowledged = merged;
+        self.multipath.acknowledge(&ack);
+        let acked = merge_acks(&mut stream.acknowledged, &ack.ranges)?;
         stream.retained.retain(|offset, chunk| {
             let end = *offset + chunk.data.len() as u64 - 1;
             !stream
@@ -5436,10 +5433,9 @@ impl SessionActor {
         Ok(())
     }
 
-    async fn handle_stream_rst(&mut self, rst: StreamRst) {
-        let _ = self
-            .reset_stream_with_error(rst.stream_id, false, rst.error, rst.reason)
-            .await;
+    async fn handle_stream_rst(&mut self, rst: StreamRst) -> Result<(), SessionRuntimeError> {
+        self.reset_stream_with_error(rst.stream_id, false, rst.error, rst.reason)
+            .await
     }
 
     async fn reset_stream(
@@ -5466,6 +5462,7 @@ impl SessionActor {
             "reset"
         };
         self.observe_closed(stream_id, close_reason, StreamState::Reset);
+        let sequence = self.session_control_sender.next_sequence();
         if notify_peer {
             self.send_stream_message(
                 stream_id,
@@ -5480,18 +5477,34 @@ impl SessionActor {
         if let Some(pending) = self.pending_ingress.remove(&stream_id) {
             let _ = pending.reply.send(Err(OpenStreamError::SessionClosed));
         }
-        self.discard_stream_io(stream_id).await?;
+        let wait_for = self
+            .session_control_sender
+            .get_pending(sequence)
+            .map(|_| sequence);
+        self.discard_stream_io(stream_id, wait_for).await?;
         self.remove_egress_request_for_stream(stream_id);
         Ok(())
     }
 
-    async fn discard_stream_io(&mut self, stream_id: StreamId) -> Result<(), SessionRuntimeError> {
+    async fn discard_stream_io(
+        &mut self,
+        stream_id: StreamId,
+        wait_for: Option<u64>,
+    ) -> Result<(), SessionRuntimeError> {
         self.multipath.discard_stream(stream_id);
         if let Some(stream) = self.streams.remove(&stream_id) {
             if let Some(reset) = &stream.ingress_reset {
                 reset.store(true, AtomicOrdering::Release);
             }
-            self.retired_emissions.insert(stream_id, stream.emitted);
+            // Unsent queued chunks have never consumed Session credit.
+            self.retired.retire(
+                stream_id,
+                stream.emitted,
+                Some((stream.charged_bytes, stream.acknowledged)),
+                wait_for,
+                self.next_session_control,
+                &mut self.session_sent_total,
+            )?;
             // Every unique byte is either behind next_offset or in the reorder
             // buffer. Delivered events already applied to the window are the only
             // credit previously returned. Late Delivered events find no Stream.
@@ -6745,7 +6758,7 @@ mod tests {
             .await
             .unwrap();
         assert!(actor.streams[&stream_id].retained.is_empty());
-        actor.discard_stream_io(stream_id).await.unwrap();
+        actor.discard_stream_io(stream_id, None).await.unwrap();
         actor.stream_observations.remove(&stream_id);
         actor
             .handle_stream_ack(StreamAck {
@@ -8089,7 +8102,7 @@ mod tests {
         );
     }
 
-    fn writer_test_actor<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
+    pub(super) fn writer_test_actor<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
         path: EgressAdmittedPath<S>,
     ) -> SessionActor {
         let session_id = path.session_id();
@@ -9477,7 +9490,7 @@ mod tests {
             stream.receive.missing_ranges(1, &vec![0; limit + 1]),
             Err(ReliabilityError::QueueFull { capacity: limit })
         );
-        actor.discard_stream_io(id).await.unwrap();
+        actor.discard_stream_io(id, None).await.unwrap();
         actor.cleanup().await;
     }
 
@@ -10273,6 +10286,13 @@ mod tests {
         );
         assert!(actor.reserve_egress_request_slot());
         assert!(!actor.egress_requests.contains_key(&live.request_id));
+        actor.retired.expire(MAX_SESSION_CONTROL_MESSAGES as u64);
+        assert!(actor.retired.emitted(live.stream_id).is_none());
+        actor.handle_egress_open(path_id, live, None).await.unwrap();
+        assert!(
+            actor.opening_tasks.is_empty(),
+            "evicting both caches cannot permit redial"
+        );
         let reset = open(MAX_EGRESS_REQUEST_CACHE as u64 + 1);
         actor
             .handle_egress_open(path_id, reset.clone(), None)

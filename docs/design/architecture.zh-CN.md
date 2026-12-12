@@ -107,6 +107,9 @@ Session 控制和可选额外复制使用协商出的 Session 硬上限。每个
 经过认证的 future ACK 属于 Session 信任失败：关闭全部 Path 和业务资源，废弃旧
 SessionID，并通过有界退避和断路器使用新的 SessionID 恢复。
 
+按序控制帧和业务数据可能经由不同 Path 传输。Ingress 发出的首个 Stream 窗口确认它已能接收目标欢迎语。
+Stream 结束后，发送历史仅保留到足以校验迟到 ACK 的控制窗口结束。应用重置与正常半关闭分别处理。
+
 ## 8. 动态调度
 
 Egress 上报全局资源事实：配置的 wire 容量上限、测得的有效容量、当前

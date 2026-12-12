@@ -127,6 +127,12 @@ An authenticated future ACK is a Session trust failure: every Path and business
 resource is closed, the SessionID is retired, and recovery uses a fresh SessionID
 with bounded backoff and circuit breaking.
 
+Ordered control frames and business data may travel over different Paths.
+The first Ingress Stream window confirms that Ingress can receive a target
+greeting. Emission history outlives a finished Stream only for the control
+window needed to validate late ACKs. Application resets remain distinct
+from orderly half-close.
+
 ## 8. Dynamic scheduling
 
 Egress reports global resource facts: configured wire hard capacity, measured

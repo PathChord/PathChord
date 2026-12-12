@@ -245,6 +245,15 @@ Ingress SHALL 以 v2 帧类型 16 发送空载荷的 TICKET_REFILL。Egress SHAL
 - **WHEN** 已恢复的承载连接发送的 PATH_HELLO 指向另一 SessionID
 - **THEN** Egress 在处理附着请求或业务数据之前关闭该候选连接
 
+### Requirement: Stream identifiers and bounded control history
+
+发送方 SHALL 按 Session 控制顺序为不同的新 TCP 打开操作分配严格递增的 StreamID。重试 SHALL 保持原有标识。每个发送方的未确认 Session 控制消息 SHALL 不超过 4096 条。接收方 SHALL 先丢弃已应用的控制序号，再解释重复的 STREAM_ACK。
+
+#### Scenario: An open is older than the replay cache
+
+- **WHEN** 对端在请求和发送记录过期后再次使用原有 StreamID
+- **THEN** Egress 拒绝打开操作，不再创建第二条目标连接
+
 ## Detailed contract
 
 以下各节定义 v1 基线。v2 对共用的载荷编码应用 [TLS 1.3 线路协议 v2](#tls-13-线路协议-v2) 中的成帧、身份、注册表和准入规则。每种 profile 都 MUST 在 PATH_READY 前拒绝版本不匹配的帧。
@@ -400,6 +409,11 @@ SessionID、PathID 和 RequestID 是 128 位随机值，以 16 个原始字节�
 StreamID 是本地分配的 62 位 varint，在一个 Session 内 MUST NOT 复用。
 control_seqno 是 Session 作用域内单调递增的 varint，在该 Session 内 MUST NOT
 复用。新的 Session 使用新的 SessionID 和新的控制序列空间。
+
+新的 TCP 打开操作 MUST 按 Session 控制顺序使用严格递增的 StreamID。
+重试复用原 StreamID 和 RequestID。退役记录和重放缓存的淘汰都不允许使用旧标识重新打开。
+每个方向最多保留 4096 个待确认的 Session 控制序号。先丢弃已经应用的控制序号，
+再执行 Stream ACK 校验。
 
 规范 EgressID 语法为：
 

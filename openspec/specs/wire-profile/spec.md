@@ -245,6 +245,15 @@ Use the existing payload field orders. PATH_HELLO SHALL use sequence 0, payload 
 - **WHEN** a resumed carrier supplies a PATH_HELLO for a different SessionID
 - **THEN** Egress closes the candidate before processing the attach or business data
 
+### Requirement: Stream identifiers and bounded control history
+
+The sender SHALL allocate strictly increasing StreamIDs for distinct new TCP opens in Session control order. Retries SHALL preserve their original identities. Each sender SHALL limit outstanding Session controls to 4096. The receiver SHALL discard already applied control sequences before interpreting a repeated STREAM_ACK.
+
+#### Scenario: An open is older than the replay cache
+
+- **WHEN** a peer presents a previously used StreamID after its request and emission records expire
+- **THEN** Egress rejects the open without creating a second target connection
+
 ## Detailed contract
 
 The following sections define the v1 baseline. For v2, apply the framing, identity, registry and admission rules in [TLS 1.3 wire profile v2](#tls-13-wire-profile-v2) to the shared payload encodings. Each profile MUST reject a mismatched frame version before PATH_READY.
@@ -422,6 +431,12 @@ bytes. StreamID is a locally allocated 62-bit varint and is never reused in a
 Session. control_seqno is a Session-scoped monotonically increasing varint and
 is never reused in that Session. A new Session uses a new SessionID and a new
 control sequence space.
+
+New TCP opens MUST allocate increasing StreamIDs in Session control order.
+A retry reuses the same StreamID and RequestID. Neither a retired record nor
+a replay cache eviction authorizes a fresh open with an old identifier.
+Each direction has a window of 4096 outstanding Session control sequences.
+Already applied sequences are discarded before Stream ACK validation.
 
 The canonical EgressID grammar is:
 

@@ -171,6 +171,20 @@ Ingress MAY 在发送其 TLS Finished 后，连续发送加密的加入请求和
 - **WHEN** 缓冲的业务帧位于被拒绝的加入请求之后
 - **THEN** Egress 丢弃这些帧，不打开目标连接，也不改变业务状态
 
+### Requirement: Stream admission across independent Paths
+
+Egress SHALL 等待 Ingress 确认 Stream 打开后再发送下行业务字节。退役记录 SHALL 有界并保留 ACK 校验，健康 Session 不得受累计流数限制。本地客户端 SHALL 能区分目标重置与 EOF。
+
+#### Scenario: A server greets the client immediately
+
+- **WHEN** 目标在 Ingress 处理 STREAM_OPEN_OK 前发送数据
+- **THEN** Egress 暂存这些字节，等 Ingress 确认就绪后按序交付一次
+
+#### Scenario: A long flow outlasts repeated short flows
+
+- **WHEN** 大量 TCP Stream 结束时仍有活动 Stream 或 UDP Association
+- **THEN** 已结束的 Stream 累计数量本身不会阻止新的 TCP 或 UDP 准入
+
 ## Detailed contract
 
 两个版本的可互操作线字节由[线协议 profile](../wire-profile/spec.zh-CN.md)定义。下文的 Noise 握手、prologue、载体和显式 nonce 规则描述 v1。v2 在可靠有序的载体上采用 [TLS v2 Session 认证](#tls-v2-session-认证)。两个版本共用 Session 和流语义。
@@ -295,6 +309,16 @@ REQUIRED 的语义：
 - 使用背压，而不是静默丢弃 TCP 字节。
 
 连接请求携带唯一的 RequestID。在另一条 Path 上重试请求时，Egress MUST 保证幂等，以免不确定的响应创建第二条目标连接。`STREAM_OPEN` 在可用时携带原始主机名，也 MAY 携带已解析的候选地址；Egress 应用其配置的 DNS 策略。如果 Session 已消失且结果不确定，则使本地连接失败，并让应用程序重试。
+
+Egress 的初始下行 Stream 额度为零。Ingress 应用 `STREAM_OPEN_OK` 并建立
+Stream 后发送首个 `STREAM_WINDOW`。Egress MAY 提前将欢迎语读入有界缓冲区，
+但 MUST 等收到窗口后再发送载荷。按序发送的 FIN 排在所有待发数据之后。
+重置时本地应用收到错误，MUST NOT 将重置表示为成功的 EOF。
+
+发送区间的保留独立于诊断历史，直到终止控制得到确认且对端控制序号推进一个完整窗口。
+对端重置 Stream 或完成该方向的接收后 MUST NOT 再为其产生新的 ACK。
+已应用的控制消息视为重复。没有有效发送记录的新 ACK 属于 Session 信任失败。
+重置时 MUST 只返还一次未收到字节占用的额度，核对迟到的确认，并维持其他流的绝对窗口。
 
 ### 6. UDP Session
 

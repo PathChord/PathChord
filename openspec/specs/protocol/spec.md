@@ -171,6 +171,20 @@ Ingress MAY send an encrypted join request followed immediately by business fram
 - **WHEN** buffered business frames follow a rejected join
 - **THEN** Egress discards them without opening a target or changing business state
 
+### Requirement: Stream admission across independent Paths
+
+Egress SHALL gate downstream business bytes on confirmation of the Stream open by Ingress. Bounded retirement accounting SHALL preserve ACK validation without imposing a cumulative flow quota on a healthy Session. Target resets SHALL remain distinguishable from EOF by local clients.
+
+#### Scenario: A server greets the client immediately
+
+- **WHEN** the target sends data before Ingress processes STREAM_OPEN_OK
+- **THEN** Egress holds those bytes until Ingress confirms readiness and delivers them once in order
+
+#### Scenario: A long flow outlasts repeated short flows
+
+- **WHEN** many TCP Streams finish while one Stream or UDP Association remains active
+- **THEN** the cumulative number of finished Streams alone does not deny new TCP or UDP admission
+
 ## Detailed contract
 
 The [wire profile](../wire-profile/spec.md) defines the interoperable bytes for both versions. The Noise handshake, prologue, carrier and explicit-nonce rules below describe v1. On reliable ordered carriers, v2 uses [Session authentication with TLS v2](#session-authentication-with-tls-v2). Both profiles share the Session and flow semantics.
@@ -309,6 +323,21 @@ REQUIRED semantics:
 - backpressure instead of silently dropping TCP bytes.
 
 A connect request carries a unique RequestID. Retrying the request on another Path MUST be idempotent at Egress so an uncertain response cannot create a second target connection. `STREAM_OPEN` carries the original hostname when available and MAY also carry resolved address candidates; Egress applies its configured DNS policy. If the Session is gone and the result is uncertain, fail the local connection and let the application retry.
+
+Egress starts with zero downstream Stream credit. After applying
+`STREAM_OPEN_OK`, Ingress installs the Stream and sends its initial
+`STREAM_WINDOW`. Egress MAY read a greeting into bounded buffers before
+that point. It MUST wait for the window before sending payload. An ordered
+FIN follows any pending data. A reset terminates the Stream with an error
+at the local application and MUST NOT be presented as a successful EOF.
+
+Retain emitted intervals independently of diagnostic history until terminal
+control is confirmed and one complete peer control window has passed.
+A peer that resets a Stream or finishes receiving that direction MUST NOT
+create fresh ACKs for it. Already applied controls are duplicates. A new
+ACK without a valid emission record is a Session trust failure. Reset
+accounting MUST release credit for unreceived bytes only once, reconcile
+late acknowledgements and preserve the absolute window for surviving flows.
 
 ### 6. UDP sessions
 

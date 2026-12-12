@@ -1,14 +1,18 @@
 //! Stream end-of-life accounting shared by both Session directions.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Result as IoResult};
 use std::pin::Pin;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::task::{Context, Poll};
 
+use pathchord_core::{AckRange, ControlAck, ProtocolLimits, StreamAck, StreamId};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+
+use super::{MAX_SESSION_CONTROL_MESSAGES, SessionRuntimeError};
 
 /// A duplex pipe alone reports EOF whenever the actor closes its end. Publish
 /// the reset before aborting the worker, whose drop wakes the blocked reader.
@@ -63,5 +67,162 @@ impl AsyncWrite for IngressStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         self.check_reset()?;
         Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+pub(super) fn merge_acks(
+    received: &mut Vec<AckRange>,
+    ranges: &[AckRange],
+) -> Result<u64, SessionRuntimeError> {
+    let mut merged = Vec::with_capacity(received.len() + ranges.len());
+    merged.extend_from_slice(received);
+    merged.extend_from_slice(ranges);
+    merged.sort_unstable_by_key(|range| range.start);
+    merged.dedup_by(|next, prior| {
+        if next.start > prior.end.saturating_add(1) {
+            return false;
+        }
+        prior.end = prior.end.max(next.end);
+        true
+    });
+    if merged.len() > ProtocolLimits::HARD_MAX_ACK_RANGES {
+        return Err(SessionRuntimeError::InvalidRuntimeLimit);
+    }
+    *received = merged;
+    Ok(acked_bytes(received))
+}
+
+fn acked_bytes(ranges: &[AckRange]) -> u64 {
+    ranges.iter().map(|range| range.end - range.start + 1).sum()
+}
+
+/// Bytes sent before a reset may never have reached the peer. Only received
+/// bytes can earn WINDOW updates there, including discarded reorder buffers.
+struct ResetCredit {
+    charged: u64,
+    acknowledged: Vec<AckRange>,
+    refunded: bool,
+}
+
+struct RetiredStream {
+    emitted: Arc<Mutex<Vec<AckRange>>>,
+    credit: Option<ResetCredit>,
+}
+
+#[derive(Default)]
+pub(super) struct RetiredStreams {
+    streams: BTreeMap<StreamId, RetiredStream>,
+    /// Each entry is backed by a pending ordered FIN or RST.
+    waiting: BTreeMap<u64, StreamId>,
+    /// At most one incoming control window of new Opens, plus Streams
+    /// already active or awaiting a control receipt at the start of that window.
+    /// Ordered by the peer's next control sequence at confirmation time.
+    expiry: VecDeque<(u64, StreamId)>,
+}
+
+impl RetiredStreams {
+    pub(super) fn emitted(&self, id: StreamId) -> Option<&Arc<Mutex<Vec<AckRange>>>> {
+        self.streams.get(&id).map(|entry| &entry.emitted)
+    }
+
+    pub(super) fn retire(
+        &mut self,
+        id: StreamId,
+        emitted: Arc<Mutex<Vec<AckRange>>>,
+        reset: Option<(u64, Vec<AckRange>)>,
+        wait_for: Option<u64>,
+        next_incoming: u64,
+        session_sent: &mut u64,
+    ) -> Result<(), SessionRuntimeError> {
+        let credit = reset.map(|(charged, acknowledged)| ResetCredit {
+            charged,
+            acknowledged,
+            refunded: false,
+        });
+        self.streams.insert(id, RetiredStream { emitted, credit });
+        if let Some(sequence) = wait_for {
+            self.waiting.insert(sequence, id);
+            return Ok(());
+        }
+        self.confirm(id, next_incoming, session_sent)
+    }
+
+    fn confirm(
+        &mut self,
+        id: StreamId,
+        next_incoming: u64,
+        session_sent: &mut u64,
+    ) -> Result<(), SessionRuntimeError> {
+        let entry = self.streams.get_mut(&id).expect("retired Stream");
+        if let Some(credit) = entry.credit.as_mut() {
+            let missing = credit
+                .charged
+                .checked_sub(acked_bytes(&credit.acknowledged))
+                .ok_or(SessionRuntimeError::InvalidRuntimeLimit)?;
+            *session_sent = session_sent
+                .checked_sub(missing)
+                .ok_or(SessionRuntimeError::InvalidRuntimeLimit)?;
+            credit.refunded = true;
+        }
+        // Our cumulative acknowledgements bound the peer's outstanding controls
+        // to one window. Once it applied our FIN/RST (or sent its own RST), no
+        // fresh ACK can be generated for this direction. All older controls
+        // must have been applied after this many incoming sequence advances.
+        self.expiry
+            .push_back((next_incoming + MAX_SESSION_CONTROL_MESSAGES as u64, id));
+        Ok(())
+    }
+
+    pub(super) fn confirm_controls(
+        &mut self,
+        ack: &ControlAck,
+        next_incoming: u64,
+        session_sent: &mut u64,
+    ) -> Result<(), SessionRuntimeError> {
+        while let Some((&seq, &id)) = self.waiting.first_key_value()
+            && seq <= ack.highest_contiguous
+        {
+            self.waiting.remove(&seq);
+            self.confirm(id, next_incoming, session_sent)?;
+        }
+        for range in &ack.ranges {
+            while let Some((&seq, &id)) = self.waiting.range(range.start..=range.end).next() {
+                self.waiting.remove(&seq);
+                self.confirm(id, next_incoming, session_sent)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn expire(&mut self, next_incoming: u64) {
+        while let Some(&(deadline, id)) = self.expiry.front()
+            && next_incoming >= deadline
+        {
+            self.expiry.pop_front();
+            self.streams.remove(&id);
+        }
+    }
+
+    /// The control ACK for our RST may overtake a final STREAM_ACK. Restore the
+    /// charge for newly confirmed bytes before the peer's corresponding WINDOW
+    /// can take effect. Repeated ACK ranges never create or consume credit.
+    pub(super) fn apply_late_ack(
+        &mut self,
+        ack: &StreamAck,
+        session_sent: &mut u64,
+    ) -> Result<(), SessionRuntimeError> {
+        let Some(credit) = self
+            .streams
+            .get_mut(&ack.stream_id)
+            .and_then(|entry| entry.credit.as_mut())
+        else {
+            return Ok(());
+        };
+        let prior = acked_bytes(&credit.acknowledged);
+        let total = merge_acks(&mut credit.acknowledged, &ack.ranges)?;
+        if credit.refunded {
+            *session_sent += total - prior;
+        }
+        Ok(())
     }
 }
