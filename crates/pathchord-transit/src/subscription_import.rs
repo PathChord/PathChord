@@ -51,6 +51,42 @@ struct Node {
     unsupported: BTreeSet<String>,
 }
 
+// Keep invalid nodes visible without publishing raw values that cannot
+// fit a control observation. Reapply this to pre-existing cache entries.
+fn sanitize_endpoint(protocol: &mut String, host: &mut String, port: &mut u16) -> bool {
+    let mut invalid = false;
+    if protocol.is_empty() || protocol.len() > 256 || protocol.chars().any(char::is_control) {
+        *protocol = "invalid".into();
+        invalid = true;
+    }
+    if protocol == "direct" {
+        host.clear();
+        *port = 1;
+    } else if host.is_empty() || host.len() > 255 || host.chars().any(char::is_control) {
+        *host = "invalid.invalid".into();
+        invalid = true;
+    }
+    if *port == 0 {
+        *port = 1;
+        invalid = true;
+    }
+    invalid
+}
+
+pub(super) fn sanitize_cached_endpoint(config: &mut TransitProxyConfig) -> Option<NodeDiagnostic> {
+    sanitize_endpoint(
+        &mut config.protocol,
+        &mut config.endpoint.host,
+        &mut config.endpoint.port,
+    )
+    .then(|| {
+        diagnostic(
+            NodeUnavailableReason::InvalidNode,
+            BTreeSet::from(["endpoint".into()]),
+        )
+    })
+}
+
 impl Node {
     fn new(index: usize) -> Self {
         Self {
@@ -81,12 +117,8 @@ impl Node {
             }
             self.protocol = "vless".to_owned();
         }
-        if self.protocol == "direct" {
-            self.host.clear();
-            self.port = 1;
-        }
-        if self.protocol != "direct"
-            && validate_node(index, &self.protocol, &self.host, self.port, self.weight).is_err()
+        if sanitize_endpoint(&mut self.protocol, &mut self.host, &mut self.port)
+            || !(1..=1_000_000).contains(&self.weight)
         {
             self.invalid.insert("endpoint".to_owned());
         }
@@ -169,17 +201,6 @@ impl Node {
         } else {
             None
         };
-        // Invalid endpoints are represented by safe inert values. They are
-        // never selectable, and retain no secret-bearing source text.
-        if self.host.is_empty() && self.protocol != "direct" {
-            self.host = "invalid.invalid".to_owned();
-        }
-        if self.port == 0 {
-            self.port = 1;
-        }
-        if self.protocol.is_empty() {
-            self.protocol = "invalid".to_owned();
-        }
         if self.credentials.contains_key("sing_box_outbound") {
             // Preserve unsupported documents privately and expose a generic
             // diagnostic without leaking their values.

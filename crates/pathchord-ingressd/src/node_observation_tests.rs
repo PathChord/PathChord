@@ -1073,3 +1073,129 @@ async fn stale_probe_cannot_revive_removed_or_replaced_node() {
             .contains_key(&node)
     );
 }
+
+#[tokio::test]
+async fn malformed_subscription_metadata_is_isolated_on_refresh_and_cache_restore() {
+    struct Mixed;
+    #[async_trait]
+    impl pathchord_transit::SubscriptionFetcher for Mixed {
+        async fn fetch(
+            &self,
+            _: pathchord_transit::SubscriptionFetchRequest,
+        ) -> Result<Vec<u8>, pathchord_transit::SubscriptionError> {
+            Ok(format!(
+                r#"proxies:
+  - {{name: good, type: http, server: localhost, port: 8080}}
+  - {{name: badhost, type: http, server: {}, port: 443}}
+  - {{name: badtype, type: {}, server: localhost, port: 443}}
+  - {{name: badchar, type: http, server: "bad\nhost", port: 443}}
+"#,
+                "h".repeat(260),
+                "p".repeat(257)
+            )
+            .into_bytes())
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "pathchord-mixed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let (mut source, _) = observation_test_subscription().await;
+    source.cache = Some(pathchord_policy::SubscriptionCache {
+        path: "mixed.json".into(),
+        max_age_seconds: 3600,
+    });
+    let manager =
+        || SubscriptionManager::new(Arc::new(Mixed), &dir, BTreeSet::from(["http".into()]));
+    let mut live = manager();
+    assert!(matches!(
+        live.refresh(&source).await,
+        RefreshOutcome::Published { .. }
+    ));
+    let path = dir.join("mixed.json");
+    let encoded = std::fs::read_to_string(&path).unwrap();
+    assert!(!encoded.contains(&"h".repeat(260)));
+    assert!(!encoded.contains(&"p".repeat(257)));
+    // Older compacted snapshots retained invalid raw endpoints.
+    let legacy = encoded.replacen("invalid.invalid", &"h".repeat(260), 1);
+    assert_ne!(legacy, encoded);
+    std::fs::write(&path, legacy).unwrap();
+    let mut restored = manager();
+    restored.load_cache(&source).await.unwrap();
+    for snapshot in [live.snapshot(), restored.snapshot()] {
+        assert_eq!(snapshot.nodes.len(), 4);
+        let control = observation_test_control();
+        let generation = declare_subscription(&control, &source).await;
+        let mut dispatcher = control.lock().await;
+        sync_control_nodes_locked(
+            &mut dispatcher,
+            &PolicyConfig::default(),
+            snapshot,
+            &BTreeMap::new(),
+            std::slice::from_ref(&source),
+            generation,
+        )
+        .unwrap();
+        let observed = dispatcher.service().observation_snapshot();
+        for (id, node) in &snapshot.nodes {
+            let id = NodeId::new(id.as_str()).unwrap();
+            let metadata = &observed.node_metadata[&id];
+            if node.config.endpoint.port == 8080 {
+                assert_eq!(metadata.endpoint.as_deref(), Some("localhost:8080"));
+                assert!(observed.nodes[&id].diagnostic.is_none());
+            } else {
+                assert!(matches!(node.state, DynamicNodeState::Unavailable(_)));
+                assert_eq!(observed.nodes[&id].state, NodeHealthState::Down);
+                assert_eq!(
+                    observed.nodes[&id].diagnostic.as_ref().unwrap().code,
+                    pathchord_transit::NodeUnavailableReason::InvalidNode
+                );
+                assert!(metadata.endpoint.as_ref().unwrap().len() <= 261);
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn malformed_subscription_metadata_does_not_leave_stale_observations() {
+    let (source, mut snapshot) = observation_test_subscription().await;
+    let control = observation_test_control();
+    let generation = declare_subscription(&control, &source).await;
+    let mut dispatcher = control.lock().await;
+    let sync = |dispatcher: &mut LocalControlDispatcher, snapshot: &DynamicTransitSnapshot| {
+        sync_control_nodes_locked(
+            dispatcher,
+            &PolicyConfig::default(),
+            snapshot,
+            &BTreeMap::new(),
+            std::slice::from_ref(&source),
+            generation,
+        )
+        .unwrap();
+    };
+    sync(&mut dispatcher, &snapshot);
+    let node = snapshot.nodes.values_mut().next().unwrap();
+    let id = NodeId::new(node.config.id.as_str()).unwrap();
+    assert!(
+        dispatcher
+            .service()
+            .observation_snapshot()
+            .node_metadata
+            .contains_key(&id)
+    );
+    node.config.labels.insert("bad".into(), "x".repeat(257));
+    sync(&mut dispatcher, &snapshot);
+    let observed = dispatcher.service().observation_snapshot();
+    assert!(!observed.node_metadata.contains_key(&id));
+    assert_eq!(observed.nodes[&id].state, NodeHealthState::Down);
+    assert_eq!(
+        observed.nodes[&id].diagnostic.as_ref().unwrap().fields,
+        ["metadata"]
+    );
+}

@@ -1340,7 +1340,7 @@ fn sync_control_nodes_locked(
                 DynamicNodeState::Unavailable(_) => NodeHealthState::Down,
             }
         };
-        observations.set_node_metadata(
+        match observations.set_node_metadata(
             id.clone(),
             Some(node.config.id.namespace().to_owned()),
             Some(node.config.protocol.clone()),
@@ -1353,7 +1353,22 @@ fn sync_control_nodes_locked(
                 .as_ref()
                 .map(|source| source.subscription.clone()),
             node.config.labels.clone(),
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(pathchord_ingress::ControlError::FieldTooLarge { .. }) => {
+                // A malformed observation must not terminate the worker or
+                // leave metadata from a previous generation under this ID.
+                observations.remove_node_metadata(&id)?;
+                observation = empty_node_observation();
+                observation.state = NodeHealthState::Down;
+                observation.diagnostic = Some(pathchord_transit::NodeDiagnostic {
+                    code: pathchord_transit::NodeUnavailableReason::InvalidNode,
+                    fields: vec!["metadata".into()],
+                    message: "invalid imported node metadata".into(),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        }
         dispatcher
             .service_mut()
             .set_node_observation(id, observation)?;

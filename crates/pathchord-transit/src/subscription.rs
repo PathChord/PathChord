@@ -1446,16 +1446,18 @@ impl SubscriptionManager {
         let mut nodes: Vec<_> = cached
             .nodes
             .into_iter()
-            .map(|node| {
-                let diagnostic = node
-                    .diagnostic
-                    .or_else(|| import::option_diagnostic(&node.protocol, &node.config.options));
+            .map(|mut node| {
+                let diagnostic = import::sanitize_cached_endpoint(&mut node.config)
+                    .or(node.diagnostic)
+                    .or_else(|| {
+                        import::option_diagnostic(&node.config.protocol, &node.config.options)
+                    });
                 let state = diagnostic.as_ref().map_or_else(
                     || {
                         if node.credential.field("sing_box_outbound").is_some() {
                             DynamicNodeState::Unavailable(NodeUnavailableReason::AdapterUnavailable)
                         } else {
-                            adapter_state(&node.protocol, &self.available_adapters)
+                            adapter_state(&node.config.protocol, &self.available_adapters)
                         }
                     },
                     |diagnostic| DynamicNodeState::Unavailable(diagnostic.code),
@@ -1967,32 +1969,6 @@ fn normalize(
         });
     }
     import::normalize(config, body, available_adapters)
-}
-
-fn validate_node(
-    index: usize,
-    protocol: &str,
-    host: &str,
-    port: u16,
-    weight: u32,
-) -> Result<(), SubscriptionError> {
-    if protocol.is_empty()
-        || host.is_empty()
-        || host.len() > 255
-        || host.chars().any(char::is_control)
-    {
-        return Err(SubscriptionError::InvalidNode {
-            index,
-            reason: "protocol and server must be non-empty".into(),
-        });
-    }
-    if port == 0 || !(1..=1_000_000).contains(&weight) {
-        return Err(SubscriptionError::InvalidNode {
-            index,
-            reason: "port or weight is outside its allowed range".into(),
-        });
-    }
-    Ok(())
 }
 
 fn validate_display_name(index: usize, name: &str) -> Result<(), SubscriptionError> {
