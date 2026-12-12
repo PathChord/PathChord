@@ -276,6 +276,13 @@ role-neutral local management client. The service binaries run as separate
 processes and use separate control sockets, identities, credentials, and state
 roots. The management client never starts a service.
 
+The management client reads authorized snapshots from each role's local
+control service. Ingress owns the runtime views of Sessions, Paths, Streams,
+listeners and subscriptions. Egress owns the enrollment records. The client
+evaluates process activity, listener readiness and data connectivity separately
+and preserves observation freshness. Waits and watches keep the selected
+endpoint and read bounded snapshots serially without changing admission decisions.
+
 The supported packaged deployment selects one role per device: Ingress on the
 client or Egress on the exit host. Each mutually exclusive role package contains
 its selected daemon and `pathchordctl`, with only that role's service and

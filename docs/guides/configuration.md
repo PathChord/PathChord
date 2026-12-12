@@ -45,6 +45,28 @@ namespace and `--dry-run` to validate an edit without committing it.
 move from a hand-authored file and require two confirmations. Static changes
 report a restart requirement. Egress accepts exactly one `EgressService`.
 
+### Preview and apply complete resources
+
+Use a directory source and put the complete desired documents in `desired.yaml`.
+The first two commands work offline. Review the preview before applying.
+
+```sh
+pathchordctl api-resources
+pathchordctl explain egress.spec
+pathchordctl config get egress -A -o wide
+pathchordctl config get egress exit -n default
+pathchordctl config diff -f desired.yaml
+pathchordctl config apply -f desired.yaml --dry-run
+pathchordctl config apply -f desired.yaml
+```
+
+Use `-f -` to read standard input. Diff exits 0 for no changes, 1 for changes
+and 2 for an error. Apply replaces each named managed document in full.
+Omitted fields are removed and unrelated documents stay in place. Use
+`config patch` for partial updates. Adopt hand-authored resources explicitly
+before replacement. A stale source requires a new preview. Check activation
+separately with `pathchordctl status`.
+
 ## Select a configuration source
 
 With the role executables on `PATH`, run one of these commands. Example paths are relative to the repository root; replace the directory placeholder with your own resource directory.

@@ -2,6 +2,32 @@
 
 [简体中文](observability.zh-CN.md)
 
+## Inspect runtime resources
+
+On Ingress, inspect runtime state with these commands. Substitute IDs from the
+lists for the placeholders.
+
+```sh
+pathchordctl api-resources
+pathchordctl get sessions -o wide
+pathchordctl get paths -o name
+pathchordctl describe path SESSION_ID:PATH_ID
+pathchordctl get streams --page-size 50
+pathchordctl get listeners --no-headers
+pathchordctl get subscriptions
+pathchordctl status --watch
+```
+
+Types accept singular, plural and case variants. Names are case sensitive.
+Use `TYPE NAME` or `TYPE/NAME`. Paths and Streams use `SESSION_ID:PATH_ID` and
+`SESSION_ID:STREAM_ID` respectively. On Egress, use `get enrollment local-ingress`
+to inspect one authorization. Pass the next token from an Ingress list with
+`--page-token`. Add `-w` or `--watch` to `status` or `get` to refresh the
+snapshot every second. Brief transitions can be missed. Press Ctrl+C to stop.
+Omit watch when scripts need one JSON or YAML document.
+
+## Export diagnostics
+
 Use an actor with `metrics:read` to query diagnostics over the local control
 socket. The response includes the process instance, retained Path termination
 records, reason counters, and producer loss counters. On the Ingress host, run
@@ -11,14 +37,18 @@ configured socket if your deployment uses a different path.
 
 ```sh
 pathchordctl --socket /run/pathchord/ingress.sock get diagnostics -o json
-pathchordctl --socket /run/pathchord/ingress.sock export-diagnostics --output ingress-diagnostics.json
+pathchordctl --socket /run/pathchord/ingress.sock export-diagnostics --file ingress-diagnostics.json -o json
 ```
 
 On the Egress host, export its snapshot using the Egress control socket.
 
 ```sh
-pathchordctl --socket /run/pathchord/egress.sock export-diagnostics --output egress-diagnostics.json
+pathchordctl --socket /run/pathchord/egress.sock export-diagnostics --file egress-diagnostics.json
 ```
+
+Use `--file` for a new JSON file and `-o json` or `--output yaml` to select
+the receipt format. For compatibility, command-local `--output FILE` still
+specifies the destination when `--file` is absent.
 
 In the exported files, the Ingress records are under
 `response.result.diagnostics.records` and the Egress records are under

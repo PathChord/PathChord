@@ -162,6 +162,21 @@ cross-checks for the CLI and Egress compile their platform-specific paths.
 Native package lifecycle and deployed interoperability evidence are recorded
 separately.
 
+The [CLI usability change](changes/improve-cli-usability/) adds role selection,
+health checks and waits, runtime resource views, shell completion, offline
+schema discovery, and managed configuration diff and apply. Linux loopback
+checks with isolated temporary identities verified both idle services and an
+explicitly enrolled pair with one Session and three Paths. Both roles reported
+connected, and the CLI resolved list names back to Session, Path and listener
+details. Local socket fixtures cover missing, rejected and stale responses.
+The locked workspace suite passed 1,353 tests with 115 ignored, including
+16 client unit tests and 27 client process tests among the passes. Formatting,
+locked binary builds and all-target Clippy with warnings denied passed.
+Bash and Zsh parsed the generated completion scripts. Fish and PowerShell
+generation was checked without their native interpreters.
+These checks used local processes only. Native Windows, FreeBSD and deployed
+interoperability results for earlier versions do not validate these changes.
+
 ## Runtime contract follow-up
 
 The [runtime contract changes](changes/archive/2026-12-12-close-runtime-contract-gaps/) enforce

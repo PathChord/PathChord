@@ -161,8 +161,8 @@ Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#�
 
 #### Scenario: Canonical status command
 
-- **WHEN** 操作者运行 `pathchordctl get status`
-- **THEN** 客户端向自动发现或由 `--socket` 指定的 Ingress 端点发送状态请求，并按所选格式输出
+- **WHEN** 操作者运行 `pathchordctl get status`，未指定角色或 socket 覆写
+- **THEN** 客户端向自动发现的 Ingress 端点发送状态请求，并按所选格式输出
 
 #### Scenario: Compatibility status command
 
@@ -188,6 +188,128 @@ Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#�
 
 - **WHEN** Ingress 操作者使用 `config create` 或 `config patch` 配置已核验的 Egress ID、公钥指纹和可达端点
 - **THEN** 客户端校验完整 Ingress 资源图，更新本地受管 `Egress` YAML，并在拓扑变化时提示重启。通过 Egress 管理接口写入授权
+
+#### Scenario: Select the other local service
+
+- **WHEN** 操作者在状态、诊断或诊断导出命令前后指定全局 `--role egress`
+- **THEN** 客户端发现 Egress 端点，所有状态别名使用相同的选择。显式指定 socket 仍跳过发现，若端点与显式指定的角色不符则失败。
+
+### Requirement: Actionable terminal views
+
+客户端必须按用途组织帮助，说明命令、选项、默认值和适用角色，提供示例，并支持离线运行
+`version` 和 `completion bash|zsh|fish|powershell`。终端视图必须以长度受限、对终端安全的文本呈现已授权字段，
+区分缺失、过期和已脱敏的数据。JSON 和 YAML 必须保留现有响应信封。
+
+#### Scenario: Inspect a degraded service
+
+- **WHEN** 正在运行的服务报告观测降级且重载失败
+- **THEN** 状态摘要分别显示可用的进程状态、数据通路连通性、运行时长、代次、Session 和 Path 数量。详细状态展开嵌套的健康状态、新鲜度和重载原因，不以占位符代替对象。
+
+#### Scenario: Inspect diagnostics and enrollment
+
+- **WHEN** 用户读取诊断或授权数据
+- **THEN** 诊断显示最近一次 Path 终止和原因计数，无记录时明确说明。授权列表按列对齐标识、状态、代次和标签，详情包含已授权的嵌套字段和截断提示。
+
+#### Scenario: Recover from failure
+
+- **WHEN** socket 缺失、访问被拒绝或超时，校验失败，资源不存在或代次冲突
+- **THEN** stderr 标明相关端点或来源、角色，以及可用的资源、字段或代次上下文，并给出安全的纠正命令或操作建议。敏感值保持隐藏，结构化 stdout 输出可解析。
+
+### Requirement: Consistent targeting and diagnostic export
+
+客户端必须接受全局 `--role ingress|egress`，保留现有配置角色及初始化规则。
+普通运行时发现默认选择 Ingress，授权默认选择 Egress。共享查询可通过显式 socket 访问任一角色。
+两个 daemon 必须接受 `--socket`，Egress 必须保留 `--control-socket` 别名。目标冲突必须在变更前失败。
+
+#### Scenario: Reject incompatible operations
+
+- **WHEN** 授权变更指定 Ingress，或仅适用于 Ingress 的查询指定 Egress
+- **THEN** 命令报告支持的角色，不发送该操作。
+
+#### Scenario: Export with independent destination and format
+
+- **WHEN** `export-diagnostics --file FILE` 使用 `-o json` 或 `--output yaml`
+- **THEN** 成功时文件包含有界的 JSON 快照，stdout 包含一个按所选格式表示目标路径的文档。
+
+#### Scenario: Preserve existing file arguments
+
+- **WHEN** 旧版导出命令在子命令后使用 `--output FILE` 且省略 `--file`
+- **THEN** 即使参数值为 `json` 也按文件名处理。路径输出和错误格式保持兼容，stderr 建议改用 `--file`。缺少目标或格式冲突时必须在写入前失败。
+
+### Requirement: Predictable resource selection
+
+针对 Egress 授权及 Ingress 的 Session、Path、Stream、监听器和订阅，客户端必须支持
+`get TYPE`、`get TYPE NAME`、`get TYPE/NAME` 和指定名称的 `describe`。
+`config get` 必须为配置资源提供相同的列表和按名称查询语法。资源类型接受已登记的单复数别名，
+忽略大小写。资源名称保留精确拼写。
+
+#### Scenario: Resolve a named resource
+
+- **WHEN** 操作者选择 `enrollment foo`、`enrollments/foo` 或 `enroll get --ingress-id foo`
+- **THEN** 各形式读取同一条 Egress 记录，并区分记录缺失与空列表。
+
+#### Scenario: Inspect runtime resources
+
+- **WHEN** 用户列举运行时资源或查看详情
+- **THEN** 各行显示稳定且可用于查询的标识和状态，详情包含已授权的观测及新鲜度。Path 和 Stream 标识分别使用 `SESSION_ID:PATH_ID` 和 `SESSION_ID:STREAM_ID`。选择器含义不清或对端不支持操作时，错误应指明解决办法。
+
+#### Scenario: Select authored resources
+
+- **WHEN** 用户在 `config get egress` 中使用 `-A` 或 `--all-namespaces`
+- **THEN** 各行显示跨命名空间的资源及其命名空间和来源。省略时使用默认命名空间或 `-n`。同时指定全部命名空间和名称或显式命名空间时，在查找前失败。
+
+### Requirement: Scriptable service checks
+
+客户端必须提供 `is-active` 检查角色是否运行，`is-ready` 检查运行中的角色是否具备数据新鲜且正常工作的必要监听器和控制服务，
+以及 `is-connected` 检查运行中的角色是否有新鲜观测表明活动 Session 中存在就绪的 Ingress Path 或活跃的 Egress Path。
+空闲服务可以就绪。这些检查不得改变准入策略。
+
+#### Scenario: Check an idle service
+
+- **WHEN** 正常监听的服务没有 Session
+- **THEN** 运行和就绪检查退出码为 0，连通性检查退出码为 1。每项检查都接受 `--quiet` 以抑制正常输出。用法错误退出码为 2，必要观测不可用、过期或查询失败时退出码为 3 并提供诊断。
+
+#### Scenario: Extract a property
+
+- **WHEN** 在 Ingress 上用 `show` 选择 `--property=ReadyPaths --value`
+- **THEN** stdout 只包含十进制计数和换行。未过滤的人类可读输出采用稳定的属性名和值，未知或不可用的属性必须报错，不得虚构零值。
+
+#### Scenario: Wait for an observed condition
+
+- **WHEN** `wait --for=active|ready|connected` 按正时长 `--timeout`（默认 30 秒）轮询
+- **THEN** 新鲜观测满足条件时退出码为 0，到期未满足为 1，用法错误为 2，查询失败为 3。时限包括发现和进行中的读取，取消后停止轮询。
+
+### Requirement: Extended resource views and discovery
+
+客户端必须为列表提供 `-o wide`、`-o name` 和仅适用于表格的 `--no-headers`，
+为人类可读的运行时 get 和 status 提供 `-w` 或 `--watch`，并基于支持的类型和模式字段离线提供
+`api-resources` 和 `explain`。
+
+#### Scenario: Select output and follow changes
+
+- **WHEN** 用户选择 wide、name 或 watch 输出
+- **THEN** wide 增加角色相关列，name 为每行输出一个在其命名空间内可复用的选择器，watch 显示初始快照后依次进行有界刷新，直到取消或出错。watch 与 JSON 或 YAML 同用时在读取前失败，保证单文档输出。
+
+#### Scenario: Discover a field offline
+
+- **WHEN** 用户在没有 daemon 时运行 `api-resources` 或 `explain egress.spec`
+- **THEN** 资源发现列出类型、别名、范围、角色和操作，字段说明报告模式类型、必填字段和默认值，无需读取凭据。未知字段查询失败并给出有效选项。
+
+### Requirement: Transactional declarative configuration
+
+`config diff` 和 `config apply` 必须通过 `-f FILE` 或 `-f -` 接受有界的 YAML 文档，
+按类型、命名空间和名称比较完整的期望资源。apply 只能创建或替换指定的受管文档，保留未提及的资源，
+并要求显式接管手写资源标识。两者均须执行现有的完整资源图、来源和角色约束。
+
+#### Scenario: Preview and repeat a change
+
+- **WHEN** 有效的期望资源集与现有配置不同
+- **THEN** diff 显示脱敏预览并以 1 退出，带 `--dry-run` 的 apply 仅预览。apply 原子提交并单独报告激活状态。重复应用不改动文件，此时 diff 以 0 退出。diff 出错时以 2 退出。
+
+#### Scenario: Reject unsafe publication
+
+- **WHEN** 输入包含重复标识、目标为非受管文档或单文件来源、违反 EgressService 边界、校验失败，或来源发生并发变化
+- **THEN** 不得发生部分编辑、隐式接管、授权变更或服务重启。错误须指明纠正操作。
 
 ### Requirement: Local control endpoint discovery
 

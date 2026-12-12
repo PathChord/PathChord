@@ -79,6 +79,35 @@ curl -x socks5h://127.0.0.1:7890 https://example.com
 pathchord-ingressd --config examples/ingress-subscriptions.yaml
 ```
 
+## 服务状态和脚本检查
+
+两个 daemon 都支持用 `--socket` 覆写控制端点。Egress 也接受旧的 `--control-socket`。
+在 Egress 主机上用 `pathchordctl status --role egress` 查看状态。
+连接失败时先用同一账号运行 `pathchordctl config paths`，确认角色、端点和权限。
+服务的启动和重启仍由系统服务管理器负责。
+
+在 Ingress 主机上检查运行状态、就绪状态和连通性。
+
+```sh
+pathchordctl status
+pathchordctl describe status
+pathchordctl is-active --quiet
+pathchordctl is-ready --quiet
+pathchordctl is-connected --quiet
+pathchordctl show --property=ReadyPaths --value
+pathchordctl wait --for=ready --timeout=30s
+```
+
+`is-active` 检查服务是否运行，`is-ready` 检查控制服务和必要监听器，
+`is-connected` 检查活动 Session 中是否有就绪的 Path。空闲的服务可以就绪但尚未连接。
+`wait` 每秒检查一次 `active`、`ready` 或 `connected`，超时从开始发现端点时计算。
+检查和等待的退出码为 0（满足）、1（未满足或超时）、2（用法错误）或
+3（查询失败、必要数据缺失或过期）。`--quiet` 保留错误提示。
+用 `show` 列出可用属性，Egress 的 Path 计数属性为 `ActivePaths`。
+
+`pathchordctl help get` 提供示例。用 `pathchordctl completion bash` 生成补全脚本，
+也支持 `zsh`、`fish` 和 `powershell`。运行时资源查询见[可观测性指南](observability.zh-CN.md)。
+
 ## 软件包服务账号与权限
 
 每台机器只安装一个角色：Ingress 客户端使用 `pathchord-ingressd`，Egress 落地机使用
@@ -208,7 +237,8 @@ pathchord-ingressd --socket /tmp/pathchord-ingress.sock \
 
 ```sh
 pathchordctl --socket /tmp/pathchord-ingress.sock get status
-pathchordctl --socket /tmp/pathchord-egress.sock enroll list
+pathchordctl --socket /tmp/pathchord-egress.sock get enrollments
+pathchordctl --socket /tmp/pathchord-egress.sock describe enrollment local-ingress
 ```
 
 示例的 `direct-path` 是到经过认证的 Egress 的直接传输。将它替换为 HTTP、HTTPS、SOCKS5、

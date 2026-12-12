@@ -183,6 +183,56 @@ Ingress SHALL 保留订阅原始配置，并在 `subscriptions.list` 中为每�
 - **WHEN** 删除或修改配置使先前共享的缓存只剩下一个所有者
 - **THEN** 剩余所有者在遵守回执校验要求的前提下恢复正常的缓存处理，不再报告该冲突
 
+### Requirement: Authorized local runtime queries
+
+本地 Ingress 服务 SHALL 通过版本化管理信封提供下列列表和详情操作。两类操作都必须在查询前检查服务分配的相应能力。详情请求只能携带表中列出的标识字段，值必须是非空字符串，拼写与对应列表行完全一致。
+
+#### Scenario: Operation and capability registry
+
+- **WHEN** 本地客户端选择表中的资源类型
+- **THEN** 服务执行对应的操作、标识字段与能力映射。
+
+| List operation | Detail operation | Detail body fields | Capability |
+| --- | --- | --- | --- |
+| `sessions.list` | `sessions.get` | `session_id` | `status:read` |
+| `metrics.paths` | `paths.get` | `session_id`, `path_id` | `metrics:read` |
+| `metrics.streams` | `streams.get` | `session_id`, `stream_id` | `metrics:read` |
+| `listeners.list` | `listeners.get` | `id` | `listeners:read` |
+| `subscriptions.list` | `subscriptions.get` | `id` | `status:read` |
+
+#### Scenario: Capability check precedes disclosure
+
+- **WHEN** 已认证主体缺少列表或详情所需能力，即使客户端请求了该能力
+- **THEN** 服务也返回 `CAPABILITY_DENIED`，不泄露资源是否存在、数量、字段或续页令牌。
+
+#### Scenario: Session scopes a child identity
+
+- **WHEN** 两个 Session 包含相同 Stream ID，已获授权的调用者指定其中一个 Session ID 和该 Stream ID
+- **THEN** 服务仅返回该 Session 中唯一匹配的 Stream。
+- **AND** 查询 Path 同样需要同时匹配 Session ID 和 Path ID。
+
+#### Scenario: Invalid and missing identities
+
+- **WHEN** 已获授权的详情请求缺少必填字段，或包含额外、空值或类型错误的字段
+- **THEN** 服务返回 `VALIDATION_FAILED`。
+- **AND** 合法标识在所选快照中不存在时返回 `NOT_FOUND`，不得查找其他 Session 或用配置资源代替。
+
+### Requirement: Bounded runtime resource views
+
+五种本地运行时列表 SHALL 遵守统一的类型化过滤、排序、分页和校验规则。每次详情查询成功时，`result` 必须包含一个资源，提供其列表字段、所属代次或修订号，并沿用相同的授权与脱敏规则。Path 和 Stream 行必须采用各自的可观测性视图，保留快照新鲜度与作用域。
+
+#### Scenario: Equal sort keys span pages
+
+- **WHEN** 已获授权的调用者对包含相同排序键的未变化快照翻页
+- **THEN** 服务按完整标识确定稳定顺序，Path 和 Stream 的标识包含所属 Session，每条匹配记录只出现一次。
+- **AND** 默认每页最多 100 条，末页令牌为 null，页大小超过 1000 时返回 `VALIDATION_FAILED`。
+
+#### Scenario: Detail beyond the first page
+
+- **WHEN** 资源位于第一页之外且客户端请求精确标识
+- **THEN** 服务独立于分页位置解析该资源，从同一快照返回观测值，保留未知和已过期的测量状态。
+- **AND** 监听器认证与订阅详情不得暴露凭据、原始提供方 URL 或私有引擎文档。
+
 ## Detailed contract
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
@@ -376,7 +426,9 @@ nodes.list             nodes.get
 nodes.patch_labels     nodes.patch_tags
 sessions.list          sessions.get
 connections.list
-listeners.list
+listeners.list         listeners.get
+paths.get              streams.get
+subscriptions.get
 subscriptions.list     subscriptions.create
 subscriptions.delete   subscriptions.enable
 subscriptions.disable  subscriptions.refresh

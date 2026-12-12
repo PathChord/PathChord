@@ -2,6 +2,30 @@
 
 [English](observability.md)
 
+## 查看运行时资源
+
+在 Ingress 上用下列命令检查运行时状态。请将占位符替换为列表中的 ID。
+
+```sh
+pathchordctl api-resources
+pathchordctl get sessions -o wide
+pathchordctl get paths -o name
+pathchordctl describe path SESSION_ID:PATH_ID
+pathchordctl get streams --page-size 50
+pathchordctl get listeners --no-headers
+pathchordctl get subscriptions
+pathchordctl status --watch
+```
+
+资源类型支持单复数和大小写变体，名称区分大小写。可用 `TYPE NAME` 或
+`TYPE/NAME`。Path 和 Stream 分别使用 `SESSION_ID:PATH_ID` 和
+`SESSION_ID:STREAM_ID`。在 Egress 上可用 `get enrollment local-ingress`
+查看一条授权。用 `--page-token` 传入 Ingress 列表返回的下一页令牌。
+`-w` 或 `--watch` 每秒刷新一次 `status` 或 `get` 的快照，可能错过短暂变化。
+按 Ctrl+C 停止。脚本需要单个 JSON 或 YAML 文档时，请省略该选项。
+
+## 导出诊断
+
 使用具有 `metrics:read` 权限的 actor 通过本地控制 socket 查询诊断信息。
 响应包含进程实例、保留的 Path 终止记录、原因计数器和生产者丢失计数器。
 在 Ingress 主机上运行下列命令，查看诊断信息并导出有界、已脱敏的 JSON 快照。
@@ -9,14 +33,17 @@
 
 ```sh
 pathchordctl --socket /run/pathchord/ingress.sock get diagnostics -o json
-pathchordctl --socket /run/pathchord/ingress.sock export-diagnostics --output ingress-diagnostics.json
+pathchordctl --socket /run/pathchord/ingress.sock export-diagnostics --file ingress-diagnostics.json -o json
 ```
 
 在 Egress 主机上，通过 Egress 控制 socket 导出该端的快照。
 
 ```sh
-pathchordctl --socket /run/pathchord/egress.sock export-diagnostics --output egress-diagnostics.json
+pathchordctl --socket /run/pathchord/egress.sock export-diagnostics --file egress-diagnostics.json
 ```
+
+`--file` 指定新的 JSON 文件，`-o json` 或 `--output yaml` 选择终端回执格式。
+旧命令省略 `--file` 时，子命令后的 `--output FILE` 仍表示文件路径。
 
 在导出文件中，Ingress 的记录位于 `response.result.diagnostics.records`，
 Egress 的记录位于 `response.result.path_diagnostics.records`。

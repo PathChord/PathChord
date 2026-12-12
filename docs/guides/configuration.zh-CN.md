@@ -40,6 +40,25 @@
 `config adopt Egress/exit` 和 `config adopt --all-from peers.yaml` 会预览从手写文件
 迁移的资源，并要求两次确认。静态变更会提示重启。Egress 恰好接受一个 `EgressService`。
 
+### 预览并应用完整资源
+
+选择目录来源，在 `desired.yaml` 中写入完整的目标资源文档。前两条命令可离线运行。执行应用命令前请检查预览结果。
+
+```sh
+pathchordctl api-resources
+pathchordctl explain egress.spec
+pathchordctl config get egress -A -o wide
+pathchordctl config get egress exit -n default
+pathchordctl config diff -f desired.yaml
+pathchordctl config apply -f desired.yaml --dry-run
+pathchordctl config apply -f desired.yaml
+```
+
+用 `-f -` 读取标准输入。diff 无变化时退出码为 0，有变化为 1，出错为 2。
+apply 整体替换指定的受管文档，删除省略的字段，保留无关文档。局部更新请用
+`config patch`。手写资源须先显式迁移。来源过期时需要重新预览。
+用 `pathchordctl status` 单独检查运行时是否已生效。
+
 ## 选择配置来源
 
 将角色可执行文件放入 `PATH` 后，选择以下命令之一。示例路径相对于仓库根目录；目录占位路径需替换为自己的资源目录。

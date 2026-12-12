@@ -96,6 +96,38 @@ usable matching node. Its provider URL MUST be replaced before use:
 pathchord-ingressd --config examples/ingress-subscriptions.yaml
 ```
 
+## Service status and script checks
+
+Both daemons accept `--socket` to override the control endpoint. Egress also
+accepts the legacy `--control-socket`. On the Egress host, run
+`pathchordctl status --role egress`. If the connection fails, run
+`pathchordctl config paths` under the same account with the same role to check
+the endpoint and permissions. Use the system service manager to start or restart services.
+
+Check process state, readiness and connectivity on the Ingress host.
+
+```sh
+pathchordctl status
+pathchordctl describe status
+pathchordctl is-active --quiet
+pathchordctl is-ready --quiet
+pathchordctl is-connected --quiet
+pathchordctl show --property=ReadyPaths --value
+pathchordctl wait --for=ready --timeout=30s
+```
+
+`is-active` checks that the service runs, `is-ready` checks the control service
+and required listeners, and `is-connected` checks for a ready Path in a live
+Session. An idle service can be ready while disconnected. `wait` polls
+`active`, `ready` or `connected` once per second. Its deadline includes discovery.
+Checks and waits exit 0 on success, 1 when false or timed out, 2 for usage errors
+or 3 for a failed query or missing or stale required evidence. `--quiet` retains
+diagnostics. Run `show` to list properties. Egress uses `ActivePaths` for its Path count.
+
+See `pathchordctl help get` for examples. Generate shell completion with
+`pathchordctl completion bash` or select `zsh`, `fish` or `powershell`.
+See the [observability guide](observability.md) for runtime queries.
+
 ## Packaged service identities and privileges
 
 Install one role per machine: `pathchord-ingressd` on an Ingress client or
@@ -253,7 +285,8 @@ enrollments on the Egress host.
 
 ```sh
 pathchordctl --socket /tmp/pathchord-ingress.sock get status
-pathchordctl --socket /tmp/pathchord-egress.sock enroll list
+pathchordctl --socket /tmp/pathchord-egress.sock get enrollments
+pathchordctl --socket /tmp/pathchord-egress.sock describe enrollment local-ingress
 ```
 
 The example's `direct-path` is a direct transport to the authenticated Egress.
