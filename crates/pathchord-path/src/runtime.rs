@@ -1041,6 +1041,12 @@ impl EgressSessionController {
             .map_err(|_| SessionRuntimeError::PathClosed)
     }
 
+    /// A Session may outlive the bootstrap Path that owns its task.
+    #[must_use]
+    pub fn is_path_attached(&self, path_id: PathId) -> bool {
+        self.attached_paths.borrow().contains(&path_id)
+    }
+
     pub async fn wait_path_closed(&self, path_id: PathId) {
         let _ = self
             .attached_paths

@@ -522,7 +522,6 @@ where
         // across the snapshot fences both already-registered and pending Paths.
         let snapshot = self.config.authorizations.snapshot()?;
         let mut cleanup = AuthorizationCleanup::default();
-        let mut cleaned_sessions = HashSet::new();
         let mut tokens = HashSet::new();
         let mut targets = Vec::new();
         for (token, control) in &runtime.paths {
@@ -537,8 +536,14 @@ where
             let ingress = IngressId::new(metadata.ingress_id.clone());
             let decision = snapshot.authorize(&ingress, &metadata.ingress_public_key);
             if !matches!(decision, AuthorizationDecision::Authorized { .. }) {
-                cleanup.paths += 1;
-                if cleaned_sessions.insert((metadata.ingress_id.clone(), metadata.session_id)) {
+                tokens.insert(*token);
+                // The owner alone holds the Session's target counter and
+                // remains part of the barrier after bootstrap retirement.
+                let owns_session = runtime
+                    .sessions
+                    .get(&(metadata.ingress_id.clone(), metadata.session_id))
+                    .is_some_and(|session| session.owner_token == *token);
+                if owns_session {
                     self.tickets.retire_session(metadata.session_id);
                     cleanup.sessions += 1;
                     let target_count = metadata
@@ -550,12 +555,18 @@ where
                     cleanup.target_connections += target_count;
                     targets.push(Arc::clone(&metadata.active_targets));
                 }
-                tokens.insert(*token);
-                if metadata
-                    .controller
-                    .as_ref()
-                    .is_none_or(|controller| controller.try_close_path(metadata.path_id).is_err())
-                {
+                let Some(controller) = &metadata.controller else {
+                    control.abort.abort();
+                    continue;
+                };
+                if controller.is_path_attached(metadata.path_id) {
+                    cleanup.paths += 1;
+                } else if owns_session {
+                    // No replacement can use this retired bootstrap ID.
+                    continue;
+                }
+                // A joining task may still have an attachment in flight.
+                if controller.try_close_path(metadata.path_id).is_err() {
                     control.abort.abort();
                 }
             }
@@ -3461,9 +3472,15 @@ mod tests {
         exercise_path_loss(7, ShutdownOrder::EgressFirst).await;
     }
 
+    #[tokio::test]
+    async fn authorization_cleanup_counts_only_live_paths_after_bootstrap_replacement() {
+        exercise_path_loss(7, ShutdownOrder::RevokeAuthorization).await;
+    }
+
     enum ShutdownOrder {
         IngressFirst,
         EgressFirst,
+        RevokeAuthorization,
     }
 
     async fn exercise_path_loss(lost_path: u128, order: ShutdownOrder) {
@@ -3575,6 +3592,30 @@ mod tests {
                 first.shutdown().await.expect("first Session shutdown");
                 shutdown.send(()).expect("node shutdown");
                 runner.await.expect("node task").expect("node runtime")
+            }
+            ShutdownOrder::RevokeAuthorization => {
+                store
+                    .mutate(AuthorizationMutationRequest {
+                        actor_id: "test-admin".to_owned(),
+                        request_id: "disable-replaced".to_owned(),
+                        expected_generation: 1,
+                        ingress_id: IngressId::new("runtime-ingress"),
+                        mutation: AuthorizationMutation::Disable,
+                    })
+                    .unwrap();
+                let cleanup = node
+                    .reconcile_authorizations_until(Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                assert_eq!(cleanup.paths, 2);
+                assert_eq!(cleanup.sessions, 1);
+                assert_eq!(cleanup.streams, 1);
+                assert_eq!(cleanup.target_connections, 1);
+                assert_eq!(node.snapshot().unwrap().active_target_connections, 0);
+                drop(stream);
+                drop(first);
+                shutdown.send(()).unwrap();
+                runner.await.unwrap().unwrap()
             }
             ShutdownOrder::EgressFirst => {
                 shutdown.send(()).expect("node shutdown");
