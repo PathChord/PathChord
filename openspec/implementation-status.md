@@ -8,6 +8,61 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Stream lifetime and subscription publication
+
+The locked Linux workspace suite passed 1,282 tests across 55 targets with
+114 ignored by default. A separate sing-box 1.14.7 and Gecko relay run passed
+70 selected cases. Formatting, strict workspace Clippy, the binary build,
+role isolation and all 11 documented configuration examples passed. The
+local Docker monitoring smoke verified the scrape, missing-target alert and
+Grafana provisioning with the gateway bound to the Docker bridge.
+
+The [runtime lifecycle change](changes/repair-runtime-lifecycle-and-publication/)
+gates Egress payload on the opener's first window, carries target resets to
+the client socket, and retires emission intervals using terminal confirmation
+and the bounded control window. The 4,096-entry cumulative Stream cutoff has
+been removed. Unit tests exercised 8,192 retirements with surviving work,
+late or duplicate ACKs, reset credit and rejection of old StreamIDs.
+
+Linux loopback tests held a live tunnel across 4,096 short connections.
+All four subsequent opens succeeded and the original tunnel still echoed.
+With two local relays and three ready Paths, all 36 server-first greetings
+and 36 client-first exchanges succeeded across three delay arrangements.
+The corresponding server-first baseline passed 13 of 36. Separate FIN and
+reset checks exercised HTTP CONNECT, SOCKS5 and HTTP Upgrade. These results
+describe local test traffic and do not measure WAN capacity.
+
+Ingress prepares up to four sources independently. Source lifecycle checks
+discard stale results, while a single configuration gate covers release
+and installation of a node batch. SQLite records declared ownership and
+commits inventory batches with per-node audits. Rows without historical
+ownership evidence retain administrator preferences. Tests covered cache
+deletion during load, rapid disable and enable, concurrent unrelated edits,
+a blocked provider and static replacement at capacity.
+
+In three Linux debug runs with an empty data directory and two Tokio workers,
+the median time from the local provider's response to observing all 1,024
+nodes was 0.443 seconds, compared with 2.433 seconds before batching. The
+longest sampled management query per run took 85 to 153 ms. These timings
+include polling and shared-host load. They do not measure forwarding latency.
+
+Provider IDs that would lose ownership through truncation are derived again
+from the v4 cache metadata. Imported direct entries cannot admit traffic.
+Adapter construction shares a bounded set of blocking workers and a batch
+cache for system roots. Imported option validation enforces the same limits
+as local declarations.
+
+The Linux HTTP and SOCKS5 UDP smoke passed and a deliberately truncated
+datagram failed the client check. A Debian archive built from the debug
+binaries was extracted in an isolated Ubuntu 24.04 container with a CA
+bundle. The packaged service account started Ingress with the previous
+template, preserved the file hash and used the same package directories
+reported by the CLI. This was a retained-configuration test, not a native
+service manager upgrade and rollback. TLS v2 rotation and two local
+fault-injection cycles also passed.
+
+## Role configuration and endpoints
+
 The multi-endpoint Egress change is implemented in the local runtime. Egress
 Service accepts ordered `binds` with the singular `bind` shorthand, and the
 Ingress Egress resource accepts ordered `endpoints` or the single-endpoint
@@ -52,9 +107,9 @@ below belongs to earlier builds.
 The [conformance change](changes/archive/2026-12-11-repair-spec-conformance/) covers Session
 trust and admission, Path scaling and negotiated limits, listener and DNS
 behavior, configuration validation, and management observations.
-Each Session maintains a bounded ledger of retired TCP Streams to validate
-late ACKs independently of observation history. At 4,096 retired ledgers it
-rejects new TCP opens and closes once existing work drains.
+That build retained per-Stream emission records independently of observation
+history and stopped accepting new work at 4,096 retired Streams. The Stream
+lifetime change above supersedes that limit.
 
 Linux process checks verified CLI discovery after a rejected probe, managed
 TrafficPolicy restart reporting, typed geodata diagnostics, recovery from an
