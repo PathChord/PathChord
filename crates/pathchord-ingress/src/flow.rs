@@ -10,6 +10,7 @@ use pathchord_core::ErrorClass;
 use std::sync::Mutex;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::net::TcpStream;
 
 use crate::{AcceptedConnection, BoxedLocalConnection, ConnectionContext, ConnectionResponse};
 
@@ -58,6 +59,21 @@ pub struct FlowBridgeStats {
     pub target_to_local_bytes: u64,
 }
 
+// Dropping an ordinary TCP socket sends FIN, which makes a truncated
+// EOF-delimited response look complete. Only abort actual listener sockets.
+// The TUN reactor handles the returned bridge error on its own socket.
+pub(crate) fn abort_local_tcp(io: &dyn crate::LocalConnection) -> std::io::Result<()> {
+    let io = io as &dyn std::any::Any;
+    let socket = io.downcast_ref::<TcpStream>().or_else(|| {
+        io.downcast_ref::<crate::http_connect::HttpClientIo<TcpStream>>()
+            .map(crate::http_connect::HttpClientIo::inner)
+    });
+    if let Some(socket) = socket {
+        socket.set_zero_linger()?;
+    }
+    Ok(())
+}
+
 /// Dials the accepted target and copies the flow in both directions.
 ///
 /// `copy_bidirectional` preserves EOF propagation and half-close behavior for
@@ -93,7 +109,16 @@ where
     };
     let (local_to_target_bytes, target_to_local_bytes) = copy_bidirectional(&mut io, &mut target)
         .await
-        .map_err(|error| FlowBridgeError::Copy(error.to_string()))?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::ConnectionReset
+                && let Err(abort) = abort_local_tcp(io.as_ref())
+            {
+                return FlowBridgeError::Copy(format!(
+                    "{error}, propagating reset failed: {abort}"
+                ));
+            }
+            FlowBridgeError::Copy(error.to_string())
+        })?;
     Ok(FlowBridgeStats {
         local_to_target_bytes,
         target_to_local_bytes,

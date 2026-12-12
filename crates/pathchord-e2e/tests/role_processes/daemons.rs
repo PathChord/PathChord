@@ -89,6 +89,59 @@ async fn wait_for_socket(path: &Path, process: &mut Process) {
     }
 }
 
+// Use the real client socket. Observing target_failure in a snapshot alone
+// cannot distinguish a truncated response from a clean EOF at the client.
+async fn check_server_first_and_terminal_result(proxy: u16, socks: bool, reset: bool) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+    if socks {
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        let mut method = [0; 2];
+        client.read_exact(&mut method).await.unwrap();
+        assert_eq!(method, [5, 0]);
+        let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+        request.extend_from_slice(&address.port().to_be_bytes());
+        client.write_all(&request).await.unwrap();
+    } else {
+        let request = format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+    }
+    let (mut target, _) = listener.accept().await.unwrap();
+    target.write_all(b"greeting").await.unwrap();
+    if socks {
+        let mut response = [0; 10];
+        client.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response[..4], &[5, 0, 0, 1]);
+    } else {
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            assert!(response.len() < 8192);
+            response.push(client.read_u8().await.unwrap());
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200 "));
+    }
+    let mut bytes = [0; 8];
+    client.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"greeting");
+    client.write_all(b"K").await.unwrap();
+    assert_eq!(target.read_u8().await.unwrap(), b'K');
+    if reset {
+        target.set_zero_linger().unwrap();
+        drop(target);
+        let error = client.read(&mut bytes).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    } else {
+        target.shutdown().await.unwrap();
+        assert_eq!(client.read(&mut bytes).await.unwrap(), 0);
+        client.write_all(b"final").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut tail = Vec::new();
+        target.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"final");
+    }
+}
+
 #[tokio::test]
 async fn separate_cli_processes_enroll_and_forward_http_and_udp_through_a_transit() {
     binaries();
@@ -241,6 +294,14 @@ spec: {{action: reject}}
         client.read_to_end(&mut response).await.unwrap();
         assert!(response.starts_with(b"HTTP/1.1 200"), "unexpected proxy response: {}", String::from_utf8_lossy(&response));
         assert!(response.ends_with(b"ready"));
+
+        for socks in [false, true] {
+            for reset in [false, true] {
+                tokio::time::timeout(Duration::from_secs(4),
+                    check_server_first_and_terminal_result(proxy_port, socks, reset))
+                    .await.unwrap_or_else(|_| panic!("server-first timeout (socks={socks}, reset={reset})"));
+            }
+        }
 
         let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target_address = target.local_addr().unwrap();

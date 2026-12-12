@@ -821,6 +821,7 @@ async fn upgrades_after_the_origin_response_without_forwarding_proxy_credentials
         let address = listener.local_addr().unwrap();
         let (captured_tx, captured_rx) = oneshot::channel();
         let (upgrade_tx, upgrade_rx) = oneshot::channel();
+        let (reset_tx, reset_rx) = oneshot::channel();
         let mut origin = Task(Some(tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -832,6 +833,8 @@ async fn upgrades_after_the_origin_response_without_forwarding_proxy_credentials
             stream.read_exact(&mut payload).await.unwrap();
             assert_eq!(&payload, b"client-data");
             stream.get_mut().write_all(&payload).await.unwrap();
+            reset_rx.await.unwrap();
+            stream.get_ref().set_zero_linger().unwrap();
         })));
         let proxy = Proxy::start(true, Route::Direct).await;
         let mut client = BufReader::new(TcpStream::connect(proxy.address).await.unwrap());
@@ -854,6 +857,8 @@ async fn upgrades_after_the_origin_response_without_forwarding_proxy_credentials
         client.get_mut().write_all(b"client-data").await.unwrap();
         client.read_exact(&mut server_data).await.unwrap();
         assert_eq!(&server_data, b"client-data");
+        reset_tx.send(()).unwrap();
+        assert_eq!(client.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
         drop(client);
         origin.0.take().unwrap().await.unwrap();
         proxy.stop().await;

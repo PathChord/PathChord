@@ -4,7 +4,9 @@
 //! and Stream creation remain owned by the policy/Session layers.
 
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -22,6 +24,44 @@ use crate::{
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 const BAD_REQUEST_RESPONSE: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
 const PROXY_AUTHENTICATION_REQUIRED_RESPONSE: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"PathChord\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+// Replay the sanitized request without splitting ownership of the socket.
+// An upgraded tunnel can still propagate a target reset to the TCP peer.
+pub(crate) struct HttpClientIo<S>(tokio::io::Chain<std::io::Cursor<Vec<u8>>, BufReader<S>>);
+
+impl<S: AsyncRead + Unpin> HttpClientIo<S> {
+    pub(crate) fn inner(&self) -> &S {
+        self.0.get_ref().1.get_ref()
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for HttpClientIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for HttpClientIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(self.0.get_mut().1).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(self.0.get_mut().1).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(self.0.get_mut().1).poll_shutdown(cx)
+    }
+}
 
 /// A local HTTP forward proxy and CONNECT listener.
 pub struct HttpConnectListener {
@@ -211,18 +251,15 @@ impl HttpConnectListener {
             None
         };
 
-        let (io, response): (BoxedLocalConnection, _) = if is_connect {
-            (Box::new(reader), crate::ConnectionResponse::HttpConnect)
+        let io: BoxedLocalConnection =
+            Box::new(HttpClientIo(std::io::Cursor::new(prefix).chain(reader)));
+        let response = if is_connect {
+            crate::ConnectionResponse::HttpConnect
         } else {
-            let (read, write) = tokio::io::split(reader);
-            let io = tokio::io::join(std::io::Cursor::new(prefix).chain(read), write);
-            (
-                Box::new(io),
-                crate::ConnectionResponse::HttpForward(crate::http_forward::HttpForwardConfig {
-                    authentication_required: descriptor.authentication_required,
-                    credential_verifier,
-                }),
-            )
+            crate::ConnectionResponse::HttpForward(crate::http_forward::HttpForwardConfig {
+                authentication_required: descriptor.authentication_required,
+                credential_verifier,
+            })
         };
         Ok(AcceptedConnection {
             io,

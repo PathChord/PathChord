@@ -168,9 +168,9 @@ pub use tun_netstack::{
 };
 pub use udp_flow::{BoxedUdpFlowHandle, UdpFlowError, UdpFlowHandle, UdpFlowOpener};
 
-pub trait LocalConnection: AsyncRead + AsyncWrite + Send + Unpin {}
+pub trait LocalConnection: AsyncRead + AsyncWrite + Send + Unpin + std::any::Any {}
 
-impl<T> LocalConnection for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T> LocalConnection for T where T: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 
 pub type BoxedLocalConnection = Box<dyn LocalConnection>;
 

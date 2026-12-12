@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 mod path_io;
+mod stream_lifetime;
 mod udp_associations;
 
 use path_io::{
@@ -37,6 +38,7 @@ use path_io::{
 };
 #[cfg(test)]
 use path_io::{RecordReader, record_reader_loop};
+use stream_lifetime::IngressStream;
 use udp_associations::UdpAssociations;
 
 use crate::udp::UdpTargetEvent;
@@ -606,7 +608,6 @@ pub struct IngressSessionHandle {
     commands: mpsc::Sender<IngressCommand>,
     snapshots: watch::Receiver<SessionSnapshot>,
     task: Option<JoinHandle<Result<SessionSnapshot, SessionRuntimeError>>>,
-    stream_capacity: usize,
 }
 
 impl std::fmt::Debug for IngressSessionHandle {
@@ -614,7 +615,6 @@ impl std::fmt::Debug for IngressSessionHandle {
         formatter
             .debug_struct("IngressSessionHandle")
             .field("snapshot", &self.snapshots.borrow())
-            .field("stream_capacity", &self.stream_capacity)
             .finish_non_exhaustive()
     }
 }
@@ -681,8 +681,6 @@ impl IngressSessionHandle {
             replication_budget_bytes_per_second: session_replication_budget_bytes,
             ..
         } = path;
-        let buffer_limit = runtime_buffer_limit(&ready)?;
-        let stream_capacity = buffer_limit.clamp(1, 64 * 1024);
         let (commands, command_rx) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshot_tx, snapshots) = watch::channel(initial);
@@ -713,7 +711,6 @@ impl IngressSessionHandle {
             snapshots,
             task: Some(task),
             attached_paths,
-            stream_capacity,
         })
     }
 
@@ -735,21 +732,18 @@ impl IngressSessionHandle {
         target: TargetEndpoint,
         eligible_paths: BTreeMap<PathId, u32>,
     ) -> Result<BoxedSessionStream, OpenStreamError> {
-        let (client, actor_io) = duplex(self.stream_capacity);
         let (reply, result) = oneshot::channel();
         self.commands
             .send(IngressCommand::OpenTcp {
                 admitted_generation: None,
                 target,
-                io: Box::new(actor_io),
                 eligible_paths: (!eligible_paths.is_empty()).then_some(eligible_paths),
                 multipath_config: None,
                 reply,
             })
             .await
             .map_err(|_| OpenStreamError::SessionClosed)?;
-        result.await.map_err(|_| OpenStreamError::SessionClosed)??;
-        Ok(Box::new(client))
+        result.await.map_err(|_| OpenStreamError::SessionClosed)?
     }
 
     pub async fn open_tcp_routed_with_config(
@@ -777,21 +771,18 @@ impl IngressSessionHandle {
                     InitialStatusError::Timeout => OpenStreamError::ResourceLimit,
                 })?;
         }
-        let (client, actor_io) = duplex(self.stream_capacity);
         let (reply, result) = oneshot::channel();
         self.commands
             .send(IngressCommand::OpenTcp {
                 admitted_generation,
                 target,
-                io: Box::new(actor_io),
                 eligible_paths: (!eligible_paths.is_empty()).then_some(eligible_paths),
                 multipath_config: Some(multipath_config),
                 reply,
             })
             .await
             .map_err(|_| OpenStreamError::SessionClosed)?;
-        result.await.map_err(|_| OpenStreamError::SessionClosed)??;
-        Ok(Box::new(client))
+        result.await.map_err(|_| OpenStreamError::SessionClosed)?
     }
 
     pub async fn open_udp(&self, target: TargetEndpoint) -> Result<IngressUdpHandle, OpenUdpError> {
@@ -1516,10 +1507,9 @@ enum IngressCommand {
     OpenTcp {
         admitted_generation: Option<u64>,
         target: TargetEndpoint,
-        io: BoxedSessionStream,
         eligible_paths: Option<BTreeMap<PathId, u32>>,
         multipath_config: Option<MultipathConfig>,
-        reply: oneshot::Sender<Result<(), OpenStreamError>>,
+        reply: oneshot::Sender<Result<BoxedSessionStream, OpenStreamError>>,
     },
     OpenUdp {
         target: TargetEndpoint,
@@ -1696,9 +1686,8 @@ struct PendingIngressOpen {
     traffic_class: Option<TrafficClassConfig>,
     demand_key: Option<DemandKey>,
     replication_budget: FlowReplicationBudget,
-    io: BoxedSessionStream,
     eligible_paths: Option<BTreeMap<PathId, u32>>,
-    reply: oneshot::Sender<Result<(), OpenStreamError>>,
+    reply: oneshot::Sender<Result<BoxedSessionStream, OpenStreamError>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1816,6 +1805,7 @@ struct ActiveStream {
     demand_key: Option<DemandKey>,
     replication_budget: FlowReplicationBudget,
     fin_sent: bool,
+    ingress_reset: Option<Arc<std::sync::atomic::AtomicBool>>,
     io_finished: bool,
     commands: mpsc::Sender<StreamIoCommand>,
     task: JoinHandle<()>,
@@ -2698,7 +2688,6 @@ impl SessionActor {
             IngressCommand::OpenTcp {
                 admitted_generation,
                 target,
-                io,
                 eligible_paths: _requested_paths,
                 multipath_config,
                 reply,
@@ -2808,7 +2797,6 @@ impl SessionActor {
                         traffic_class,
                         demand_key,
                         replication_budget,
-                        io,
                         eligible_paths: None,
                         reply,
                     },
@@ -4459,21 +4447,27 @@ impl SessionActor {
         };
         let demand_key = pending.demand_key.clone();
         let replication_budget = pending.replication_budget;
+        let (io, actor_io) = duplex(self.buffer_limit.clamp(1, 64 * 1024));
+        let client = IngressStream {
+            io,
+            reset: Arc::default(),
+        };
         self.spawn_active_stream(
             response.stream_id,
-            pending.io,
+            Box::new(actor_io),
             pending.eligible_paths,
             pending.traffic_class,
             replication_budget,
         )?;
         if let Some(stream) = self.streams.get_mut(&response.stream_id) {
             stream.demand_key = demand_key;
+            stream.ingress_reset = Some(Arc::clone(&client.reset));
         }
         if let Err(error) = self.send_window(response.stream_id).await {
             let _ = pending.reply.send(Err(OpenStreamError::SessionClosed));
             return Err(error);
         }
-        let _ = pending.reply.send(Ok(()));
+        let _ = pending.reply.send(Ok(Box::new(client)));
         Ok(())
     }
 
@@ -4520,6 +4514,7 @@ impl SessionActor {
                 demand_key: None,
                 replication_budget,
                 fin_sent: false,
+                ingress_reset: None,
                 io_finished: false,
                 commands,
                 task,
@@ -5493,6 +5488,9 @@ impl SessionActor {
     async fn discard_stream_io(&mut self, stream_id: StreamId) -> Result<(), SessionRuntimeError> {
         self.multipath.discard_stream(stream_id);
         if let Some(stream) = self.streams.remove(&stream_id) {
+            if let Some(reset) = &stream.ingress_reset {
+                reset.store(true, AtomicOrdering::Release);
+            }
             self.retired_emissions.insert(stream_id, stream.emitted);
             // Every unique byte is either behind next_offset or in the reorder
             // buffer. Delivered events already applied to the window are the only
@@ -8071,7 +8069,6 @@ mod tests {
             commands: mpsc::channel(1).0,
             snapshots: watch::channel(snapshot).1,
             task: None,
-            stream_capacity: 0,
         };
         let start = std::time::Instant::now();
         let mut ready = 0;

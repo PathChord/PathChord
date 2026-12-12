@@ -99,6 +99,21 @@ where
     })
 }
 
+async fn bridge_upgrade(
+    client: hyper::upgrade::Upgraded,
+    mut target: impl AsyncRead + AsyncWrite + Unpin,
+) {
+    let mut client = TokioIo::new(client);
+    if let Err(error) = tokio::io::copy_bidirectional(&mut client, &mut target).await
+        && error.kind() == std::io::ErrorKind::ConnectionReset
+        && let Ok(parts) = client
+            .into_inner()
+            .downcast::<TokioIo<BoxedLocalConnection>>()
+    {
+        let _ = crate::flow::abort_local_tcp(parts.io.inner().as_ref());
+    }
+}
+
 async fn handle_request<D>(
     mut request: Request<Incoming>,
     base_context: &ConnectionContext,
@@ -167,8 +182,7 @@ where
         let client = hyper::upgrade::on(&mut request);
         owner.spawn(async move {
             if let Ok(client) = client.await {
-                let _ =
-                    tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut { target }).await;
+                bridge_upgrade(client, target).await;
             }
         });
         return Ok(Response::new(empty_body()));
@@ -235,11 +249,7 @@ where
         let target_upgrade = hyper::upgrade::on(&mut response);
         owner.spawn(async move {
             if let Ok((client, target)) = tokio::try_join!(client_upgrade, target_upgrade) {
-                let _ = tokio::io::copy_bidirectional(
-                    &mut TokioIo::new(client),
-                    &mut TokioIo::new(target),
-                )
-                .await;
+                bridge_upgrade(client, TokioIo::new(target)).await;
             }
         });
         strip_hop_headers(response.headers_mut(), Some(response_upgrade));

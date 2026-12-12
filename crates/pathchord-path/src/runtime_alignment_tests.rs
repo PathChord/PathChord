@@ -465,7 +465,18 @@ async fn target_io_reset_preserves_target_failure_on_the_peer() {
     let egress = EgressSessionHandle::start(peer, ResetFactory).unwrap();
     let ingress = IngressSessionHandle::start(path).unwrap();
     let mut stream = ingress.open_tcp(target("target-reset.test")).await.unwrap();
-    stream.read_to_end(&mut Vec::new()).await.unwrap();
+    assert_eq!(
+        stream
+            .read_to_end(&mut Vec::new())
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
+    assert_eq!(
+        stream.write_all(b"after reset").await.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if ingress
