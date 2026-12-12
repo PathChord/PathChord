@@ -2979,6 +2979,13 @@ impl IngressControlService {
         expected_generation: GenerationPrecondition,
         spec: SubscriptionSpec,
     ) -> Result<MutationReceipt, ControlError> {
+        // Reserve space for imported node names just as YAML validation
+        // does. Keep legacy IDs readable for listing, repair and deletion.
+        if !pathchord_policy::ResourceIdentity::from_id(spec.id.as_str()).is_representable() {
+            return Err(ControlError::InvalidIdentifier {
+                kind: "subscription",
+            });
+        }
         spec.validate()?;
         let fingerprint = format!("add-subscription:{spec:?}:{expected_generation}");
         if let Some(receipt) = self.cached(actor, request_id, &fingerprint)? {
@@ -3781,6 +3788,36 @@ mod tests {
             .set_node_metadata(id, None, Some("socks5".into()), None, None, BTreeMap::new())
             .unwrap();
         assert_eq!(service.observation_snapshot().generation, generation);
+    }
+
+    #[test]
+    fn subscription_creation_reserves_space_for_derived_node_ids() {
+        let mut service = IngressControlService::new();
+        let spec = |size: usize| SubscriptionSpec {
+            id: SubscriptionId::new(format!("@{size}:{}/p", "n".repeat(size))).unwrap(),
+            source_type: "clash".into(),
+            display_name: "test".into(),
+            enabled: true,
+            url: "https://example.invalid/subscription".into(),
+            credentials_ref: None,
+            user_agent: None,
+            refresh: SubscriptionRefreshSpec::default(),
+            cache: None,
+        };
+        // Previously stored rows must still pass startup validation.
+        assert!(spec(240).runtime_config().is_ok());
+        for size in [240, 187] {
+            assert!(matches!(
+                service.add_subscription("operator", RequestId::new(1), 0, spec(size)),
+                Err(ControlError::InvalidIdentifier {
+                    kind: "subscription"
+                })
+            ));
+        }
+        assert!(service.current_snapshot().subscriptions.is_empty());
+        service
+            .add_subscription("operator", RequestId::new(2), 0, spec(186))
+            .unwrap();
     }
 
     #[test]

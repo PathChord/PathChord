@@ -132,6 +132,8 @@ pub enum SubscriptionError {
     StaleCandidate,
     #[error("subscription control commit failed")]
     ControlCommit,
+    #[error("subscription or derived node identity exceeds the control identifier limit")]
+    NodeIdentityLimit,
     #[error("subscription node identity conflicts with another source")]
     NodeIdentityConflict,
     #[error("system clock is before the Unix epoch")]
@@ -1161,6 +1163,13 @@ impl SubscriptionManager {
                 error: SubscriptionError::StaticSource,
             });
         }
+        if !config.id.identity().is_representable() {
+            return Err(RefreshOutcome::Retained {
+                generation: self.snapshot.generation,
+                attempts: 0,
+                error: SubscriptionError::NodeIdentityLimit,
+            });
+        }
         let source_fingerprint = subscription_source_fingerprint(config);
         let attempts = config.refresh.max_attempts.clamp(1, 10);
         let mut last_error = SubscriptionError::Fetch;
@@ -1647,6 +1656,18 @@ impl SubscriptionManager {
         subscription_id: &SubscriptionId,
         nodes: &[NormalizedNode],
     ) -> Result<(), SubscriptionError> {
+        // Imported IDs must be safe to register before any cache or
+        // control transaction commits, including legacy snapshots.
+        if !subscription_id.identity().is_representable()
+            || nodes.iter().any(|node| {
+                node.config.id.as_str().is_empty()
+                    || node.config.id.as_str().len()
+                        > pathchord_policy::ResourceIdentity::MAX_INTERNAL_ID_BYTES
+                    || !node.config.id.identity().is_representable()
+            })
+        {
+            return Err(SubscriptionError::NodeIdentityLimit);
+        }
         let mut candidate_ids = BTreeSet::new();
         for node in nodes {
             if node.config.id.namespace() != subscription_id.namespace()
@@ -2451,6 +2472,46 @@ proxies:
             );
             assert_eq!(manager.snapshot().selectable_nodes().count(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_legacy_subscription_cannot_publish_or_restore_nodes() {
+        let directory = temp_directory("legacy-id-limit");
+        let mut source = config(
+            SubscriptionSourceType::Clash,
+            Some(SubscriptionCache {
+                path: "nodes.json".into(),
+                max_age_seconds: 3600,
+            }),
+        );
+        source.id = SubscriptionId::in_namespace(&"n".repeat(240), "p");
+        let protocols = BTreeSet::from(["http".into()]);
+        let body = b"proxies: [{name: abcdefghijkl, type: http, server: localhost, port: 8080}]";
+        let nodes = normalize(&source, body, &protocols).unwrap();
+        assert!(nodes[0].config.id.as_str().len() > 255);
+        let mut manager =
+            SubscriptionManager::new(Arc::new(ScriptedFetcher::new([])), &directory, protocols);
+        // Simulate a previous version that committed an oversized derived ID.
+        let cache = manager
+            .prepare_cache(&source, &nodes)
+            .await
+            .unwrap()
+            .unwrap();
+        cache.final_file.commit().unwrap();
+        assert_eq!(
+            manager.load_cache(&source).await,
+            Err(SubscriptionError::NodeIdentityLimit)
+        );
+        assert!(matches!(
+            manager.refresh(&source).await,
+            RefreshOutcome::Retained {
+                attempts: 0,
+                error: SubscriptionError::NodeIdentityLimit,
+                ..
+            }
+        ));
+        assert!(manager.snapshot().nodes.is_empty());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[tokio::test]
