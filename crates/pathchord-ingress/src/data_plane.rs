@@ -971,7 +971,7 @@ impl IngressDataPlane {
             // An absent source is deleted. Mark it unavailable before the
             // new graph is published; a concurrent old worker cannot revive it.
             for (id, state) in &visibility {
-                if !state.enabled || state.spec_changed {
+                if !state.enabled || state.source_changed {
                     blocked_subscriptions.insert(id.clone());
                 }
             }

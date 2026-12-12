@@ -288,10 +288,24 @@ enum InventoryMode {
 
 pub(crate) struct SubscriptionVisibility {
     pub(crate) enabled: bool,
-    pub(crate) spec_changed: bool,
+    pub(crate) source_changed: bool,
 }
 
 impl SubscriptionSpec {
+    fn same_source(&self, other: &Self) -> bool {
+        self.source_type == other.source_type
+            && self.url == other.url
+            && self.credentials_ref == other.credentials_ref
+            && self
+                .user_agent
+                .as_deref()
+                .unwrap_or(pathchord_policy::DEFAULT_SUBSCRIPTION_USER_AGENT)
+                == other
+                    .user_agent
+                    .as_deref()
+                    .unwrap_or(pathchord_policy::DEFAULT_SUBSCRIPTION_USER_AGENT)
+    }
+
     fn cache_key(&self) -> Option<&std::path::Path> {
         self.cache
             .as_ref()
@@ -1988,18 +2002,7 @@ impl IngressControlService {
             match self.snapshot.subscriptions.get_mut(&id) {
                 Some(existing) if existing.spec != spec => {
                     let was_enabled = existing.spec.enabled;
-                    let source_changed = existing.spec.source_type != spec.source_type
-                        || existing.spec.url != spec.url
-                        || existing.spec.credentials_ref != spec.credentials_ref
-                        || existing
-                            .spec
-                            .user_agent
-                            .as_deref()
-                            .unwrap_or(pathchord_policy::DEFAULT_SUBSCRIPTION_USER_AGENT)
-                            != spec
-                                .user_agent
-                                .as_deref()
-                                .unwrap_or(pathchord_policy::DEFAULT_SUBSCRIPTION_USER_AGENT);
+                    let source_changed = !existing.spec.same_source(&spec);
                     existing.spec = spec;
                     existing.refresh_state = SubscriptionRefreshState::Idle;
                     existing.last_error = None;
@@ -2106,15 +2109,17 @@ impl IngressControlService {
                 id.as_str().to_owned(),
                 SubscriptionVisibility {
                     enabled: false,
-                    spec_changed: true,
+                    source_changed: true,
                 },
             );
         }
         for (id, state) in current {
-            let spec_changed = previous.get(id).is_none_or(|old| {
+            // Cache eligibility changes invalidate pending publications, but
+            // the last good adapters remain usable if their source is unchanged.
+            let prior = previous.get(id);
+            if prior.is_none_or(|old| {
                 old.spec != state.spec || old.cache_conflict != state.cache_conflict
-            });
-            if spec_changed {
+            }) {
                 self.subscription_epochs
                     .insert(id.clone(), self.snapshot.generation);
             }
@@ -2122,7 +2127,9 @@ impl IngressControlService {
                 id.as_str().to_owned(),
                 SubscriptionVisibility {
                     enabled: state.spec.enabled,
-                    spec_changed,
+                    source_changed: prior.is_none_or(|old| {
+                        old.spec.enabled != state.spec.enabled || !old.spec.same_source(&state.spec)
+                    }),
                 },
             );
         }

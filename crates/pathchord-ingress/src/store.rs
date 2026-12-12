@@ -1495,6 +1495,58 @@ mod tests {
     }
 
     #[test]
+    fn cache_conflict_repair_fences_refreshes_without_draining_healthy_sources() {
+        let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+        let first = subscription();
+        let mut other = first.clone();
+        other.id = SubscriptionId::new("provider-b").unwrap();
+        other.cache.as_mut().unwrap().path = "before.snapshot".into();
+        {
+            let mut service = IngressControlService::open(store.clone()).unwrap();
+            service
+                .reconcile_declarative_resources(1, [], [other.clone()])
+                .unwrap();
+            service
+                .add_subscription("admin", RequestId::new(1), 1, first.clone())
+                .unwrap();
+        }
+        // A legacy override of B pointed to A's cache. Both successfully
+        // published in memory while cache access was suspended.
+        store.connection.lock().unwrap().execute(
+            "UPDATE subscriptions SET cache_path = 'provider-a.snapshot' WHERE subscription_id = ?1",
+            [other.id.as_str()]).unwrap();
+        let mut service = IngressControlService::open(store).unwrap();
+        service
+            .reconcile_declarative_resources(2, [], [other.clone()])
+            .unwrap();
+        for id in [&first.id, &other.id] {
+            assert!(service.current_snapshot().subscriptions[id].cache_conflict);
+            service
+                .complete_subscription_refresh(id, true, None)
+                .unwrap();
+        }
+        let old_epoch = service.subscription_epoch(&first.id);
+        other.cache.as_mut().unwrap().path = "after.snapshot".into();
+        let mut policy = pathchord_policy::PolicyConfig {
+            subscriptions: vec![other.runtime_config().unwrap()],
+            ..Default::default()
+        };
+        let visibility = service.reconcile_policy_visibility(5, &policy).unwrap();
+        assert_ne!(service.subscription_epoch(&first.id), old_epoch);
+        for id in [&first.id, &other.id] {
+            assert!(!service.current_snapshot().subscriptions[id].cache_conflict);
+            let source = &visibility[id.as_str()];
+            assert!(source.enabled && !source.source_changed);
+        }
+
+        // A real source change must still fence its old adapters immediately.
+        policy.subscriptions[0].source.url.push_str("/replacement");
+        let visibility = service.reconcile_policy_visibility(6, &policy).unwrap();
+        assert!(visibility[other.id.as_str()].source_changed);
+        assert!(!visibility[first.id.as_str()].source_changed);
+    }
+
+    #[test]
     fn legacy_duplicate_cache_paths_keep_management_available_until_repaired() {
         let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
         let first = subscription();
