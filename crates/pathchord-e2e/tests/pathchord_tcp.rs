@@ -1,5 +1,7 @@
 #[path = "support/relay.rs"]
 mod relay;
+#[path = "support/worker_benchmark.rs"]
+mod worker_benchmark;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
