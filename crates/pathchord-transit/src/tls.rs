@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use pathchord_policy::TransitTls;
 use rustls::client::ClientHelloProfile;
@@ -15,6 +15,13 @@ use sha2::{Digest, Sha256};
 use crate::{TransitCredential, TransitError};
 
 const MAX_TRUSTSTORE_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
+
+// Share only the system roots in a single preparation batch. Truststore
+// files, inline anchors, client credentials and verifiers remain per node.
+pub(crate) type BatchRoots = Arc<OnceLock<Result<RootCertStore, TransitError>>>;
+tokio::task_local! {
+    pub(crate) static BATCH_ROOTS: BatchRoots;
+}
 
 pub(crate) fn client_builder() -> rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier> {
     client_builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
@@ -29,13 +36,20 @@ pub(crate) fn client_builder_with_provider(
 }
 
 pub(crate) fn configure(
-    _base: Arc<ClientConfig>,
+    base: Arc<ClientConfig>,
     options: Option<&TransitTls>,
     credential: Option<&TransitCredential>,
 ) -> Result<Arc<ClientConfig>, TransitError> {
     let Some(options) = options else {
-        return Ok(_base);
+        return Ok(base);
     };
+    configure_options(options, credential)
+}
+
+pub(crate) fn configure_options(
+    options: &TransitTls,
+    credential: Option<&TransitCredential>,
+) -> Result<Arc<ClientConfig>, TransitError> {
     if !options.enabled {
         return Err(TransitError::Unsupported(
             "TLS options must enable TLS".into(),
@@ -224,7 +238,10 @@ pub(crate) fn load_truststore(sources: &[String]) -> Result<RootCertStore, Trans
     let mut roots = RootCertStore::empty();
     for source in sources {
         if source == "system" {
-            let system_roots = validate_system_roots(rustls_native_certs::load_native_certs())?;
+            let load = || validate_system_roots(rustls_native_certs::load_native_certs());
+            let system_roots = BATCH_ROOTS
+                .try_with(|batch| batch.get_or_init(load).clone())
+                .unwrap_or_else(|_| load())?;
             roots.roots.extend(system_roots.roots);
             continue;
         }
@@ -386,6 +403,22 @@ pub(crate) fn server_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_trust_failure_is_scoped_to_one_batch_and_explicit_sources_stay_independent() {
+        let failed = BatchRoots::new(OnceLock::from(Err(TransitError::Unsupported(
+            "test batch".into(),
+        ))));
+        let empty = BatchRoots::new(OnceLock::from(Ok(RootCertStore::empty())));
+        let sources = ["system".to_owned()];
+        BATCH_ROOTS.sync_scope(failed, || {
+            assert!(matches!(load_truststore(&sources), Err(TransitError::Unsupported(reason)) if reason == "test batch"));
+            assert!(load_truststore(&[]).unwrap().is_empty());
+        });
+        BATCH_ROOTS.sync_scope(empty, || {
+            assert!(load_truststore(&sources).unwrap().is_empty())
+        });
+    }
 
     fn fingerprint(certificate: &CertificateDer<'_>) -> String {
         Sha256::digest(certificate.as_ref())

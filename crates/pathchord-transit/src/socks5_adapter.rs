@@ -102,11 +102,7 @@ impl Socks5TransitAdapter {
         crate::adapter_registry::validate_credentials(credential, &allowed)?;
         let tls = match config.options.tls.as_ref() {
             Some(options) if options.enabled => Some((
-                crate::tls::configure(
-                    crate::adapter_registry::native_tls_roots(),
-                    Some(options),
-                    credential,
-                )?,
+                crate::tls::configure_options(options, credential)?,
                 crate::tls::server_name(&config.endpoint.host, Some(options))?,
             )),
             Some(options) if options == &pathchord_policy::TransitTls::default() => None,

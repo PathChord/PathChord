@@ -376,6 +376,20 @@ connection for up to 60 seconds.
 - **WHEN** no flow remains and the idle deadline expires
 - **THEN** the adapter releases the connection and its heartbeat and receive tasks
 
+### Requirement: Locally owned direct routes and imported options
+
+Only local policy SHALL authorize direct routing. A downloaded or cached direct entry SHALL NOT become an eligible Transit Proxy. Imported options SHALL meet the same canonical bounds as local options. Adapter preparation deadlines SHALL include construction.
+
+#### Scenario: A provider declares a direct node
+
+- **WHEN** a subscription includes direct and ordinary proxy nodes
+- **THEN** the direct entry is excluded from selection and eligible ordinary siblings remain available
+
+#### Scenario: Equal names survive a provider change
+
+- **WHEN** one provider is removed while another has a node with the same long display name
+- **THEN** the surviving node retains its own identity and never inherits the removed provider’s administrator metadata
+
 ## Detailed contract
 
 This document defines node connection semantics, subscription normalization,
@@ -827,6 +841,20 @@ unavailable. Refresh MUST preserve credential-origin and fetch-budget
 boundaries and pass normal normalization, validation and adapter preparation
 before publication. Disabled, deleted, source-replaced and tombstoned nodes
 MUST NOT be revived by cache load, retained snapshots or stale refresh work.
+
+### Imported node eligibility
+
+The local direct adapter is available to authored routing and Egress bindings.
+No subscription format or normalized cache may authorize a direct adapter.
+Imported values MUST satisfy canonical option limits before publication.
+A rejected node MUST NOT disqualify its valid siblings. The preparation
+deadline includes waiting for bounded construction capacity, TLS setup and
+adapter readiness.
+
+If a bounded node name would truncate the provider identity, derive the ID
+from the subscription identity, provider hierarchy and original display name
+before looking up administrator preferences. Cache restoration MUST apply the
+same rule. Ambiguous historical IDs MUST NOT transfer preferences to new owners.
 
 ### HTTP provider expansion
 

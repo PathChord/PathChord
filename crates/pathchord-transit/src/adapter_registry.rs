@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use pathchord_policy::TransitProxyConfig;
 use rustls::{ClientConfig, RootCertStore};
+use tokio::sync::Semaphore;
 
 use crate::{
     DirectTransitAdapter, DynamicNodeState, DynamicTransitNode, HttpConnectTransitAdapter,
@@ -13,12 +14,28 @@ use crate::{
     TransitError,
 };
 
+pub(crate) const PREPARATION_CONCURRENCY: usize = 16;
+
 pub struct AdapterRegistry<P> {
     credentials: Arc<P>,
     connect_timeout: Duration,
     tls: Arc<ClientConfig>,
     source_dir: Option<PathBuf>,
     load_default_https_roots: bool,
+    build_slots: Arc<Semaphore>,
+}
+
+impl<P> Clone for AdapterRegistry<P> {
+    fn clone(&self) -> Self {
+        Self {
+            credentials: Arc::clone(&self.credentials),
+            connect_timeout: self.connect_timeout,
+            tls: Arc::clone(&self.tls),
+            source_dir: self.source_dir.clone(),
+            load_default_https_roots: self.load_default_https_roots,
+            build_slots: Arc::clone(&self.build_slots),
+        }
+    }
 }
 
 impl<P> std::fmt::Debug for AdapterRegistry<P> {
@@ -42,6 +59,7 @@ where
             tls,
             source_dir: None,
             load_default_https_roots: false,
+            build_slots: Arc::new(Semaphore::new(PREPARATION_CONCURRENCY)),
         }
     }
 
@@ -378,26 +396,57 @@ where
     pub(crate) async fn prepare_dynamic(
         &self,
         node: &DynamicTransitNode,
+        roots: crate::tls::BatchRoots,
     ) -> Result<Arc<dyn TransitAdapter>, TransitError> {
-        let adapter = self.build_dynamic(node)?;
-        prepare_adapter(adapter.as_ref(), self.connect_timeout).await?;
-        Ok(adapter)
+        let registry = self.clone();
+        let node = node.clone();
+        prepare_adapter(
+            Arc::clone(&self.build_slots),
+            self.connect_timeout,
+            move || crate::tls::BATCH_ROOTS.sync_scope(roots, || registry.build_dynamic(&node)),
+        )
+        .await
     }
 }
 
 pub(crate) async fn prepare_adapter(
-    adapter: &dyn TransitAdapter,
+    slots: Arc<Semaphore>,
     duration: Duration,
-) -> Result<(), TransitError> {
-    tokio::time::timeout(duration, adapter.prepare())
+    build: impl FnOnce() -> Result<Arc<dyn TransitAdapter>, TransitError> + Send + 'static,
+) -> Result<Arc<dyn TransitAdapter>, TransitError> {
+    let timed_out = || TransitError::Connection("Transit adapter preparation timed out".into());
+    let deadline = tokio::time::Instant::now() + duration;
+    tokio::time::timeout_at(deadline, async move {
+        let permit = slots
+            .acquire_owned()
+            .await
+            .expect("adapter build slots stay open");
+        let adapter = tokio::task::spawn_blocking(move || {
+            // A timed-out blocking call may keep running. Charge its slot
+            // until the constructor returns, even if its caller was dropped.
+            let _permit = permit;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            build()
+        })
         .await
-        .map_err(|_| TransitError::Connection("Transit adapter preparation timed out".into()))?
+        .map_err(|_| TransitError::Connection("Transit adapter construction failed".into()))??;
+        adapter.prepare().await?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        Ok(adapter)
+    })
+    .await
+    .map_err(|_| timed_out())?
 }
 
 fn nonempty_credential(credential: &TransitCredential) -> Option<&TransitCredential> {
     (!credential.is_empty()).then_some(credential)
 }
 
+#[cfg(test)]
 pub(crate) fn native_tls_roots() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     for certificate in rustls_native_certs::load_native_certs().certs {
@@ -490,6 +539,37 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
 
+    #[tokio::test(start_paused = true)]
+    async fn construction_timeout_keeps_its_slot_until_the_blocking_worker_finishes() {
+        let slots = Arc::new(Semaphore::new(1));
+        let duration = Duration::from_secs(1);
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocker) = std::sync::mpsc::channel();
+        let task = tokio::spawn(prepare_adapter(Arc::clone(&slots), duration, move || {
+            started.send(()).unwrap();
+            blocker.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(Arc::new(DirectTransitAdapter::new("late", duration)))
+        }));
+        waiting.await.unwrap();
+        tokio::time::advance(duration).await;
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(TransitError::Connection(_))
+        ));
+        assert_eq!(slots.available_permits(), 0);
+        let queued = tokio::spawn(prepare_adapter(Arc::clone(&slots), duration, move || {
+            Ok(Arc::new(DirectTransitAdapter::new("queued", duration)))
+        }));
+        tokio::task::yield_now().await;
+        tokio::time::advance(duration).await;
+        assert!(matches!(
+            queued.await.unwrap(),
+            Err(TransitError::Connection(reason)) if reason.contains("timed out")
+        ));
+        release.send(()).unwrap();
+        let _permit = slots.acquire().await.unwrap();
+    }
+
     #[tokio::test]
     async fn adapter_preparation_timeout_and_abort_cancel_the_pending_operation() {
         struct BlockingAdapter {
@@ -525,9 +605,13 @@ mod tests {
             entered: Arc::new(tokio::sync::Notify::new()),
         };
         assert!(
-            prepare_adapter(&adapter, Duration::from_millis(20))
-                .await
-                .is_err()
+            prepare_adapter(
+                Arc::new(Semaphore::new(1)),
+                Duration::from_secs(1),
+                move || Ok(Arc::new(adapter))
+            )
+            .await
+            .is_err()
         );
         assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
         cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -536,10 +620,15 @@ mod tests {
             cancelled: Arc::clone(&cancelled),
             entered: Arc::clone(&entered),
         });
-        let task =
-            tokio::spawn(
-                async move { prepare_adapter(adapter.as_ref(), Duration::from_secs(2)).await },
-            );
+        let task = tokio::spawn(async move {
+            prepare_adapter(
+                Arc::new(Semaphore::new(1)),
+                Duration::from_secs(2),
+                move || Ok(adapter),
+            )
+            .await
+            .map(drop)
+        });
         tokio::time::timeout(Duration::from_secs(1), entered.notified())
             .await
             .unwrap();

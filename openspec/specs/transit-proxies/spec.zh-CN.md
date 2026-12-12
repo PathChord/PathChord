@@ -367,6 +367,20 @@ Transit SHALL 在准备导入节点时保留来源特有的传输选择、能力
 - **WHEN** 没有剩余 flow 且空闲期限已到
 - **THEN** 适配器释放连接及其心跳和接收任务
 
+### Requirement: Locally owned direct routes and imported options
+
+只有本地策略可以授权直连。下载或缓存中的 direct 条目 SHALL NOT 成为合格的 Transit Proxy。导入选项 SHALL 遵守与本地选项相同的规范限制。适配器准备时限 SHALL 包括构造过程。
+
+#### Scenario: A provider declares a direct node
+
+- **WHEN** 订阅同时包含 direct 和普通代理节点
+- **THEN** 选择时排除 direct，符合条件的其他节点仍可用
+
+#### Scenario: Equal names survive a provider change
+
+- **WHEN** 移除一个 provider，而另一 provider 仍有同名的长名称节点
+- **THEN** 保留的节点继续使用自己的身份，绝不继承被移除 provider 的管理员元数据
+
 ## Detailed contract
 
 本文档定义节点连接语义、订阅规范化、provider 展开及用量元数据。
@@ -677,6 +691,15 @@ Vision 与显式空值的组合不可用。手写原生 VLESS 节点不启用 mu
 来源绑定的规范化节点缓存使用 envelope 版本 `4` 和来源专用的默认值。版本 2 或 3 的规范化缓存或包含任一退役原生选项路径的缓存都不兼容：必须返回有界、脱敏的 `cache_incompatible` 诊断，且不得从该缓存发布节点。加载器不得安装原生别名、丢弃字段、替换为默认值、部分解码节点或猜测私有凭据内容来继续使用不兼容缓存。版本 1 缓存仍属于无法验证来源的缓存，MUST NOT 发布。
 
 拒绝不兼容缓存后，如果当前来源及生命周期下存在独立有效的活动快照，可以在有界认证刷新期间继续使用该快照。冷启动时若无该快照且来源离线，订阅保持不可用。刷新必须保留凭据 origin 和获取预算边界，并经过常规规范化、校验与适配器准备后才能发布。缓存加载、保留快照和过期刷新工作均不得复活已禁用、已删除、已替换来源或命中 tombstone 的节点。
+
+### 导入节点资格
+
+本地编写的路由和 Egress 绑定可以使用 direct 适配器。任何订阅格式和规范化缓存都不能授权直连。
+导入值在发布前 MUST 满足规范选项限制。拒绝单个节点 MUST NOT 导致合格的其他节点失去资格。
+准备期限包括等待有界的构造名额、建立 TLS 配置和等待适配器就绪。
+
+节点名称的长度限制会截断 provider 身份时，先根据订阅身份、provider 层级和原始显示名派生 ID，
+再查找管理员偏好。恢复缓存时 MUST 使用相同规则。归属有歧义的历史 ID MUST NOT 将偏好转移给新所有者。
 
 ### HTTP provider 展开
 

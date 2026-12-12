@@ -331,11 +331,7 @@ impl Config {
                 ));
             }
             let name = crate::tls::server_name(&node.endpoint.host, Some(&options))?;
-            let tls = crate::tls::configure(
-                crate::adapter_registry::native_tls_roots(),
-                Some(&options),
-                None,
-            )?;
+            let tls = crate::tls::configure_options(&options, None)?;
             Some((tls, name))
         } else {
             None

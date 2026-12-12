@@ -681,6 +681,7 @@ impl DynamicTransitSnapshot {
         P: crate::TransitCredentialProvider + 'static,
     {
         use futures_util::{StreamExt, stream};
+        let roots = crate::tls::BatchRoots::default();
         let nodes = stream::iter(
             self.nodes
                 .values()
@@ -688,13 +689,17 @@ impl DynamicTransitSnapshot {
                     node.state == DynamicNodeState::Pending
                         && source.is_none_or(|source| &node.source_subscription == source)
                 })
-                .cloned(),
+                .cloned()
+                .collect::<Vec<_>>(),
         )
-        .map(|node| async move {
-            let result = registry.prepare_dynamic(&node).await.map_err(|_| ());
-            (node, result)
+        .map(|node| {
+            let roots = Arc::clone(&roots);
+            async move {
+                let result = registry.prepare_dynamic(&node, roots).await.map_err(|_| ());
+                (node, result)
+            }
         })
-        .buffer_unordered(16)
+        .buffer_unordered(crate::adapter_registry::PREPARATION_CONCURRENCY)
         .collect()
         .await;
         PreparedDynamicSnapshot {
@@ -2636,9 +2641,13 @@ proxies:
             release: Arc::clone(&release),
         });
         let pending = tokio::spawn(async move {
-            crate::adapter_registry::prepare_adapter(adapter.as_ref(), Duration::from_secs(2))
-                .await
-                .unwrap();
+            let adapter = crate::adapter_registry::prepare_adapter(
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                Duration::from_secs(2),
+                move || Ok(adapter),
+            )
+            .await
+            .unwrap();
             PreparedDynamicSnapshot {
                 generation: snapshot.generation,
                 nodes: vec![(candidate, Ok(adapter))],

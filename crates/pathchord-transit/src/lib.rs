@@ -221,7 +221,7 @@ pub struct ConnectRequest {
     pub destination: Endpoint,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum TransitError {
     #[error("Transit adapter does not support this request: {0}")]
     Unsupported(String),
