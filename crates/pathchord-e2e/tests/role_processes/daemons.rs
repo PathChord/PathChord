@@ -1,3 +1,6 @@
+#[path = "../support/relay.rs"]
+mod relay;
+
 use super::{Directory, Process, binaries};
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -187,35 +190,8 @@ async fn separate_cli_processes_enroll_and_forward_http_and_udp_through_a_transi
             assert!(String::from_utf8_lossy(&output.stderr).contains(expected), "{output:?}");
         }
 
-        let transit = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let transit_port = transit.local_addr().unwrap().port();
-        let transit_task = Task(tokio::spawn(async move {
-            let mut tasks = tokio::task::JoinSet::new();
-            loop {
-                tokio::select! {
-                    next = transit.accept() => {
-                        let (mut client, _) = next.unwrap();
-                        let address = egress_address.clone();
-                        tasks.spawn(async move {
-                            let mut header = Vec::new();
-                            while !header.ends_with(b"\r\n\r\n") {
-                                assert!(header.len() < 8192);
-                                match client.read_u8().await {
-                                    Ok(byte) => header.push(byte),
-                                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && header.is_empty() => return,
-                                    Err(error) => panic!("incomplete Transit CONNECT: {error}"),
-                                }
-                            }
-                            assert!(header.starts_with(format!("CONNECT {address} HTTP/1.1").as_bytes()));
-                            let mut target = TcpStream::connect(address).await.unwrap();
-                            client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
-                            let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
-                        });
-                    }
-                    _ = tasks.join_next(), if !tasks.is_empty() => {}
-                }
-            }
-        }));
+        let transit = relay::HttpRelay::bind(egress_address.parse().unwrap()).await;
+        let transit_port = transit.port;
         let yaml = format!(r#"apiVersion: pathchord.io/v1
 kind: Egress
 metadata: {{name: exit}}
@@ -347,6 +323,6 @@ spec: {{action: reject}}
         }
         assert!(!ingress_socket.exists());
         assert!(!egress_socket.exists());
-        drop(transit_task); drop(origin_task); drop(udp_task);
+        drop(transit); drop(origin_task); drop(udp_task);
     }).await.expect("bounded two-process CLI smoke test");
 }

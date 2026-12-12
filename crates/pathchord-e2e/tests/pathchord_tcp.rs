@@ -1,3 +1,6 @@
+#[path = "support/relay.rs"]
+mod relay;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -215,11 +218,14 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
         SubscriptionFetcher, SubscriptionManager,
     };
 
-    struct FixtureFetcher;
+    struct FixtureFetcher(u16);
     #[async_trait::async_trait]
     impl SubscriptionFetcher for FixtureFetcher {
         async fn fetch(&self, _: SubscriptionFetchRequest) -> Result<Vec<u8>, SubscriptionError> {
-            Ok(b"proxies: [{name: relay, type: direct}]".to_vec())
+            Ok(format!(
+                "proxies: [{{name: local, type: direct}}, {{name: relay, type: http, server: 127.0.0.1, port: {}}}]",
+                self.0
+            ).into_bytes())
         }
     }
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -303,10 +309,11 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
             ValidatedPolicySnapshot::new(Generation::new(1), config).unwrap(),
         ))
         .unwrap();
+        let relay = relay::HttpRelay::bind(egress.local_addr()).await;
         let mut manager = SubscriptionManager::new(
-            Arc::new(FixtureFetcher),
+            Arc::new(FixtureFetcher(relay.port)),
             std::env::temp_dir(),
-            BTreeSet::from(["direct".into()]),
+            BTreeSet::from(["http".into(), "direct".into()]),
         );
         manager.refresh(&subscription).await;
         let registry = AdapterRegistry::for_configs(
@@ -318,7 +325,9 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
         let prepared = manager.snapshot().prepare_adapters(&registry).await;
         manager.commit_prepared_adapters(prepared).unwrap();
         let snapshot = manager.snapshot().clone();
+        assert_eq!(snapshot.selectable_nodes().count(), 1);
         let node = snapshot.selectable_nodes().next().unwrap();
+        assert_eq!(node.config.protocol, "http");
         let admission = snapshot.validated_admission(&node.config.id).unwrap();
         let adapter = admission.adapter();
         assert_eq!(

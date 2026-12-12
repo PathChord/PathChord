@@ -1338,7 +1338,10 @@ impl SubscriptionManager {
             .nodes
             .into_iter()
             .map(|node| {
-                let state = node.diagnostic.as_ref().map_or_else(
+                let diagnostic = node
+                    .diagnostic
+                    .or_else(|| import::option_diagnostic(&node.protocol, &node.config.options));
+                let state = diagnostic.as_ref().map_or_else(
                     || {
                         if node.credential.field("sing_box_outbound").is_some() {
                             DynamicNodeState::Unavailable(NodeUnavailableReason::AdapterUnavailable)
@@ -1352,7 +1355,7 @@ impl SubscriptionManager {
                     config: node.config,
                     credential: node.credential,
                     state,
-                    diagnostic: node.diagnostic,
+                    diagnostic,
                     usage: node.usage,
                 }
             })
@@ -2398,6 +2401,79 @@ proxies:
             Ok(CacheLoadOutcome::Loaded { .. })
         ));
         assert_eq!(reader.snapshot().nodes.len(), 1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_and_restore_reject_direct_and_excessive_options_without_losing_good_nodes() {
+        let directory = temp_directory("provider-option-bounds");
+        let subscription = config(
+            SubscriptionSourceType::Clash,
+            Some(SubscriptionCache {
+                path: "nodes.json".into(),
+                max_age_seconds: 3600,
+            }),
+        );
+        let pem = rcgen::generate_simple_self_signed(vec!["proxy.test".into()])
+            .unwrap()
+            .cert
+            .pem();
+        let body = serde_json::json!({"proxies": [
+            {"name":"remote-direct","type":"direct"},
+            {"name":"over","type":"socks5","server":"proxy.test","port":443,
+             "tls":true,"certificate":vec![pem.clone(); 17]},
+            {"name":"allowed","type":"socks5","server":"proxy.test","port":443,
+             "tls":true,"certificate":vec![pem; 16]},
+        ]});
+        let registry = crate::AdapterRegistry::native(
+            Arc::new(crate::NoTransitCredentials),
+            Duration::from_secs(3),
+        );
+        let create_manager = || {
+            SubscriptionManager::new(
+                Arc::new(ScriptedFetcher::new([Ok(body.to_string().into_bytes())])),
+                &directory,
+                registry.available_protocols(),
+            )
+        };
+        let mut fresh = create_manager();
+        assert!(matches!(
+            fresh.refresh(&subscription).await,
+            RefreshOutcome::Published { .. }
+        ));
+        let cache_path = directory.join("nodes.json");
+        let mut legacy: CacheEnvelope =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        // Version 4 previously allowed both entries without diagnostics.
+        for node in &mut legacy.nodes {
+            node.diagnostic = None;
+        }
+        atomic_write(&cache_path, serde_json::to_vec(&legacy).unwrap())
+            .await
+            .unwrap();
+        let mut restored = create_manager();
+        assert!(matches!(
+            restored.load_cache(&subscription).await,
+            Ok(CacheLoadOutcome::Loaded { .. })
+        ));
+        for manager in [&mut fresh, &mut restored] {
+            let prepared = manager.snapshot().prepare_adapters(&registry).await;
+            manager.commit_prepared_adapters(prepared).unwrap();
+            assert_eq!(manager.snapshot().nodes.len(), 3);
+            assert_eq!(manager.snapshot().selectable_nodes().count(), 1);
+            for node in manager.snapshot().nodes.values() {
+                if node.config.labels["source.name"] == "allowed" {
+                    assert_eq!(node.state, DynamicNodeState::Active);
+                    assert!(node.diagnostic.is_none());
+                } else {
+                    assert!(matches!(node.state, DynamicNodeState::Unavailable(_)));
+                    assert!(node.diagnostic.is_some());
+                    let mut pending = node.clone();
+                    pending.state = DynamicNodeState::Pending;
+                    assert!(registry.build_dynamic(&pending).is_err());
+                }
+            }
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 

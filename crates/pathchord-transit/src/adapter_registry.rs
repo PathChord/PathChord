@@ -132,6 +132,10 @@ where
         config: &TransitProxyConfig,
         credential: &TransitCredential,
     ) -> Result<Arc<dyn TransitAdapter>, TransitError> {
+        config
+            .options
+            .validate()
+            .map_err(|reason| TransitError::Unsupported(reason.into()))?;
         let config = self.resolve_config(config);
         self.build_native(&config, credential)
     }
@@ -353,6 +357,11 @@ where
         &self,
         node: &DynamicTransitNode,
     ) -> Result<Arc<dyn TransitAdapter>, TransitError> {
+        if node.config.protocol == "direct" {
+            return Err(TransitError::Unsupported(
+                "direct routes require local configuration".into(),
+            ));
+        }
         if !matches!(
             node.state,
             DynamicNodeState::Pending | DynamicNodeState::Active
@@ -579,6 +588,19 @@ mod tests {
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
         AdapterRegistry::new(provider, Duration::from_secs(1), Arc::new(tls))
+    }
+
+    #[test]
+    fn explicit_local_direct_is_still_available() {
+        let registry = registry(Arc::new(Credentials {
+            requested: Mutex::new(Vec::new()),
+        }));
+        let mut node = config("direct");
+        node.credentials_ref = None;
+        let adapter = registry
+            .build_with_credential(&node, &TransitCredential::default())
+            .unwrap();
+        assert!(adapter.supports_tcp() && adapter.supports_udp());
     }
 
     #[test]

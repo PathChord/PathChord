@@ -192,6 +192,7 @@ impl Node {
                 ));
             }
         }
+        let diagnostic = diagnostic.or_else(|| option_diagnostic(&self.protocol, &self.options));
         let state = diagnostic.as_ref().map_or_else(
             || {
                 if self.credentials.contains_key("sing_box_outbound") {
@@ -234,6 +235,24 @@ impl Node {
             usage: None,
         }
     }
+}
+
+pub(super) fn option_diagnostic(
+    protocol: &str,
+    options: &TransitOptions,
+) -> Option<NodeDiagnostic> {
+    if protocol == "direct" {
+        return Some(NodeDiagnostic {
+            code: NodeUnavailableReason::UnsupportedProtocol,
+            fields: vec!["type".into()],
+            message: "direct routes require local configuration".into(),
+        });
+    }
+    options.validate().err().map(|reason| NodeDiagnostic {
+        code: NodeUnavailableReason::InvalidNode,
+        fields: vec!["options".into()],
+        message: reason.into(),
+    })
 }
 
 fn diagnostic(code: NodeUnavailableReason, fields: BTreeSet<String>) -> NodeDiagnostic {
