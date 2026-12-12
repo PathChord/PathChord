@@ -1437,6 +1437,9 @@ async fn accept_tls_candidate(
 ) -> Result<Option<TlsCandidate>, pathchord_path::PathAdmissionError> {
     use pathchord_path::PathAdmissionError;
 
+    // Do not wait for an outstanding transport ACK before sending small
+    // Session controls. This socket carries a Path, never the target flow.
+    stream.set_nodelay(true)?;
     let (mode, stream) = accept_path_tls(
         Box::new(stream) as BoxedSessionStream,
         tls_configs.bootstrap,

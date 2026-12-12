@@ -270,6 +270,15 @@ pub trait TransitAdapter: Send + Sync {
         &self,
         request: ConnectRequest,
     ) -> Result<BoxedTransitConnection, TransitError>;
+
+    /// Establish a carrier for a Path. Adapters that own a TCP socket can
+    /// tune small control writes without changing ordinary proxy connections.
+    async fn connect_path(
+        &self,
+        request: ConnectRequest,
+    ) -> Result<BoxedTransitConnection, TransitError> {
+        self.connect(request).await
+    }
 }
 
 pub(crate) async fn connect_tcp_endpoint(
@@ -355,6 +364,47 @@ impl DirectTransitAdapter {
             .map_err(|_| TransitError::Connection("direct Transit connection timed out".into()))?
             .map_err(|_| TransitError::Connection("direct Transit connection failed".into()))
     }
+
+    async fn connect_stream(
+        &self,
+        request: ConnectRequest,
+        path: bool,
+    ) -> Result<TcpStream, TransitError> {
+        if request.destination.host.is_empty() {
+            return Err(TransitError::Unsupported(
+                "direct Transit destination host is empty".into(),
+            ));
+        }
+        if request.destination.port == 0 {
+            return Err(TransitError::Unsupported(
+                "direct Transit destination port is zero".into(),
+            ));
+        }
+        let addresses = lookup_host((request.destination.host.as_str(), request.destination.port))
+            .await
+            .map_err(|_| {
+                TransitError::Connection("direct Transit name resolution failed".into())
+            })?;
+        let mut last_error = None;
+        for address in addresses {
+            match self.connect_address(address).await {
+                Ok(stream) => {
+                    if path {
+                        stream.set_nodelay(true).map_err(|_| {
+                            TransitError::Connection(
+                                "setting TCP_NODELAY on direct Path failed".into(),
+                            )
+                        })?;
+                    }
+                    return Ok(stream);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            TransitError::Connection("direct Transit returned no addresses".into())
+        }))
+    }
 }
 
 #[async_trait]
@@ -383,31 +433,14 @@ impl TransitAdapter for DirectTransitAdapter {
         &self,
         request: ConnectRequest,
     ) -> Result<BoxedTransitConnection, TransitError> {
-        if request.destination.host.is_empty() {
-            return Err(TransitError::Unsupported(
-                "direct Transit destination host is empty".into(),
-            ));
-        }
-        if request.destination.port == 0 {
-            return Err(TransitError::Unsupported(
-                "direct Transit destination port is zero".into(),
-            ));
-        }
-        let addresses = lookup_host((request.destination.host.as_str(), request.destination.port))
-            .await
-            .map_err(|_| {
-                TransitError::Connection("direct Transit name resolution failed".into())
-            })?;
-        let mut last_error = None;
-        for address in addresses {
-            match self.connect_address(address).await {
-                Ok(stream) => return Ok(Box::new(stream)),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            TransitError::Connection("direct Transit returned no addresses".into())
-        }))
+        Ok(Box::new(self.connect_stream(request, false).await?))
+    }
+
+    async fn connect_path(
+        &self,
+        request: ConnectRequest,
+    ) -> Result<BoxedTransitConnection, TransitError> {
+        Ok(Box::new(self.connect_stream(request, true).await?))
     }
 }
 
@@ -416,6 +449,22 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn direct_path_disables_nagle_without_changing_ordinary_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adapter = DirectTransitAdapter::new("direct", Duration::from_secs(1));
+        let request = ConnectRequest {
+            destination: Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            },
+        };
+        for path in [false, true] {
+            let stream = adapter.connect_stream(request.clone(), path).await.unwrap();
+            assert_eq!(stream.nodelay().unwrap(), path);
+        }
+    }
 
     #[test]
     fn v2ray_user_ids_preserve_uuids_and_hash_the_exact_text() {

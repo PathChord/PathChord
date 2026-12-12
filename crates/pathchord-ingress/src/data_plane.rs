@@ -3103,7 +3103,7 @@ impl IngressDataPlane {
             let started = Instant::now();
             let io = match timeout(
                 remaining,
-                adapter.connect(ConnectRequest {
+                adapter.connect_path(ConnectRequest {
                     destination: TransitEndpoint {
                         host: endpoint.host.clone(),
                         port: endpoint.port,
