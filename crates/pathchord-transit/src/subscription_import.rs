@@ -89,8 +89,10 @@ pub(super) fn sanitize_cached_metadata(config: &mut TransitProxyConfig) -> Optio
             .labels
             .keys()
             .any(|key| pathchord_policy::is_reserved_imported_namespace(key))
-        || (config.labels.contains_key("source.provider")
-            && !config.labels.contains_key("source.name"))
+        || !config
+            .labels
+            .get("source.name")
+            .is_some_and(|name| valid_display_name(name))
     {
         config.labels.clear();
         invalid.insert("labels".into());
@@ -137,7 +139,7 @@ impl Node {
         {
             self.invalid.insert("endpoint".to_owned());
         }
-        if validate_display_name(index, &self.name).is_err() {
+        if !valid_display_name(&self.name) {
             self.name = format!("node-{}", index + 1);
             self.invalid.insert("name".to_owned());
         }

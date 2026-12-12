@@ -2072,6 +2072,24 @@ async fn cached_nodes_cannot_supply_reserved_labels() {
     }
 }
 
+#[tokio::test]
+async fn cached_nodes_require_a_valid_display_name_before_provider_id_assignment() {
+    for provider in [false, true] {
+        for name in [None, Some("")] {
+            assert_cached_labels_rejected(|labels| {
+                if provider {
+                    labels.insert("source.provider".into(), "nested".into());
+                }
+                labels.remove("source.name");
+                if let Some(name) = name {
+                    labels.insert("source.name".into(), name.into());
+                }
+            })
+            .await;
+        }
+    }
+}
+
 async fn assert_cached_labels_rejected(mutate: impl FnOnce(&mut BTreeMap<String, String>)) {
     let directory = temp_directory("cache-labels");
     let mut config = config(SubscriptionSourceType::Clash);

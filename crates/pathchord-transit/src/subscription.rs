@@ -1989,15 +1989,8 @@ fn normalize(
     import::normalize(config, body, available_adapters)
 }
 
-fn validate_display_name(index: usize, name: &str) -> Result<(), SubscriptionError> {
-    if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
-        Err(SubscriptionError::InvalidNode {
-            index,
-            reason: "node name is invalid".into(),
-        })
-    } else {
-        Ok(())
-    }
+fn valid_display_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
 }
 
 fn valid_tags(tags: &BTreeSet<String>) -> bool {
