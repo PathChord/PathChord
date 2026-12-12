@@ -1,6 +1,6 @@
 use super::*;
 
-fn observation_test_plane() -> Arc<IngressDataPlane> {
+pub(super) fn observation_test_plane() -> Arc<IngressDataPlane> {
     let policy = pathchord_policy::ValidatedPolicySnapshot::new(
         Generation::new(1),
         PolicyConfig {
@@ -19,7 +19,7 @@ fn observation_test_plane() -> Arc<IngressDataPlane> {
     )
 }
 
-fn observation_test_control() -> Arc<tokio::sync::Mutex<LocalControlDispatcher>> {
+pub(super) fn observation_test_control() -> Arc<tokio::sync::Mutex<LocalControlDispatcher>> {
     Arc::new(tokio::sync::Mutex::new(
         LocalControlDispatcher::with_service(
             SystemProxyPlatform::current(),
@@ -49,7 +49,7 @@ fn test_probe() -> pathchord_ingress::TransitProbeObservation {
     }
 }
 
-struct ObservationFetcher;
+pub(super) struct ObservationFetcher;
 
 #[async_trait]
 impl pathchord_transit::SubscriptionFetcher for ObservationFetcher {
@@ -71,7 +71,7 @@ impl pathchord_transit::SubscriptionFetcher for ObservationFetcher {
     }
 }
 
-async fn observation_test_subscription()
+pub(super) async fn observation_test_subscription()
 -> (pathchord_policy::SubscriptionConfig, DynamicTransitSnapshot) {
     let subscription = pathchord_policy::SubscriptionConfig {
         id: pathchord_policy::SubscriptionId::new("provider"),
@@ -97,7 +97,7 @@ async fn observation_test_subscription()
     (subscription, manager.snapshot().clone())
 }
 
-async fn declare_subscription(
+pub(super) async fn declare_subscription(
     control: &Arc<tokio::sync::Mutex<LocalControlDispatcher>>,
     subscription: &pathchord_policy::SubscriptionConfig,
 ) -> u64 {

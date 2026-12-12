@@ -1,0 +1,717 @@
+//! Fetch and prepare sources independently. Only this owner can install a cache
+//! receipt or publish to the manager, data plane and control inventory.
+
+use super::*;
+use pathchord_ingress::{ControlError, SubscriptionRefreshState};
+use pathchord_policy::{SubscriptionConfig, SubscriptionId};
+use pathchord_transit::{CacheLoadOutcome, PreparedSubscriptionRefresh};
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::Instant;
+
+const MAX_PARALLEL_REFRESHES: usize = 4;
+
+struct SourceSchedule {
+    epoch: u64,
+    due: Instant,
+    retry_after: Option<Instant>,
+    running: Option<AbortHandle>,
+    release: bool,
+}
+
+impl SourceSchedule {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            due: Instant::now(),
+            retry_after: None,
+            running: None,
+            release: false,
+        }
+    }
+}
+
+impl Drop for SourceSchedule {
+    fn drop(&mut self) {
+        if let Some(task) = self.running.take() {
+            task.abort();
+        }
+    }
+}
+
+struct Refresh {
+    config: SubscriptionConfig,
+    epoch: u64,
+    candidate: Result<PreparedSubscriptionRefresh, RefreshOutcome>,
+}
+
+#[derive(Default)]
+struct Schedule {
+    initialized: bool,
+    sources: BTreeMap<SubscriptionId, SourceSchedule>,
+    jobs: JoinSet<Refresh>,
+    // Drain completion and registration can outlive a rejected SQLite write.
+    removed: BTreeSet<NodeId>,
+    synced_generation: Option<(u64, u64, u64)>,
+}
+
+impl SubscriptionWorker {
+    pub(super) async fn run(
+        mut self,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), ServiceError> {
+        cancellable_ingress_work(shutdown, self.drive())
+            .await
+            .unwrap_or(Ok(()))
+    }
+
+    async fn drive(&mut self) -> Result<(), ServiceError> {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut schedule = Schedule::default();
+        loop {
+            let completed = tokio::select! {
+                _ = tick.tick() => None,
+                Some(job) = schedule.jobs.join_next(), if !schedule.jobs.is_empty() => {
+                    match job {
+                        Ok(refresh) => Some(refresh),
+                        Err(error) if error.is_cancelled() => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            };
+            match self.advance(&mut schedule, completed).await {
+                Err(ServiceError::Control(ControlError::PersistenceUnavailable)) => {
+                    log_service_event(
+                        DiagnosticRole::Ingress,
+                        DiagnosticLevel::Warn,
+                        "subscription_storage_unavailable",
+                        Some("persistence_unavailable"),
+                    );
+                }
+                Err(ServiceError::Control(ControlError::ResourceLimit { .. })) => {
+                    log_service_event(
+                        DiagnosticRole::Ingress,
+                        DiagnosticLevel::Warn,
+                        "subscription_nodes_over_limit",
+                        Some("control_node_capacity"),
+                    );
+                }
+                result => result?,
+            }
+        }
+    }
+
+    async fn advance(
+        &mut self,
+        schedule: &mut Schedule,
+        completed: Option<Refresh>,
+    ) -> Result<(), ServiceError> {
+        if let Some(refresh) = completed
+            && let Some(source) = schedule.sources.get_mut(&refresh.config.id)
+            && source.epoch == refresh.epoch
+        {
+            source.running = None;
+            self.finish_refresh(source, refresh).await?;
+        }
+        if !self.reconcile(schedule).await? {
+            return Ok(());
+        }
+        self.publish(schedule).await?;
+        self.start_refreshes(schedule).await
+    }
+
+    async fn finish_refresh(
+        &mut self,
+        source: &mut SourceSchedule,
+        refresh: Refresh,
+    ) -> Result<(), ServiceError> {
+        let config = refresh.config;
+        let id = ControlSubscriptionId::new(config.id.as_str())?;
+        let mut dispatcher = self.control.lock().await;
+        // An unrelated edit may change global generation. Recheck the source
+        // epoch and complete spec, and validate capacity against the latest graph.
+        let current = dispatcher.service().current_snapshot();
+        if dispatcher.service().subscription_epoch(&id) != Some(refresh.epoch)
+            || current
+                .subscriptions
+                .get(&id)
+                .and_then(|s| s.spec.runtime_config().ok())
+                .as_ref()
+                != Some(&config)
+        {
+            return Ok(());
+        }
+        set_subscription_node_inventory(&mut self.manager, current.nodes.keys());
+        let result = commit_subscription_refresh(
+            &mut self.manager,
+            refresh.candidate,
+            refresh.epoch,
+            &mut dispatcher,
+            &id,
+            &self.data_plane,
+            &self.registry,
+            &self.protection,
+        )
+        .await;
+        if matches!(
+            result,
+            Err(ServiceError::Control(ControlError::PersistenceUnavailable))
+        ) {
+            source.retry_after =
+                Some(Instant::now() + Duration::from_secs(config.refresh.backoff_seconds));
+        }
+        let outcome = result?;
+        source.retry_after = None;
+        source.release |= matches!(outcome, RefreshOutcome::Published { .. });
+        source.due = Instant::now() + Duration::from_secs(config.refresh.interval_seconds);
+        Ok(())
+    }
+
+    async fn reconcile(&mut self, schedule: &mut Schedule) -> Result<bool, ServiceError> {
+        let dispatcher = self.control.lock().await;
+        let service = dispatcher.service();
+        let snapshot = service.current_snapshot();
+        let latest = snapshot
+            .subscriptions
+            .values()
+            .map(|s| s.spec.runtime_config())
+            .collect::<Result<Vec<_>, _>>()?;
+        let observations = service.observation_handle();
+        let mut changed = Vec::new();
+        for config in &latest {
+            let id = ControlSubscriptionId::new(config.id.as_str())?;
+            let epoch = service
+                .subscription_epoch(&id)
+                .expect("current subscription");
+            if let Some(known) = schedule.sources.get(&config.id) {
+                if known.epoch == epoch {
+                    continue;
+                }
+            } else if !schedule.initialized && self.configs.contains(config) {
+                // The initial cache was loaded before the control server started.
+                schedule
+                    .sources
+                    .insert(config.id.clone(), SourceSchedule::new(epoch));
+                continue;
+            }
+            changed.push((id, config, epoch));
+        }
+        schedule.initialized = true;
+        if changed.is_empty() && self.configs == latest {
+            return Ok(true);
+        }
+        let snapshot = snapshot.clone();
+        drop(dispatcher);
+
+        self.protection.subscriptions(&latest);
+        self.manager.reconcile(&latest);
+        set_subscription_node_inventory(&mut self.manager, snapshot.nodes.keys());
+        for config in &self.configs {
+            if !latest.iter().any(|item| item.id == config.id) {
+                schedule.sources.remove(&config.id);
+                observations.remove_subscription_runtime(&ControlSubscriptionId::new(
+                    config.id.as_str(),
+                )?)?;
+            }
+        }
+        // Record the graph we reconciled before awaiting cache I/O. A stale
+        // read may end this pass at any point. Missing schedule entries force
+        // a retry even if the control graph returns to its original value.
+        self.configs.clone_from(&latest);
+        for (id, config, epoch) in changed {
+            let mut source = SourceSchedule::new(epoch);
+            source.release =
+                config.enabled && config.source.source_type == SubscriptionSourceType::Static;
+            // Invalidate in-flight work even if two edits restored the same spec.
+            schedule.sources.remove(&config.id);
+            let receipt = snapshot.subscriptions[&id].cache_commit();
+            let loaded = self.manager.load_cache_with_commit(config, receipt).await;
+            let mut dispatcher = self.control.lock().await;
+            let current = dispatcher.service().current_snapshot();
+            if dispatcher.service().subscription_epoch(&id) != Some(epoch)
+                || !current.subscriptions.get(&id).is_some_and(|state| {
+                    state.spec.runtime_config().ok().as_ref() == Some(config)
+                        && state.cache_commit() == receipt
+                })
+            {
+                // The cache reader has already installed a candidate in its
+                // private manager. Retire that candidate before the next pass
+                // even if an identical source is immediately re-created.
+                let mut remaining = latest.clone();
+                remaining.retain(|item| item.id != config.id);
+                self.manager.reconcile(&remaining);
+                return Ok(false);
+            }
+            if matches!(loaded, Ok(CacheLoadOutcome::Loaded { .. })) {
+                dispatcher
+                    .service_mut()
+                    .set_subscription_cache_metadata(&id, BTreeMap::new())?;
+                source.release = true;
+            } else if let Some(code) = cache_rejection(&loaded) {
+                dispatcher.service_mut().set_subscription_cache_metadata(
+                    &id,
+                    BTreeMap::from([("cache_diagnostic".to_owned(), code.to_owned())]),
+                )?;
+            }
+            schedule.sources.insert(config.id.clone(), source);
+        }
+        Ok(true)
+    }
+
+    async fn start_refreshes(&self, schedule: &mut Schedule) -> Result<(), ServiceError> {
+        let dispatcher = self.control.lock().await;
+        let snapshot = dispatcher.service().current_snapshot();
+        let now = Instant::now();
+        let mut ready = Vec::new();
+        for config in &self.configs {
+            let id = ControlSubscriptionId::new(config.id.as_str())?;
+            let source = &schedule.sources[&config.id];
+            if !config.enabled
+                || config.source.source_type == SubscriptionSourceType::Static
+                || source.running.is_some()
+                || source.retry_after.is_some_and(|deadline| now < deadline)
+                || dispatcher.service().subscription_epoch(&id) != Some(source.epoch)
+            {
+                continue;
+            }
+            let queued =
+                snapshot.subscriptions[&id].refresh_state == SubscriptionRefreshState::Queued;
+            if queued || now >= source.due {
+                ready.push((!queued, source.due, config));
+            }
+        }
+        drop(dispatcher);
+        ready.sort_by_key(|(automatic, due, _)| (*automatic, *due));
+        for (_, _, config) in ready
+            .into_iter()
+            .take(MAX_PARALLEL_REFRESHES.saturating_sub(schedule.jobs.len()))
+        {
+            let source = schedule
+                .sources
+                .get_mut(&config.id)
+                .expect("scheduled source");
+            let config = config.clone();
+            let epoch = source.epoch;
+            let work =
+                self.manager
+                    .prepare_source_refresh(config.clone(), epoch, self.registry.clone());
+            source.running = Some(schedule.jobs.spawn(async move {
+                Refresh {
+                    config,
+                    epoch,
+                    candidate: work.await,
+                }
+            }));
+        }
+        Ok(())
+    }
+
+    async fn publish(&mut self, schedule: &mut Schedule) -> Result<(), ServiceError> {
+        let mut completed = BTreeSet::new();
+        for node in self
+            .manager
+            .snapshot()
+            .nodes
+            .values()
+            .filter(|node| node.state == DynamicNodeState::Draining)
+        {
+            let id = &node.config.id;
+            self.data_plane.drain_transit(id).await;
+            if !self.data_plane.transit_in_use(id).await {
+                completed.insert(id.clone());
+            }
+        }
+        if !completed.is_empty() {
+            self.manager.complete_draining(&completed);
+            for id in completed {
+                self.data_plane.remove_dynamic_transit(&id).await;
+                if !self.manager.snapshot().nodes.contains_key(&id) {
+                    schedule.removed.insert(NodeId::new(id.as_str())?);
+                }
+            }
+        }
+
+        // Normal refreshes are already prepared off the critical path. Cache
+        // restores and promotions after drain may still need an adapter.
+        let prepared = if self
+            .manager
+            .snapshot()
+            .nodes
+            .values()
+            .any(|n| n.state == DynamicNodeState::Pending)
+        {
+            Some(
+                self.manager
+                    .snapshot()
+                    .prepare_adapters(self.registry.as_ref())
+                    .await,
+            )
+        } else {
+            None
+        };
+        let mut dispatcher = self.control.lock().await;
+        let current = dispatcher.service().current_snapshot();
+        if current.subscriptions.len() != schedule.sources.len()
+            || current.subscriptions.keys().any(|id| {
+                schedule
+                    .sources
+                    .get(&SubscriptionId::new(id.as_str()))
+                    .map(|schedule| schedule.epoch)
+                    != dispatcher.service().subscription_epoch(id)
+            })
+        {
+            // Pending admissions and release intents survive this pass.
+            return Ok(());
+        }
+        schedule.removed.retain(|id| {
+            !self
+                .manager
+                .snapshot()
+                .nodes
+                .contains_key(&pathchord_policy::TransitProxyId::new(id.as_str()))
+        });
+        dispatcher
+            .service_mut()
+            .remove_nodes(schedule.removed.iter().cloned())?;
+        schedule.removed.clear();
+        if let Some(prepared) = prepared {
+            self.manager.commit_prepared_adapters(prepared)?;
+        }
+        let mut published = self.dynamic_snapshot.write().await;
+        if published.generation != self.manager.snapshot().generation
+            || schedule.sources.values().any(|s| s.release)
+        {
+            self.protection.adapters(self.manager.snapshot());
+            let changed: BTreeSet<_> = self
+                .manager
+                .snapshot()
+                .changed_nodes(&published)
+                .cloned()
+                .collect();
+            let release = schedule
+                .sources
+                .iter()
+                .filter(|(_, source)| source.release)
+                .map(|(id, _)| id.clone())
+                .collect();
+            self.adapter_diagnostics.retain(|id, _| {
+                self.manager.snapshot().nodes.contains_key(id) && !changed.contains(id)
+            });
+            self.adapter_diagnostics.extend(
+                self.data_plane
+                    .publish_subscription_nodes(
+                        &mut self.manager,
+                        changed,
+                        &release,
+                        dispatcher.service(),
+                    )
+                    .await,
+            );
+            for source in schedule.sources.values_mut() {
+                source.release = false;
+            }
+            *published = self.manager.snapshot().clone();
+        }
+        let generation = dispatcher.service().current_snapshot().generation;
+        let synced = (
+            generation,
+            published.generation,
+            self.data_plane.policy_generation(),
+        );
+        drop(published);
+        if schedule.synced_generation != Some(synced) {
+            let policy = self.reload.snapshot()?.config;
+            sync_control_nodes_locked(
+                &mut dispatcher,
+                &policy,
+                self.manager.snapshot(),
+                &self.adapter_diagnostics,
+                &self.configs,
+                generation,
+            )?;
+            schedule.synced_generation = Some(synced);
+        }
+        let observations = dispatcher.service().observation_handle();
+        let mut counts = BTreeMap::new();
+        for node in self
+            .manager
+            .snapshot()
+            .nodes
+            .values()
+            .filter(|n| n.state != DynamicNodeState::Draining)
+        {
+            *counts.entry(&node.source_subscription).or_insert(0) += 1;
+        }
+        for config in &self.configs {
+            let count = counts.get(&config.id).copied().unwrap_or(0);
+            let next = (config.enabled
+                && config.source.source_type != SubscriptionSourceType::Static)
+                .then(|| {
+                    let due = schedule.sources[&config.id].due;
+                    let wait = due.saturating_duration_since(Instant::now());
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .saturating_add(wait)
+                        .as_millis()
+                        .min(u128::from(u64::MAX)) as u64
+                });
+            observations.set_subscription_runtime(
+                ControlSubscriptionId::new(config.id.as_str())?,
+                next,
+                count,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node_observation_tests::{
+        ObservationFetcher, declare_subscription, observation_test_control, observation_test_plane,
+        observation_test_subscription,
+    };
+    use pathchord_core::RequestId;
+    use pathchord_ingress::NodeAdminPatch;
+
+    async fn fixture(directory: &std::path::Path) -> SubscriptionWorker {
+        let (mut source, _) = observation_test_subscription().await;
+        source.cache = Some(pathchord_policy::SubscriptionCache {
+            path: "source.json".into(),
+            max_age_seconds: 3600,
+        });
+        let control = observation_test_control();
+        declare_subscription(&control, &source).await;
+        let mut manager = SubscriptionManager::new(
+            Arc::new(ObservationFetcher),
+            directory,
+            BTreeSet::from(["http".into()]),
+        );
+        manager.reconcile(std::slice::from_ref(&source));
+        SubscriptionWorker {
+            manager,
+            configs: vec![source],
+            control,
+            data_plane: observation_test_plane(),
+            adapter_diagnostics: BTreeMap::new(),
+            registry: Arc::new(AdapterRegistry::native(
+                Arc::new(FileTransitCredentialProvider::new(directory).unwrap()),
+                Duration::from_secs(1),
+            )),
+            reload: ConfigReloadHandle::from_yaml(
+                include_str!("../../../examples/ingress-direct.yaml"),
+                1,
+            )
+            .unwrap(),
+            protection: EndpointProtection::new(&PolicyConfig::default()),
+            dynamic_snapshot: Arc::new(tokio::sync::RwLock::new(DynamicTransitSnapshot::default())),
+        }
+    }
+
+    fn directory(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "pathchord-subscription-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn delete_while_cache_read_is_pending_discards_stale_results_and_keeps_worker_running() {
+        // Hold the sole blocking executor so cache metadata cannot finish
+        // before deletion. No timing assumptions about the disk are needed.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = directory("delete");
+                let mut worker = fixture(&dir).await;
+                let config = worker.configs.pop().unwrap();
+                assert!(matches!(
+                    worker.manager.refresh(&config).await,
+                    RefreshOutcome::Published { .. }
+                ));
+                let mut schedule = Schedule::default();
+                let control = Arc::clone(&worker.control);
+                let id = ControlSubscriptionId::new(config.id.as_str()).unwrap();
+                let (release, hold) = tokio::sync::oneshot::channel::<()>();
+                let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
+                {
+                    let mut reading = std::pin::pin!(worker.reconcile(&mut schedule));
+                    std::future::poll_fn(|cx| {
+                        assert!(reading.as_mut().poll(cx).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                    let mut dispatcher = control.lock().await;
+                    let generation = dispatcher.service().current_snapshot().generation;
+                    dispatcher
+                        .service_mut()
+                        .delete_subscription("test", RequestId::new(1), generation, &id)
+                        .unwrap();
+                    drop(dispatcher);
+                    release.send(()).unwrap();
+                    blocker.await.unwrap().unwrap();
+                    assert!(!reading.await.unwrap());
+                }
+                worker.advance(&mut schedule, None).await.unwrap();
+                assert!(worker.manager.snapshot().nodes.is_empty());
+                assert!(worker.dynamic_snapshot.read().await.nodes.is_empty());
+                assert!(schedule.sources.is_empty());
+                assert!(
+                    control
+                        .lock()
+                        .await
+                        .service()
+                        .snapshot()
+                        .subscriptions
+                        .is_empty()
+                );
+                std::fs::remove_dir_all(dir).unwrap();
+            });
+    }
+
+    #[tokio::test]
+    async fn unrelated_edits_during_fetch_and_after_commit_preserve_source_publication() {
+        let dir = directory("patch");
+        let mut worker = fixture(&dir).await;
+        let mut schedule = Schedule::default();
+        worker.reconcile(&mut schedule).await.unwrap();
+        let config = worker.configs[0].clone();
+        let id = ControlSubscriptionId::new(config.id.as_str()).unwrap();
+        let source = schedule.sources.get_mut(&config.id).unwrap();
+        let epoch = source.epoch;
+        let candidate = worker
+            .manager
+            .prepare_source_refresh(config.clone(), epoch, worker.registry.clone())
+            .await;
+        let control = Arc::clone(&worker.control);
+        let unrelated = NodeId::new("unrelated").unwrap();
+        control
+            .lock()
+            .await
+            .service_mut()
+            .add_node(unrelated.clone())
+            .unwrap();
+        let patch = async |n| {
+            let mut dispatcher = control.lock().await;
+            let generation = dispatcher.service().current_snapshot().generation;
+            dispatcher
+                .service_mut()
+                .patch_node(
+                    "test",
+                    RequestId::new(n),
+                    unrelated.clone(),
+                    generation,
+                    NodeAdminPatch {
+                        add_tags: BTreeSet::from([format!("tag-{n}")]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        };
+        patch(1).await;
+        worker
+            .finish_refresh(
+                source,
+                Refresh {
+                    config,
+                    epoch,
+                    candidate,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            control.lock().await.service().snapshot().subscriptions[&id].revision,
+            1
+        );
+        patch(2).await;
+        worker.publish(&mut schedule).await.unwrap();
+        let snapshot = control.lock().await.service().snapshot();
+        assert_eq!(snapshot.subscriptions[&id].revision, 1);
+        assert_eq!(snapshot.nodes[&unrelated].tags.len(), 2);
+        assert_eq!(
+            worker
+                .dynamic_snapshot
+                .read()
+                .await
+                .selectable_nodes()
+                .count(),
+            1
+        );
+        assert_eq!(worker.data_plane.transit_observations().await.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rapid_reenable_rejects_the_pre_disable_job_and_reschedules_even_with_unchanged_spec() {
+        let dir = directory("epoch");
+        let mut worker = fixture(&dir).await;
+        let mut schedule = Schedule::default();
+        worker.reconcile(&mut schedule).await.unwrap();
+        let config = worker.configs[0].clone();
+        let id = ControlSubscriptionId::new(config.id.as_str()).unwrap();
+        let source = schedule.sources.get_mut(&config.id).unwrap();
+        source.due = Instant::now() + Duration::from_secs(3600);
+        let epoch = source.epoch;
+        let candidate = worker
+            .manager
+            .prepare_source_refresh(config.clone(), epoch, worker.registry.clone())
+            .await;
+        let mut dispatcher = worker.control.lock().await;
+        for (n, enabled) in [(1, false), (2, true)] {
+            let generation = dispatcher.service().current_snapshot().generation;
+            dispatcher
+                .service_mut()
+                .set_subscription_enabled("test", RequestId::new(n), generation, &id, enabled)
+                .unwrap();
+        }
+        drop(dispatcher);
+        worker
+            .advance(
+                &mut schedule,
+                Some(Refresh {
+                    config,
+                    epoch,
+                    candidate,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            worker
+                .control
+                .lock()
+                .await
+                .service()
+                .snapshot()
+                .subscriptions[&id]
+                .revision,
+            0
+        );
+        assert_eq!(schedule.jobs.len(), 1);
+        let fresh = schedule.jobs.join_next().await.unwrap().unwrap();
+        assert!(fresh.epoch > epoch);
+        worker.advance(&mut schedule, Some(fresh)).await.unwrap();
+        assert_eq!(
+            worker
+                .dynamic_snapshot
+                .read()
+                .await
+                .selectable_nodes()
+                .count(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

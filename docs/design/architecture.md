@@ -243,6 +243,11 @@ coordinates both file replacements with configuration readers and recovers an
 interrupted edit before the next load. Runtime publication stays with the
 daemon. Egress authorization remains a control operation on the Egress host.
 
+Subscription work is scheduled independently per source. Lifecycle changes
+invalidate stale work even if the final configuration has the same values.
+Cache receipts and admission are separate checks. Administrator preferences
+follow stable provider ownership. Only local policy may choose direct routing.
+
 ## 12. Service artifacts
 
 PathChord publishes three executables in one versioned release bundle:

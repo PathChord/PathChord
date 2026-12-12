@@ -332,6 +332,19 @@ empty list deliberately disables trust anchors, and `insecure: true` is the
 only certificate-verification bypass. Invalid, oversized, directory, or bad
 symlink sources reject the node instead of downgrading its transport.
 
+## Check subscription eligibility
+
+Use a local `ProxyRule` with `proxy: direct` for an intentional direct route,
+or a local `TransitProxy` with `protocol: direct` for a Path to Egress.
+A subscription cannot grant direct access. Check node diagnostics if the
+provider includes direct entries or exceeds a TLS option limit.
+
+On refresh or cache restore, a long node name that used to lose its provider
+suffix may receive a new ID. Verify the source and endpoint before reapplying
+administrator tags or labels to that ID. Changing a subscription's lifecycle
+invalidates its pending work. Re-enabling it schedules validation automatically.
+Check that the node is eligible before testing the route.
+
 ## Reload configuration and handle failures
 
 The service watches additions, edits, removals, and renames in a selected resource directory and validates the entire candidate before publishing it. Atomic file replacement is supported. If parsing, graph validation, rule compilation, persistence, or cache writing fails, the last successful configuration remains active; inspect structured status for the failure, fix the candidate, and let it reload.

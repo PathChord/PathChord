@@ -831,311 +831,7 @@ struct SubscriptionWorker {
     dynamic_snapshot: Arc<tokio::sync::RwLock<DynamicTransitSnapshot>>,
 }
 
-impl SubscriptionWorker {
-    async fn run(
-        self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<(), ServiceError> {
-        let mut manager = self.manager;
-        let mut configs = self.configs;
-        let registry = self.registry;
-        let data_plane = self.data_plane;
-        let control = self.control;
-        let reload = self.reload;
-        let protection = self.protection;
-        let dynamic_snapshot = self.dynamic_snapshot;
-        let mut adapter_diagnostics = self.adapter_diagnostics;
-        let mut inventory_generation = None;
-        let mut due: BTreeMap<_, _> = configs
-            .iter()
-            .map(|config| (config.id.clone(), tokio::time::Instant::now()))
-            .collect();
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        return Ok(());
-                    }
-                }
-                _ = tick.tick() => {
-                    let mut tick_shutdown = shutdown.clone();
-                    let mut storage_backoff = None;
-                    let work = async {
-                    let mut refreshed = false;
-                    let mut releasable = BTreeSet::new();
-                    let snapshot = control.lock().await.service().snapshot();
-                    let mut observed_generation = snapshot.generation;
-                    let latest = snapshot.subscriptions.values()
-                        .map(|state| state.spec.runtime_config())
-                        .collect::<Result<Vec<_>, _>>()?;
-                    if inventory_generation != Some(observed_generation) {
-                        set_subscription_node_inventory(&mut manager, snapshot.nodes.keys());
-                        inventory_generation = Some(observed_generation);
-                    }
-                    if latest != configs {
-                        protection.subscriptions(&latest);
-                        let changed_ids: BTreeSet<_> = latest.iter()
-                            .filter(|next| configs.iter().find(|old| old.id == next.id) != Some(*next))
-                            .map(|config| config.id.clone())
-                            .collect();
-                        let previous_ids: BTreeSet<_> =
-                            configs.iter().map(|config| config.id.clone()).collect();
-                        let next_ids: BTreeSet<_> = latest.iter().map(|config| config.id.clone()).collect();
-                        manager.reconcile(&latest);
-                        let observations = control.lock().await.service().observation_handle();
-                        for id in previous_ids.difference(&next_ids) {
-                            observations.remove_subscription_runtime(&ControlSubscriptionId::new(id.as_str())?)?;
-                        }
-                        for config in &latest {
-                            if changed_ids.contains(&config.id) {
-                                let control_id = ControlSubscriptionId::new(config.id.as_str())?;
-                                let receipt = snapshot.subscriptions[&control_id].cache_commit();
-                                match manager.load_cache_with_commit(config, receipt).await {
-                                    Ok(pathchord_transit::CacheLoadOutcome::Loaded { .. }) => {
-                                        releasable.insert(config.id.clone());
-                                        let mut dispatcher = control.lock().await;
-                                        dispatcher.service_mut().set_subscription_cache_metadata(
-                                            &control_id,
-                                            BTreeMap::new(),
-                                        )?;
-                                        observed_generation = dispatcher.service().snapshot().generation;
-                                    }
-                                    outcome => {
-                                        let Some(code) = cache_rejection(&outcome) else {continue;};
-                                        let mut dispatcher = control.lock().await;
-                                        dispatcher.service_mut().set_subscription_cache_metadata(
-                                            &control_id,
-                                            BTreeMap::from([("cache_diagnostic".to_owned(), code.to_owned())]),
-                                        )?;
-                                        observed_generation = dispatcher.service().snapshot().generation;
-                                    }
-                                }
-                            }
-                        }
-                        configs = latest;
-                        refreshed = true;
-                        due.retain(|id, _| configs.iter().any(|config| &config.id == id));
-                        for config in &configs {
-                            if changed_ids.contains(&config.id) {
-                                due.insert(config.id.clone(), tokio::time::Instant::now());
-                            } else {
-                                due.entry(config.id.clone()).or_insert_with(tokio::time::Instant::now);
-                            }
-                        }
-                    }
-                    let now = tokio::time::Instant::now();
-                    loop {
-                        let requested = control.lock().await.service().next_queued_subscription_refresh();
-                        let Some(requested) = requested else { break; };
-                        let config = configs
-                            .iter()
-                            .find(|config| config.id.as_str() == requested.as_str());
-                        let Some(config) = config else { return Ok(()); };
-                        let Some(candidate) = cancellable_subscription_refresh(
-                            &manager, config, observed_generation, &mut tick_shutdown,
-                        ).await else { return Ok(()); };
-                        let mut dispatcher = control.lock().await;
-                        let current = dispatcher.service().snapshot();
-                        if current.generation != observed_generation
-                            || current.subscriptions.get(&requested)
-                                .and_then(|state| state.spec.runtime_config().ok()).as_ref() != Some(config)
-                        {
-                            return Ok(());
-                        }
-                        let result = commit_subscription_refresh(
-                            &mut manager, candidate, observed_generation, &mut dispatcher, &requested, &data_plane, &registry, &protection,
-                        ).await;
-                        let Some(outcome) = refresh_result(result, config, &mut storage_backoff)? else {
-                            refreshed = true;
-                            break;
-                        };
-                        observed_generation = dispatcher.service().snapshot().generation;
-                        if matches!(outcome, RefreshOutcome::Published { .. }) { releasable.insert(config.id.clone()); }
-                        drop(dispatcher);
-                        refreshed = true;
-                    }
-                    for config in &configs {
-                        if storage_backoff.is_some() { break; }
-                        if !config.enabled
-                            || config.source.source_type == SubscriptionSourceType::Static
-                        {
-                            continue;
-                        }
-                        let Some(next) = due.get_mut(&config.id) else {
-                            continue;
-                        };
-                        if now < *next {
-                            continue;
-                        }
-                        let Some(candidate) = cancellable_subscription_refresh(
-                            &manager, config, observed_generation, &mut tick_shutdown,
-                        ).await else { return Ok(()); };
-                        let control_id = ControlSubscriptionId::new(config.id.as_str())?;
-                        let mut dispatcher = control.lock().await;
-                        let current = dispatcher.service().snapshot();
-                        if current.generation != observed_generation
-                            || current.subscriptions.get(&control_id)
-                                .and_then(|state| state.spec.runtime_config().ok()).as_ref() != Some(config)
-                        {
-                            return Ok(());
-                        }
-                        let result = commit_subscription_refresh(
-                            &mut manager, candidate, observed_generation, &mut dispatcher, &control_id, &data_plane, &registry, &protection,
-                        ).await;
-                        let Some(outcome) = refresh_result(result, config, &mut storage_backoff)? else {
-                            refreshed = true;
-                            break;
-                        };
-                        observed_generation = dispatcher.service().snapshot().generation;
-                        if matches!(outcome, RefreshOutcome::Published { .. }) { releasable.insert(config.id.clone()); }
-                        drop(dispatcher);
-                        *next = now + Duration::from_secs(config.refresh.interval_seconds);
-                        refreshed = true;
-                    }
-                    let draining: Vec<_> = manager
-                        .snapshot()
-                        .nodes
-                        .values()
-                        .filter(|node| node.state == DynamicNodeState::Draining)
-                        .map(|node| node.config.id.clone())
-                        .collect();
-                    for id in &draining {
-                        data_plane.drain_transit(id).await;
-                    }
-                    let mut completed = BTreeSet::new();
-                    for id in draining {
-                        if !data_plane.transit_in_use(&id).await {
-                            completed.insert(id);
-                        }
-                    }
-                    if !completed.is_empty() {
-                        let mut dispatcher = control.lock().await;
-                        let current = dispatcher.service().snapshot();
-                        let current_configs = current.subscriptions.values()
-                            .map(|state| state.spec.runtime_config())
-                            .collect::<Result<Vec<_>, _>>()?;
-                        if current.generation != observed_generation || current_configs != configs {
-                            return Ok(());
-                        }
-                        manager.complete_draining(&completed);
-                        for id in &completed {
-                            data_plane.remove_dynamic_transit(id).await;
-                            // A new-source candidate may take over this ID as
-                            // soon as the old Path has drained. Preserve its
-                            // administrator metadata while replacing the adapter.
-                            if !manager.snapshot().nodes.contains_key(id) {
-                                let id = NodeId::new(id.as_str())?;
-                                dispatcher.service().observation_handle().remove_node_metadata(&id)?;
-                                dispatcher.service_mut().remove_node(&id)?;
-                            }
-                        }
-                        observed_generation = dispatcher.service().snapshot().generation;
-                        refreshed = true;
-                    }
-                    if refreshed {
-                        let prepared = manager.snapshot().prepare_adapters(registry.as_ref()).await;
-                        let dispatcher = control.lock().await;
-                        let current = dispatcher.service().snapshot();
-                        let current_configs = current.subscriptions.values()
-                            .map(|state| state.spec.runtime_config())
-                            .collect::<Result<Vec<_>, _>>()?;
-                        if current.generation != observed_generation || current_configs != configs {
-                            return Ok(());
-                        }
-                        if manager.commit_prepared_adapters(prepared).is_err() { return Ok(()); }
-                        protection.adapters(manager.snapshot());
-                        let mut published = dynamic_snapshot.write().await;
-                        let mut changed: BTreeSet<_> = manager.snapshot().changed_nodes(&published).cloned().collect();
-                        for id in &releasable {
-                            if data_plane.allow_subscription_after_refresh(id.as_str()).await {
-                                changed.extend(manager.snapshot().nodes.iter()
-                                    .filter(|(_, node)| &node.source_subscription == id)
-                                    .map(|(id, _)| id.clone()));
-                            }
-                        }
-                        adapter_diagnostics.retain(|id, _| manager.snapshot().nodes.contains_key(id) && !changed.contains(id));
-                        adapter_diagnostics.extend(publish_dynamic_nodes(data_plane.as_ref(), &mut manager, changed, dispatcher.service()).await);
-                        *published = manager.snapshot().clone();
-                        drop(published);
-                        drop(dispatcher);
-                    }
-                    let policy = reload.snapshot()?.config;
-                    if let Err(error) = sync_control_nodes(
-                        &control,
-                        &policy,
-                        manager.snapshot(),
-                        &adapter_diagnostics,
-                        &configs,
-                        observed_generation,
-                    )
-                    .await
-                    {
-                        if matches!(
-                            error,
-                            ServiceError::Control(pathchord_ingress::ControlError::ResourceLimit { .. })
-                        ) {
-                            log_service_event(
-                                DiagnosticRole::Ingress,
-                                DiagnosticLevel::Warn,
-                                "subscription_nodes_over_limit",
-                                Some("control_node_capacity"),
-                            );
-                            return Ok::<(), ServiceError>(());
-                        }
-                        return Err(error);
-                    }
-                    let observations = control.lock().await.service().observation_handle();
-                    for config in &configs {
-                        let count = manager.snapshot().nodes.values().filter(|node| {
-                            node.state != DynamicNodeState::Draining
-                                && node.config.source.as_ref().is_some_and(|source| source.subscription == config.id.as_str())
-                        }).count();
-                        let next = if config.enabled && config.source.source_type != SubscriptionSourceType::Static {
-                            due.get(&config.id).map(|deadline| {
-                                let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
-                                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default().saturating_add(wait).as_millis().min(u128::from(u64::MAX)) as u64
-                            })
-                        } else { None };
-                        observations.set_subscription_runtime(ControlSubscriptionId::new(config.id.as_str())?, next, count)?;
-                    }
-                    Ok::<(), ServiceError>(())
-                    };
-                    match cancellable_ingress_work(shutdown.clone(), work).await {
-                        Some(Err(ServiceError::Control(pathchord_ingress::ControlError::PersistenceUnavailable))) => {
-                            storage_backoff.get_or_insert(Duration::from_secs(1));
-                        }
-                        Some(result) => result?,
-                        None => return Ok(()),
-                    }
-                    if let Some(delay) = storage_backoff {
-                        log_service_event(DiagnosticRole::Ingress, DiagnosticLevel::Warn,
-                            "subscription_storage_unavailable", Some("persistence_unavailable"));
-                        tick.reset_after(delay);
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Both automatic and explicitly queued refreshes share the durable store.
-// Keep the queue entry on a rejected write and retry after the source backoff.
-fn refresh_result(
-    result: Result<RefreshOutcome, ServiceError>,
-    config: &pathchord_policy::SubscriptionConfig,
-    storage_backoff: &mut Option<Duration>,
-) -> Result<Option<RefreshOutcome>, ServiceError> {
-    match result {
-        Err(ServiceError::Control(pathchord_ingress::ControlError::PersistenceUnavailable)) => {
-            *storage_backoff = Some(Duration::from_secs(config.refresh.backoff_seconds));
-            Ok(None)
-        }
-        other => other.map(Some),
-    }
-}
+mod subscriptions;
 
 async fn cancellable_ingress_work<T>(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
@@ -1152,18 +848,6 @@ async fn cancellable_ingress_work<T>(
         }
     };
     tokio::select! { result = work => Some(result), () = cancelled => None }
-}
-
-async fn cancellable_subscription_refresh(
-    manager: &SubscriptionManager,
-    config: &pathchord_policy::SubscriptionConfig,
-    generation: u64,
-    shutdown: &mut tokio::sync::watch::Receiver<bool>,
-) -> Option<Result<pathchord_transit::PreparedSubscriptionRefresh, RefreshOutcome>> {
-    tokio::select! {
-        _ = shutdown.changed() => None,
-        outcome = manager.prepare_refresh(config, generation) => Some(outcome),
-    }
 }
 
 fn set_subscription_node_inventory<'a>(
@@ -1504,6 +1188,27 @@ async fn sync_control_nodes(
     expected_generation: u64,
 ) -> Result<(), ServiceError> {
     let mut dispatcher = control.lock().await;
+    sync_control_nodes_locked(
+        &mut dispatcher,
+        policy,
+        snapshot,
+        adapter_diagnostics,
+        subscriptions,
+        expected_generation,
+    )
+}
+
+fn sync_control_nodes_locked(
+    dispatcher: &mut LocalControlDispatcher,
+    policy: &PolicyConfig,
+    snapshot: &DynamicTransitSnapshot,
+    adapter_diagnostics: &BTreeMap<
+        pathchord_policy::TransitProxyId,
+        pathchord_transit::NodeDiagnostic,
+    >,
+    subscriptions: &[pathchord_policy::SubscriptionConfig],
+    expected_generation: u64,
+) -> Result<(), ServiceError> {
     let control_snapshot = dispatcher.service().snapshot();
     if control_snapshot.generation != expected_generation {
         return Ok(());

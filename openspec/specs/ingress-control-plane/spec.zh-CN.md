@@ -142,6 +142,20 @@ Unix 控制服务 SHALL 将控制 socket 权限设为 `0660`，其生命周期�
 - **WHEN** `pathchord` 组外的非特权操作者尝试连接 Unix 软件包的控制 socket
 - **THEN** 操作系统拒绝访问。
 
+### Requirement: Independent subscription publication
+
+Ingress SHALL 立即阻止选择已删除或禁用的来源，重新验证再次启用的来源，并在无关编辑发生时保留待发布工作。每个准备就绪的来源 SHALL 独立于其他抓取操作发布。已移除的静态节点 SHALL 退出活动名录并释放容量。
+
+#### Scenario: A subscription changes during asynchronous work
+
+- **WHEN** 加载缓存时来源被删除
+- **THEN** 丢弃过期结果，守护进程继续处理其他流量
+
+#### Scenario: An edit overlaps publication
+
+- **WHEN** 准备已启用的订阅时节点编辑改变了控制代次
+- **THEN** worker 重新校验并发布当前来源，无需手动刷新
+
 ## Detailed contract
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
@@ -202,6 +216,17 @@ Transit Proxy 或 Egress 数据 Path 访问。非 loopback 绑定还必须显式
 
 `observed_generation` 是响应采集时的观测提供器代次；资源还会暴露其拥有者的 `generation`
 或 `revision`。变更前置条件使用明确的 scope/value 对象，不得从整数猜测作用域。
+
+### 订阅生命周期与节点名录
+
+异步读取缓存和准备适配器之后，worker MUST 核对来源身份和生命周期。
+禁用再启用或删除再创建后，配置值相同不足以证明是同一生命周期。
+丢弃过期结果时不得终止 Ingress。来源重新启用后 MUST 安排验证，无需等待原有的周期截止时间。
+无关的元数据编辑 MUST NOT 丢失待发布工作。成功的缓存回执记录已持久化的刷新进度。
+只有当前来源中准备就绪的适配器可以接收新流量。
+
+按集合核对声明式节点。先释放已移除声明的容量，再检查新增节点。保留其他动态节点的元数据。
+每批节点名录变更与相应的逐节点审计记录一起提交。
 
 ### 资源模型和查询
 

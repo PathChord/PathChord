@@ -143,6 +143,20 @@ The Unix control server SHALL set its control socket mode to `0660` and keep its
 - **WHEN** an unprivileged operator outside the `pathchord` group attempts to connect to the packaged Unix control socket
 - **THEN** the operating system denies access.
 
+### Requirement: Independent subscription publication
+
+Ingress SHALL fence deleted or disabled sources immediately, revalidate re-enabled sources, and retain pending publication across unrelated edits. Each ready source SHALL publish independently of other fetches. Removed static nodes SHALL leave the live inventory and release capacity.
+
+#### Scenario: A subscription changes during asynchronous work
+
+- **WHEN** the source is deleted while its cache is loading
+- **THEN** the stale result is discarded and the daemon continues serving other traffic
+
+#### Scenario: An edit overlaps publication
+
+- **WHEN** a node edit changes the control generation while an enabled subscription is prepared
+- **THEN** the worker revalidates and publishes the current source without requiring a manual refresh
+
 ## Detailed contract
 
 This document defines the local control plane used to operate Ingress and the
@@ -213,6 +227,20 @@ typed `error` object with `code`, safe `message`, and typed `details`:
 response. Resources expose their owning `generation` or `revision` as well.
 Mutation preconditions use the explicit scope/value object and never infer a
 scope from an integer.
+
+### Subscription lifecycle and inventory
+
+The worker MUST check source identity and lifecycle after asynchronous cache
+reads and preparation. Equal configuration values alone do not establish
+continuity after disable and enable or deletion and recreation. Discard stale
+results without terminating Ingress. A re-enabled source MUST be scheduled
+for validation without waiting for its former periodic deadline. An unrelated
+metadata edit MUST NOT lose pending publication. A successful cache receipt
+records durable refresh progress. Only prepared current adapters may admit flows.
+
+Reconcile the declared inventory as a set. Removed declarations release
+capacity before additions are checked. Preserve unrelated dynamic node
+metadata. Commit each batch of inventory changes with its per-node audit records.
 
 ### Resource model and queries
 

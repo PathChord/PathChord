@@ -1575,6 +1575,9 @@ pub struct IngressControlService {
     started: std::time::Instant,
     snapshot: IngressControlSnapshot,
     declarative_nodes: BTreeSet<NodeId>,
+    // Per-source epochs fence async work, including disable/enable or delete/create
+    // pairs whose final spec is byte-for-byte identical. No work survives restart.
+    subscription_epochs: BTreeMap<SubscriptionId, u64>,
     declarative_subscriptions: BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
     declarative_initialized: bool,
     observations: Arc<Mutex<SharedObservationState>>,
@@ -1738,6 +1741,7 @@ impl IngressControlService {
                 subscriptions: BTreeMap::new(),
             },
             declarative_nodes: BTreeSet::new(),
+            subscription_epochs: BTreeMap::new(),
             declarative_subscriptions: BTreeMap::new(),
             declarative_initialized: false,
             observations: Arc::new(Mutex::new(SharedObservationState::default())),
@@ -1981,6 +1985,7 @@ impl IngressControlService {
         let current = &self.snapshot.subscriptions;
         let mut visibility = BTreeMap::new();
         for id in previous.keys().filter(|id| !current.contains_key(*id)) {
+            self.subscription_epochs.remove(id);
             visibility.insert(
                 id.as_str().to_owned(),
                 SubscriptionVisibility {
@@ -1990,11 +1995,16 @@ impl IngressControlService {
             );
         }
         for (id, state) in current {
+            let spec_changed = previous.get(id).is_none_or(|old| old.spec != state.spec);
+            if spec_changed {
+                self.subscription_epochs
+                    .insert(id.clone(), self.snapshot.generation);
+            }
             visibility.insert(
                 id.as_str().to_owned(),
                 SubscriptionVisibility {
                     enabled: state.spec.enabled,
-                    spec_changed: previous.get(id).is_none_or(|old| old.spec != state.spec),
+                    spec_changed,
                 },
             );
         }
@@ -2369,6 +2379,13 @@ impl IngressControlService {
     #[must_use]
     pub fn snapshot(&self) -> IngressControlSnapshot {
         self.snapshot.clone()
+    }
+
+    /// Borrow the current generation while the caller holds its dispatcher
+    /// lock. Use snapshot() to capture an independently owned copy across I/O.
+    #[must_use]
+    pub fn current_snapshot(&self) -> &IngressControlSnapshot {
+        &self.snapshot
     }
 
     #[must_use]
@@ -2774,6 +2791,14 @@ impl IngressControlService {
         }
     }
 
+    #[must_use]
+    pub fn subscription_epoch(&self, id: &SubscriptionId) -> Option<u64> {
+        self.snapshot
+            .subscriptions
+            .contains_key(id)
+            .then(|| self.subscription_epochs.get(id).copied().unwrap_or(0))
+    }
+
     pub fn add_subscription(
         &mut self,
         actor: &str,
@@ -2838,10 +2863,11 @@ impl IngressControlService {
                 actor,
                 Some(request_id),
                 "subscription.create",
-                id.0,
+                id.0.clone(),
                 receipt.generation,
             ),
         )?;
+        self.subscription_epochs.insert(id, receipt.generation);
         Ok(receipt)
     }
 
@@ -2896,6 +2922,7 @@ impl IngressControlService {
                 receipt.generation,
             ),
         )?;
+        self.subscription_epochs.remove(id);
         Ok(receipt)
     }
 
@@ -2938,6 +2965,7 @@ impl IngressControlService {
             .subscriptions
             .get_mut(id)
             .ok_or_else(|| ControlError::SubscriptionNotFound(id.clone()))?;
+        let changed = subscription.spec.enabled != enabled;
         subscription.spec.enabled = enabled;
         if !enabled {
             self.refresh_queue.retain(|queued| queued != id);
@@ -2960,6 +2988,10 @@ impl IngressControlService {
                 receipt.generation,
             ),
         )?;
+        if changed {
+            self.subscription_epochs
+                .insert(id.clone(), receipt.generation);
+        }
         Ok(receipt)
     }
 

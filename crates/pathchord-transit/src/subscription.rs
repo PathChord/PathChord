@@ -798,6 +798,7 @@ pub struct PreparedSubscriptionRefresh {
     attempts: u32,
     nodes: Vec<NormalizedNode>,
     staged_cache: Option<cache_transaction::PreparedCache>,
+    staged_adapters: Vec<PreparedAdapterResult>,
 }
 
 impl fmt::Debug for PreparedSubscriptionRefresh {
@@ -949,8 +950,13 @@ impl SubscriptionManager {
                 return Err(SubscriptionError::StaleCandidate);
             }
         }
-        let changed = !prepared.nodes.is_empty();
-        for (candidate, result) in prepared.nodes {
+        self.activate_adapters(prepared.nodes);
+        Ok(())
+    }
+
+    fn activate_adapters(&mut self, nodes: Vec<PreparedAdapterResult>) {
+        let changed = !nodes.is_empty();
+        for (candidate, result) in nodes {
             let id = candidate.config.id.clone();
             let node = self
                 .snapshot
@@ -988,7 +994,6 @@ impl SubscriptionManager {
         if changed {
             self.snapshot.generation = self.snapshot.generation.saturating_add(1);
         }
-        Ok(())
     }
 
     /// Revoke an admission that the data plane could not install.
@@ -1058,6 +1063,65 @@ impl SubscriptionManager {
         match self.prepare_refresh(config, 0).await {
             Ok(prepared) => self.commit_prepared_refresh(prepared, 0).await,
             Err(outcome) => outcome,
+        }
+    }
+
+    /// Stage one source without borrowing the live manager while doing I/O.
+    /// Provider fallback needs only this source's last nodes. Neither admission
+    /// tokens nor credentials belonging to other sources enter the worker.
+    /// The owner must recheck the source epoch and inventory at commit time.
+    #[allow(
+        clippy::result_large_err,
+        reason = "preserve the same refresh outcome as prepare_refresh"
+    )]
+    pub fn prepare_source_refresh<P: crate::TransitCredentialProvider + 'static>(
+        &self,
+        config: SubscriptionConfig,
+        source_epoch: u64,
+        registry: Arc<crate::AdapterRegistry<P>>,
+    ) -> impl Future<Output = Result<PreparedSubscriptionRefresh, RefreshOutcome>> + Send + 'static
+    {
+        let mut view = Self::new(
+            Arc::clone(&self.fetcher),
+            &self.cache_root,
+            self.available_adapters.clone(),
+        );
+        view.sleeper = Arc::clone(&self.sleeper);
+        let mut ready = BTreeSet::new();
+        for (id, node) in self
+            .snapshot
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.source_subscription == config.id)
+        {
+            if self.snapshot.validated_adapter(id).is_some() {
+                ready.insert(id.clone());
+            }
+            view.snapshot.nodes.insert(id.clone(), node.clone());
+        }
+        async move {
+            let mut candidate = view.prepare_refresh(&config, source_epoch).await?;
+            for id in candidate.invalidated_adapters(&view.snapshot) {
+                ready.remove(&id);
+            }
+            // Retained connections keep their existing, verified adapter.
+            view.snapshot.nodes.clear();
+            view.publish_validated(
+                &config.id,
+                &candidate.source_fingerprint,
+                candidate
+                    .nodes
+                    .iter()
+                    .filter(|node| !ready.contains(&node.config.id))
+                    .cloned()
+                    .collect(),
+            );
+            candidate.staged_adapters = view
+                .snapshot
+                .prepare_adapters(registry.as_ref())
+                .await
+                .nodes;
+            Ok(candidate)
         }
     }
 
@@ -1143,6 +1207,7 @@ impl SubscriptionManager {
                         attempts: attempt,
                         nodes,
                         staged_cache,
+                        staged_adapters: Vec::new(),
                     });
                 }
                 Err(error) => last_error = error,
@@ -1188,6 +1253,7 @@ impl SubscriptionManager {
             attempts,
             nodes,
             staged_cache,
+            mut staged_adapters,
         } = prepared;
         if captured_control_generation != current_control_generation
             || self.current_sources.get(&config.id) != Some(&source_fingerprint)
@@ -1239,10 +1305,13 @@ impl SubscriptionManager {
             // compaction or a disk error here is recovered by the next load.
             let _ = tokio::task::spawn_blocking(move || cache.final_file.commit()).await;
         }
-        RefreshOutcome::Published {
-            attempts,
-            diff: self.publish_validated(&config.id, &source_fingerprint, nodes),
-        }
+        let mut diff = self.publish_validated(&config.id, &source_fingerprint, nodes);
+        // A same-ID replacement may still be draining. Never transfer a proof
+        // to the old node. Its successor will be prepared after promotion.
+        staged_adapters.retain(|(node, _)| self.snapshot.nodes.get(&node.config.id) == Some(node));
+        self.activate_adapters(staged_adapters);
+        diff.generation = self.snapshot.generation;
+        RefreshOutcome::Published { attempts, diff }
     }
 
     pub async fn load_cache(

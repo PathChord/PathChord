@@ -85,7 +85,7 @@ async fn call(
                 scope: "configuration".into(),
                 value,
             }),
-            body: if operation == "status.get" {
+            body: if matches!(operation, "status.get" | "nodes.list") {
                 json!({})
             } else {
                 json!({"id": "provider"})
@@ -154,6 +154,95 @@ metadata: {{name: default}}
 spec: {{action: reject}}
 "#
     )
+}
+
+#[tokio::test]
+async fn fast_subscription_forwards_while_another_source_still_has_no_response() {
+    binaries();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let slow = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = port();
+        let directory = Directory(
+            std::env::temp_dir().join(format!("pc-sources-{}-{proxy}", std::process::id())),
+        );
+        let config = directory.0.join("conf/test.yaml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let socket = directory.0.join("i.sock");
+        let identity = directory.0.join("key");
+        assert!(
+            Command::new(&binaries()["pathchordctl"])
+                .args(["keygen", "--identity-file"])
+                .arg(&identity)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut documents = configuration(fast.local_addr().unwrap().port(), proxy, "fast");
+        // This source sorts first. Keep the connection open beyond the test
+        // deadline, even after the other source has committed its cache.
+        documents.push_str(&format!(
+            r#"---
+apiVersion: pathchord.io/v1
+kind: Subscription
+metadata: {{name: blocked}}
+spec:
+  source: {{type: clash, url: 'http://{}/slow'}}
+  refresh: {{intervalSeconds: 3600, timeoutSeconds: 30, maxAttempts: 1}}
+  cache: {{path: blocked.snapshot}}
+"#,
+            slow.local_addr().unwrap()
+        ));
+        std::fs::write(&config, documents).unwrap();
+        let mut ingress = start(&directory.0, &socket, &identity, &config);
+        wait_socket(&socket, &mut ingress).await;
+        let (_blocked, _) = slow.accept().await.unwrap();
+        let (mut responder, _) = fast.accept().await.unwrap();
+        read_connect_headers(&mut responder).await;
+        let body = format!(
+            "proxies: [{{name: relay, type: http, server: 127.0.0.1, port: {}}}]\n",
+            relay.local_addr().unwrap().port()
+        );
+        responder
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        drop(responder);
+        loop {
+            let nodes = call(&socket, "nodes.list", "list", None).await;
+            if nodes.result.unwrap()["items"].as_array().unwrap().len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (stream, ()) = tokio::join!(connect(proxy), async {
+            let (mut transit, _) = relay.accept().await.unwrap();
+            read_connect_headers(&mut transit).await;
+            transit
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert!(stream.is_some());
+    })
+    .await
+    .expect("a slow subscription stalled an independent source");
+}
+
+async fn read_connect_headers(stream: &mut TcpStream) {
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        assert!(header.len() < 8192);
+        header.push(stream.read_u8().await.unwrap());
+    }
 }
 
 #[tokio::test]
@@ -254,6 +343,23 @@ async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_res
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert!(fetches.load(Ordering::SeqCst) > before_restart);
+            if operation == "subscriptions.disable" {
+                let before_toggle = fetches.load(Ordering::SeqCst);
+                for op in ["subscriptions.disable", "subscriptions.enable"] {
+                    let status = call(&socket, "status.get", "status", None).await;
+                    let generation = status.result.unwrap()["configuration_generation"].as_u64().unwrap();
+                    let result = call(&socket, op, &format!("toggle-{op}"), Some(generation)).await;
+                    assert!(result.ok, "toggle failed: {result:?}");
+                }
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    if fetches.load(Ordering::SeqCst) > before_toggle && connect(proxy_port).await.is_some() {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "rapid re-enable did not refresh and publish");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
         assert_eq!(wrong_agents.load(Ordering::SeqCst), 0, "custom User-Agent must survive configuration and restart");
         provider_task.abort();
