@@ -639,10 +639,10 @@ where
                     let mut runtime = self.runtime.lock()
                         .map_err(|_| EgressNodeError::RuntimeStateLock)?;
                     // Construct the guard before spawning so cancellation
-                    // before the task's first poll still publishes Finished.
+                    // before the task's first poll still removes its registration.
                     let guard = PathTaskGuard {
                         token,
-                        events: events_tx.clone(),
+                        runtime: Arc::clone(&self.runtime),
                         _permit: permit,
                     };
                     let task = tasks.spawn(run_path_task(
@@ -816,24 +816,6 @@ where
             }
             NodeEvent::Completed => {
                 self.observations.completed.fetch_add(1, Ordering::Relaxed);
-            }
-            NodeEvent::Finished { token } => {
-                let mut runtime = self
-                    .runtime
-                    .lock()
-                    .map_err(|_| EgressNodeError::RuntimeStateLock)?;
-                if let Some(control) = runtime.paths.remove(&token)
-                    && let Some(metadata) = control.metadata
-                {
-                    let key = (metadata.ingress_id, metadata.session_id);
-                    if runtime
-                        .sessions
-                        .get(&key)
-                        .is_some_and(|session| session.owner_token == token)
-                    {
-                        runtime.sessions.remove(&key);
-                    }
-                }
             }
         }
         Ok(())
@@ -1347,9 +1329,6 @@ enum NodeEvent {
     Rejected,
     Failed,
     Completed,
-    Finished {
-        token: u64,
-    },
 }
 
 enum ClaimDecision {
@@ -1360,7 +1339,7 @@ enum ClaimDecision {
 
 struct PathTaskGuard {
     token: u64,
-    events: NodeEventSender,
+    runtime: Arc<Mutex<NodeRuntimeState>>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -1375,7 +1354,24 @@ impl NodeEventSender {
 
 impl Drop for PathTaskGuard {
     fn drop(&mut self) {
-        let _ = self.events.send(NodeEvent::Finished { token: self.token });
+        // Registration is mandatory state, even if the observation queue is
+        // full or this task was cancelled while waiting for admission.
+        let mut runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(control) = runtime.paths.remove(&self.token)
+            && let Some(metadata) = control.metadata
+        {
+            let key = (metadata.ingress_id, metadata.session_id);
+            if runtime
+                .sessions
+                .get(&key)
+                .is_some_and(|session| session.owner_token == self.token)
+            {
+                runtime.sessions.remove(&key);
+            }
+        }
     }
 }
 
@@ -2717,6 +2713,55 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(next, b"okay");
+    }
+
+    #[tokio::test]
+    async fn cancelled_paths_clean_up_even_when_node_events_are_full() {
+        let runtime = Arc::new(Mutex::new(NodeRuntimeState::default()));
+        let (tx, _rx) = mpsc::channel(1);
+        let events = NodeEventSender(tx);
+        events.send(NodeEvent::Failed).unwrap();
+        let (ingress_id, session_id) = ("ingress".to_owned(), SessionId::new(1));
+        runtime.lock().unwrap().sessions.insert(
+            (ingress_id.clone(), session_id),
+            SessionRegistration {
+                owner_token: 1,
+                controller: None,
+            },
+        );
+        for token in [2, 1] {
+            let guard = PathTaskGuard {
+                token,
+                runtime: Arc::clone(&runtime),
+                _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            };
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            runtime.lock().unwrap().paths.insert(
+                token,
+                PathControl {
+                    abort: task.abort_handle(),
+                    endpoint_index: 0,
+                    metadata: Some(ActivePathMetadata {
+                        ingress_id: ingress_id.clone(),
+                        ingress_public_key: [0; 32],
+                        session_id,
+                        path_id: pathchord_core::PathId::new(token.into()),
+                        endpoint_index: 0,
+                        active_targets: Arc::default(),
+                        controller: None,
+                    }),
+                },
+            );
+            assert!(events.send(NodeEvent::Completed).is_err());
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let state = runtime.lock().unwrap();
+            assert!(state.paths.is_empty());
+            assert_eq!(state.sessions.len(), usize::from(token != 1));
+        }
     }
 
     #[tokio::test]
