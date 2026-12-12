@@ -17,7 +17,7 @@ use pathchord_ingress::{
     ConnectionContext, HttpConnectListener, IngressDataPlane, IngressDataPlaneConfig,
     ListenerDescriptor, ListenerId, ListenerKind, ListenerRuntime, TargetAddress,
 };
-use pathchord_noise::generate_static_keypair;
+use pathchord_path::PathTlsCredentials;
 use pathchord_policy::{
     Capabilities, EgressAdmission, EgressConfig, EgressId, EgressPathPoolConfig, EgressRule,
     EgressSelection, Endpoint, FallbackAction, FlowMatch, FlowProtocol, Generation, PolicyConfig,
@@ -27,6 +27,16 @@ use pathchord_policy::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
+
+fn identity() -> PathTlsCredentials {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+    let certificate = rcgen::CertificateParams::new(Vec::new())
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let pem = zeroize::Zeroizing::new(certificate.pem() + &key.serialize_pem());
+    PathTlsCredentials::from_pem(pem.as_bytes()).unwrap()
+}
 
 struct StalledTransit {
     metadata: pathchord_transit::TransitMetadata,
@@ -77,12 +87,12 @@ impl pathchord_transit::TransitAdapter for ConcurrentTransit {
 }
 
 #[tokio::test]
-async fn http_connect_crosses_transit_noise_session_and_egress() {
+async fn http_connect_crosses_transit_tls_session_and_egress() {
     http_connect_through_egress("default", "127.0.0.1:0", 4).await;
 }
 
 #[tokio::test]
-async fn namespaced_egress_keeps_its_canonical_noise_and_enrollment_identity() {
+async fn namespaced_egress_keeps_its_canonical_tls_and_enrollment_identity() {
     http_connect_through_egress("tenant-a", "127.0.0.1:0", 4).await;
 }
 
@@ -106,13 +116,13 @@ async fn revoked_session_does_not_fail_ingress_shutdown() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let runtime_metrics = tokio::runtime::Handle::current().metrics();
         let tasks_before = runtime_metrics.num_alive_tasks();
-        let ingress_key = generate_static_keypair().unwrap();
-        let egress_key = Arc::new(generate_static_keypair().unwrap());
+        let ingress_key = identity();
+        let egress_key = Arc::new(identity());
         let store = Arc::new(
             AuthorizationStore::open(
                 ":memory:",
                 StoreEgressId::new("egress-a"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -123,7 +133,7 @@ async fn revoked_session_does_not_fail_ingress_shutdown() {
                 expected_generation: 0,
                 ingress_id: StoreIngressId::new("ingress-a"),
                 mutation: AuthorizationMutation::Enroll {
-                    public_key: *ingress_key.public(),
+                    public_key: ingress_key.fingerprint().unwrap(),
                     administrator_labels: BTreeMap::new(),
                 },
             })
@@ -133,7 +143,7 @@ async fn revoked_session_does_not_fail_ingress_shutdown() {
                 EgressNodeConfig {
                     binds: vec!["127.0.0.1:0".parse().unwrap()],
                     egress_id: "egress-a".into(),
-                    identity: pathchord_egress::EgressPathIdentity::Noise(Arc::clone(&egress_key)),
+                    identity: Arc::clone(&egress_key),
                     authorizations: Arc::clone(&store),
                     protocol_limits: ProtocolLimits::default(),
                     ready_limits: PathReady {
@@ -167,7 +177,11 @@ async fn revoked_session_does_not_fail_ingress_shutdown() {
         let plane = IngressDataPlane::new(IngressDataPlaneConfig::new(
             "ingress-a",
             ingress_key,
-            policy("default", egress.local_addr(), egress_key.public()),
+            policy(
+                "default",
+                egress.local_addr(),
+                &egress_key.fingerprint().unwrap(),
+            ),
         ))
         .unwrap();
         plane.warmup().await;
@@ -229,13 +243,13 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
         }
     }
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        let ingress_key = generate_static_keypair().unwrap();
-        let egress_key = Arc::new(generate_static_keypair().unwrap());
+        let ingress_key = identity();
+        let egress_key = Arc::new(identity());
         let store = Arc::new(
             AuthorizationStore::open(
                 ":memory:",
                 StoreEgressId::new("egress-a"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -246,7 +260,7 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
                 expected_generation: 0,
                 ingress_id: StoreIngressId::new("ingress-a"),
                 mutation: AuthorizationMutation::Enroll {
-                    public_key: *ingress_key.public(),
+                    public_key: ingress_key.fingerprint().unwrap(),
                     administrator_labels: BTreeMap::new(),
                 },
             })
@@ -256,7 +270,7 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
                 EgressNodeConfig {
                     binds: vec!["127.0.0.1:0".parse().unwrap()],
                     egress_id: "egress-a".into(),
-                    identity: pathchord_egress::EgressPathIdentity::Noise(Arc::clone(&egress_key)),
+                    identity: Arc::clone(&egress_key),
                     authorizations: store,
                     protocol_limits: ProtocolLimits::default(),
                     ready_limits: PathReady {
@@ -287,7 +301,11 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
                 })
                 .await
         });
-        let old = policy("default", egress.local_addr(), egress_key.public());
+        let old = policy(
+            "default",
+            egress.local_addr(),
+            &egress_key.fingerprint().unwrap(),
+        );
         let mut config = old.config().clone();
         config.transit_proxies.clear();
         config.subscriptions.push(SubscriptionConfig {
@@ -467,13 +485,13 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
 }
 
 async fn http_connect_through_egress(namespace: &str, egress_bind: &str, target_paths: u32) {
-    let ingress_key = generate_static_keypair().expect("Ingress identity");
-    let egress_key = Arc::new(generate_static_keypair().expect("Egress identity"));
+    let ingress_key = identity();
+    let egress_key = Arc::new(identity());
     let store = Arc::new(
         AuthorizationStore::open(
             ":memory:",
             StoreEgressId::new("egress-a"),
-            *egress_key.public(),
+            egress_key.fingerprint().unwrap(),
         )
         .expect("authorization store"),
     );
@@ -484,7 +502,7 @@ async fn http_connect_through_egress(namespace: &str, egress_bind: &str, target_
             expected_generation: 0,
             ingress_id: StoreIngressId::new("ingress-a"),
             mutation: AuthorizationMutation::Enroll {
-                public_key: *ingress_key.public(),
+                public_key: ingress_key.fingerprint().unwrap(),
                 administrator_labels: BTreeMap::new(),
             },
         })
@@ -495,7 +513,7 @@ async fn http_connect_through_egress(namespace: &str, egress_bind: &str, target_
             EgressNodeConfig {
                 binds: vec![egress_bind.parse().unwrap()],
                 egress_id: "egress-a".into(),
-                identity: pathchord_egress::EgressPathIdentity::Noise(Arc::clone(&egress_key)),
+                identity: Arc::clone(&egress_key),
                 authorizations: Arc::clone(&store),
                 protocol_limits: ProtocolLimits::default(),
                 ready_limits: PathReady {
@@ -538,7 +556,7 @@ async fn http_connect_through_egress(namespace: &str, egress_bind: &str, target_
     let base_policy = policy_with_endpoints(
         namespace,
         &[failed_endpoint, egress_address],
-        egress_key.public(),
+        &egress_key.fingerprint().unwrap(),
     );
     let mut base_config = base_policy.config().clone();
     base_config.egresses[0].capabilities.udp = true;

@@ -150,7 +150,7 @@ authentication:
 ```
 
 `mode: required` 时必须提供 `credentialsRef`；该引用只能通过本地秘密存储解析，绝不能通过 data
-Path 发送或由控制 API 返回。监听器认证独立于 Ingress 到 Egress 的 Noise 认证。认证失败属于
+Path 发送或由控制 API 返回。监听器认证独立于 Ingress 到 Egress 的 TLS 认证。认证失败属于
 `LOCAL_POLICY`，且必须只关闭或拒绝受影响的本地连接。
 
 可选的 `processMetadata` 块请求进程可执行文件、用户或进程组元数据用于策略求值。缺失元数据

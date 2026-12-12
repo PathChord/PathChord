@@ -5,9 +5,6 @@ use crate::id::{PathId, SessionId};
 use crate::limits::ProtocolLimits;
 use crate::varint::{MAX_VARINT, VarIntError, decode_varint, encode_varint};
 
-/// The wire value assigned to `wire-profile-v1`.
-pub const WIRE_PROFILE_V1_VERSION: ProtocolVersion = ProtocolVersion(1);
-
 /// The wire value assigned to `wire-profile-v2`.
 pub const WIRE_PROFILE_V2_VERSION: ProtocolVersion = ProtocolVersion(2);
 
@@ -28,7 +25,7 @@ impl ProtocolVersion {
     }
 }
 
-/// Raw frame flags. The v1 profile reserves this field and requires zero.
+/// Raw frame flags. The v2 profile reserves this field and requires zero.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FrameFlags(u64);
 
@@ -50,7 +47,7 @@ impl FrameFlags {
     }
 }
 
-/// Stable frame kinds in the v1 registry.
+/// Stable frame kinds in the v2 registry.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u64)]
 pub enum FrameType {
@@ -58,7 +55,6 @@ pub enum FrameType {
     SessionAttach = 2,
     SessionAttachOk = 3,
     SessionAttachReject = 4,
-    PathReady = 5,
     PathDrain = 6,
     PathClose = 7,
     SessionClose = 8,
@@ -113,7 +109,6 @@ impl FrameType {
         Self::SessionAttach,
         Self::SessionAttachOk,
         Self::SessionAttachReject,
-        Self::PathReady,
         Self::PathDrain,
         Self::PathClose,
         Self::SessionClose,
@@ -124,6 +119,7 @@ impl FrameType {
         Self::SessionControl,
         Self::SessionControlAck,
         Self::SessionControlCancel,
+        Self::TicketRefill,
         Self::StreamOpen,
         Self::StreamOpenOk,
         Self::StreamOpenErr,
@@ -165,7 +161,6 @@ impl TryFrom<u64> for FrameType {
             2 => Self::SessionAttach,
             3 => Self::SessionAttachOk,
             4 => Self::SessionAttachReject,
-            5 => Self::PathReady,
             6 => Self::PathDrain,
             7 => Self::PathClose,
             8 => Self::SessionClose,
@@ -265,7 +260,7 @@ impl PathFrame {
         validate_payload(frame_type, payload.len(), limits)?;
         Ok(Self {
             header: PathFrameHeader {
-                version: WIRE_PROFILE_V1_VERSION,
+                version: WIRE_PROFILE_V2_VERSION,
                 frame_type,
                 flags,
                 session_id,
@@ -291,20 +286,19 @@ impl PathFrame {
 
     pub fn encode(&self, limits: ProtocolLimits) -> Result<Vec<u8>, FrameCodecError> {
         let mut output = Vec::new();
-        self.encode_into(self.header.version, limits, &mut output)?;
+        self.encode_into(limits, &mut output)?;
         Ok(output)
     }
 
-    /// Encode a frame using the version negotiated for the carrying Path.
+    /// Append a complete v2 frame to the record buffer.
     pub fn encode_into(
         &self,
-        version: ProtocolVersion,
         limits: ProtocolLimits,
         output: &mut Vec<u8>,
     ) -> Result<(), FrameCodecError> {
         validate_payload(self.header.frame_type, self.payload.len(), limits)?;
 
-        append_varint(version.get(), "version", output)?;
+        append_varint(self.header.version.get(), "version", output)?;
         append_varint(self.header.frame_type.code(), "type", output)?;
         append_varint(self.header.flags.bits(), "flags", output)?;
         output.extend_from_slice(&self.header.session_id.to_be_bytes());
@@ -316,32 +310,19 @@ impl PathFrame {
     }
 
     pub fn decode(input: &[u8], limits: ProtocolLimits) -> Result<Self, FrameCodecError> {
-        Self::decode_version(input, limits, WIRE_PROFILE_V1_VERSION)
-    }
-
-    pub fn decode_version(
-        input: &[u8],
-        limits: ProtocolLimits,
-        expected_version: ProtocolVersion,
-    ) -> Result<Self, FrameCodecError> {
         let mut cursor = 0;
 
         let version = read_varint(input, &mut cursor, "version")?;
-        if version != expected_version.get() {
+        if version != WIRE_PROFILE_V2_VERSION.get() {
             return Err(FrameCodecError::UnsupportedVersion {
                 found: version,
-                supported: expected_version.get(),
+                supported: WIRE_PROFILE_V2_VERSION.get(),
             });
         }
 
         // Resolve the type before reading or allocating any payload.
         let frame_type_code = read_varint(input, &mut cursor, "type")?;
         let frame_type = FrameType::try_from(frame_type_code)?;
-        if frame_type == FrameType::TicketRefill && expected_version != WIRE_PROFILE_V2_VERSION {
-            return Err(FrameCodecError::UnknownFrameType {
-                code: frame_type_code,
-            });
-        }
         let flags =
             FrameFlags::try_new(read_varint(input, &mut cursor, "flags")?).map_err(|source| {
                 FrameCodecError::VarInt {
@@ -385,7 +366,7 @@ impl PathFrame {
         let payload = input[cursor..].to_vec();
         Ok(Self {
             header: PathFrameHeader {
-                version: expected_version,
+                version: WIRE_PROFILE_V2_VERSION,
                 frame_type,
                 flags,
                 session_id,
@@ -508,7 +489,7 @@ impl fmt::Display for FrameCodecError {
             Self::UnsupportedFlags { flags } => {
                 write!(
                     formatter,
-                    "frame flags {flags} are not assigned in wire-profile-v1"
+                    "frame flags {flags} are not assigned in wire-profile-v2"
                 )
             }
             Self::PayloadTooLarge {
@@ -566,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn every_v1_frame_type_has_a_distinct_code() {
+    fn every_v2_frame_type_has_a_distinct_code() {
         for (index, frame_type) in FrameType::ALL.iter().enumerate() {
             assert_eq!(FrameType::try_from(frame_type.code()), Ok(*frame_type));
             assert!(
@@ -585,7 +566,7 @@ mod tests {
 
         assert_eq!(decoded, frame);
         assert_eq!(decoded.header().payload_len(), 10);
-        assert_eq!(decoded.header().version(), WIRE_PROFILE_V1_VERSION);
+        assert_eq!(decoded.header().version(), WIRE_PROFILE_V2_VERSION);
     }
 
     #[test]
@@ -603,7 +584,7 @@ mod tests {
         .unwrap();
 
         let mut expected = vec![
-            0x01, // wire-profile-v1 version, one-byte varint
+            0x02, // wire-profile-v2 version, one-byte varint
             0x23, // STREAM_DATA, one-byte varint
             0x00, // flags, one-byte varint
             0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, // SessionID
@@ -623,9 +604,8 @@ mod tests {
     }
 
     #[test]
-    fn maximum_frame_fits_one_noise_message_with_its_tag() {
-        const NOISE_TAG_LEN: usize = 16;
-        const WORST_CASE_V1_HEADER_LEN: usize = 48;
+    fn maximum_frame_length_fits_the_tls_stream_prefix() {
+        const WORST_CASE_V2_HEADER_LEN: usize = 48;
 
         let limits = ProtocolLimits::default();
         let frame = PathFrame::new(
@@ -642,14 +622,14 @@ mod tests {
 
         assert_eq!(
             encoded.len(),
-            limits.max_frame_payload() + WORST_CASE_V1_HEADER_LEN
+            limits.max_frame_payload() + WORST_CASE_V2_HEADER_LEN
         );
-        assert!(encoded.len() + NOISE_TAG_LEN <= 65_535);
+        assert!(u16::try_from(encoded.len()).is_ok());
     }
 
     #[test]
     fn unknown_type_is_rejected_immediately() {
-        let input = [1, 63];
+        let input = [2, 63];
         assert_eq!(
             PathFrame::decode(&input, ProtocolLimits::default()),
             Err(FrameCodecError::UnknownFrameType { code: 63 })
@@ -657,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn nonzero_v1_flags_are_rejected() {
+    fn nonzero_v2_flags_are_rejected() {
         assert_eq!(
             PathFrame::new(
                 FrameType::Heartbeat,
@@ -678,7 +658,7 @@ mod tests {
             PathFrame::decode(&[0], ProtocolLimits::default()),
             Err(FrameCodecError::UnsupportedVersion {
                 found: 0,
-                supported: 1
+                supported: 2
             })
         );
     }
@@ -696,7 +676,7 @@ mod tests {
 
     #[test]
     fn truncated_fixed_header_field_is_rejected() {
-        let input = [1, FrameType::PathHello.code() as u8, 0, 1, 2];
+        let input = [2, FrameType::PathHello.code() as u8, 0, 1, 2];
         assert_eq!(
             PathFrame::decode(&input, ProtocolLimits::default()),
             Err(FrameCodecError::TruncatedField {
@@ -740,7 +720,7 @@ mod tests {
     fn oversized_declared_payload_is_rejected_before_truncation() {
         let limits = ProtocolLimits::default();
         let mut input = Vec::new();
-        encode_varint(1, &mut input).unwrap();
+        encode_varint(2, &mut input).unwrap();
         encode_varint(FrameType::StreamData.code(), &mut input).unwrap();
         encode_varint(0, &mut input).unwrap();
         input.extend_from_slice(&SessionId::new(1).to_be_bytes());

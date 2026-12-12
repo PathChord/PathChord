@@ -303,7 +303,7 @@ control_pending, control_retransmissions
 ```
 
 Path、Session 和 Transit Proxy ID 是基数有界的标签。原始 Transit 凭据、包含机密的代理 URL、
-Noise 密钥和密文绝不作为指标字段。
+TLS 密钥和密文绝不作为指标字段。
 
 ### Session、Stream 与连接指标
 
@@ -465,7 +465,7 @@ audit.notice
 
 暴露 Web Gateway 前，可观测性层必须定义脱敏：
 
-- 绝不暴露私钥、Noise 握手材料、持有者令牌、订阅凭据、签名订阅 URL、密文或载荷；
+- 绝不暴露私钥、TLS 握手材料、持有者令牌、订阅凭据、签名订阅 URL、密文或载荷；
 - 对不需要的角色脱敏目标主机名和进程元数据；
 - 规范化错误，移除文件系统路径和对端任意文本；
 - 审计记录不得包含完整请求正文和机密。

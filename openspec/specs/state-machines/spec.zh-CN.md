@@ -264,7 +264,8 @@ Association。
 
 ### 共享规则
 
-`PATH_READY` 是协议准入点。只有在 所选 profile 的认证、身份/授权检查、能力协商和限制协商
+`PATH_READY` 是协议准入点，Egress 通过 `PATH_READY_CAPABILITIES` 通知对端。
+只有在 TLS 握手、身份与授权检查、能力协商和限制协商
 全部成功后，Path 才是 **ready**。`ACTIVE` 和 `DEGRADED` Path 属于 ready 状态；
 `DRAINING` 仍经过认证，MAY 完成已有工作，但不能准入新的业务工作。
 
@@ -321,7 +322,7 @@ PROBING/FAILED → CLOSED
 
 `ACTIVE` 表示 Path 已达到 `PATH_READY` 并可承载新的业务流量。`DEGRADED` 仍是 ready，但因
 质量或容量低于策略而减少分配。`DRAINING` 停止新的准入，在确认或排空截止时间前保留已有
-工作，随后进入 `CLOSED`。身份认证失败、nonce/replay 违规或授权 disable/revoke 都是
+工作，随后进入 `CLOSED`。TLS 握手失败、TLS 记录认证失败或授权 disable/revoke 都是
 `FAILED` 转换，MUST NOT 单独改写为目标错误。
 
 Path 所有者MUST 为每次状态转换发出变更事件。质量采样MAY 导致 `ACTIVE ↔ DEGRADED`；恢复
@@ -486,7 +487,7 @@ Path 硬上限，则有效基线为 `B = min(R, H)`。当前需求目标为
 
 | 触发条件 | REQUIRED 守卫和动作 |
 |---|---|
-| Path 认证及 attach 成功 | 身份、EgressID、能力和限制匹配；创建或加入一个 Session 并发出 `PATH_READY` |
+| Path 认证及 attach 成功 | 身份、EgressID、能力和限制匹配。创建或加入一个 Session 并依次发出 `SESSION_ATTACH_OK` 和 `PATH_READY_CAPABILITIES` |
 | 最后一条 ready Path 丢失 | 关闭业务资源、废弃 SessionID、发出 `session.changed`，并在允许时调度新记录 |
 | Path 排空 | 不接受新工作；在截止时间前完成已确认工作，然后关闭 |
 | Egress 离线或端点重启 | 关闭所有相关资源，不复用旧 SessionID |

@@ -317,8 +317,8 @@ pub(crate) fn validate_destination(destination: &Endpoint) -> Result<(), Transit
 
 /// Direct TCP Transit adapter.
 ///
-/// This owns only the byte connection. Noise records and PathChord frames are
-/// layered above it by the Path/session owner.
+/// For an Egress route, the Path owner layers TLS records and PathChord
+/// frames over the byte connection.
 #[derive(Debug, Clone)]
 pub struct DirectTransitAdapter {
     metadata: TransitMetadata,

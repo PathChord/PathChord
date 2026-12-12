@@ -3,7 +3,6 @@
 use std::io::Read;
 use std::path::Path;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -43,45 +42,16 @@ fn read_private_bounded(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>,
     Ok(bytes)
 }
 
-pub fn read_identity_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, PrivateFileError> {
-    let file = read_private_bounded(path, 4096)?;
-    decode_noise_identity(&file)
-}
+pub const IDENTITY_FILE_HEADER: &[u8] = b"PATHCHORD-IDENTITY-V2\n";
 
-fn decode_noise_identity(file: &[u8]) -> Result<Zeroizing<[u8; 32]>, PrivateFileError> {
-    let body = file
-        .strip_prefix(b"PATHCHORD-IDENTITY-V1\n")
-        .ok_or(PrivateFileError::Invalid)?;
-    let body = body.strip_suffix(b"\n").unwrap_or(body);
-    if body.is_empty() || body.contains(&b'\n') || body.contains(&b'\r') {
-        return Err(PrivateFileError::Invalid);
-    }
-    let key = Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(body)
-            .map_err(|_| PrivateFileError::Invalid)?,
-    );
-    Ok(Zeroizing::new(
-        key.as_slice()
-            .try_into()
-            .map_err(|_| PrivateFileError::Invalid)?,
-    ))
-}
-
-pub enum PathIdentityFile {
-    Noise(Zeroizing<[u8; 32]>),
-    Tls(Zeroizing<Vec<u8>>),
-}
-
-pub fn read_path_identity(path: &Path) -> Result<PathIdentityFile, PrivateFileError> {
+/// The TLS provider checks the algorithm, certificate and matching private key.
+pub fn read_path_identity(path: &Path) -> Result<Zeroizing<Vec<u8>>, PrivateFileError> {
     let file = read_private_bounded(path, 32 * 1024)?;
-    if let Some(pem) = file.strip_prefix(b"PATHCHORD-IDENTITY-V2\n") {
-        return Ok(PathIdentityFile::Tls(Zeroizing::new(pem.to_vec())));
-    }
-    if file.len() > 4096 {
-        return Err(PrivateFileError::TooLarge);
-    }
-    decode_noise_identity(&file).map(PathIdentityFile::Noise)
+    let pem = file
+        .strip_prefix(IDENTITY_FILE_HEADER)
+        .filter(|pem| !pem.is_empty())
+        .ok_or(PrivateFileError::Invalid)?;
+    Ok(Zeroizing::new(pem.to_vec()))
 }
 
 pub fn read_web_token(path: &Path) -> Result<Zeroizing<String>, PrivateFileError> {

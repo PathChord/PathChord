@@ -8,7 +8,11 @@ PathChord 为本地应用程序提供常规代理语义，同时在 Ingress 与�
 
 ## 状态
 
-本仓库包含设计基线、`wire-profile-v1` 协议契约、Kubernetes 风格配置契约，以及可运行的 Rust 实现。Ingress 可以绑定 HTTP、SOCKS5、Linux 透明模式和 TUN 监听器，维护持久化控制状态，刷新由订阅提供的 Transit Proxy，并通过经过认证的 Session/Path 运行时承载 TCP/UDP 流量。Egress 提供经过认证的 Path 监听器和授权控制面；可选的 REST/SSE Web Gateway 由两个控制面共享。
+本仓库包含设计基线、`wire-profile-v2` 协议契约、Kubernetes 风格配置契约，以及可运行的 Rust 实现。Ingress 可以绑定 HTTP、SOCKS5、Linux 透明模式和 TUN 监听器，维护持久化控制状态，刷新由订阅提供的 Transit Proxy，并通过经过认证的 Session/Path 运行时承载 TCP/UDP 流量。Egress 提供经过认证的 Path 监听器和授权控制面；可选的 REST/SSE Web Gateway 由两个控制面共享。
+
+Ingress 和 Egress 的每条 Path 都要求使用 TLS 1.3 和第 2 版线协议。请同时升级两端。
+使用 Noise 的测试部署需要[生成新身份并重新显式登记](docs/guides/deployment.zh-CN.md#tls-13-v2-登记)。
+配置资源仍使用 `pathchord.io/v1`。
 
 Linux、Windows 和 FreeBSD 均支持 HTTP、SOCKS4/4a/5 和 Mixed 显式监听器。HTTP 支持转发、CONNECT、流式正文、持久连接和 Upgrade。SOCKS5 支持 UDP ASSOCIATE。`socks` 是 `socks5` 的别名。使用 `type: mixed` 可在同一个 TCP 端口上提供 HTTP 和 SOCKS。Windows 和 FreeBSD 的显式监听器与本地控制已通过各自的原生 QEMU 测试。
 
@@ -58,7 +62,7 @@ direct/SOCKS5/Shadowsocks UDP（包括 SS2022）
 ### 能力规范
 
 - [协议](openspec/specs/protocol/spec.zh-CN.md)
-- [v1 线协议 profile](openspec/specs/wire-profile/spec.zh-CN.md)
+- [v2 线协议 profile](openspec/specs/wire-profile/spec.zh-CN.md)
 - [配置模型](openspec/specs/configuration/spec.zh-CN.md)
 - [配置 schema](openspec/specs/configuration-schema/spec.zh-CN.md)
 - [Geosite 与 GeoIP 路由](openspec/specs/geodata-routing/spec.zh-CN.md)

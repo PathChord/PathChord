@@ -4,7 +4,7 @@
 
 PathChord has a runnable Rust implementation. Implementation and validation evidence is recorded in `openspec/implementation-status.md`; pending work is tracked as OpenSpec changes. `README.md` defines the project vocabulary and links the documentation sets. The `docs/design/` directory contains durable architecture and design decisions, and `docs/guides/` contains user-facing configuration and operation guides. `openspec/specs/` contains capability-based behavioral and format contracts, and `openspec/changes/` contains change proposals, designs, deltas, tasks, and supporting research. The root Cargo workspace contains protocol primitives and test fixtures under `crates/`.
 
-The Rust workspace separates the protocol, Noise, Path, policy, Transit and role runtimes. `pathchord-config` and `pathchord-control` contain shared configuration and management code. Keep `pathchord-core` independent of platforms, subscription formats, and listener implementations. Each shipped role daemon must build independently of the other role's runtime. Cross-role integration and process tests belong to the test-only `pathchord-e2e` package.
+The Rust workspace separates the protocol, TLS Path transport, policy, Transit and role runtimes. `pathchord-config` and `pathchord-control` contain shared configuration and management code. Keep `pathchord-core` independent of platforms, subscription formats, and listener implementations. Each shipped role daemon must build independently of the other role's runtime. Cross-role integration and process tests belong to the test-only `pathchord-e2e` package.
 
 ## Build, test, and development commands
 
@@ -63,7 +63,7 @@ For future Rust code, accept `rustfmt` defaults. Use `snake_case` for modules, f
 
 ## Testing guidelines
 
-There is no numeric coverage target. Tests should protect protocol invariants and failure semantics using deterministic Noise/framing vectors, fake transports, property tests, packet traces, and fault injection for loss, duplication, reordering, restart, and partition behavior. Keep unit tests near their modules and integration tests under `tests/`; prefer behavioral names such as `reorders_frames_across_paths`.
+There is no numeric coverage target. Tests should protect protocol invariants and failure semantics using deterministic TLS transcripts and framing vectors, fake transports, property tests, packet traces, and fault injection for loss, duplication, reordering, restart, and partition behavior. Keep unit tests near their modules and integration tests under `tests/`; prefer behavioral names such as `reorders_frames_across_paths`.
 
 ## Commit and pull request guidelines
 
@@ -71,7 +71,7 @@ Follow the existing `type: lowercase imperative summary` pattern, for example `d
 
 ## Security and configuration
 
-Never commit `.env`, `config.local.*`, private keys, certificates, or secret files. Use placeholders in examples. Preserve explicit enrollment, independent per-Path Noise state, and the documented prohibition on trust-on-first-use.
+Never commit `.env`, `config.local.*`, private keys, certificates, or secret files. Use placeholders in examples. Preserve explicit enrollment, independent per-Path TLS state, and the documented prohibition on trust-on-first-use.
 
 Imported connection options must be consumed by the selected adapter or produce
 an explicit node diagnostic; never silently downgrade TLS or discard transport

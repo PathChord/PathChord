@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 为本机提供 HTTP/SOCKS 代理并直连目标 | [ingress-direct.yaml](../../examples/ingress-direct.yaml) | Mixed 监听器绑定 `127.0.0.1:7890`；DNS 使用配置的本地解析器，未匹配流量直接连接。 |
 | 使用订阅提供的普通代理节点 | [ingress-subscriptions.yaml](../../examples/ingress-subscriptions.yaml) | 替换 provider URL。ProxyRule 选择可用节点；回退策略拒绝未匹配流量。 |
-| 经已注册的 Egress 转发 | [ingress-egress.yaml](../../examples/ingress-egress.yaml) | 设置 Egress 地址和已核验的公钥，然后按照[部署指南](deployment.zh-CN.md)完成注册。 |
+| 经已注册的 Egress 转发 | [ingress-egress.yaml](../../examples/ingress-egress.yaml) | 设置 Egress 地址和已核验的公钥指纹，然后按照[部署指南](deployment.zh-CN.md)完成注册。 |
 | Egress 服务上限和私有路径 | [egress-service.yaml](../../examples/egress-service.yaml) | 只将此来源交给 `pathchord-egressd`；身份和数据库路径必须位于资源树之外。 |
 | Linux 透明 TCP/UDP 接管 | [ingress-tproxy.yaml](../../examples/ingress-tproxy.yaml) | 检查监听地址、包标记、路由表和主机包过滤设置。 |
 | 使用可选 eBPF classifier 的 Linux 接管 | [ingress-tproxy-ebpf.yaml](../../examples/ingress-tproxy-ebpf.yaml) | 将 `lan0` 和 `192.168.1.0/24` 替换为实际入口接口和允许的来源网段。 |
@@ -23,6 +23,10 @@
 用 `config init --role ingress` 或 `config init --role egress` 创建角色目录和初始清单。
 无人值守时，可显式传入 `--generate-identity` 生成缺失的身份。
 `config init --both` 为本地开发创建两套目录。
+
+初始化生成身份时，对应角色的结果会包含 `public_key`，与 `keygen` 输出的公钥指纹相同。
+请保存该值供[登记](deployment.zh-CN.md#ingress-与-egress-登记)使用，在对端独立核验后再采用。
+再次初始化时会保留已有身份，结果中省略此字段。
 
 用 `config validate` 校验所选来源，`config paths` 查看解析后的路径和权限，
 `config view` 查看资源。操作 Egress 时使用 `--role egress`。
@@ -233,7 +237,7 @@ Ingress Path 目标，也不携带规则或 TrafficClass 元数据。
 `EgressService` 可以使用 `binds` 配置多个公共 Path listener，包括在不同端口上的 IPv4 和 IPv6
 地址。旧的单数 `bind` 仍然是一个 listener 的简写。Ingress 侧在同一个 Egress ID 有多个可达域名或
 端口时使用 `endpoints`；每项包含 `host` 和 `port`。单个 Egress endpoint 也使用相同的
-`host`/`port` 字段。所有 bind 和 endpoint 必须使用相同的 Egress ID、identity、公钥和授权数据库。
+`host`/`port` 字段。所有 bind 和 endpoint 必须使用相同的 Egress ID、identity、公钥指纹和授权数据库。
 endpoint 拓扑属于启动配置，变化后需要重启。
 
 ### 迁移已废弃的原生配置键

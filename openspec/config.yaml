@@ -12,7 +12,7 @@ context: |
   Planning artifacts and the implementation-status snapshot are English-only;
   supporting research may retain its source language. User configuration and
   operation guides belong in docs/guides, with links to the authoritative specs.
-  Preserve explicit enrollment, independent per-Path Noise state, and no TOFU.
+  Preserve explicit enrollment, independent per-Path TLS state, and no TOFU.
 
 rules:
   proposal:

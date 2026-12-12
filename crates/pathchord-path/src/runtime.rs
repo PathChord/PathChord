@@ -19,9 +19,6 @@ use pathchord_core::{
     StreamReceiveBuffer, StreamRst, StreamState, StreamWindow, TargetEndpoint, TrafficClassConfig,
     UdpOpenErr,
 };
-#[cfg(test)]
-use pathchord_noise::NoiseTransport;
-use pathchord_noise::{NoiseError, RECORD_ENVELOPE_HEADER_LEN, TRANSPORT_TAG_LEN};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, duplex, split};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -29,6 +26,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 mod path_io;
+#[cfg(test)]
+mod test_path;
+#[cfg(test)]
+use test_path::{TestPath, admit_duplex_pair, attachment, run_egress_session};
 mod stream_lifetime;
 mod udp_associations;
 
@@ -51,9 +52,9 @@ use crate::diagnostics::{
 };
 
 use crate::{
-    DemandKey, EgressAdmittedPath, IngressAdmittedPath, MultipathConfig, MultipathError,
-    MultipathPathObservation, MultipathSession, NoiseRecordStream, PathEconomicStatus,
-    ScheduleDirection, SessionUdpError, SessionUdpHandle, UdpTargetFactory, WirePriority,
+    DemandKey, MultipathConfig, MultipathError, MultipathPathObservation, MultipathSession,
+    PathEconomicStatus, ScheduleDirection, SessionUdpError, SessionUdpHandle, UdpTargetFactory,
+    WirePriority,
 };
 
 const MAX_SESSION_STREAMS: usize = 256;
@@ -75,7 +76,7 @@ const MAX_PENDING_CONTROL_MESSAGES: usize = 32;
 const MAX_SESSION_CONTROL_MESSAGES: usize = 4096;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 // A stalled carrier must not hold the Session actor past heartbeat liveness
-// deadlines for all other Paths. A partially written Noise record cannot be
+// deadlines for all other Paths. A partially written TLS frame cannot be
 // resumed safely, so a timeout is treated as a failure of that Path.
 const PATH_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const CONTROL_RETRANSMISSION_TIMEOUT: Duration = Duration::from_millis(500);
@@ -499,8 +500,6 @@ pub struct PathQualitySnapshot {
 pub enum SessionRuntimeError {
     #[error("Session byte stream failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Session Noise record failed: {0}")]
-    Noise(#[from] NoiseError),
     #[error("Session TLS record failed: {0}")]
     Tls(#[from] crate::TlsRecordStreamError),
     #[error("Session frame failed: {0}")]
@@ -509,14 +508,6 @@ pub enum SessionRuntimeError {
     Message(#[from] MessageCodecError),
     #[error("Session reliability state failed: {0}")]
     Reliability(#[from] ReliabilityError),
-    #[error("Session record ciphertext length {actual} is outside {minimum}..={maximum}")]
-    InvalidCiphertextLength {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-    #[error("Session Noise state lock is poisoned")]
-    NoiseStatePoisoned,
     #[error("Session frame sequence is exhausted")]
     FrameSequenceExhausted,
     #[error("Session received a frame for another Session or Path")]
@@ -617,39 +608,6 @@ impl std::fmt::Debug for IngressSessionHandle {
 }
 
 impl IngressSessionHandle {
-    pub fn start<S>(path: IngressAdmittedPath<S>) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        Self::start_observed(path, None)
-    }
-
-    pub fn start_observed<S>(
-        path: IngressAdmittedPath<S>,
-        diagnostics: Option<SessionDiagnostics>,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        Self::start_with_admission_observer(path, diagnostics, None)
-    }
-
-    /// Notifies the routing owner after a new set of admission facts is visible.
-    pub fn start_with_admission_observer<S>(
-        path: IngressAdmittedPath<S>,
-        diagnostics: Option<SessionDiagnostics>,
-        observer: Option<Box<dyn Fn() + Send + Sync>>,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        Self::start_inner(
-            ErasedAdmittedPath::from_ingress(path),
-            diagnostics,
-            observer,
-        )
-    }
-
     /// Start ownership of the first authorized TLS Path of a v2 Session.
     pub fn start_tls(
         io: tokio_rustls::client::TlsStream<BoxedSessionStream>,
@@ -877,31 +835,6 @@ impl IngressSessionHandle {
         .unwrap_or(Err(InitialStatusError::Timeout))
     }
 
-    pub async fn add_path<S>(
-        &self,
-        path: IngressAdmittedPath<S>,
-        observation: MultipathPathObservation,
-    ) -> Result<(), SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        self.add_path_observed(path, observation, None).await
-    }
-
-    pub async fn add_path_observed<S>(
-        &self,
-        path: IngressAdmittedPath<S>,
-        observation: MultipathPathObservation,
-        attribution: Option<PathAttribution>,
-    ) -> Result<(), SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        let mut path = ErasedAdmittedPath::from_ingress(path);
-        path.attribution = attribution;
-        enqueue_path(&self.commands, path, observation).await
-    }
-
     /// Snapshot already-emitted reliable work that can be retried on a joining Path.
     pub async fn tls_join_retries(&self) -> Vec<Message> {
         let (reply, result) = oneshot::channel();
@@ -929,22 +862,6 @@ impl IngressSessionHandle {
     ) -> Result<(), SessionRuntimeError> {
         let path = ErasedAdmittedPath::from_tls(Box::new(io), admission, attribution, Vec::new());
         enqueue_path(&self.commands, path, observation).await
-    }
-
-    pub async fn add_replacement_path<S>(
-        &self,
-        path: IngressAdmittedPath<S>,
-        observation: MultipathPathObservation,
-        previous_path_id: PathId,
-    ) -> Result<(), SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        let result = self.add_path(path, observation).await;
-        if result.is_ok() {
-            let _ = previous_path_id;
-        }
-        result
     }
 
     pub async fn drain_path(&self, path_id: PathId) -> Result<(), SessionRuntimeError> {
@@ -1064,17 +981,6 @@ impl Drop for IngressSessionHandle {
     }
 }
 
-pub async fn run_egress_session<S, F>(
-    path: EgressAdmittedPath<S>,
-    factory: F,
-) -> Result<SessionSnapshot, SessionRuntimeError>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    F: EgressStreamFactory,
-{
-    EgressSessionHandle::start(path, factory)?.wait().await
-}
-
 pub struct EgressSessionHandle {
     controller: EgressSessionController,
     task: Option<JoinHandle<Result<SessionSnapshot, SessionRuntimeError>>>,
@@ -1097,31 +1003,6 @@ impl std::fmt::Debug for EgressSessionController {
 }
 
 impl EgressSessionController {
-    pub async fn add_path<S>(
-        &self,
-        path: EgressAdmittedPath<S>,
-        observation: MultipathPathObservation,
-    ) -> Result<(), SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        self.add_path_observed(path, observation, None).await
-    }
-
-    pub async fn add_path_observed<S>(
-        &self,
-        path: EgressAdmittedPath<S>,
-        observation: MultipathPathObservation,
-        attribution: Option<PathAttribution>,
-    ) -> Result<(), SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        let mut path = ErasedAdmittedPath::from_egress(path);
-        path.attribution = attribution;
-        enqueue_path(&self.commands, path, observation).await
-    }
-
     /// Install an authorized replacement within the existing v2 Session.
     pub async fn add_tls_path(
         &self,
@@ -1176,186 +1057,6 @@ impl EgressSessionController {
 }
 
 impl EgressSessionHandle {
-    pub fn start<S, F>(path: EgressAdmittedPath<S>, factory: F) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        F: EgressStreamFactory,
-    {
-        Self::start_inner(
-            path,
-            factory,
-            None,
-            EgressStatusConfig::default(),
-            None,
-            None,
-            None,
-        )
-    }
-
-    pub fn start_with_udp<S, F, U>(
-        path: EgressAdmittedPath<S>,
-        factory: F,
-        udp_factory: U,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        F: EgressStreamFactory,
-        U: UdpTargetFactory + 'static,
-    {
-        Self::start_inner(
-            path,
-            factory,
-            Some(Arc::new(udp_factory)),
-            EgressStatusConfig::default(),
-            None,
-            None,
-            None,
-        )
-    }
-
-    pub fn start_with_status<S, F>(
-        path: EgressAdmittedPath<S>,
-        factory: F,
-        status: EgressStatusConfig,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        F: EgressStreamFactory,
-    {
-        if status.capacity_bps == 0
-            || status.max_inbound_target_connections == 0
-            || status.traffic_multiplier_basis_points == 0
-        {
-            return Err(SessionRuntimeError::InvalidRuntimeLimit);
-        }
-        Self::start_inner(path, factory, None, status, None, None, None)
-    }
-
-    pub fn start_with_udp_and_status<S, F, U>(
-        path: EgressAdmittedPath<S>,
-        factory: F,
-        udp_factory: U,
-        status: EgressStatusConfig,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        F: EgressStreamFactory,
-        U: UdpTargetFactory + 'static,
-    {
-        if status.capacity_bps == 0
-            || status.max_inbound_target_connections == 0
-            || status.traffic_multiplier_basis_points == 0
-        {
-            return Err(SessionRuntimeError::InvalidRuntimeLimit);
-        }
-        Self::start_inner(
-            path,
-            factory,
-            Some(Arc::new(udp_factory)),
-            status,
-            None,
-            None,
-            None,
-        )
-    }
-
-    pub fn start_with_udp_and_status_provider<S, F, U>(
-        path: EgressAdmittedPath<S>,
-        factory: F,
-        udp_factory: U,
-        status: EgressStatusConfig,
-        provider: Arc<dyn EgressStatusProvider>,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        F: EgressStreamFactory,
-        U: UdpTargetFactory + 'static,
-    {
-        Self::start_inner(
-            path,
-            factory,
-            Some(Arc::new(udp_factory)),
-            status,
-            Some(provider),
-            None,
-            None,
-        )
-    }
-
-    pub fn start_with_udp_and_status_provider_and_target_slots<S, F, U>(
-        path: EgressAdmittedPath<S>,
-        factory: F,
-        udp_factory: U,
-        status: EgressStatusConfig,
-        provider: Arc<dyn EgressStatusProvider>,
-        target_slots: Arc<Semaphore>,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        F: EgressStreamFactory,
-        U: UdpTargetFactory + 'static,
-    {
-        Self::start_observed(
-            path,
-            factory,
-            udp_factory,
-            status,
-            provider,
-            target_slots,
-            None,
-        )
-    }
-
-    pub fn start_observed<S, F, U>(
-        path: EgressAdmittedPath<S>,
-        factory: F,
-        udp_factory: U,
-        status: EgressStatusConfig,
-        provider: Arc<dyn EgressStatusProvider>,
-        target_slots: Arc<Semaphore>,
-        diagnostics: Option<SessionDiagnostics>,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        F: EgressStreamFactory,
-        U: UdpTargetFactory + 'static,
-    {
-        Self::start_inner(
-            path,
-            factory,
-            Some(Arc::new(udp_factory)),
-            status,
-            Some(provider),
-            Some(target_slots),
-            diagnostics,
-        )
-    }
-
-    fn start_inner<S, F>(
-        path: EgressAdmittedPath<S>,
-        factory: F,
-        udp_factory: Option<Arc<dyn UdpTargetFactory>>,
-        egress_status: EgressStatusConfig,
-        status_provider: Option<Arc<dyn EgressStatusProvider>>,
-        target_open_slots: Option<Arc<Semaphore>>,
-        diagnostics: Option<SessionDiagnostics>,
-    ) -> Result<Self, SessionRuntimeError>
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        F: EgressStreamFactory,
-    {
-        Self::start_records(
-            ErasedAdmittedPath::from_egress(path),
-            factory,
-            udp_factory,
-            egress_status,
-            status_provider,
-            target_open_slots,
-            diagnostics,
-            None,
-        )
-    }
-
     /// Start ownership of the first authorized TLS Path of a v2 Session.
     #[allow(clippy::too_many_arguments)]
     pub fn start_tls<F: EgressStreamFactory>(
@@ -1584,7 +1285,7 @@ impl ErasedAdmittedPath {
             session_id: admission.session_id,
             path_id: admission.path_id,
             ready: admission.ready,
-            records: PathRecords::Tls {
+            records: PathRecords {
                 io,
                 limits: admission.limits,
                 next_frame_seq: admission.next_frame_seq,
@@ -1609,56 +1310,8 @@ impl ErasedAdmittedPath {
             tickets,
         );
         let mut path = Self::from_tls(Box::new(io), admission, attribution, confirmation);
-        if let PathRecords::Tls { ticket_refill, .. } = &mut path.records {
-            *ticket_refill = Some(refill);
-        }
+        path.records.ticket_refill = Some(refill);
         path
-    }
-
-    fn from_ingress<S>(path: IngressAdmittedPath<S>) -> Self
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        let session_id = path.session_id();
-        let path_id = path.path_id();
-        let ready = path.limits().clone();
-        let capabilities = path.negotiated_capabilities();
-        let replication_budget_bytes_per_second = path.replication_budget_bytes_per_second();
-        let records = path.into_transport();
-        let limits = records.limits();
-        let (io, noise) = records.into_parts();
-        Self {
-            attribution: None,
-            capabilities,
-            replication_budget_bytes_per_second,
-            session_id,
-            path_id,
-            ready,
-            records: PathRecords::Noise(NoiseRecordStream::new(Box::new(io), noise, limits)),
-        }
-    }
-
-    fn from_egress<S>(path: EgressAdmittedPath<S>) -> Self
-    where
-        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    {
-        let session_id = path.session_id();
-        let path_id = path.path_id();
-        let ready = path.limits().clone();
-        let capabilities = path.negotiated_capabilities();
-        let replication_budget_bytes_per_second = path.replication_budget_bytes_per_second();
-        let records = path.into_transport();
-        let limits = records.limits();
-        let (io, noise) = records.into_parts();
-        Self {
-            attribution: None,
-            capabilities,
-            replication_budget_bytes_per_second,
-            session_id,
-            path_id,
-            ready,
-            records: PathRecords::Noise(NoiseRecordStream::new(Box::new(io), noise, limits)),
-        }
     }
 }
 
@@ -2034,7 +1687,6 @@ struct SessionActor {
     udp_event_tx: mpsc::Sender<UdpTargetEvent>,
     udp_target_queue_budget: Arc<Semaphore>,
     udp_factory: Option<Arc<dyn UdpTargetFactory>>,
-    uses_tls: bool,
     udp_limits: ProtocolLimits,
     session_id: SessionId,
     path_id: PathId,
@@ -2063,7 +1715,7 @@ struct SessionActor {
 
 impl SessionActor {
     fn new<S>(
-        records: impl Into<PathRecords<S>>,
+        mut records: PathRecords<S>,
         init: SessionActorInit,
     ) -> Result<Self, SessionRuntimeError>
     where
@@ -2085,10 +1737,8 @@ impl SessionActor {
             target_open_slots,
         } = init;
         let buffer_limit = runtime_buffer_limit(&ready)?;
-        let mut records = records.into();
         records.negotiate_limits(&ready)?;
-        let uses_tls = matches!(&records, PathRecords::Tls { .. });
-        let limits = records.limits();
+        let limits = records.limits;
         let chunk_limit = usize::try_from(ready.max_frame_payload)
             .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?
             .min(limits.max_frame_payload());
@@ -2194,7 +1844,6 @@ impl SessionActor {
             udp_event_tx,
             udp_target_queue_budget: Arc::new(Semaphore::new(buffer_limit)),
             udp_factory,
-            uses_tls,
             udp_limits,
             session_id,
             path_id,
@@ -2476,7 +2125,7 @@ impl SessionActor {
                 Ok(false)
             }
             IngressCommand::RequestTickets => {
-                if self.uses_tls && !self.is_closing() {
+                if !self.is_closing() {
                     self.send_message(Message::TicketRefill).await?;
                 }
                 Ok(false)
@@ -2803,8 +2452,7 @@ impl SessionActor {
             return Err(SessionRuntimeError::WrongSession);
         }
         path.records.negotiate_limits(&path.ready)?;
-        if matches!(&path.records, PathRecords::Tls { .. }) != self.uses_tls
-            || path.records.limits().max_control_payload() < self.limits.max_control_payload()
+        if path.records.limits.max_control_payload() < self.limits.max_control_payload()
             || path.ready.max_frame_payload < (self.chunk_size + FRAME_OVERHEAD_RESERVE) as u64
             || (self.capabilities & CAPABILITY_UDP_SESSION != 0
                 && path.ready.max_frame_payload < self.udp_limits.max_frame_payload() as u64)
@@ -2812,7 +2460,7 @@ impl SessionActor {
         {
             return Err(SessionRuntimeError::InvalidRuntimeLimit);
         }
-        let path_limits = path.records.limits();
+        let path_limits = path.records.limits;
         let receive_limits = ProtocolLimits::try_new(
             self.receive_limits
                 .max_frame_payload()
@@ -3081,7 +2729,7 @@ impl SessionActor {
     }
 
     fn join_retries(&self) -> Vec<Message> {
-        if !self.uses_tls || self.is_closing() || self.multipath.ready_path_count() == 0 {
+        if self.is_closing() || self.multipath.ready_path_count() == 0 {
             return Vec::new();
         }
         // ACK validation uses the original emission. A candidate owns no
@@ -5867,8 +5515,7 @@ impl SessionActor {
             payload,
             self.limits,
         )?;
-        let wire_bytes =
-            frame.encode(self.limits)?.len() + RECORD_ENVELOPE_HEADER_LEN + TRANSPORT_TAG_LEN;
+        let wire_bytes = frame.encode(self.limits)?.len() + crate::tls_records::PREFIX_LEN;
         let (session_credit, path_credit) = if let Some(bytes) = business_charge {
             (
                 Arc::clone(&self.writer_budget).try_acquire_many_owned(bytes as u32),
@@ -6484,113 +6131,57 @@ mod alignment_tests;
 mod tests {
     use super::*;
     use crate::CompleteFrameTransport;
-    use crate::{
-        AuthorizationState, EgressPathAdmissionConfig, IngressPathAdmissionConfig,
-        PathAdmissionOutcome, PathAuthorization, accept_path, dial_path,
-    };
+    use crate::PathAdmissionOutcome;
     use pathchord_core::PathReady;
-    use pathchord_noise::{StaticKeypair, generate_static_keypair};
     use std::net::IpAddr;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, copy};
 
-    pub(super) fn keys() -> (StaticKeypair, StaticKeypair) {
-        (
-            generate_static_keypair().expect("Ingress key"),
-            generate_static_keypair().expect("Egress key"),
-        )
-    }
-
-    pub(super) fn ingress_config() -> IngressPathAdmissionConfig {
-        IngressPathAdmissionConfig {
-            egress_identity: b"PathChord/wire-v1/egress/runtime-egress".to_vec(),
-            egress_id: b"runtime-egress".to_vec(),
-            ingress_id: b"runtime-ingress".to_vec(),
-            session_id: SessionId::new(0x1234),
-            path_id: PathId::new(0x5678),
-            offered_capabilities: CAPABILITY_TCP_STREAM | CAPABILITY_UDP_SESSION,
-            required_capabilities: 1,
-            replication_budget_bytes_per_second: 8 * 1024 * 1024,
-            local_limits: ProtocolLimits::default(),
-        }
-    }
-
-    pub(super) fn egress_config() -> EgressPathAdmissionConfig {
-        EgressPathAdmissionConfig {
-            egress_identity: b"PathChord/wire-v1/egress/runtime-egress".to_vec(),
-            egress_id: b"runtime-egress".to_vec(),
-            required_capabilities: 1,
-            supported_capabilities: CAPABILITY_TCP_STREAM | CAPABILITY_UDP_SESSION,
-            max_replication_budget_bytes_per_second: 8 * 1024 * 1024,
-            local_limits: ProtocolLimits::default(),
-            ready_limits: PathReady {
-                max_frame_payload: 4096,
-                max_control_payload: 1024,
-                max_session_buffering: 64 * 1024,
-            },
-        }
-    }
-
-    pub(super) fn authorization(ingress: &StaticKeypair) -> PathAuthorization {
-        PathAuthorization {
-            ingress_id: b"runtime-ingress".to_vec(),
-            public_key: *ingress.public(),
-            state: AuthorizationState::Enabled,
-            generation: 3,
-        }
-    }
-
-    async fn admitted_pair() -> (
-        IngressAdmittedPath<DuplexStream>,
-        EgressAdmittedPath<DuplexStream>,
-    ) {
-        admitted_pair_with_classes(false).await
+    async fn admitted_pair() -> (TestPath<DuplexStream>, TestPath<DuplexStream>) {
+        admit_duplex_pair(attachment(), duplex(512 * 1024)).await
     }
 
     #[tokio::test]
-    async fn duplicate_authenticated_record_does_not_stop_the_path_reader() {
+    async fn consecutive_tls_frames_reach_the_path_reader_in_order() {
         let (ingress, egress) = admitted_pair().await;
         let session_id = ingress.session_id();
         let path_id = ingress.path_id();
-        let (mut ingress_io, mut send_noise) = ingress.into_transport().into_parts();
-        let (egress_io, receive_noise) = egress.into_transport().into_parts();
+        let mut ingress_io = ingress.records.into_inner();
+        let egress_io = egress.records.into_inner();
         let limits = ProtocolLimits::default();
         let (events_tx, mut events) = mpsc::channel(8);
         let reader_task = tokio::spawn(record_reader_loop(
             path_id,
             RecordReader {
                 io: egress_io,
-                noise: Some(Arc::new(Mutex::new(receive_noise))),
                 limits,
             },
             events_tx,
         ));
 
-        let mut seal = |value: u64| {
-            let nonce = send_noise.next_send_nonce().unwrap();
+        let encode = |value: u64| {
             let message = Message::Heartbeat(Heartbeat { control_seq: value });
             let frame = PathFrame::new(
                 message.frame_type(),
                 FrameFlags::empty(),
                 session_id,
                 path_id,
-                nonce,
+                value,
                 message.encode(limits).unwrap(),
                 limits,
             )
             .unwrap();
-            send_noise.seal_frame(&frame, limits).unwrap().encode()
+            crate::tls_records::encode_frame(&frame, limits).unwrap()
         };
-        let first = seal(10);
-        let second = seal(11);
-        ingress_io.write_all(&first).await.unwrap();
+        let first = encode(10);
+        let second = encode(11);
         ingress_io.write_all(&first).await.unwrap();
         ingress_io.write_all(&second).await.unwrap();
         for expected in [10, 11] {
             let Some(PathEvent::Frame { frame, .. }) = events.recv().await else {
-                panic!("duplicate unexpectedly stopped reader");
+                panic!("unexpected end of record stream");
             };
             assert_eq!(
                 Message::decode(frame.header().frame_type(), frame.payload(), limits).unwrap(),
@@ -6616,7 +6207,7 @@ mod tests {
         let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshots, _) = watch::channel(initial);
         let mut actor = SessionActor::new(
-            path.into_transport(),
+            path.into_path().records,
             SessionActorInit {
                 diagnostics: None,
                 role: ActorRole::Ingress,
@@ -6693,7 +6284,7 @@ mod tests {
         let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshots, _) = watch::channel(initial);
         let mut actor = SessionActor::new(
-            path.into_transport(),
+            path.into_path().records,
             SessionActorInit {
                 diagnostics: None,
                 role: ActorRole::Ingress,
@@ -6785,11 +6376,11 @@ mod tests {
         let session_id = ingress_path.session_id();
         let path_id = ingress_path.path_id();
         let ready = ingress_path.limits().clone();
-        let (mut peer_io, mut peer_noise) = egress_path.into_transport().into_parts();
+        let mut peer_io = egress_path.records;
         let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshots, _snapshot_rx) = watch::channel(initial);
         let mut actor = SessionActor::new(
-            ingress_path.into_transport(),
+            ingress_path.into_path().records,
             SessionActorInit {
                 diagnostics: None,
                 role: ActorRole::Ingress,
@@ -6858,15 +6449,12 @@ mod tests {
             FrameFlags::empty(),
             session_id,
             path_id,
-            peer_noise.next_send_nonce().unwrap(),
+            2,
             message.encode(limits).unwrap(),
             limits,
         )
         .unwrap();
-        peer_io
-            .write_all(&peer_noise.seal_frame(&frame, limits).unwrap().encode())
-            .await
-            .unwrap();
+        peer_io.send_frame(frame).await.unwrap();
 
         let snapshot = tokio::time::timeout(Duration::from_secs(1), task)
             .await
@@ -6899,7 +6487,7 @@ mod tests {
         let initial = SessionSnapshot::initial(session_id, path_id);
         let (snapshots, _) = watch::channel(initial);
         let mut actor = SessionActor::new(
-            path.into_transport(),
+            path.into_path().records,
             SessionActorInit {
                 diagnostics: None,
                 role: ActorRole::Ingress,
@@ -6947,7 +6535,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let frame = peer.transport_mut().receive_frame().await.unwrap().unwrap();
+            let frame = peer.records.receive_frame().await.unwrap().unwrap();
             let Message::SessionControl(control) = Message::decode(
                 frame.header().frame_type(),
                 frame.payload(),
@@ -7027,7 +6615,7 @@ mod tests {
             };
             let (snapshots, _) = watch::channel(initial);
             let mut actor = SessionActor::new(
-                path.into_transport(),
+                path.into_path().records,
                 SessionActorInit {
                     diagnostics: None,
                     role: ActorRole::Ingress,
@@ -7073,86 +6661,12 @@ mod tests {
             actor.cleanup().await;
         }
     }
-    async fn admitted_pair_with_classes(
-        classes: bool,
-    ) -> (
-        IngressAdmittedPath<DuplexStream>,
-        EgressAdmittedPath<DuplexStream>,
-    ) {
-        let (ingress_key, egress_key) = keys();
-        let ingress_config = ingress_config();
-        let egress_config = egress_config();
-        let _ = classes;
-        let authorization = authorization(&ingress_key);
-        let (ingress_io, egress_io) = duplex(512 * 1024);
-        let (ingress, egress) = tokio::join!(
-            dial_path(
-                ingress_io,
-                ingress_key.private(),
-                egress_key.public(),
-                &ingress_config,
-            ),
-            accept_path(
-                egress_io,
-                egress_key.private(),
-                &egress_config,
-                &authorization,
-            ),
-        );
-        let PathAdmissionOutcome::Ready(ingress) = ingress.expect("Ingress admission") else {
-            panic!("Ingress Path should be ready");
-        };
-        let PathAdmissionOutcome::Ready(egress) = egress.expect("Egress admission") else {
-            panic!("Egress Path should be ready");
-        };
-        (ingress, egress)
-    }
-
     pub(super) async fn admitted_pair_for(
-        ingress_key: &StaticKeypair,
-        egress_key: &StaticKeypair,
         path_id: u128,
-    ) -> (
-        IngressAdmittedPath<DuplexStream>,
-        EgressAdmittedPath<DuplexStream>,
-    ) {
-        let mut config = ingress_config();
-        config.path_id = PathId::new(path_id);
-        admit_duplex_pair(ingress_key, egress_key, config, duplex(512 * 1024)).await
-    }
-
-    async fn admit_duplex_pair(
-        ingress_key: &StaticKeypair,
-        egress_key: &StaticKeypair,
-        ingress_config: IngressPathAdmissionConfig,
-        (ingress_io, egress_io): (DuplexStream, DuplexStream),
-    ) -> (
-        IngressAdmittedPath<DuplexStream>,
-        EgressAdmittedPath<DuplexStream>,
-    ) {
-        let egress_config = egress_config();
-        let authorization = authorization(ingress_key);
-        let (ingress, egress) = tokio::join!(
-            dial_path(
-                ingress_io,
-                ingress_key.private(),
-                egress_key.public(),
-                &ingress_config,
-            ),
-            accept_path(
-                egress_io,
-                egress_key.private(),
-                &egress_config,
-                &authorization,
-            ),
-        );
-        let PathAdmissionOutcome::Ready(ingress) = ingress.expect("Ingress admission") else {
-            panic!("Ingress Path should be ready");
-        };
-        let PathAdmissionOutcome::Ready(egress) = egress.expect("Egress admission") else {
-            panic!("Egress Path should be ready");
-        };
-        (ingress, egress)
+    ) -> (TestPath<DuplexStream>, TestPath<DuplexStream>) {
+        let mut attach = attachment();
+        attach.path_id = PathId::new(path_id);
+        admit_duplex_pair(attach, duplex(512 * 1024)).await
     }
 
     struct DropNextWrite<S> {
@@ -7313,135 +6827,58 @@ mod tests {
     async fn admitted_pair_with_dropped_egress_write(
         drop_next: Arc<AtomicBool>,
     ) -> (
-        IngressAdmittedPath<DuplexStream>,
-        EgressAdmittedPath<DropNextWrite<DuplexStream>>,
+        TestPath<DuplexStream>,
+        TestPath<DropNextWrite<DuplexStream>>,
     ) {
-        let (ingress_key, egress_key) = keys();
-        let ingress_config = ingress_config();
-        let egress_config = egress_config();
-        let authorization = authorization(&ingress_key);
+        let ingress_config = attachment();
         let (ingress_io, egress_io) = duplex(512 * 1024);
         let egress_io = DropNextWrite {
             inner: egress_io,
             drop_next,
         };
-        let (ingress, egress) = tokio::join!(
-            dial_path(
-                ingress_io,
-                ingress_key.private(),
-                egress_key.public(),
-                &ingress_config,
-            ),
-            accept_path(
-                egress_io,
-                egress_key.private(),
-                &egress_config,
-                &authorization,
-            ),
-        );
-        let PathAdmissionOutcome::Ready(ingress) = ingress.expect("Ingress admission") else {
-            panic!("Ingress Path should be ready");
-        };
-        let PathAdmissionOutcome::Ready(egress) = egress.expect("Egress admission") else {
-            panic!("Egress Path should be ready");
-        };
-        (ingress, egress)
+        admit_duplex_pair(ingress_config, (ingress_io, egress_io)).await
     }
 
     async fn admitted_pair_with_partition(
         drop_all: Arc<AtomicBool>,
     ) -> (
-        IngressAdmittedPath<DuplexStream>,
-        EgressAdmittedPath<DropAllWrites<DuplexStream>>,
+        TestPath<DuplexStream>,
+        TestPath<DropAllWrites<DuplexStream>>,
     ) {
-        let (ingress_key, egress_key) = keys();
-        let ingress_config = ingress_config();
-        let egress_config = egress_config();
-        let authorization = authorization(&ingress_key);
+        let ingress_config = attachment();
         let (ingress_io, egress_io) = duplex(512 * 1024);
         let egress_io = DropAllWrites {
             inner: egress_io,
             drop_all,
         };
-        let (ingress, egress) = tokio::join!(
-            dial_path(
-                ingress_io,
-                ingress_key.private(),
-                egress_key.public(),
-                &ingress_config,
-            ),
-            accept_path(
-                egress_io,
-                egress_key.private(),
-                &egress_config,
-                &authorization,
-            ),
-        );
-        let PathAdmissionOutcome::Ready(ingress) = ingress.expect("Ingress admission") else {
-            panic!("Ingress Path should be ready");
-        };
-        let PathAdmissionOutcome::Ready(egress) = egress.expect("Egress admission") else {
-            panic!("Egress Path should be ready");
-        };
-        (ingress, egress)
+        admit_duplex_pair(ingress_config, (ingress_io, egress_io)).await
     }
 
     async fn admitted_pair_for_with_dropped_ingress_write(
-        ingress_key: &StaticKeypair,
-        egress_key: &StaticKeypair,
         path_id: u128,
         drop_next: Arc<AtomicBool>,
     ) -> (
-        IngressAdmittedPath<DropNextWrite<DuplexStream>>,
-        EgressAdmittedPath<DuplexStream>,
+        TestPath<DropNextWrite<DuplexStream>>,
+        TestPath<DuplexStream>,
     ) {
-        let mut ingress_config = ingress_config();
+        let mut ingress_config = attachment();
         ingress_config.path_id = PathId::new(path_id);
-        let egress_config = egress_config();
-        let authorization = authorization(ingress_key);
         let (ingress_io, egress_io) = duplex(512 * 1024);
         let ingress_io = DropNextWrite {
             inner: ingress_io,
             drop_next,
         };
-        let (ingress, egress) = tokio::join!(
-            dial_path(
-                ingress_io,
-                ingress_key.private(),
-                egress_key.public(),
-                &ingress_config,
-            ),
-            accept_path(
-                egress_io,
-                egress_key.private(),
-                &egress_config,
-                &authorization,
-            ),
-        );
-        let PathAdmissionOutcome::Ready(ingress) = ingress.expect("Ingress admission") else {
-            panic!("Ingress Path should be ready");
-        };
-        let PathAdmissionOutcome::Ready(egress) = egress.expect("Egress admission") else {
-            panic!("Egress Path should be ready");
-        };
-        (ingress, egress)
+        admit_duplex_pair(ingress_config, (ingress_io, egress_io)).await
     }
 
     async fn admitted_pair_for_with_failing_egress_write(
-        ingress_key: &StaticKeypair,
-        egress_key: &StaticKeypair,
         path_id: u128,
         fail: Arc<AtomicBool>,
         stall: bool,
         flush_only: bool,
-    ) -> (
-        IngressAdmittedPath<DuplexStream>,
-        EgressAdmittedPath<FailWrites<DuplexStream>>,
-    ) {
-        let mut ingress_config = ingress_config();
+    ) -> (TestPath<DuplexStream>, TestPath<FailWrites<DuplexStream>>) {
+        let mut ingress_config = attachment();
         ingress_config.path_id = PathId::new(path_id);
-        let egress_config = egress_config();
-        let authorization = authorization(ingress_key);
         let (ingress_io, egress_io) = duplex(512 * 1024);
         let egress_io = FailWrites {
             inner: egress_io,
@@ -7449,27 +6886,7 @@ mod tests {
             stall,
             flush_only,
         };
-        let (ingress, egress) = tokio::join!(
-            dial_path(
-                ingress_io,
-                ingress_key.private(),
-                egress_key.public(),
-                &ingress_config,
-            ),
-            accept_path(
-                egress_io,
-                egress_key.private(),
-                &egress_config,
-                &authorization,
-            ),
-        );
-        let PathAdmissionOutcome::Ready(ingress) = ingress.expect("Ingress admission") else {
-            panic!("Ingress Path should be ready");
-        };
-        let PathAdmissionOutcome::Ready(egress) = egress.expect("Egress admission") else {
-            panic!("Egress Path should be ready");
-        };
-        (ingress, egress)
+        admit_duplex_pair(ingress_config, (ingress_io, egress_io)).await
     }
 
     pub(super) fn target(name: &str) -> TargetEndpoint {
@@ -7554,7 +6971,7 @@ mod tests {
         let egress_factory = factory.clone();
         let egress =
             tokio::spawn(async move { run_egress_session(egress_path, egress_factory).await });
-        let ingress = IngressSessionHandle::start(ingress_path).expect("Ingress runtime");
+        let ingress = IngressSessionHandle::start_test(ingress_path).expect("Ingress runtime");
         let mut stream = ingress
             .open_tcp(target("echo.test"))
             .await
@@ -7580,7 +6997,7 @@ mod tests {
         let (ingress_path, egress_path) = admitted_pair().await;
         let factory = EchoFactory::default();
         let status = Arc::new(SwitchableStatus(AtomicBool::new(true)));
-        let egress = EgressSessionHandle::start_inner(
+        let egress = EgressSessionHandle::start_test_inner(
             egress_path,
             factory.clone(),
             Some(Arc::new(EchoUdpFactory)),
@@ -7590,7 +7007,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let ingress = IngressSessionHandle::start(ingress_path).unwrap();
+        let ingress = IngressSessionHandle::start_test(ingress_path).unwrap();
         let mut stream = ingress.open_tcp(target("existing.test")).await.unwrap();
         stream.write_all(b"before").await.unwrap();
         let mut before = [0; 6];
@@ -7688,18 +7105,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn existing_stream_retransmits_lost_data_while_admission_is_denied() {
-        let (ingress_key, egress_key) = keys();
         let drop_next = Arc::new(AtomicBool::new(false));
-        let (ingress_path, egress_path) = admitted_pair_for_with_dropped_ingress_write(
-            &ingress_key,
-            &egress_key,
-            0x5678,
-            Arc::clone(&drop_next),
-        )
-        .await;
+        let (ingress_path, egress_path) =
+            admitted_pair_for_with_dropped_ingress_write(0x5678, Arc::clone(&drop_next)).await;
         let factory = EchoFactory::default();
         let status = Arc::new(SwitchableStatus(AtomicBool::new(true)));
-        let egress = EgressSessionHandle::start_inner(
+        let egress = EgressSessionHandle::start_test_inner(
             egress_path,
             factory.clone(),
             None,
@@ -7709,7 +7120,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let ingress = IngressSessionHandle::start(ingress_path).unwrap();
+        let ingress = IngressSessionHandle::start_test(ingress_path).unwrap();
         let mut stream = ingress.open_tcp(target("loss.test")).await.unwrap();
         status.0.store(false, Ordering::Release);
         for _ in 0..20 {
@@ -7765,7 +7176,7 @@ mod tests {
     async fn strict_admission_waits_for_a_fresh_status_without_closing_the_session() {
         let (ingress_path, egress_path) = admitted_pair().await;
         let factory = EchoFactory::default();
-        let ingress = IngressSessionHandle::start(ingress_path).unwrap();
+        let ingress = IngressSessionHandle::start_test(ingress_path).unwrap();
         assert!(ingress.snapshot().egress_status.is_none());
         let policy = MultipathConfig {
             require_fresh_status_report: true,
@@ -7780,7 +7191,7 @@ mod tests {
         ));
         assert!(!ingress.snapshot().closed);
         assert!(ingress.snapshot().egress_status.is_none());
-        let egress = EgressSessionHandle::start(egress_path, factory.clone()).unwrap();
+        let egress = EgressSessionHandle::start_test(egress_path, factory.clone()).unwrap();
         let mut stream = tokio::time::timeout(
             Duration::from_secs(2),
             ingress.open_tcp_routed_with_config(target("strict.test"), paths, policy),
@@ -7806,7 +7217,7 @@ mod tests {
         let egress_factory = factory.clone();
         let egress =
             tokio::spawn(async move { run_egress_session(egress_path, egress_factory).await });
-        let ingress = IngressSessionHandle::start(ingress_path).expect("Ingress runtime");
+        let ingress = IngressSessionHandle::start_test(ingress_path).expect("Ingress runtime");
         let (first, second) = tokio::join!(
             ingress.open_tcp(target("first.test")),
             ingress.open_tcp(target("second.test")),
@@ -7849,7 +7260,7 @@ mod tests {
         let (ingress_path, egress_path) = admitted_pair().await;
         let egress =
             tokio::spawn(async move { run_egress_session(egress_path, RejectFactory).await });
-        let ingress = IngressSessionHandle::start(ingress_path).expect("Ingress runtime");
+        let ingress = IngressSessionHandle::start_test(ingress_path).expect("Ingress runtime");
         assert!(matches!(
             ingress.open_tcp(target("refused.test")).await,
             Err(OpenStreamError::Rejected {
@@ -7869,7 +7280,7 @@ mod tests {
             tokio::spawn(
                 async move { run_egress_session(egress_path, EchoFactory::default()).await },
             );
-        let ingress = IngressSessionHandle::start(ingress_path).expect("Ingress runtime");
+        let ingress = IngressSessionHandle::start_test(ingress_path).expect("Ingress runtime");
 
         ingress
             .update_path_economic_status(
@@ -7903,17 +7314,14 @@ mod tests {
 
     #[tokio::test]
     async fn dynamic_second_path_drains_and_fails_without_closing_tcp_stream() {
-        let (ingress_key, egress_key) = keys();
-        let (ingress_primary, egress_primary) =
-            admitted_pair_for(&ingress_key, &egress_key, 1).await;
-        let (ingress_secondary, egress_secondary) =
-            admitted_pair_for(&ingress_key, &egress_key, 2).await;
+        let (ingress_primary, egress_primary) = admitted_pair_for(1).await;
+        let (ingress_secondary, egress_secondary) = admitted_pair_for(2).await;
         let factory = EchoFactory::default();
-        let egress = EgressSessionHandle::start(egress_primary, factory.clone())
+        let egress = EgressSessionHandle::start_test(egress_primary, factory.clone())
             .expect("Egress multipath runtime");
         let egress_controller = egress.controller();
         let ingress =
-            IngressSessionHandle::start(ingress_primary).expect("Ingress multipath runtime");
+            IngressSessionHandle::start_test(ingress_primary).expect("Ingress multipath runtime");
         let fast_path = MultipathPathObservation {
             effective_capacity_bps: 1_000_000,
             weight_basis_points: 10_000,
@@ -7923,11 +7331,11 @@ mod tests {
             ..Default::default()
         };
         egress_controller
-            .add_path(egress_secondary, fast_path.clone())
+            .add_test_path(egress_secondary, fast_path.clone())
             .await
             .expect("add Egress Path");
         ingress
-            .add_path(ingress_secondary, fast_path)
+            .add_test_path(ingress_secondary, fast_path)
             .await
             .expect("add Ingress Path");
         let added = ingress.snapshot();
@@ -7992,20 +7400,20 @@ mod tests {
     #[tokio::test]
     async fn rule_minimum_counts_only_eligible_paths_for_tcp_and_udp() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ingress_key, egress_key) = keys();
-            let (i1, e1) = admitted_pair_for(&ingress_key, &egress_key, 401).await;
-            let (i2, e2) = admitted_pair_for(&ingress_key, &egress_key, 402).await;
+            let (i1, e1) = admitted_pair_for(401).await;
+            let (i2, e2) = admitted_pair_for(402).await;
             let factory = EchoFactory::default();
             let egress =
-                EgressSessionHandle::start_with_udp(e1, factory.clone(), EchoUdpFactory).unwrap();
-            let ingress = IngressSessionHandle::start(i1).unwrap();
+                EgressSessionHandle::start_test_with_udp(e1, factory.clone(), EchoUdpFactory)
+                    .unwrap();
+            let ingress = IngressSessionHandle::start_test(i1).unwrap();
             egress
                 .controller()
-                .add_path(e2, MultipathPathObservation::default())
+                .add_test_path(e2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             ingress
-                .add_path(i2, MultipathPathObservation::default())
+                .add_test_path(i2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             let policy = MultipathConfig {
@@ -8103,16 +7511,16 @@ mod tests {
     }
 
     pub(super) fn writer_test_actor<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
-        path: EgressAdmittedPath<S>,
+        path: TestPath<S>,
     ) -> SessionActor {
         let session_id = path.session_id();
         let path_id = path.path_id();
         let ready = path.limits().clone();
-        let capabilities = path.negotiated_capabilities();
-        let session_replication_budget_bytes = path.replication_budget_bytes_per_second();
+        let capabilities = path.admission.capabilities;
+        let session_replication_budget_bytes = path.admission.replication_budget_bytes_per_second;
         let (snapshots, _) = watch::channel(SessionSnapshot::initial(session_id, path_id));
         SessionActor::new(
-            path.into_transport(),
+            path.into_path().records,
             SessionActorInit {
                 diagnostics: None,
                 role: ActorRole::Ingress,
@@ -8135,7 +7543,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn refusing_a_local_writer_reservation_preserves_the_stream_retry_allowance() {
         let (peer, path) = admitted_pair().await;
-        let mut peer = peer.into_transport();
+        let mut peer = peer.records;
         let mut actor = writer_test_actor(path);
         let id = StreamId::new(1).unwrap();
         let (stream, _local) = duplex(64);
@@ -8201,17 +7609,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn queued_close_controls_do_not_acknowledge_or_finish_a_path_on_peer_eof() {
-        let (ingress_key, egress_key) = keys();
         let fail = Arc::new(AtomicBool::new(false));
-        let (_peer, path) = admitted_pair_for_with_failing_egress_write(
-            &ingress_key,
-            &egress_key,
-            57,
-            Arc::clone(&fail),
-            true,
-            false,
-        )
-        .await;
+        let (_peer, path) =
+            admitted_pair_for_with_failing_egress_write(57, Arc::clone(&fail), true, false).await;
         let path_id = path.path_id();
         let mut actor = writer_test_actor(path);
         fail.store(true, Ordering::Release);
@@ -8298,18 +7698,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acknowledges_an_emitted_record_while_flush_is_pending_and_bounds_unsent_records() {
-        let (ingress_key, egress_key) = keys();
         let fail = Arc::new(AtomicBool::new(false));
-        let (peer, path) = admitted_pair_for_with_failing_egress_write(
-            &ingress_key,
-            &egress_key,
-            55,
-            Arc::clone(&fail),
-            true,
-            true,
-        )
-        .await;
-        let mut peer = peer.into_transport();
+        let (peer, path) =
+            admitted_pair_for_with_failing_egress_write(55, Arc::clone(&fail), true, true).await;
+        let mut peer = peer.records;
         let path_id = path.path_id();
         let mut actor = writer_test_actor(path);
         let id = StreamId::new(1).unwrap();
@@ -8332,14 +7724,11 @@ mod tests {
                 data: vec![7; len],
             })
         };
-        let (healthy_peer, healthy) = admitted_pair_for(&ingress_key, &egress_key, 56).await;
+        let (healthy_peer, healthy) = admitted_pair_for(56).await;
         let healthy_id = healthy.path_id();
-        let mut healthy_peer = healthy_peer.into_transport();
+        let mut healthy_peer = healthy_peer.records;
         actor
-            .add_erased_path(
-                ErasedAdmittedPath::from_egress(healthy),
-                MultipathPathObservation::default(),
-            )
+            .add_erased_path(healthy.into_path(), MultipathPathObservation::default())
             .unwrap();
         fail.store(true, Ordering::Release);
         let start = Instant::now();
@@ -8446,14 +7835,10 @@ mod tests {
     async fn business_response_path_failure_keeps_the_other_path_alive() {
         for stall in [false, true] {
             tokio::time::timeout(Duration::from_secs(6), async {
-                let (ingress_key, egress_key) = keys();
-                let (ingress_primary, egress_primary) =
-                    admitted_pair_for(&ingress_key, &egress_key, 302).await;
+                let (ingress_primary, egress_primary) = admitted_pair_for(302).await;
                 let fail = Arc::new(AtomicBool::new(false));
                 let (ingress_secondary, egress_secondary) =
                     admitted_pair_for_with_failing_egress_write(
-                        &ingress_key,
-                        &egress_key,
                         301,
                         Arc::clone(&fail),
                         stall,
@@ -8464,7 +7849,7 @@ mod tests {
                 let history = Arc::new(
                     DiagnosticHistory::new(crate::diagnostics::DiagnosticRole::Egress).unwrap(),
                 );
-                let egress = EgressSessionHandle::start_inner(
+                let egress = EgressSessionHandle::start_test_inner(
                     egress_primary,
                     factory.clone(),
                     None,
@@ -8479,13 +7864,13 @@ mod tests {
                 )
                 .unwrap();
                 let egress_controller = egress.controller();
-                let ingress = IngressSessionHandle::start(ingress_primary).unwrap();
+                let ingress = IngressSessionHandle::start_test(ingress_primary).unwrap();
                 egress_controller
-                    .add_path(egress_secondary, MultipathPathObservation::default())
+                    .add_test_path(egress_secondary, MultipathPathObservation::default())
                     .await
                     .unwrap();
                 ingress
-                    .add_path(ingress_secondary, MultipathPathObservation::default())
+                    .add_test_path(ingress_secondary, MultipathPathObservation::default())
                     .await
                     .unwrap();
 
@@ -8569,8 +7954,8 @@ mod tests {
             admitted_pair_with_dropped_egress_write(Arc::clone(&drop_next)).await;
         let factory = EchoFactory::default();
         let egress =
-            EgressSessionHandle::start(egress_path, factory.clone()).expect("Egress runtime");
-        let ingress = IngressSessionHandle::start(ingress_path).expect("Ingress runtime");
+            EgressSessionHandle::start_test(egress_path, factory.clone()).expect("Egress runtime");
+        let ingress = IngressSessionHandle::start_test(ingress_path).expect("Ingress runtime");
         let mut stream = ingress
             .open_tcp(target("rto.test"))
             .await
@@ -8590,22 +7975,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_path_reframes_retained_tcp_data_on_another_noise_path() {
-        let (ingress_key, egress_key) = keys();
-        let (ingress_primary, egress_primary) =
-            admitted_pair_for(&ingress_key, &egress_key, 11).await;
+    async fn failed_path_reframes_retained_tcp_data_on_another_tls_path() {
+        let (ingress_primary, egress_primary) = admitted_pair_for(11).await;
         let drop_next = Arc::new(AtomicBool::new(false));
-        let (ingress_secondary, egress_secondary) = admitted_pair_for_with_dropped_ingress_write(
-            &ingress_key,
-            &egress_key,
-            12,
-            Arc::clone(&drop_next),
-        )
-        .await;
+        let (ingress_secondary, egress_secondary) =
+            admitted_pair_for_with_dropped_ingress_write(12, Arc::clone(&drop_next)).await;
         let factory = EchoFactory::default();
-        let egress = EgressSessionHandle::start(egress_primary, factory.clone()).unwrap();
+        let egress = EgressSessionHandle::start_test(egress_primary, factory.clone()).unwrap();
         let egress_controller = egress.controller();
-        let ingress = IngressSessionHandle::start(ingress_primary).unwrap();
+        let ingress = IngressSessionHandle::start_test(ingress_primary).unwrap();
         let preferred = MultipathPathObservation {
             effective_capacity_bps: 10_000_000,
             weight_basis_points: 10_000,
@@ -8615,11 +7993,11 @@ mod tests {
             ..Default::default()
         };
         egress_controller
-            .add_path(egress_secondary, preferred.clone())
+            .add_test_path(egress_secondary, preferred.clone())
             .await
             .unwrap();
         ingress
-            .add_path(ingress_secondary, preferred)
+            .add_test_path(ingress_secondary, preferred)
             .await
             .unwrap();
         let mut stream = ingress.open_tcp(target("cross-path.test")).await.unwrap();
@@ -8650,8 +8028,8 @@ mod tests {
     async fn heartbeat_and_status_partition_degrades_then_recovers() {
         let drop_all = Arc::new(AtomicBool::new(false));
         let (ingress_path, egress_path) = admitted_pair_with_partition(Arc::clone(&drop_all)).await;
-        let egress = EgressSessionHandle::start(egress_path, EchoFactory::default()).unwrap();
-        let ingress = IngressSessionHandle::start(ingress_path).unwrap();
+        let egress = EgressSessionHandle::start_test(egress_path, EchoFactory::default()).unwrap();
+        let ingress = IngressSessionHandle::start_test(ingress_path).unwrap();
         assert!(ingress.snapshot().egress_status.is_none());
         tokio::time::advance(Duration::from_millis(2_100)).await;
         for _ in 0..20 {
@@ -8699,11 +8077,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn delayed_heartbeat_acks_do_not_multiply_probes() {
         let (path, mut peer) = admitted_pair().await;
-        let ingress = IngressSessionHandle::start(path).unwrap();
+        let ingress = IngressSessionHandle::start_test(path).unwrap();
         for expected in [0, 0, 0, 0, 1] {
             let frame = tokio::time::timeout(
                 HEARTBEAT_INTERVAL + MIN_RETRANSMISSION_TIMEOUT,
-                peer.transport_mut().receive_frame(),
+                peer.records.receive_frame(),
             )
             .await
             .expect("a Path must continue to send liveness probes")
@@ -8722,7 +8100,7 @@ mod tests {
                 })
             );
         }
-        let limits = peer.transport_mut().limits();
+        let limits = peer.admission.limits;
         let ack = Message::ControlAck(ControlAck {
             highest_contiguous: 1,
             ranges: Vec::new(),
@@ -8732,12 +8110,12 @@ mod tests {
             FrameFlags::empty(),
             peer.session_id(),
             peer.path_id(),
-            peer.transport_mut().transport.next_send_nonce().unwrap(),
+            peer.admission.next_frame_seq,
             ack.encode(limits).unwrap(),
             limits,
         )
         .unwrap();
-        peer.transport_mut().send_frame(frame).await.unwrap();
+        peer.records.send_frame(frame).await.unwrap();
         tokio::time::timeout(MIN_RETRANSMISSION_TIMEOUT, async {
             while ingress.snapshot().path_quality[&peer.path_id()].control_pending > 0 {
                 tokio::task::yield_now().await;
@@ -8753,8 +8131,8 @@ mod tests {
     async fn sustained_control_partition_fails_the_last_ready_path() {
         let drop_all = Arc::new(AtomicBool::new(false));
         let (ingress_path, egress_path) = admitted_pair_with_partition(Arc::clone(&drop_all)).await;
-        let egress = EgressSessionHandle::start(egress_path, EchoFactory::default()).unwrap();
-        let ingress = IngressSessionHandle::start(ingress_path).unwrap();
+        let egress = EgressSessionHandle::start_test(egress_path, EchoFactory::default()).unwrap();
+        let ingress = IngressSessionHandle::start_test(ingress_path).unwrap();
         tokio::time::advance(Duration::from_millis(2_100)).await;
         for _ in 0..20 {
             tokio::task::yield_now().await;
@@ -8773,7 +8151,7 @@ mod tests {
     async fn egress_status_config_does_not_enforce_per_ingress_stream_limit() {
         let (ingress_path, egress_path) = admitted_pair().await;
         let factory = EchoFactory::default();
-        let egress = EgressSessionHandle::start_with_status(
+        let egress = EgressSessionHandle::start_test_with_status(
             egress_path,
             factory.clone(),
             EgressStatusConfig {
@@ -8782,7 +8160,7 @@ mod tests {
             },
         )
         .unwrap();
-        let ingress = IngressSessionHandle::start(ingress_path).unwrap();
+        let ingress = IngressSessionHandle::start_test(ingress_path).unwrap();
         let mut first = ingress.open_tcp(target("first.test")).await.unwrap();
         let mut second = ingress.open_tcp(target("second.test")).await.unwrap();
         first.write_all(b"first").await.unwrap();
@@ -8804,21 +8182,14 @@ mod tests {
 
     #[tokio::test]
     async fn routed_stream_uses_the_common_session_pool() {
-        let (ingress_key, egress_key) = keys();
-        let (ingress_primary, egress_primary) =
-            admitted_pair_for(&ingress_key, &egress_key, 31).await;
+        let (ingress_primary, egress_primary) = admitted_pair_for(31).await;
         let blocked = Arc::new(AtomicBool::new(false));
-        let (ingress_secondary, egress_secondary) = admitted_pair_for_with_dropped_ingress_write(
-            &ingress_key,
-            &egress_key,
-            32,
-            Arc::clone(&blocked),
-        )
-        .await;
+        let (ingress_secondary, egress_secondary) =
+            admitted_pair_for_with_dropped_ingress_write(32, Arc::clone(&blocked)).await;
         let factory = EchoFactory::default();
-        let egress = EgressSessionHandle::start(egress_primary, factory.clone()).unwrap();
+        let egress = EgressSessionHandle::start_test(egress_primary, factory.clone()).unwrap();
         let egress_controller = egress.controller();
-        let ingress = IngressSessionHandle::start(ingress_primary).unwrap();
+        let ingress = IngressSessionHandle::start_test(ingress_primary).unwrap();
         let preferred = MultipathPathObservation {
             effective_capacity_bps: 100_000_000,
             weight_basis_points: 10_000,
@@ -8828,11 +8199,11 @@ mod tests {
             ..Default::default()
         };
         egress_controller
-            .add_path(egress_secondary, preferred.clone())
+            .add_test_path(egress_secondary, preferred.clone())
             .await
             .unwrap();
         ingress
-            .add_path(ingress_secondary, preferred)
+            .add_test_path(ingress_secondary, preferred)
             .await
             .unwrap();
         blocked.store(true, Ordering::Release);
@@ -8857,33 +8228,21 @@ mod tests {
     async fn class_pair_dropping_first_business_frame(
         drop_next: Arc<AtomicBool>,
     ) -> (
-        IngressAdmittedPath<DropNextWrite<DuplexStream>>,
-        EgressAdmittedPath<DuplexStream>,
+        TestPath<DropNextWrite<DuplexStream>>,
+        TestPath<DuplexStream>,
     ) {
-        let (ingress_key, egress_key) = keys();
-        let ingress = ingress_config();
-        let egress = egress_config();
-        let authorization = authorization(&ingress_key);
         let (a, b) = duplex(512 * 1024);
-        let (i, e) = tokio::join!(
-            dial_path(
+        admit_duplex_pair(
+            attachment(),
+            (
                 DropNextWrite {
                     inner: a,
-                    drop_next
+                    drop_next,
                 },
-                ingress_key.private(),
-                egress_key.public(),
-                &ingress
+                b,
             ),
-            accept_path(b, egress_key.private(), &egress, &authorization)
-        );
-        let PathAdmissionOutcome::Ready(i) = i.unwrap() else {
-            panic!("Ingress")
-        };
-        let PathAdmissionOutcome::Ready(e) = e.unwrap() else {
-            panic!("Egress")
-        };
-        (i, e)
+        )
+        .await
     }
 
     #[tokio::test]
@@ -8892,8 +8251,8 @@ mod tests {
             let dropped = Arc::new(AtomicBool::new(false));
             let (i, e) = class_pair_dropping_first_business_frame(dropped.clone()).await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(i).unwrap();
+            let egress = EgressSessionHandle::start_test(e, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(i).unwrap();
             dropped.store(true, Ordering::Release);
             let mut stream = ingress
                 .open_tcp_routed_with_config(
@@ -8923,18 +8282,12 @@ mod tests {
     #[tokio::test]
     async fn ordinary_stream_open_retries_a_lost_control_without_redialing() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ingress_key, egress_key) = keys();
             let drop_next = Arc::new(AtomicBool::new(false));
-            let (i, e) = admitted_pair_for_with_dropped_ingress_write(
-                &ingress_key,
-                &egress_key,
-                77,
-                Arc::clone(&drop_next),
-            )
-            .await;
+            let (i, e) =
+                admitted_pair_for_with_dropped_ingress_write(77, Arc::clone(&drop_next)).await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(i).unwrap();
+            let egress = EgressSessionHandle::start_test(e, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(i).unwrap();
             drop_next.store(true, Ordering::Release);
             let mut stream = ingress.open_tcp(target("retry.test")).await.unwrap();
             assert!(!drop_next.load(Ordering::Acquire));
@@ -8954,30 +8307,29 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unacknowledged_control_retries_on_another_ready_path_without_replication() {
-        let (ik, ek) = keys();
-        let config = |id| IngressPathAdmissionConfig {
+        let config = |id| crate::TlsAttach {
             path_id: PathId::new(id),
             replication_budget_bytes_per_second: 0,
-            ..ingress_config()
+            ..attachment()
         };
         let (i, mut left) = duplex(512 * 1024);
         let (mut right, e) = duplex(512 * 1024);
         let mut relay =
             Box::pin(async move { tokio::io::copy_bidirectional(&mut left, &mut right).await });
         let (i1, e1) = tokio::select! {
-            pair = admit_duplex_pair(&ik, &ek, config(1), (i, e)) => pair,
+            pair = admit_duplex_pair(config(1), (i, e)) => pair,
             result = &mut relay => panic!("first Path closed during admission: {result:?}"),
         };
-        let (i2, e2) = admit_duplex_pair(&ik, &ek, config(2), duplex(512 * 1024)).await;
+        let (i2, e2) = admit_duplex_pair(config(2), duplex(512 * 1024)).await;
         let factory = EchoFactory::default();
-        let egress = EgressSessionHandle::start(e1, factory.clone()).unwrap();
-        let ingress = IngressSessionHandle::start(i1).unwrap();
+        let egress = EgressSessionHandle::start_test(e1, factory.clone()).unwrap();
+        let ingress = IngressSessionHandle::start_test(i1).unwrap();
         egress
             .controller()
-            .add_path(e2, Default::default())
+            .add_test_path(e2, Default::default())
             .await
             .unwrap();
-        ingress.add_path(i2, Default::default()).await.unwrap();
+        ingress.add_test_path(i2, Default::default()).await.unwrap();
 
         // Keep both Paths attached but delay all records on the first until
         // the second has delivered the retried open. No record is discarded.
@@ -9008,22 +8360,20 @@ mod tests {
     #[tokio::test]
     async fn losing_one_path_does_not_cancel_other_flows_in_the_common_pool() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ik, ek) = keys();
             let drop_next = Arc::new(AtomicBool::new(false));
             let (i1, e1) =
-                admitted_pair_for_with_dropped_ingress_write(&ik, &ek, 201, drop_next.clone())
-                    .await;
-            let (i2, e2) = admitted_pair_for(&ik, &ek, 202).await;
+                admitted_pair_for_with_dropped_ingress_write(201, drop_next.clone()).await;
+            let (i2, e2) = admitted_pair_for(202).await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e1, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(i1).unwrap();
+            let egress = EgressSessionHandle::start_test(e1, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(i1).unwrap();
             egress
                 .controller()
-                .add_path(e2, MultipathPathObservation::default())
+                .add_test_path(e2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             ingress
-                .add_path(i2, MultipathPathObservation::default())
+                .add_test_path(i2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             let mut healthy = ingress
@@ -9082,19 +8432,18 @@ mod tests {
     #[tokio::test]
     async fn losing_one_path_keeps_an_open_flow_on_the_common_pool() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ik, ek) = keys();
-            let (i1, e1) = admitted_pair_for(&ik, &ek, 203).await;
-            let (i2, e2) = admitted_pair_for(&ik, &ek, 204).await;
+            let (i1, e1) = admitted_pair_for(203).await;
+            let (i2, e2) = admitted_pair_for(204).await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e1, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(i1).unwrap();
+            let egress = EgressSessionHandle::start_test(e1, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(i1).unwrap();
             egress
                 .controller()
-                .add_path(e2, MultipathPathObservation::default())
+                .add_test_path(e2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             ingress
-                .add_path(i2, MultipathPathObservation::default())
+                .add_test_path(i2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             let mut healthy = ingress
@@ -9132,14 +8481,12 @@ mod tests {
     #[tokio::test]
     async fn zero_replication_budget_still_recovers_lost_tcp_data() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ik, ek) = keys();
             let drop_next = Arc::new(AtomicBool::new(false));
             let (i, e) =
-                admitted_pair_for_with_dropped_ingress_write(&ik, &ek, 78, Arc::clone(&drop_next))
-                    .await;
+                admitted_pair_for_with_dropped_ingress_write(78, Arc::clone(&drop_next)).await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(i).unwrap();
+            let egress = EgressSessionHandle::start_test(e, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(i).unwrap();
             let mut stream = ingress
                 .open_tcp_routed_with_config(
                     target("no-replication.test"),
@@ -9173,22 +8520,20 @@ mod tests {
     #[tokio::test]
     async fn zero_replication_budget_preserves_eligible_failover() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ik, ek) = keys();
             let drop_next = Arc::new(AtomicBool::new(false));
             let (i1, e1) =
-                admitted_pair_for_with_dropped_ingress_write(&ik, &ek, 91, Arc::clone(&drop_next))
-                    .await;
-            let (i2, e2) = admitted_pair_for(&ik, &ek, 92).await;
+                admitted_pair_for_with_dropped_ingress_write(91, Arc::clone(&drop_next)).await;
+            let (i2, e2) = admitted_pair_for(92).await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e1, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(i1).unwrap();
+            let egress = EgressSessionHandle::start_test(e1, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(i1).unwrap();
             egress
                 .controller()
-                .add_path(e2, MultipathPathObservation::default())
+                .add_test_path(e2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             ingress
-                .add_path(i2, MultipathPathObservation::default())
+                .add_test_path(i2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             let mut stream = ingress
@@ -9231,23 +8576,20 @@ mod tests {
     #[tokio::test]
     async fn allowed_replication_sends_an_extra_copy_on_another_eligible_path() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ik, ek) = keys();
             let drop_a = Arc::new(AtomicBool::new(false));
             let drop_b = Arc::new(AtomicBool::new(false));
-            let (i1, e1) =
-                admitted_pair_for_with_dropped_ingress_write(&ik, &ek, 101, drop_a.clone()).await;
-            let (i2, e2) =
-                admitted_pair_for_with_dropped_ingress_write(&ik, &ek, 102, drop_b.clone()).await;
+            let (i1, e1) = admitted_pair_for_with_dropped_ingress_write(101, drop_a.clone()).await;
+            let (i2, e2) = admitted_pair_for_with_dropped_ingress_write(102, drop_b.clone()).await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e1, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(i1).unwrap();
+            let egress = EgressSessionHandle::start_test(e1, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(i1).unwrap();
             egress
                 .controller()
-                .add_path(e2, MultipathPathObservation::default())
+                .add_test_path(e2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             ingress
-                .add_path(i2, MultipathPathObservation::default())
+                .add_test_path(i2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             let mut stream = ingress
@@ -9299,23 +8641,20 @@ mod tests {
                 if lose_ack {
                     let (i, e) =
                         admitted_pair_with_dropped_egress_write(Arc::clone(&drop_next)).await;
-                    let egress = EgressSessionHandle::start(e, EchoFactory::default()).unwrap();
-                    let ingress = IngressSessionHandle::start(i).unwrap();
+                    let egress =
+                        EgressSessionHandle::start_test(e, EchoFactory::default()).unwrap();
+                    let ingress = IngressSessionHandle::start_test(i).unwrap();
                     drop_next.store(true, Ordering::Release);
                     ingress.shutdown().await.unwrap();
                     assert!(!drop_next.load(Ordering::Acquire));
                     egress.wait().await.unwrap();
                 } else {
-                    let (ik, ek) = keys();
-                    let (i, e) = admitted_pair_for_with_dropped_ingress_write(
-                        &ik,
-                        &ek,
-                        79,
-                        Arc::clone(&drop_next),
-                    )
-                    .await;
-                    let egress = EgressSessionHandle::start(e, EchoFactory::default()).unwrap();
-                    let ingress = IngressSessionHandle::start(i).unwrap();
+                    let (i, e) =
+                        admitted_pair_for_with_dropped_ingress_write(79, Arc::clone(&drop_next))
+                            .await;
+                    let egress =
+                        EgressSessionHandle::start_test(e, EchoFactory::default()).unwrap();
+                    let ingress = IngressSessionHandle::start_test(i).unwrap();
                     drop_next.store(true, Ordering::Release);
                     ingress.shutdown().await.unwrap();
                     assert!(!drop_next.load(Ordering::Acquire));
@@ -9498,14 +8837,8 @@ mod tests {
     async fn reduced_ready_limits_apply_to_runtime_frames() {
         let (path, _peer) = admitted_pair().await;
         let ready = path.limits().clone();
-        let mut records = PathRecords::Noise(path.into_transport());
-        records.negotiate_limits(&ready).unwrap();
-        assert_eq!(
-            records.limits().max_control_payload() as u64,
-            ready.max_control_payload
-        );
         let (carrier, _) = duplex(512);
-        let mut records = PathRecords::Tls {
+        let mut records = PathRecords {
             io: carrier,
             limits: ProtocolLimits::default(),
             next_frame_seq: 2,
@@ -9514,18 +8847,18 @@ mod tests {
         };
         records.negotiate_limits(&ready).unwrap();
         assert_eq!(
-            records.limits().max_frame_payload() as u64,
+            records.limits.max_frame_payload() as u64,
             ready.max_frame_payload
         );
         assert_eq!(
-            records.limits().max_control_payload() as u64,
+            records.limits.max_control_payload() as u64,
             ready.max_control_payload
         );
         let oversized = Message::PathClose(PathClose {
             error: ErrorClass::PathFailure,
             reason: vec![0; ready.max_control_payload as usize],
         });
-        assert!(oversized.encode(records.limits()).is_err());
+        assert!(oversized.encode(records.limits).is_err());
     }
 
     #[tokio::test]
@@ -9730,12 +9063,13 @@ mod tests {
             let (i, e) = admitted_pair().await;
             let session_id = i.session_id();
             let path_id = i.path_id();
-            let (mut io, mut noise) = i.into_transport().into_parts();
+            let mut io = i.records;
+            let mut index = 2;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e, factory.clone()).unwrap();
+            let egress = EgressSessionHandle::start_test(e, factory.clone()).unwrap();
             async fn send(
-                io: &mut DuplexStream,
-                noise: &mut NoiseTransport,
+                io: &mut crate::TlsRecordStream<DuplexStream>,
+                index: &mut u64,
                 session_id: SessionId,
                 path_id: PathId,
                 sequence: u64,
@@ -9754,14 +9088,13 @@ mod tests {
                     FrameFlags::empty(),
                     session_id,
                     path_id,
-                    noise.next_send_nonce().unwrap(),
+                    *index,
                     control.encode(limits).unwrap(),
                     limits,
                 )
                 .unwrap();
-                io.write_all(&noise.seal_frame(&frame, limits).unwrap().encode())
-                    .await
-                    .unwrap();
+                *index += 1;
+                io.send_frame(frame).await.unwrap();
             }
             let open = |id| {
                 Message::StreamOpen(StreamOpen {
@@ -9770,10 +9103,10 @@ mod tests {
                     target: target("ordered.test"),
                 })
             };
-            send(&mut io, &mut noise, session_id, path_id, 1, open(2)).await;
+            send(&mut io, &mut index, session_id, path_id, 1, open(2)).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert!(factory.tasks.lock().unwrap().is_empty());
-            send(&mut io, &mut noise, session_id, path_id, 0, open(1)).await;
+            send(&mut io, &mut index, session_id, path_id, 0, open(1)).await;
             for _ in 0..100 {
                 if egress.controller().snapshot().active_streams == 2 {
                     break;
@@ -9781,12 +9114,12 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             assert_eq!(factory.tasks.lock().unwrap().len(), 2);
-            send(&mut io, &mut noise, session_id, path_id, 0, open(1)).await;
+            send(&mut io, &mut index, session_id, path_id, 0, open(1)).await;
             tokio::time::sleep(Duration::from_millis(20)).await;
             assert_eq!(factory.tasks.lock().unwrap().len(), 2);
             send(
                 &mut io,
-                &mut noise,
+                &mut index,
                 session_id,
                 path_id,
                 2,
@@ -9800,7 +9133,7 @@ mod tests {
             // synthetic carrier. A fixed sleep races the actor on Windows and
             // can turn orderly Session shutdown into an unrelated PathClosed.
             let limits = ProtocolLimits::default();
-            let mut peer = NoiseRecordStream::new(io, noise, limits);
+            let mut peer = io;
             loop {
                 let frame = crate::CompleteFrameTransport::receive_frame(&mut peer)
                     .await
@@ -9827,12 +9160,13 @@ mod tests {
             let (i, e) = admitted_pair().await;
             let session_id = i.session_id();
             let path_id = i.path_id();
-            let (mut io, mut noise) = i.into_transport().into_parts();
+            let mut io = i.records;
+            let mut index = 2;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e, factory.clone()).unwrap();
+            let egress = EgressSessionHandle::start_test(e, factory.clone()).unwrap();
             async fn send(
-                io: &mut DuplexStream,
-                noise: &mut NoiseTransport,
+                io: &mut crate::TlsRecordStream<DuplexStream>,
+                index: &mut u64,
                 session: SessionId,
                 path: PathId,
                 message: Message,
@@ -9843,14 +9177,13 @@ mod tests {
                     FrameFlags::empty(),
                     session,
                     path,
-                    noise.next_send_nonce().unwrap(),
+                    *index,
                     message.encode(limits).unwrap(),
                     limits,
                 )
                 .unwrap();
-                io.write_all(&noise.seal_frame(&frame, limits).unwrap().encode())
-                    .await
-                    .unwrap();
+                *index += 1;
+                io.send_frame(frame).await.unwrap();
             }
             let open = |sequence: u64, id: u64| {
                 let inner = Message::StreamOpen(StreamOpen {
@@ -9870,17 +9203,17 @@ mod tests {
                 sequence: 1,
                 flow: SessionControlFlow::Stream(StreamId::new(2).unwrap()),
             });
-            send(&mut io, &mut noise, session_id, path_id, cancel).await;
-            send(&mut io, &mut noise, session_id, path_id, open(1, 2)).await;
-            send(&mut io, &mut noise, session_id, path_id, open(0, 1)).await;
+            send(&mut io, &mut index, session_id, path_id, cancel).await;
+            send(&mut io, &mut index, session_id, path_id, open(1, 2)).await;
+            send(&mut io, &mut index, session_id, path_id, open(0, 1)).await;
             for _ in 0..100 {
                 if egress.controller().snapshot().active_streams == 1 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            send(&mut io, &mut noise, session_id, path_id, open(1, 2)).await;
-            send(&mut io, &mut noise, session_id, path_id, open(2, 3)).await;
+            send(&mut io, &mut index, session_id, path_id, open(1, 2)).await;
+            send(&mut io, &mut index, session_id, path_id, open(2, 3)).await;
             for _ in 0..100 {
                 if egress.controller().snapshot().active_streams == 2 {
                     break;
@@ -9894,7 +9227,7 @@ mod tests {
             });
             send(
                 &mut io,
-                &mut noise,
+                &mut index,
                 session_id,
                 path_id,
                 Message::SessionControl(SessionControl {
@@ -9918,19 +9251,18 @@ mod tests {
     #[tokio::test]
     async fn replicated_open_is_applied_once_and_survives_first_path_loss() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ingress_key, egress_key) = keys();
-            let (i1, e1) = admitted_pair_for(&ingress_key, &egress_key, 81).await;
-            let (i2, e2) = admitted_pair_for(&ingress_key, &egress_key, 82).await;
+            let (i1, e1) = admitted_pair_for(81).await;
+            let (i2, e2) = admitted_pair_for(82).await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(e1, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(i1).unwrap();
+            let egress = EgressSessionHandle::start_test(e1, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(i1).unwrap();
             egress
                 .controller()
-                .add_path(e2, MultipathPathObservation::default())
+                .add_test_path(e2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             ingress
-                .add_path(i2, MultipathPathObservation::default())
+                .add_test_path(i2, MultipathPathObservation::default())
                 .await
                 .unwrap();
             let mut stream = ingress
@@ -9991,10 +9323,10 @@ mod tests {
     #[tokio::test]
     async fn class_metadata_stays_on_ingress_while_egress_uses_uniform_wire_open() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ingress_path, egress_path) = admitted_pair_with_classes(true).await;
+            let (ingress_path, egress_path) = admitted_pair().await;
             let factory = EchoFactory::default();
-            let egress = EgressSessionHandle::start(egress_path, factory.clone()).unwrap();
-            let ingress = IngressSessionHandle::start(ingress_path).unwrap();
+            let egress = EgressSessionHandle::start_test(egress_path, factory.clone()).unwrap();
+            let ingress = IngressSessionHandle::start_test(ingress_path).unwrap();
             let profile = class("interactive", 200, 3);
             let mut stream = ingress
                 .open_tcp_routed_with_config(
@@ -10052,7 +9384,7 @@ mod tests {
     #[tokio::test]
     async fn actual_pending_streams_are_arbitrated_by_class_share_not_flow_count() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ingress_path, mut peer) = admitted_pair_with_classes(true).await;
+            let (ingress_path, mut peer) = admitted_pair().await;
             let id = ingress_path.session_id();
             let path = ingress_path.path_id();
             let ready = ingress_path.limits().clone();
@@ -10090,7 +9422,7 @@ mod tests {
             };
             let (snapshots, _) = watch::channel(initial);
             let mut actor = SessionActor::new(
-                ingress_path.into_transport(),
+                ingress_path.into_path().records,
                 SessionActorInit {
                     diagnostics: None,
                     role: ActorRole::Ingress,
@@ -10146,7 +9478,7 @@ mod tests {
             for _ in 0..12 {
                 actor.flush_business().await.unwrap();
                 for _ in 0..8 {
-                    let frame = peer.transport_mut().receive_frame().await.unwrap().unwrap();
+                    let frame = peer.records.receive_frame().await.unwrap().unwrap();
                     let message = Message::decode(
                         frame.header().frame_type(),
                         frame.payload(),
@@ -10167,7 +9499,7 @@ mod tests {
                 .send_message(Message::Heartbeat(Heartbeat { control_seq: 0 }))
                 .await
                 .unwrap();
-            let frame = peer.transport_mut().receive_frame().await.unwrap().unwrap();
+            let frame = peer.records.receive_frame().await.unwrap().unwrap();
             assert_eq!(frame.header().frame_type(), FrameType::Heartbeat);
             actor.cleanup().await;
             drop(peers);
@@ -10220,7 +9552,7 @@ mod tests {
         let (snapshots, _) = watch::channel(SessionSnapshot::initial(session_id, path_id));
         let slots = Arc::new(Semaphore::new(2));
         let mut actor = SessionActor::new(
-            e.into_transport(),
+            e.into_path().records,
             SessionActorInit {
                 diagnostics: None,
                 role: ActorRole::Egress {
@@ -10320,7 +9652,7 @@ mod tests {
         let ready = i.limits().clone();
         let (snapshots, _) = watch::channel(SessionSnapshot::initial(session_id, path_id));
         let mut actor = SessionActor::new(
-            i.into_transport(),
+            i.into_path().records,
             SessionActorInit {
                 diagnostics: None,
                 role: ActorRole::Ingress,
@@ -10422,7 +9754,7 @@ mod tests {
         let ready = i.limits().clone();
         let (snapshots, _) = watch::channel(SessionSnapshot::initial(session_id, path_id));
         let mut actor = SessionActor::new(
-            i.into_transport(),
+            i.into_path().records,
             SessionActorInit {
                 diagnostics: None,
                 role: ActorRole::Ingress,
@@ -10533,8 +9865,9 @@ mod tests {
         let (i, e) = admitted_pair().await;
         let max = i.limits().max_frame_payload as usize;
         let egress =
-            EgressSessionHandle::start_with_udp(e, EchoFactory::default(), EchoUdpFactory).unwrap();
-        let ingress = IngressSessionHandle::start(i).unwrap();
+            EgressSessionHandle::start_test_with_udp(e, EchoFactory::default(), EchoUdpFactory)
+                .unwrap();
+        let ingress = IngressSessionHandle::start_test(i).unwrap();
         let mut udp = ingress.open_udp(target("boundary.test")).await.unwrap();
         assert_eq!(
             udp.send(vec![1; max - 3]).await,
@@ -10604,9 +9937,9 @@ mod tests {
         let (i, e) = admitted_pair().await;
         let factory = StalledUdpTarget::default();
         let egress =
-            EgressSessionHandle::start_with_udp(e, EchoFactory::default(), factory.clone())
+            EgressSessionHandle::start_test_with_udp(e, EchoFactory::default(), factory.clone())
                 .unwrap();
-        let ingress = IngressSessionHandle::start(i).unwrap();
+        let ingress = IngressSessionHandle::start_test(i).unwrap();
         let mut stream = ingress.open_tcp(target("tcp.test")).await.unwrap();
         let open = ingress.open_udp(target("udp.test"));
         let check_open = async {
@@ -10649,13 +9982,13 @@ mod tests {
     async fn udp_handle_drop_releases_the_socket_after_full_command_queue() {
         let (i, e) = admitted_pair().await;
         let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let egress = EgressSessionHandle::start_with_udp(
+        let egress = EgressSessionHandle::start_test_with_udp(
             e,
             EchoFactory::default(),
             CountingUdpFactory(Arc::clone(&closed)),
         )
         .unwrap();
-        let ingress = IngressSessionHandle::start(i).unwrap();
+        let ingress = IngressSessionHandle::start_test(i).unwrap();
         let udp = ingress.open_udp(target("udp.test")).await.unwrap();
         // Reserve every channel slot to exercise the unsuccessful try_send in Drop.
         let reservations = ingress
@@ -10677,9 +10010,9 @@ mod tests {
         let (i, e) = admitted_pair().await;
         let factory = StalledUdpTarget::default();
         let egress =
-            EgressSessionHandle::start_with_udp(e, EchoFactory::default(), factory.clone())
+            EgressSessionHandle::start_test_with_udp(e, EchoFactory::default(), factory.clone())
                 .unwrap();
-        let ingress = IngressSessionHandle::start(i).unwrap();
+        let ingress = IngressSessionHandle::start_test(i).unwrap();
         let mut open = Box::pin(ingress.open_udp(target("udp.test")));
         tokio::select! {
             _ = &mut open => panic!("UDP target open should remain pending"),
@@ -10727,7 +10060,7 @@ mod tests {
         let (i, e) = admitted_pair().await;
         let window = i.limits().max_session_buffering;
         let slots = Arc::new(Semaphore::new(2));
-        let egress = EgressSessionHandle::start_inner(
+        let egress = EgressSessionHandle::start_test_inner(
             e,
             Factory {
                 stalled_peer: Mutex::new(None),
@@ -10740,7 +10073,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let ingress = IngressSessionHandle::start(i).unwrap();
+        let ingress = IngressSessionHandle::start_test(i).unwrap();
         let mut echo = ingress.open_tcp(target("echo.test")).await.unwrap();
         assert!(matches!(
             ingress.open_tcp(target("pending.test")).await,
@@ -10819,18 +10152,16 @@ mod tests {
     #[tokio::test]
     async fn udp_open_and_close_controls_recover_after_loss() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (ik, ek) = keys();
             let drop_next = Arc::new(AtomicBool::new(false));
             let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let (i, e) =
-                admitted_pair_for_with_dropped_ingress_write(&ik, &ek, 93, drop_next.clone()).await;
-            let egress = EgressSessionHandle::start_with_udp(
+            let (i, e) = admitted_pair_for_with_dropped_ingress_write(93, drop_next.clone()).await;
+            let egress = EgressSessionHandle::start_test_with_udp(
                 e,
                 EchoFactory::default(),
                 CountingUdpFactory(closed.clone()),
             )
             .unwrap();
-            let ingress = IngressSessionHandle::start(i).unwrap();
+            let ingress = IngressSessionHandle::start_test(i).unwrap();
             drop_next.store(true, Ordering::Release);
             let udp = ingress.open_udp(target("udp-retry.test")).await.unwrap();
             assert!(!drop_next.load(Ordering::Acquire));
@@ -10865,9 +10196,9 @@ mod tests {
             let drop_next = Arc::new(AtomicBool::new(false));
             let (i, e) = admitted_pair_with_dropped_egress_write(drop_next.clone()).await;
             let egress =
-                EgressSessionHandle::start_with_udp(e, EchoFactory::default(), EchoUdpFactory)
+                EgressSessionHandle::start_test_with_udp(e, EchoFactory::default(), EchoUdpFactory)
                     .unwrap();
-            let ingress = IngressSessionHandle::start(i).unwrap();
+            let ingress = IngressSessionHandle::start_test(i).unwrap();
             drop_next.store(true, Ordering::Release);
             let udp = ingress
                 .open_udp(target("udp-response-retry.test"))
@@ -10914,11 +10245,12 @@ mod tests {
     #[tokio::test]
     async fn negotiated_udp_classes_round_trip_without_using_tcp_stream_budget() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (i, e) = admitted_pair_with_classes(true).await;
+            let (i, e) = admitted_pair().await;
             let factory = EchoFactory::default();
             let egress =
-                EgressSessionHandle::start_with_udp(e, factory.clone(), EchoUdpFactory).unwrap();
-            let ingress = IngressSessionHandle::start(i).unwrap();
+                EgressSessionHandle::start_test_with_udp(e, factory.clone(), EchoUdpFactory)
+                    .unwrap();
+            let ingress = IngressSessionHandle::start_test(i).unwrap();
             let mut udp = ingress
                 .open_udp_routed_with_config(
                     target("udp-class.test"),

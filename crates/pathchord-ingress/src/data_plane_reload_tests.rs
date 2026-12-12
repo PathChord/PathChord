@@ -51,14 +51,29 @@ fn policy(generation: u64, nodes: Vec<TransitProxyConfig>) -> ValidatedPolicySna
 }
 
 fn plane(snapshot: ValidatedPolicySnapshot) -> Arc<IngressDataPlane> {
+    let identity = (!snapshot.config().egresses.is_empty()).then(test_identity);
     Arc::new(
         IngressDataPlane::new(IngressDataPlaneConfig::new(
             "reload-fixture",
-            pathchord_noise::generate_static_keypair().unwrap(),
+            identity,
             snapshot,
         ))
         .unwrap(),
     )
+}
+
+#[test]
+fn egress_requires_an_explicit_tls_identity_but_local_proxying_does_not() {
+    assert!(matches!(
+        IngressDataPlane::new(IngressDataPlaneConfig::new(
+            "missing-identity",
+            None,
+            egress_policy(1, 0)
+        )),
+        Err(DataPlaneError::InvalidIngressIdentity)
+    ));
+    let local = plane(policy(1, vec![]));
+    assert!(local.identity.is_none());
 }
 
 fn egress_policy(generation: u64, budget_bps: u64) -> ValidatedPolicySnapshot {
@@ -71,7 +86,7 @@ fn egress_policy(generation: u64, budget_bps: u64) -> ValidatedPolicySnapshot {
                     host: "127.0.0.1".into(),
                     port: 7443,
                 }],
-                public_key: "test-key".into(),
+                public_key: URL_SAFE_NO_PAD.encode([1; 32]),
                 next_public_key: None,
                 labels: BTreeMap::new(),
                 capabilities: Capabilities {
@@ -625,7 +640,7 @@ async fn ordinary_proxy_times_out_a_stalled_candidate_and_tries_the_next() {
     let second_config = proxy("second", "127.0.0.1:9".parse().unwrap());
     let mut config = IngressDataPlaneConfig::new(
         "timeout-fixture",
-        pathchord_noise::generate_static_keypair().unwrap(),
+        None,
         policy(1, vec![first_config.clone(), second_config.clone()]),
     );
     config.path_connect_timeout = Duration::from_millis(20);
@@ -693,11 +708,7 @@ async fn cancelling_ordinary_proxy_dial_releases_the_publication_gate() {
 
 #[tokio::test]
 async fn stalled_ordinary_proxy_attempts_cannot_indefinitely_delay_subscription_disable() {
-    let mut config = IngressDataPlaneConfig::new(
-        "timeout-fixture",
-        pathchord_noise::generate_static_keypair().unwrap(),
-        policy(1, Vec::new()),
-    );
+    let mut config = IngressDataPlaneConfig::new("timeout-fixture", None, policy(1, Vec::new()));
     config.path_connect_timeout = Duration::from_millis(100);
     let plane = Arc::new(IngressDataPlane::new(config).unwrap());
     let mut calls = Vec::new();

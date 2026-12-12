@@ -9,7 +9,6 @@ description = "Shared PathChord configuration source and role-aware loading"
 
 [dependencies]
 atomic-write-file.workspace = true
-base64.workspace = true
 serde.workspace = true
 pathchord-policy = { path = "../pathchord-policy" }
 thiserror.workspace = true

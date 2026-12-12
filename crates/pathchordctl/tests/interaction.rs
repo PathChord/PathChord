@@ -97,11 +97,35 @@ fn keygen_preserves_an_existing_identity() {
     let generated = fixture.run(&args);
     success(&generated);
     let original = std::fs::read(fixture.0.join("identity.key")).unwrap();
+    assert!(original.starts_with(b"PATHCHORD-IDENTITY-V2\n-----BEGIN CERTIFICATE-----"));
+    let pin = serde_json::from_slice::<Value>(&generated.stdout).unwrap();
+    assert_eq!(pin.as_object().unwrap().len(), 1);
+    assert_eq!(pin["public_key"].as_str().unwrap().len(), 43);
     assert!(!fixture.run(&args).status.success());
     assert_eq!(
         std::fs::read(fixture.0.join("identity.key")).unwrap(),
         original
     );
+}
+
+#[test]
+fn refuses_obsolete_or_untagged_path_identities() {
+    let fixture = Fixture::new();
+    let file = fixture.0.join("identity.key");
+    success(&fixture.run(&["keygen", "--identity-file", "identity.key"]));
+    let pem = pathchord_config::read_path_identity(&file).unwrap();
+    assert!(pem.starts_with(b"-----BEGIN CERTIFICATE-----"));
+    for contents in [
+        b"PATHCHORD-IDENTITY-V1\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n".as_slice(),
+        pathchord_config::IDENTITY_FILE_HEADER,
+        pem.as_slice(),
+    ] {
+        std::fs::write(&file, contents).unwrap();
+        assert!(matches!(
+            pathchord_config::read_path_identity(&file),
+            Err(pathchord_config::PrivateFileError::Invalid)
+        ));
+    }
 }
 
 #[test]

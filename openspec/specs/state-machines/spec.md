@@ -266,8 +266,9 @@ force only when written in uppercase.
 
 ### Shared rules
 
-`PATH_READY` is the protocol admission point. A Path is **ready** only after
-profile-specific authentication, identity/authorization checks, capability negotiation,
+`PATH_READY` is the protocol admission point. Egress signals it with
+`PATH_READY_CAPABILITIES`. A Path is **ready** only after the TLS handshake,
+identity and authorization checks, capability negotiation,
 and limit negotiation have succeeded. `ACTIVE` and `DEGRADED` Path states are
 ready states; `DRAINING` is still authenticated and MAY finish existing work,
 but it is not eligible for new business work.
@@ -334,7 +335,7 @@ PROBING/FAILED → CLOSED
 business traffic. `DEGRADED` remains ready but receives reduced allocation
 because its quality or capacity is below policy. `DRAINING` stops new
 admission, retains existing work until acknowledged or a drain deadline, and
-then becomes `CLOSED`. A loss of authentication, a nonce/replay violation, or
+then becomes `CLOSED`. A failed TLS handshake, a TLS record authentication failure, or
 an authorization disable/revoke is a `FAILED` transition and does not become a
 target error by itself.
 
@@ -553,7 +554,7 @@ these guards, hysteresis, drain action, and budget accounting are normative.
 
 | Trigger | Required guard and action |
 |---|---|
-| Path authentication and attach succeed | identity, EgressID, capability, and limits match; create or join one Session and emit `PATH_READY` |
+| Path authentication and attach succeed | identity, EgressID, capability, and limits match. Create or join one Session and emit `SESSION_ATTACH_OK` followed by `PATH_READY_CAPABILITIES` |
 | Last ready Path lost | close business resources, retire SessionID, emit `session.changed`, schedule a new record if allowed |
 | Path drain | no new work on that Path; finish acknowledged work until deadline, then close |
 | Egress offline or endpoint restart | close all related resources; do not reuse the old SessionID |

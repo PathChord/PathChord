@@ -2000,7 +2000,7 @@ fn valid_resource_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
-fn valid_spec_identifier(value: &str) -> bool {
+pub(super) fn valid_spec_identifier(value: &str) -> bool {
     let bytes = value.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 128
@@ -2079,15 +2079,15 @@ fn validate_host(field: &str, host: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_public_key(key: &str) -> Result<(), String> {
-    if key.contains('=') {
-        return Err("publicKey must be unpadded base64url".into());
-    }
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(key)
-        .map_err(|_| "publicKey must be unpadded base64url".to_owned())?;
-    if decoded.len() != 32 {
-        return Err("publicKey must decode to exactly 32 bytes".into());
+fn validate_public_key(field: &str, key: &str) -> Result<(), String> {
+    if key.len() != 43
+        || base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(key)
+            .is_err()
+    {
+        return Err(format!(
+            "{field} must be an unpadded base64url 32-byte ML-DSA-65 public-key fingerprint"
+        ));
     }
     Ok(())
 }
@@ -2120,10 +2120,11 @@ fn validate_egress_spec(value: &Resource<EgressSpec>) -> Result<(), ConfigError>
             ));
         }
     }
-    validate_public_key(&value.spec.public_key)
+    validate_public_key("publicKey", &value.spec.public_key)
         .map_err(|reason| invalid_spec(kind, name, reason))?;
     if let Some(next) = &value.spec.next_public_key {
-        validate_public_key(next).map_err(|reason| invalid_spec(kind, name, reason))?;
+        validate_public_key("nextPublicKey", next)
+            .map_err(|reason| invalid_spec(kind, name, reason))?;
         if next == &value.spec.public_key {
             return Err(invalid_spec(
                 kind,
@@ -4023,6 +4024,41 @@ spec:
             .unwrap_err()
             .to_string();
         assert!(error.contains("capability"));
+    }
+
+    #[test]
+    fn accepts_only_distinct_unpadded_egress_fingerprints_during_rotation() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let primary = URL_SAFE_NO_PAD.encode([0; 32]);
+        let next = URL_SAFE_NO_PAD.encode([255; 32]);
+        let staged = |pin: &str| {
+            VALID.replace(
+                &primary,
+                &format!("{primary}\n      nextPublicKey: '{pin}'"),
+            )
+        };
+        let config = KubeConfig::from_yaml(&staged(&next))
+            .unwrap()
+            .into_policy_config()
+            .unwrap();
+        assert_eq!(config.egresses[0].public_key, primary);
+        assert_eq!(
+            config.egresses[0].next_public_key.as_deref(),
+            Some(next.as_str())
+        );
+        for invalid in [
+            primary.clone(),
+            format!("{next}="),
+            next.replace('_', "/"),
+            URL_SAFE_NO_PAD.encode([255; 31]),
+            URL_SAFE_NO_PAD.encode([255; 33]),
+        ] {
+            let error = KubeConfig::from_yaml(&staged(&invalid))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("nextPublicKey"), "{error}");
+        }
     }
 
     #[test]

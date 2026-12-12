@@ -11,8 +11,6 @@
 | 语言 | Rust | 对缓冲区、并发、平台集成和长时间运行的网络服务具有较强控制力 |
 | 异步运行时 | Tokio | 异步 I/O、定时器、取消、任务监管以及 Linux/Windows/FreeBSD 支持成熟 |
 | v2 密码学 | 使用 vendored Rustls 和 AWS-LC 实现 TLS 1.3 | Session 建立时验证双方的 ML-DSA-65 凭据，每条 Path 独立协商 X25519MLKEM768 密钥 |
-| v1 密码学 | 通过 Clatter 使用 `Noise_IK_25519_ChaChaPoly_SHA256`，配合可清零 key/cipher 容器和 Orion SHA-256/HMAC adapter | 直接支持 Noise 模式、为每个 Path 提供独立握手状态、显式 nonce 传输，并可强制清理密钥状态 |
-| v1 对称密码原语 | 通过 Noise 实现使用 ChaCha20-Poly1305 | 与选定的 Noise 模式匹配 |
 | 序列化 | 配置和管理 API 模型使用 `serde` | 共享强类型模型，同时不将线协议耦合到文本格式 |
 | 线协议帧封装 | 使用 QUIC 风格无符号变长整数的专用 Rust 编解码器 | 协议要求显式帧封装，并且不依赖通用 RPC 模式定义 |
 | 配置 | 人工编写的文件使用 YAML，并规范化为强类型 Rust 快照 | 在保持运行时求值强类型的同时提供易读的静态配置 |
@@ -30,7 +28,7 @@
 
 调度器使用有效容量加权。配置的关系权重提供基线；Ingress 分别观测上行和下行 Path 的容量、拥塞、RTT、抖动、丢包和重传，以调整即时分配。Egress 执行全局 wire 硬上限，并报告聚合的配置/有效容量和准入状态；它不解释 Ingress 规则，也不提供期望 Path 数。每个 Egress 绑定提供一个 Session Path 池和 TrafficPolicy。Session 建立时必须协商复制硬上限；每个发送方在所有 flow 和 Path 之间共享 outbound allowance，额外副本只能使用主流量、普通重传和必要控制流量之后的剩余容量。
 
-一个 Egress runtime 可以在同一 identity 和授权库下拥有多个公共 listener socket。Ingress 保存有序 endpoint 候选列表，并为每条 Path 选择一个候选；Session、策略、wire budget 和目标连接上限仍然共享。endpoint 候选属于本地传输元数据，不进入 Noise prologue 或 wire status 布局。
+一个 Egress runtime 可以在同一 identity 和授权库下拥有多个公共 listener socket。Ingress 保存有序 endpoint 候选列表，并为每条 Path 选择一个候选；Session、策略、wire budget 和目标连接上限仍然共享。endpoint 候选属于本地传输元数据，不进入 TLS 握手或 wire status 布局。
 
 Egress 资源面保持刻意简单：authored 配置只提供 aggregate wire 上限和全局入站目标连接上限。Path 安全上限与 reservation 由运行时计算。Egress wire budget 使用有界 token 窗口，并优先保障主流量、重传和控制流量；可选复制只能使用剩余容量。
 
@@ -40,8 +38,7 @@ Egress 资源面保持刻意简单：authored 配置只提供 aggregate wire 上
 
 ```text
 pathchord-core       protocol types, frame codec, Session, Stream, UDP
-pathchord-noise      Noise handshakes and per-Path cryptographic records
-pathchord-path       Path lifecycle, loss handling, scheduling, congestion reports
+pathchord-path       TLS authentication, Path lifecycle, loss handling, scheduling, congestion reports
 pathchord-policy     configuration snapshots, rule compiler, selectors
 pathchord-transit    Transit Proxy adapters and subscription normalization
 pathchord-egress     target dialing, Egress status, authorization store
@@ -67,7 +64,7 @@ Ingress 拥有一个类型化 command/query service，用于节点元数据、�
 
 `STATUS_REPORT` 仍然是用于 Egress 全局资源和准入状态的紧凑认证 data-Path 消息。它不是管理 API，不携带 Ingress 规则或 TrafficClass 元数据，也不是 Path-local 质量的权威来源；Ingress 在本地推导方向性 Path 观测。
 
-TLS 构造默认加载系统根证书，并接受由 `system` 和本地 PEM/DER 来源组成的有序 `truststore` 列表。来源校验是原子且 fail-closed 的，读取有界，并检查符号链接目标必须是普通文件。本地控制传输分别限制 framing、dispatch 和响应写入时间，避免慢客户端长期占用 request permit。
+Transit 适配器构造 TLS 时默认加载系统根证书，并接受由 `system` 和本地 PEM/DER 来源组成的有序 `truststore` 列表。来源校验是原子且 fail-closed 的，读取有界，并检查符号链接目标必须是普通文件。本地控制传输分别限制 framing、dispatch 和响应写入时间，避免慢客户端长期占用 request permit。
 
 Prometheus 导出通过 Web Gateway 的认证与 capability 边界，从同一份观测快照读取聚合 gauge。
 提供方用量是可选的显式元数据，与私有订阅快照共同持久化，并由调度器消费；不得变成硬性限制。
@@ -76,7 +73,8 @@ Prometheus 导出通过 Web Gateway 的认证与 capability 边界，从同一�
 
 ## v2 TLS 和记录处理
 
-v2 Path 使用仓库内 Rustls 的 TLS 1.3 实现和 AWS-LC provider。建立 Session 时使用双向
+v2 Path 使用仓库内 Rustls 的 TLS 1.3 实现和 AWS-LC provider。Path 端点使用预先登记的
+公钥指纹核验对端。建立 Session 时使用双向
 ML-DSA-65 认证及 X25519MLKEM768 密钥交换。每条替换 Path 使用一张一次性有状态票据恢复，
 并独立执行 X25519MLKEM768 密钥交换。TLS 记录直接保护带长度前缀的 PathChord 帧。
 Session 控制序号和 Stream 偏移负责跨 Path 去重。
@@ -84,23 +82,9 @@ Session 控制序号和 Stream 偏移负责跨 Path 去重。
 Egress 将每张票据绑定到获准的 Session。Session 失去最后一条就绪 Path 时作废其票据。
 幸存的 Path 可以承载补票请求。Session 所有者提交 Path 后才能分发其业务帧。
 
-## v1 Noise 和记录处理
-
-每个 Path 都拥有独立的 Noise 会话和传输密码状态。记录层必须：
-
-- 在 `PATH_READY` 之前验证 Path 的身份；
-- 在 Noise prologue 中绑定已配置的 EgressID，然后在 `SESSION_ATTACH` 之前将经过身份验证的 initiator 密钥映射到已授权的 IngressID；
-- 使用显式记录 nonce，避免丢失和乱序导致逐 Path 密码状态失步；
-- 由逐 Path 发送端分配出站 nonce，并保留 nonce/密文记录用于重传；
-- 在分配内存之前拒绝过大的记录；
-- 限制帧明文大小，确保编码后的帧头、载荷和认证标签不超过 Noise 实现的消息上限；
-- 只暴露完整的 PathChord 帧；
-- 将身份验证失败报告为 Path 故障；
-- 绝不跨 Path 重用传输密码状态。
-
-每条 Path 使用有序且有界的写队列。Session 路由读取精简的准入状态，详细观测在同一份已发布的 Session 快照中反映 Path 和 Stream 的变化。
-
-Clatter 拥有 IK 状态机、X25519 私钥/DH 输出容器和传输密码状态，其含密钥容器在 Drop 时清零。SHA-256/HMAC adapter 使用启用清零的 Orion，因此 keyed hash 状态、chaining-key 中间值和 HMAC pad 也会被清理。PathChord 在 teardown 时显式清理仍存活的传输密码，并在 wire profile 中冻结确定性兼容向量。记录层使用有界重放窗口，其大小和保留语义必须兼容 Session 级 ACK 保留及重传行为。
+每条 Path 使用独立的 TLS 连接和有序且有界的写队列。
+解码器分配内存前检查长度上限，仅交付已认证的完整帧。
+精简的路由视图和详细观测使用同一份已发布的 Session 快照。
 
 实现不得重用 WireGuard 密钥材料，也不得将 Transit Proxy 视为经过身份验证的对等方。
 

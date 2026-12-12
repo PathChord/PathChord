@@ -18,7 +18,6 @@ use pathchord_egress::{
     AuthorizationControlDispatcher, AuthorizationStore, DiagnosticLevel, DiagnosticRole, EgressId,
     EgressNode, EgressNodeConfig, TcpTargetConnector, log_service_event,
 };
-use pathchord_noise::StaticKeypair;
 use pathchord_policy::{EgressServiceSpec, EgressWebSettings};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -87,8 +86,6 @@ enum ServiceError {
     IdentityIo(#[from] std::io::Error),
     #[error("diagnostic logging failed: {0}")]
     DiagnosticLogging(std::io::Error),
-    #[error("Noise identity operation failed: {0}")]
-    Noise(#[from] pathchord_noise::NoiseError),
     #[error("Egress authorization store failed: {0}")]
     AuthorizationStore(#[from] pathchord_egress::AuthorizationStoreError),
     #[error("Egress node failed: {0}")]
@@ -121,6 +118,7 @@ async fn main() -> std::process::ExitCode {
                     "invalid_log_level"
                 }
                 ServiceError::DiagnosticLogging(_) => "log_initialization_failed",
+                ServiceError::InvalidIdentity => "invalid_identity",
                 ServiceError::Configuration(_) | ServiceError::ConfigurationSource(_) => {
                     "configuration_failed"
                 }
@@ -147,15 +145,12 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
     let (watcher_stop, watcher_task) =
         start_restart_watcher(args.source, Arc::clone(&restart_required));
     let identity = load_identity(&args.identity)?;
-    let fingerprint = match &identity {
-        pathchord_egress::EgressPathIdentity::Noise(keypair) => *keypair.public(),
-        pathchord_egress::EgressPathIdentity::Tls(credentials) => credentials
-            .fingerprint()
-            .map_err(|_| ServiceError::InvalidIdentity)?,
-    };
+    let fingerprint = identity
+        .fingerprint()
+        .map_err(|_| ServiceError::InvalidIdentity)?;
     let egress_id = EgressId::new(args.egress_id.clone());
     let authorizations = Arc::new(match args.previous_identity_fingerprint.as_deref() {
-        Some(encoded) if matches!(&identity, pathchord_egress::EgressPathIdentity::Tls(_)) => {
+        Some(encoded) => {
             use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
             let previous = URL_SAFE_NO_PAD
                 .decode(encoded)
@@ -169,7 +164,6 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                 fingerprint,
             )?
         }
-        Some(_) => return Err(ServiceError::InvalidIdentity),
         None => AuthorizationStore::open(&args.authorization_db, egress_id, fingerprint)?,
     });
     let node = Arc::new(
@@ -177,7 +171,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
             EgressNodeConfig {
                 binds: args.binds,
                 egress_id: args.egress_id,
-                identity,
+                identity: Arc::new(identity),
                 authorizations: Arc::clone(&authorizations),
                 protocol_limits: ProtocolLimits::default(),
                 ready_limits: PathReady {
@@ -505,9 +499,7 @@ fn start_restart_watcher(
 
 fn load_identity(
     path: &std::path::Path,
-) -> Result<pathchord_egress::EgressPathIdentity, ServiceError> {
-    use pathchord_config::PathIdentityFile;
-
+) -> Result<pathchord_path::PathTlsCredentials, ServiceError> {
     let identity = pathchord_config::read_path_identity(path).map_err(|error| match error {
         pathchord_config::PrivateFileError::InsecurePermissions => {
             ServiceError::InsecureIdentityPermissions
@@ -515,14 +507,8 @@ fn load_identity(
         pathchord_config::PrivateFileError::Io(err) => ServiceError::IdentityIo(err),
         _ => ServiceError::InvalidIdentity,
     })?;
-    match identity {
-        PathIdentityFile::Noise(key) => Ok(pathchord_egress::EgressPathIdentity::Noise(Arc::new(
-            StaticKeypair::from_private(*key),
-        ))),
-        PathIdentityFile::Tls(pem) => pathchord_path::PathTlsCredentials::from_pem(&pem)
-            .map(|credentials| pathchord_egress::EgressPathIdentity::Tls(Arc::new(credentials)))
-            .map_err(|_| ServiceError::InvalidIdentity),
-    }
+    pathchord_path::PathTlsCredentials::from_pem(&identity)
+        .map_err(|_| ServiceError::InvalidIdentity)
 }
 
 fn load_web_token(path: &Path) -> Result<WebBearerToken, ServiceError> {

@@ -1,11 +1,11 @@
 use async_trait::async_trait;
-use pathchord_core::{FrameCodecError, PathFrame, ProtocolLimits, WIRE_PROFILE_V2_VERSION};
+use pathchord_core::{FrameCodecError, PathFrame, ProtocolLimits};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::CompleteFrameTransport;
 
-const PREFIX_LEN: usize = 2;
+pub(crate) const PREFIX_LEN: usize = 2;
 // Two id128 fields, five varints, and no padding.
 const MAX_HEADER_LEN: usize = 2 * 16 + 5 * 8;
 const MIN_HEADER_LEN: usize = 2 * 16 + 5;
@@ -69,7 +69,7 @@ pub(crate) fn encode_frame(
 ) -> Result<Vec<u8>, TlsRecordStreamError> {
     let mut encoded = Vec::with_capacity(PREFIX_LEN + MAX_HEADER_LEN + frame.payload().len());
     encoded.extend_from_slice(&[0; PREFIX_LEN]);
-    frame.encode_into(WIRE_PROFILE_V2_VERSION, limits, &mut encoded)?;
+    frame.encode_into(limits, &mut encoded)?;
     let length = encoded.len() - PREFIX_LEN;
     let length =
         u16::try_from(length).map_err(|_| TlsRecordStreamError::InvalidFrameLength(length))?;
@@ -92,7 +92,7 @@ pub(crate) async fn read_frame(
     }
     let mut encoded = vec![0; length];
     io.read_exact(&mut encoded).await?;
-    let frame = PathFrame::decode_version(&encoded, limits, WIRE_PROFILE_V2_VERSION)?;
+    let frame = PathFrame::decode(&encoded, limits)?;
     Ok(Some(frame))
 }
 
@@ -155,7 +155,7 @@ impl<S> TicketIssuer<S> {
                 self.store.recover_full_inventory(self.session_id);
             }
             let tls = self.stream.get_mut().1;
-            for _ in 0..8 {
+            for _ in 0..crate::MAX_TICKETS_PER_SESSION {
                 if !tls.issue_tls13_ticket().map_err(std::io::Error::other)? {
                     break;
                 }

@@ -1,14 +1,12 @@
-# PathChord wire profile v1
+# PathChord wire profile v2
 
 **English** | [简体中文](spec.zh-CN.md)
 
 ## Purpose
 
-Define the byte-exact `wire-profile-v1` record and frame envelopes, payload registries, identifiers, capabilities, limits, errors, and deterministic conformance vectors needed for independent interoperability.
+Define the byte-exact `wire-profile-v2` record and frame envelopes, payload registries, identifiers, capabilities, limits, errors, and deterministic conformance vectors needed for independent interoperability.
 
 ## Requirements
-
-Both profiles use the common frame and payload registries. The configured identity selects the profile for the Session. The Noise record envelope, explicit nonce and EgressID prologue apply to v1. The TLS record, Session establishment, ticket and join requirements apply to v2. A v1 implementation MUST reproduce the published Noise compatibility vector byte for byte.
 
 ### Requirement: Complete canonical wire contract
 
@@ -35,7 +33,7 @@ Decoders SHALL enforce shortest-form QUIC-style varints, complete payload consum
 
 #### Scenario: Negotiated limit exceeds hard cap
 
-- **WHEN** a peer proposes a `PATH_READY` limit above the profile hard cap
+- **WHEN** a peer proposes a `PATH_READY_CAPABILITIES` limit above the profile hard cap
 - **THEN** the limit is rejected rather than increasing the decoder's allocation allowance
 
 ### Requirement: Independent authenticated nonce and replay state
@@ -47,7 +45,7 @@ Each ordered v2 Path SHALL use TLS 1.3 records directly with independent directi
 - **WHEN** ciphertext previously accepted on a Path is repeated at a later TLS sequence position
 - **THEN** TLS authentication fails and no duplicate payload reaches Session processing
 
-#### Scenario: Nonce and frame sequence disagree
+#### Scenario: Nonce and TLS record sequence disagree
 
 - **WHEN** a sender protects a record using a nonce inconsistent with the expected TLS record sequence
 - **THEN** TLS rejects it before decoding any enclosed PathChord frame
@@ -101,7 +99,7 @@ Stream and UDP payloads SHALL use the registered field order, target forms, addr
 
 ### Requirement: Sequenced and fresh status reports
 
-`STATUS_REPORT` SHALL include the complete v1 schema, consistent connection/service state, bounded basis-point ratios, sequencing, and freshness fields. Receivers SHALL ignore duplicate or older report sequences and SHALL prevent stale reports from admitting new flows or triggering scale-in.
+`STATUS_REPORT` SHALL include the complete v2 schema, consistent connection/service state, bounded basis-point ratios, sequencing, and freshness fields. Receivers SHALL ignore duplicate or older report sequences and SHALL prevent stale reports from admitting new flows or triggering scale-in.
 
 #### Scenario: Status sample is stale
 
@@ -254,9 +252,16 @@ The sender SHALL allocate strictly increasing StreamIDs for distinct new TCP ope
 - **WHEN** a peer presents a previously used StreamID after its request and emission records expire
 - **THEN** Egress rejects the open without creating a second target connection
 
-## Detailed contract
+### Requirement: Exclusive TLS wire version
 
-The following sections define the v1 baseline. For v2, apply the framing, identity, registry and admission rules in [TLS 1.3 wire profile v2](#tls-13-wire-profile-v2) to the shared payload encodings. Each profile MUST reject a mismatched frame version before PATH_READY.
+Peers SHALL use TLS 1.3 and frame version 2 exclusively.
+
+#### Scenario: A peer sends an unsupported frame version
+
+- **WHEN** a protected frame specifies a version other than 2
+- **THEN** the receiver rejects the frame before business dispatch without falling back to another profile
+
+## Detailed contract
 
 The [protocol specification](../protocol/spec.md) defines the behavioral model. This
 document defines the bytes, registries, limits, and failure handling needed to
@@ -264,13 +269,13 @@ implement that model.
 
 ### Abstract
 
-This document defines the canonical `wire-profile-v1` representation of a
+This document defines the canonical `wire-profile-v2` representation of a
 PathChord record, frame, payload, identifier, capability, and error. It is
 intended to make independent implementations byte-for-byte interoperable.
 
 ### Status of This Specification
 
-This document is the final v1 wire contract. A conforming implementation MUST
+This document is the final v2 wire contract. A conforming implementation MUST
 use the registries and layouts here; it MUST NOT substitute an implementation-
 specific envelope, field order, numeric code, or extension rule.
 
@@ -287,7 +292,7 @@ only when written in uppercase.
 
 The PathChord protocol registry is maintained by the PathChord specification
 maintainer. Frame type codes, capability bits, error codes, and profile limits
-are assigned only by a new versioned profile. A v1 implementation MUST treat
+are assigned only by a new versioned profile. A v2 implementation MUST treat
 unassigned codes and bits according to the unknown-value rules in this document.
 
 ### Encoding primitives
@@ -299,53 +304,29 @@ unassigned codes and bits according to the unknown-value rules in this document.
   allocation.
 - Strings are UTF-8 bytes preceded by a varint byte length. REQUIRED
   identifiers and hostnames are non-empty.
-- A v1 payload has no implicit fields or trailing extension bytes. A decoder
+- A v2 payload has no implicit fields or trailing extension bytes. A decoder
   MUST consume the complete payload. Future fields require a new profile or a
   negotiated, length-delimited extension defined by that profile.
 
-### Noise record envelope
+### TLS framing
 
-Every Path record contains exactly one encrypted Path frame. The canonical
-record envelope is:
+Each frame in the TLS application byte stream has this envelope. A TLS record may
+contain a fragment or several frames. The receiver MUST enforce the bounds in
+[TLS 1.3 wire profile v2](#tls-13-wire-profile-v2) before allocation.
 
 ~~~text
-nonce             8 bytes, unsigned big-endian transport nonce
-ciphertext_len    2 bytes, unsigned big-endian length
-ciphertext        exactly ciphertext_len bytes
+frame_length      2 bytes, unsigned big-endian length
+frame             exactly frame_length bytes
 ~~~
-
-The ciphertext includes the 16-byte ChaCha20-Poly1305 authentication tag.
-ciphertext_len is in 16..=65535; the complete envelope is therefore at most
-65545 bytes. The plaintext is the encoded Path frame and is at most 65519
-bytes. The nonce is not implicit, and the record envelope has no alternative
-clear-header or associated-data layout in v1. A truncated, oversized, or
-trailing-byte envelope is rejected before decryption allocation.
-
-The Noise pattern is Noise_IK_25519_ChaChaPoly_SHA256. Each direction owns an
-independent nonce sequence beginning at zero after the handshake. A sender MUST
-never encrypt two different plaintexts with the same directional key and nonce.
-A retransmission of the same sealed record reuses the complete original
-envelope. A semantic retransmission MAY create a new frame and nonce while
-retaining its control sequence or Stream range identity.
-
-The Noise provider MUST zeroize private-key, DH, and traffic-key buffers,
-including resolver-owned state, when those values leave active use. The record
-layer MUST NOT share transport cipher state between Paths.
-
-After authentication, a receiver applies a 64-record replay window per
-direction. Duplicate or stale nonces are discarded before Session processing.
-Authentication failure, a nonce/frame mismatch, or a malformed frame MUST NOT
-advance the replay window. Nonce exhaustion closes the Path and requires a new
-Noise handshake.
 
 ### Frame envelope
 
 The decrypted frame is self-delimiting and has this exact layout:
 
 ~~~text
-version           varint, exactly 1
+version           varint, exactly 2
 frame_type        varint, registered value below
-flags             varint, zero in v1
+flags             varint, zero in v2
 session_id        16 bytes, opaque random identifier
 path_id           16 bytes, opaque random identifier
 frame_seq         varint, 0..=(2^62 - 1)
@@ -353,8 +334,8 @@ payload_len       varint
 payload           exactly payload_len bytes
 ~~~
 
-frame_seq equals the outbound record nonce for the same direction. session_id
-and path_id are authenticated by Noise and the frame header. A frame with a
+The sender allocates frame_seq independently in each Path direction, starting at
+zero. TLS authenticates the header and payload. A frame with a
 non-zero unknown flag, an unknown mandatory type, a non-canonical varint, a
 payload over the applicable limit, or trailing bytes MUST close the Path.
 
@@ -366,7 +347,6 @@ The frame type registry is:
 | 2 | SESSION_ATTACH | control |
 | 3 | SESSION_ATTACH_OK | control |
 | 4 | SESSION_ATTACH_REJECT | control |
-| 5 | PATH_READY | control |
 | 6 | PATH_DRAIN | control |
 | 7 | PATH_CLOSE | control |
 | 8 | SESSION_CLOSE | control |
@@ -377,6 +357,7 @@ The frame type registry is:
 | 13 | SESSION_CONTROL | control |
 | 14 | SESSION_CONTROL_ACK | control |
 | 15 | SESSION_CONTROL_CANCEL | control |
+| 16 | TICKET_REFILL | control |
 | 32 | STREAM_OPEN | control |
 | 33 | STREAM_OPEN_OK | control |
 | 34 | STREAM_OPEN_ERR | control |
@@ -391,7 +372,7 @@ The frame type registry is:
 | 67 | UDP_DATAGRAM | bulk |
 | 68 | UDP_CLOSE | control |
 
-The v1 capability bitset carried by PATH_HELLO assigns bits as follows:
+The v2 capability bitset carried by PATH_HELLO assigns bits as follows:
 
 | Bit | Capability |
 |---:|---|
@@ -405,7 +386,7 @@ negotiated set.
 
 ### Profile limits
 
-The v1 hard limits and default negotiated values are:
+The v2 hard limits and default negotiated values are:
 
 | Name | Value | Applies to |
 |---|---:|---|
@@ -418,13 +399,13 @@ The v1 hard limits and default negotiated values are:
 | max_ack_ranges | 256 | one ACK payload |
 
 Peers MAY negotiate lower frame, control, and Session buffering limits in
-PATH_READY; they MUST NOT exceed these values. The control limit MUST NOT
+PATH_READY_CAPABILITIES; they MUST NOT exceed these values. The control limit MUST NOT
 exceed the frame limit, and Stream reordering MUST NOT exceed Session
 buffering. Limits are enforced before allocation. A limit violation is a
 protocol error and closes the Path; a local resource limit on a valid frame is
 handled by the state-machine and flow-control rules rather than silent drop.
 
-### Identifier and prologue rules
+### Identifier rules
 
 SessionID, PathID, and RequestID are 128-bit random values encoded as 16 raw
 bytes. StreamID is a locally allocated 62-bit varint and is never reused in a
@@ -444,10 +425,9 @@ The canonical EgressID grammar is:
 [A-Za-z0-9][A-Za-z0-9._-]{0,127}
 ~~~
 
-The Noise prologue is the ASCII bytes
-PathChord/wire-v1/egress/, followed by the EgressID UTF-8 bytes exactly as
-configured. No Unicode normalization, case folding, or trailing NUL is applied.
-Both peers MUST use the same non-empty EgressID and profile string.
+SESSION_ATTACH binds the configured non-empty EgressID and IngressID inside
+the authenticated TLS stream. Both peers MUST compare exact UTF-8 bytes without
+normalization, case folding or a trailing NUL.
 
 ### Payload registry
 
@@ -461,10 +441,10 @@ families, non-canonical ranges, or trailing bytes.
 PATH_HELLO:
 
 ~~~text
-version              varint, exactly 1
+version              varint, exactly 2
 capabilities         varint bitset
 path_id              id128; MUST equal the frame header PathID
-transport_metadata   bytes(max_control_payload)
+transport_metadata   bytes(0)
 ~~~
 
 SESSION_ATTACH:
@@ -473,7 +453,7 @@ SESSION_ATTACH:
 ingress_id           bytes(max_target_name), non-empty UTF-8
 session_id           id128; MUST equal the frame header SessionID
 egress_id            bytes(max_target_name), non-empty UTF-8
-control_seqno        varint
+control_seqno        varint, zero
 replication_budget_bytes_per_second  varint
 ~~~
 
@@ -496,18 +476,11 @@ error_class          u8, error registry below
 reason               bytes(max_control_payload), diagnostic only
 ~~~
 
-PATH_READY:
+TICKET_REFILL has an empty payload. Code 5 is unassigned.
 
-~~~text
-max_frame_payload        varint
-max_control_payload      varint
-max_session_buffering    varint
-~~~
-
-Each value is positive and no greater than the profile limit. PATH_READY is the
-first state in which business frames are permitted.
-
-PATH_READY_CAPABILITIES extends PATH_READY with one capability bitset:
+PATH_READY_CAPABILITIES carries the negotiated limits and capability bitset.
+Each limit MUST be positive and at most the profile limit. The Session owner
+MUST admit the Path before dispatching business frames.
 
 ~~~text
 max_frame_payload        varint
@@ -580,9 +553,10 @@ Each sender has an independent Session-wide control sequence starting at zero.
 The receiver applies operations in sequence order and discards duplicates;
 an operation is not applied before its dependency. The sender retains and
 retransmits the operation until acknowledged. Copies on other eligible Paths
-use new Path frame sequences and Noise nonces, while preserving the control
-sequence and payload. Path HELLO, attach, readiness, DRAIN, CLOSE, STATUS_REPORT,
-HEARTBEAT, and CONTROL_ACK remain Path-local and are never wrapped.
+use new Path frame sequences and independent TLS records, preserving the control
+sequence and payload. PATH_HELLO, attachment and readiness frames, PATH_DRAIN,
+PATH_CLOSE, STATUS_REPORT, HEARTBEAT, CONTROL_ACK and TICKET_REFILL remain
+Path-local and are never wrapped.
 
 SESSION_CONTROL_ACK has the same payload encoding as CONTROL_ACK, but ranges
 refer to the authenticated sender's peer direction and Session control sequence
@@ -612,7 +586,7 @@ are idempotent; ACKs cover canceled sequences just as for other operations.
 
 #### Status report
 
-STATUS_REPORT is an authenticated Egress-to-Ingress health sample. Its v1
+STATUS_REPORT is an authenticated Egress-to-Ingress health sample. Its v2
 payload is:
 
 ~~~text
@@ -646,8 +620,8 @@ may be zero only for `unknown` or `stale` capacity. The replication allowance
 MUST NOT exceed the configured capacity. Ingress treats a report as stale when
 sample_age_ms > expires_after_ms; stale reports cannot admit a new flow or
 trigger scale-in. Reports are applied in report_seqno order and duplicate or
-older reports are ignored. A status payload that omits the v1 service state,
-capacity, admission, utilization, sequencing, and freshness fields is not a v1
+older reports are ignored. A status payload that omits the v2 service state,
+capacity, admission, utilization, sequencing, and freshness fields is not a v2
 payload and is not interoperable with this profile.
 
 Admission reasons are stable status values:
@@ -748,38 +722,19 @@ datagrams MAY expire or be dropped according to policy.
 
 ### Conformance vectors
 
-An implementation claiming v1 conformance MUST publish deterministic vectors for
-the common frame header, the Noise record envelope, every payload in the
-registry, each error class, and the EgressID prologue. Tests MUST cover
-truncated input, trailing bytes, non-canonical varints, unknown types and flags,
-invalid address families, zero ports, oversized lengths, replay-window
-duplicates/stale records, nonce/frame-sequence mismatch, and stale status
-reports. A vector is valid only when both encoding and decoding reproduce the
-exact bytes.
+Implementations MUST publish byte-exact vectors for the common frame header,
+TLS framing, each registered payload and each error class. Tests MUST cover
+truncation, trailing bytes, non-canonical varints, unknown types and flags,
+invalid address families, zero ports, oversized lengths, failed authentication,
+duplicate controls and stale status reports. The vectors below cover both
+cipher suites, bootstrap and resumed admission.
 
-The canonical IK compatibility vector uses
-`Noise_IK_25519_ChaChaPoly_SHA256`, prologue
-`PathChord/wire-v1/egress/egress-id`, initiator static private key `01` repeated
-32 times, responder static private key `02` repeated 32 times, and initiator
-and responder ephemeral private keys `04` and `05` repeated 32 times. Handshake
-payloads are empty. The transport plaintext is ASCII
-`PathChord transport vector` under initiator-to-responder nonce 7.
+### Security considerations
 
-```text
-message_1 = ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b5ff672297d0d3ade1dd319d94628c4340bb85d86f62343c56fe841734b841fb6026f297def6e19ed47946e13d165de43d0225e93eb0f307b235dc8a202b3603b
-message_2 = 50a61409b1ddd0325e9b16b700e719e9772c07000b1bd7786e907c653d20495dc5e12927491c58f5730f88bf3154bd48
-transport_nonce_7 = d8cd46c9df78dbd4bc8cebae020320f9bde5dba394c98104938b74b93ba7c5b808580283263e7b5df5ac
-```
-
-### Security Considerations
-
-The record nonce is explicit and authenticated through the frame sequence. A
-sender MUST NOT reuse a nonce with a different plaintext under the same
-directional key. A receiver MUST authenticate a record before committing replay
-state, and MUST bound every allocation by the profile limits. Implementations
-MUST zeroize provider-owned key material, MUST use independent transport state
-per Path, and MUST reject a prologue or authorization mismatch before
-`PATH_READY`.
+Each Path MUST use independent TLS state. The TLS implementation owns record
+nonces and sequence numbers. Peers MUST reject authentication, Session binding
+and authorization failures before admission. They MUST bound allocations before
+processing untrusted lengths and zeroize provider-owned secrets after use.
 
 ### IANA Considerations
 

@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 type TicketId = [u8; 32];
 
-const MAX_TICKETS_PER_SESSION: usize = 8;
+pub const MAX_TICKETS_PER_SESSION: usize = 8;
 const LIFETIME_SECONDS: u32 = 120;
 
 struct Ticket {

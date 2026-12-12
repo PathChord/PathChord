@@ -9,7 +9,7 @@ use pathchord_config::{
 use pathchord_policy::{CompiledPolicy, Generation, KubeConfig, PolicyConfig};
 use serde_json::{Value, json};
 
-use super::{Output, generate_static_keypair, write_identity};
+use super::{Output, write_identity};
 
 const MANAGED: &str = "managed.yaml";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -448,14 +448,15 @@ async fn init(
         }])?;
     }
     drop(transaction);
+    let mut result =
+        json!({"role": role.name(), "source": selection.path, "identity": layout.identity});
     if !layout.identity.try_exists()?
         && (generate || confirm("Generate the default local identity?")?)
     {
-        write_identity(&layout.identity, &generate_static_keypair()?)?;
+        result["public_key"] = Value::String(write_identity(&layout.identity)?);
     }
-    Ok(
-        json!({"role": role.name(), "source": selection.path, "identity": layout.identity, "identity_present": layout.identity.try_exists()?}),
-    )
+    result["identity_present"] = Value::Bool(layout.identity.try_exists()?);
+    Ok(result)
 }
 
 fn create_directory(path: &Path) -> Result<()> {
@@ -843,12 +844,17 @@ mod tests {
             directory_required: true,
             origin: pathchord_config::SourceOrigin::CommandLine,
         };
-        init(Role::Egress, &layout, &selected, true).await.unwrap();
+        let created = init(Role::Egress, &layout, &selected, true).await.unwrap();
+        assert_eq!(created["public_key"].as_str().unwrap().len(), 43);
+        assert_eq!(created["identity_present"], true);
         let key = std::fs::read(&layout.identity).unwrap();
+        assert!(key.starts_with(pathchord_config::IDENTITY_FILE_HEADER));
         let manifest = configuration.join(MANAGED);
         let authored = std::fs::read_to_string(&manifest).unwrap() + "# operator change\n";
         std::fs::write(&manifest, &authored).unwrap();
-        init(Role::Egress, &layout, &selected, true).await.unwrap();
+        let existing = init(Role::Egress, &layout, &selected, true).await.unwrap();
+        assert_eq!(existing["identity_present"], true);
+        assert!(existing.get("public_key").is_none());
         assert_eq!(std::fs::read(layout.identity).unwrap(), key);
         assert_eq!(std::fs::read_to_string(manifest).unwrap(), authored);
         assert!(!layout.authorization_db.exists());

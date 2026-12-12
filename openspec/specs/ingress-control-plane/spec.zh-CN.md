@@ -350,6 +350,7 @@ subscriptions.delete   subscriptions.enable
 subscriptions.disable  subscriptions.refresh
 authorizations.list    authorizations.get
 authorizations.enroll  authorizations.enable
+authorizations.stage_key  authorizations.promote_key
 authorizations.disable authorizations.revoke
 authorizations.delete
 metrics.snapshot       metrics.paths
@@ -456,8 +457,15 @@ DELETE /api/v1/authorizations/{ingress_id}
 这些 REST 路由只在 Web Gateway 连接到 Egress 授权 dispatcher 时挂载。Ingress Web Gateway
 会有意省略 `/api/v1/authorizations*`；授权是 Egress 本地操作，不得伪装成 Ingress 能力。
 
-注册正文包含 `ingress_id`、使用无填充小写 base64url 编码的 32 字节公钥、规范
-`egress_id`、可选管理员 label/limit 和 `expected_generation`。Enable 允许新 Path。
+登记正文包含 `ingress_id`、规范的 `egress_id`、`public_key` 以及可选的
+`administrator_labels`。`public_key` 是 Ingress 原始 ML-DSA-65 公钥的 32 字节
+SHA-256 摘要，使用区分大小写的无填充 base64url 编码。授权代次通过请求信封中的
+`expected_generation` 或 REST 请求头 `X-PathChord-Generation` 传递。
+
+Egress 本地操作 `authorizations.stage_key` 使用双方 ID 和 `public_key` 额外授权一个指纹。
+`authorizations.promote_key` 接收 `ingress_id`，撤销旧指纹，终止用它认证的 Session
+并使相关票据失效。两个操作都保留记录的授权状态。
+Enable 允许新 Path。
 Disable 和 revoke 都会立即拒绝新握手，并终止匹配的存活 Path、Session、Stream、UDP
 Association 及 Egress 目标连接。Revoke 对该记录身份是终态；delete 只有在存量资源清理完成
 后才移除记录。每次授权变更都返回已应用代次、有效状态和清理摘要。

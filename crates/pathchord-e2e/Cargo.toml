@@ -13,7 +13,9 @@ base64.workspace = true
 pathchord-core = { path = "../pathchord-core" }
 pathchord-egress = { path = "../pathchord-egress" }
 pathchord-ingress = { path = "../pathchord-ingress" }
-pathchord-noise = { path = "../pathchord-noise" }
+pathchord-path = { path = "../pathchord-path" }
+rcgen = { version = "0.14.10", features = ["aws_lc_rs_unstable"] }
+zeroize.workspace = true
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-transit = { path = "../pathchord-transit" }
 serde_json.workspace = true

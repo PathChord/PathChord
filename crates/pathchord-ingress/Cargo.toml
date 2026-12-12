@@ -27,7 +27,6 @@ orion.workspace = true
 pathchord-core = { path = "../pathchord-core" }
 pathchord-config = { path = "../pathchord-config" }
 pathchord-control = { path = "../pathchord-control" }
-pathchord-noise = { path = "../pathchord-noise" }
 pathchord-path = { path = "../pathchord-path" }
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-transit = { path = "../pathchord-transit" }
@@ -59,6 +58,7 @@ netsock.workspace = true
 socket2.workspace = true
 
 [dev-dependencies]
+rcgen = { version = "0.14.10", features = ["aws_lc_rs_unstable"] }
 reqwest = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "sync", "test-util"] }
 

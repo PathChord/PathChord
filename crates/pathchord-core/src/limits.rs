@@ -1,12 +1,11 @@
 use std::error::Error;
 use std::fmt;
 
-/// wire-profile-v1 hard caps. Negotiated limits may reduce, but never exceed,
+/// wire-profile-v2 hard caps. Negotiated limits may reduce, but never exceed,
 /// these values.
 ///
-/// The frame payload cap is 63 KiB so a complete v1 frame, including
-/// its worst-case header and the Noise authentication tag, fits within Snow's
-/// 65,535-byte message limit without record fragmentation.
+/// A maximum-length payload and its worst-case header must fit the
+/// unsigned 16-bit frame length prefix of the TLS stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProtocolLimits {
     max_frame_payload: usize,

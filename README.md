@@ -8,13 +8,18 @@ PathChord provides ordinary proxy semantics to local applications while maintain
 
 ## Status
 
-The repository contains the design baseline, the `wire-profile-v1` protocol
+The repository contains the design baseline, the `wire-profile-v2` protocol
 contract, Kubernetes-style configuration contracts, and a runnable Rust
 implementation. Ingress can bind HTTP, SOCKS5, Linux transparent, and TUN
 listeners, maintain durable control state, refresh subscription-backed Transit
 Proxies, and route TCP/UDP flows through authenticated Session/Path runtimes.
 Egress exposes the authenticated Path listener and authorization control plane;
 the optional REST/SSE Web Gateway is shared by both control planes.
+
+Ingress and Egress now require TLS 1.3 and wire version 2 on every Path.
+Upgrade both roles together. Test installations using Noise need
+[new identities and explicit re-enrollment](docs/guides/deployment.md#tls-13-v2-enrollment).
+Configuration resources still use `pathchord.io/v1`.
 
 Linux, Windows, and FreeBSD support explicit HTTP, SOCKS4/4a/5 and Mixed
 listeners. HTTP supports forwarding, CONNECT, streaming bodies, persistent
@@ -81,7 +86,7 @@ versions; planning artifacts and the implementation-status snapshot use English.
 ### Capability specifications
 
 - [Protocol](openspec/specs/protocol/spec.md)
-- [Wire profile v1](openspec/specs/wire-profile/spec.md)
+- [Wire profile v2](openspec/specs/wire-profile/spec.md)
 - [Configuration model](openspec/specs/configuration/spec.md)
 - [Configuration schema](openspec/specs/configuration-schema/spec.md)
 - [Geosite and GeoIP routing](openspec/specs/geodata-routing/spec.md)

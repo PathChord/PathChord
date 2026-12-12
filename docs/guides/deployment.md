@@ -14,8 +14,10 @@ described below.
 ## Migrate daemon startup arguments
 
 Before upgrading, move startup options into the selected `IngressService` or
-`EgressService`. Preserve existing state, credentials, identity and authorization
-database paths. For retained package configurations, merge the new template's
+`EgressService`. Preserve existing state and credentials. Keep TLS identity
+and authorization database paths for TLS deployments. For a Noise deployment,
+follow the [TLS enrollment procedure](#tls-13-v2-enrollment) before restarting.
+For retained package configurations, merge the new template's
 service fields into the existing role resource. Inspect paths with
 `pathchordctl config paths`. Use command-line options for source selection,
 control endpoints and temporary identities. Egress requires one `EgressService`.
@@ -185,17 +187,17 @@ See the [Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md).
 
 ## Ingress and Egress enrollment
 
-Generate a private identity on each corresponding machine. The command prints
-only the public key; the private file MUST remain local to its owner:
+Generate a private identity on each corresponding machine. Keep each file
+local to its owner. Exchange only the printed fingerprints over a trusted
+channel and preserve their case.
 
 ```sh
 pathchordctl keygen --identity-file ingress.key.json
 pathchordctl keygen --identity-file egress.key.json
 ```
 
-Start Egress in its own terminal. The Unix control socket is local to Egress:
-
-Save this resource as `egress.yaml`. Use `spec.binds` for multiple listeners.
+Save this resource as `egress.yaml` and start Egress in its own terminal.
+The Unix control socket is local to Egress. Use `spec.binds` for multiple listeners.
 
 ```yaml
 # pathchord-check: egress
@@ -215,10 +217,10 @@ pathchord-egressd --config egress.yaml
 
 Use one Ingress `Egress` resource with an ordered `spec.endpoints` list for
 different IPv4, IPv6, hostname, or port candidates; all entries use the same
-verified Egress ID and public key. For a single endpoint, set one `spec.bind`
+verified Egress ID and public-key fingerprint. For a single endpoint, set one `spec.bind`
 on Egress and use `spec.host` and `spec.port` in the Ingress `Egress` resource.
 
-On Egress, enroll the independently verified Ingress public key. The CLI
+On Egress, enroll the independently verified Ingress public-key fingerprint. The CLI
 reads the Egress ID and current authorization generation from the selected
 service. Explicit `--egress-id` and `--expected-generation` remain available.
 Review a generation conflict before retrying. Revocation and deletion prompt
@@ -229,14 +231,14 @@ The retry uses the original idempotency key and generation precondition.
 
 ```sh
 pathchordctl --socket /tmp/pathchord-egress.sock enroll add \
-  --ingress-id local-ingress --public-key INGRESS_PUBLIC_KEY
+  --ingress-id local-ingress --public-key INGRESS_FINGERPRINT
 ```
 
 On Ingress, copy [ingress-egress.yaml](../../examples/ingress-egress.yaml) to
 `ingress.yaml` and replace `REPLACE_WITH_EGRESS_PUBLIC_KEY` with the independently
-verified Egress public key. For the loopback Egress above, keep only the
+verified Egress public-key fingerprint. For the loopback Egress above, keep only the
 `127.0.0.1:9443` endpoint. For separate machines, configure a reachable Egress
-bind and matching endpoint, keeping the same Egress ID and verified key.
+bind and matching endpoint, keeping the same Egress ID and verified fingerprint.
 Validate the complete file and start Ingress in its own terminal.
 
 ```sh
@@ -256,16 +258,37 @@ pathchordctl --socket /tmp/pathchord-egress.sock enroll list
 
 The example's `direct-path` is a direct transport to the authenticated Egress.
 Replacing it with an HTTP, HTTPS, SOCKS5, or Shadowsocks Transit
-changes the transport while preserving the end-to-end Noise and enrollment
+changes the transport while preserving the end-to-end TLS and enrollment
 contracts. UDP flows through an Egress require its UDP capability and a TCP
 Transit Path; ordinary third-party UDP routing additionally requires native
 UDP support from the selected node.
 
 ### TLS 1.3 v2 enrollment
 
-Generate a self-signed ML-DSA-65 certificate and its PKCS#8 private key on each role's host. Write `PATHCHORD-IDENTITY-V2` on the first line of the identity file, followed by the PEM certificate and PEM private key. Set Unix permissions to `0600` and use the same `--identity` option shown above. Use the corresponding public-key fingerprint for Ingress's Egress `publicKey` and the Ingress key enrolled on Egress. Calculate SHA-256 over the 1,952 raw public-key bytes and encode it as unpadded base64url. Switch both roles to v2 identities together. [Configuration contract](../../openspec/specs/configuration/spec.md#tls-v2-identity-and-credential-rotation)
+`pathchordctl keygen` writes the `PATHCHORD-IDENTITY-V2` header, a self-signed
+ML-DSA-65 PEM certificate and its PKCS#8 PEM private key. The same format
+applies to package paths ending in `.key.json`. Keep the file private
+(Unix mode `0600`). The printed value and the JSON `public_key` field contain
+the unpadded base64url SHA-256 digest of the 1,952 raw public-key bytes.
 
-To rotate an Ingress credential, stage the new fingerprint on Egress with `pathchordctl enroll stage-key --ingress-id local-ingress --public-key NEXT_FINGERPRINT`. Switch the Ingress identity and verify connectivity, then run `pathchordctl enroll promote-key --ingress-id local-ingress`. Promotion withdraws the old fingerprint and terminates the Sessions it authenticated. To rotate an Egress credential, add `nextPublicKey` to the Ingress Egress resource, then restart Egress with the new identity and `EgressService.spec.previousIdentityFingerprint` set to the old fingerprint. Remove that field after rotation. After verifying connectivity, move the new fingerprint to `publicKey` and remove `nextPublicKey`.
+Upgrade both roles together. To replace a Noise test installation, stop both
+services, generate fresh identities at unused paths, select a new
+`authorizationDb`, update both identity paths and the Egress `publicKey`,
+remove obsolete `nextPublicKey` and `previousIdentityFingerprint` values,
+then start Egress and enroll the new Ingress fingerprint before starting
+Ingress. Keep the old files separate. Existing TLS v2 identities remain usable.
+
+To [rotate credentials](../../openspec/specs/configuration/spec.md#tls-v2-identity-and-credential-rotation),
+generate the replacement at an unused path and independently verify its fingerprint.
+
+- **Ingress** — On Egress, run `pathchordctl --socket /tmp/pathchord-egress.sock enroll stage-key --ingress-id local-ingress --public-key NEXT_FINGERPRINT`.
+  Restart Ingress with the new identity and verify connectivity. On Egress, run
+  `pathchordctl --socket /tmp/pathchord-egress.sock enroll promote-key --ingress-id local-ingress`.
+  Promotion withdraws the old fingerprint and terminates the Sessions it authenticated.
+- **Egress** — Set `nextPublicKey` on the Ingress `Egress` resource and restart Ingress.
+  Set `EgressService.spec.previousIdentityFingerprint` to the old fingerprint and restart
+  Egress with its new identity. Verify connectivity, remove the previous fingerprint
+  field, then move the new fingerprint to `publicKey`, remove `nextPublicKey` and restart Ingress.
 
 ## Credentials, management, and shutdown
 

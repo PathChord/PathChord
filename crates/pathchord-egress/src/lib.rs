@@ -21,8 +21,7 @@ pub use authorization_store::{
 };
 pub use control::AuthorizationControlDispatcher;
 pub use node::{
-    EgressNode, EgressNodeConfig, EgressNodeError, EgressNodeSnapshot, EgressPathIdentity,
-    EgressResourceSnapshot,
+    EgressNode, EgressNodeConfig, EgressNodeError, EgressNodeSnapshot, EgressResourceSnapshot,
 };
 
 /// Default bound for target connection establishment when callers do not
@@ -529,19 +528,6 @@ impl AuthorizationSnapshot {
             .flatten()
     }
 
-    pub(crate) fn authorize_tls(
-        &self,
-        ingress_id: &IngressId,
-        presented_key: &[u8; 32],
-    ) -> AuthorizationDecision {
-        if self.staged_keys.get(ingress_id) == Some(presented_key)
-            && let Some(record) = self.records.get(ingress_id)
-        {
-            return self.authorize(ingress_id, &record.ingress_public_key);
-        }
-        self.authorize(ingress_id, presented_key)
-    }
-
     pub fn authorize(
         &self,
         ingress_id: &IngressId,
@@ -550,7 +536,9 @@ impl AuthorizationSnapshot {
         let Some(record) = self.records.get(ingress_id) else {
             return AuthorizationDecision::Denied(DenialReason::NotEnrolled);
         };
-        if &record.ingress_public_key != presented_key {
+        if &record.ingress_public_key != presented_key
+            && self.staged_keys.get(ingress_id) != Some(presented_key)
+        {
             return AuthorizationDecision::Denied(DenialReason::KeyMismatch);
         }
         match record.state {

@@ -58,7 +58,7 @@ def main():
                 raise SystemExit(f"{document}: missing complete configuration example")
             for example in examples:
                 line = markdown.count("\n", 0, example.start()) + 1
-                scratch.write_text(example["yaml"].replace("<curve25519-public-key>", public_key))
+                scratch.write_text(example["yaml"].replace("<ml-dsa-65-fingerprint>", public_key))
                 validate(example["role"], scratch, f"{document.relative_to(ROOT)}:{line}")
 
 

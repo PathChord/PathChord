@@ -87,7 +87,7 @@ impl EgressServiceSpec {
         if self
             .egress_id
             .as_ref()
-            .is_some_and(|id| id.is_empty() || id.len() > 256 || id.chars().any(char::is_control))
+            .is_some_and(|id| !crate::config::valid_spec_identifier(id))
             || [
                 self.identity.as_ref(),
                 self.authorization_db.as_ref(),
@@ -188,6 +188,19 @@ mod tests {
         let retired: Result<EgressServiceSpec, _> =
             serde_yaml::from_str("webBind: 127.0.0.1:9090\n");
         assert!(retired.is_err());
+    }
+
+    #[test]
+    fn egress_id_matches_the_canonical_session_attach_grammar() {
+        let mut spec = EgressServiceSpec {
+            egress_id: Some("A.b-c_1".into()),
+            ..EgressServiceSpec::default()
+        };
+        assert_eq!(spec.validate(), Ok(()));
+        for invalid in ["bad/name".into(), ".egress".into(), "a".repeat(129)] {
+            spec.egress_id = Some(invalid);
+            assert!(spec.validate().is_err());
+        }
     }
 
     #[test]

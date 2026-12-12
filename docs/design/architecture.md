@@ -108,6 +108,12 @@ from its Path instances, so one Transit Proxy may carry multiple independent
 Paths. Relationship weight is applied once before those Path instances share
 the relationship allocation.
 
+Each Path uses TLS 1.3 over a reliable ordered byte stream. Both endpoints
+authenticate the initial Session against independently enrolled public-key
+fingerprints. Each additional Path presents a single-use ticket bound to the
+live Session and establishes independent traffic keys. The Transit Proxy
+carries the TLS stream without deciding peer identity or authorization.
+
 Ingress creates, expands, drains, and closes Paths. Streams and UDP
 Associations are independent of Path identity and may migrate within the
 common Egress Session pool. The Egress `pathPool.minUsablePaths` is the common
@@ -216,7 +222,7 @@ an explicit command-line source before environment configuration and account
 defaults. Directory files are loaded deterministically, validated together,
 and published as one snapshot; failed candidates retain the prior graph.
 
-Egress topology, Egress public keys, Transit bindings, common Path requirements,
+Egress topology, Egress public-key fingerprints, Transit bindings, common Path requirements,
 resolved TrafficPolicies, and Ingress local private keys are static and require
 Ingress restart when changed. Transit Proxy lists are runtime data, refreshed
 from subscriptions into a disk cache and hot-reloaded. Failed refreshes keep the

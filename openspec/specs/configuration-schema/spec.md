@@ -519,6 +519,15 @@ resolve from the role's directory layout.
   resolves the identity, authorization database, and control socket paths
   from role defaults.
 
+### Requirement: Explicit TLS peer fingerprints
+
+Egress publicKey and nextPublicKey SHALL contain unpadded base64url SHA-256 fingerprints of the raw ML-DSA-65 public key.
+
+#### Scenario: A second pin is staged
+
+- **WHEN** both distinct pins are configured
+- **THEN** only a peer proving possession of one of the corresponding private keys can authenticate
+
 ## Detailed contract
 
 This document is the normative versioned schema for the human-authored YAML
@@ -594,8 +603,8 @@ not contain NUL or control characters. Resource identity is carried by
 Resource names are unique within a namespace and are lowercase. Ports are
 integers in `1..=65535`; port `0` is rejected. CIDRs MUST be valid IPv4 or IPv6
 network prefixes. Hostnames are at most 255 bytes and are validated as DNS
-names when used as hostnames. Byte keys use unpadded base64url and MUST decode
-to exactly 32 bytes.
+names when used as hostnames. PathChord peer fingerprints use case-sensitive
+unpadded base64url and MUST decode to exactly 32 bytes.
 
 When a non-resource identifier is required inside `spec`, it MUST match
 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`; resource references still use the lowercase
@@ -640,7 +649,7 @@ operator labels are carried by `metadata`:
 | `host` | conditional | hostname or IP literal; required together with `port` when `endpoints` is absent |
 | `port` | conditional | endpoint port; required together with `host` when `endpoints` is absent |
 | `endpoints` | conditional | ordered list of 1..=32 `{host, port}` candidates; mutually exclusive with `host`/`port` |
-| `publicKey` | yes | Unpadded base64url 32-byte Curve25519 public key for v1 or ML-DSA-65 public-key fingerprint for v2 |
+| `publicKey` | yes | Unpadded base64url SHA-256 fingerprint of the raw ML-DSA-65 public key |
 | `nextPublicKey` | no | One distinct additional v2 fingerprint during credential rotation, encoded like `publicKey` |
 | `capabilities` | no | mapping `tcp`/`udp` to booleans; both default `false` |
 | `pathPool` | no | `minUsablePaths` and `targetUsablePaths`; defaults to minimum 1 and requested baseline 2 |

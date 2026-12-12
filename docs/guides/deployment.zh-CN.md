@@ -11,7 +11,8 @@
 ## 迁移守护进程启动参数
 
 升级前，先将原有启动参数迁入所选配置中的 `IngressService` 或 `EgressService`。
-保留原来的数据、凭据、身份和授权库路径。已有安装请检查软件包保留的本地配置，
+保留原来的数据和凭据。TLS 部署沿用身份和授权库路径，Noise 部署请在重启前
+按照 [TLS 登记流程](#tls-13-v2-登记)更换身份。已有安装请检查软件包保留的本地配置，
 将新模板中的服务字段合并到同一角色资源。使用 `pathchordctl config paths` 检查生效路径。
 命令行可选择配置源、控制端点或临时身份。Egress 启动需要一份 `EgressService`。
 
@@ -148,16 +149,16 @@ PathChord 不启动或嵌入外部代理进程作为兼容后端。见
 
 ## Ingress 与 Egress 登记
 
-在各自对应的机器上生成私有身份。命令只打印公钥；私有文件必须保留在其所有者本地：
+在各自对应的机器上生成私有身份。私有文件必须保留在其所有者本地。
+通过可信渠道交换命令打印的公钥指纹，保留原有大小写。
 
 ```sh
 pathchordctl keygen --identity-file ingress.key.json
 pathchordctl keygen --identity-file egress.key.json
 ```
 
-在独立终端中启动 Egress。Unix 控制 socket 位于 Egress 本机：
-
-将以下资源保存为 `egress.yaml`，多地址监听可使用 `spec.binds`。
+将以下资源保存为 `egress.yaml`，在独立终端中启动 Egress。
+Unix 控制 socket 位于 Egress 本机。多地址监听可使用 `spec.binds`。
 
 ```yaml
 # pathchord-check: egress
@@ -176,11 +177,11 @@ pathchord-egressd --config egress.yaml
 ```
 
 Ingress 使用一份 Egress 资源及有序的 `spec.endpoints` 列表，
-表达不同的 IPv4、IPv6、域名或端口候选。所有项都使用相同、已经核验的 Egress ID 和公钥。
+表达不同的 IPv4、IPv6、域名或端口候选。所有项都使用相同、已经核验的 Egress ID 和公钥指纹。
 部署单个端点时，在 Egress 上指定一个 `spec.bind`，在 Ingress 的 `Egress` 资源中使用
 `spec.host` 和 `spec.port`。
 
-在 Egress 主机上登记独立核验过的 Ingress 公钥。CLI 从所选服务读取 Egress ID 和当前授权代次。
+在 Egress 主机上登记独立核验过的 Ingress 公钥指纹。CLI 从所选服务读取 Egress ID 和当前授权代次。
 也可以显式传入 `--egress-id` 和 `--expected-generation`。代次冲突后请先检查再重试。
 如果响应结果未知，可以查询资源，或用原参数、提示中的 socket 和
 `--retry-request REQUEST_ID:GENERATION` 重试。重试沿用原请求的幂等键和代次前置条件。
@@ -188,13 +189,13 @@ Ingress 使用一份 Egress 资源及有序的 `spec.endpoints` 列表，
 
 ```sh
 pathchordctl --socket /tmp/pathchord-egress.sock enroll add \
-  --ingress-id local-ingress --public-key INGRESS_PUBLIC_KEY
+  --ingress-id local-ingress --public-key INGRESS_FINGERPRINT
 ```
 
 在 Ingress 主机上，把 [ingress-egress.yaml](../../examples/ingress-egress.yaml) 复制为
-`ingress.yaml`，将 `REPLACE_WITH_EGRESS_PUBLIC_KEY` 替换为独立核验过的 Egress 公钥。
+`ingress.yaml`，将 `REPLACE_WITH_EGRESS_PUBLIC_KEY` 替换为独立核验过的 Egress 公钥指纹。
 上面的回环部署只需保留 `127.0.0.1:9443` 端点。跨机器部署时，设置可达的 Egress 监听地址和
-对应端点，并保留相同的 Egress ID 和已核验的公钥。在独立终端中验证完整配置文件并启动 Ingress。
+对应端点，并保留相同的 Egress ID 和已核验的公钥指纹。在独立终端中验证完整配置文件并启动 Ingress。
 
 ```sh
 pathchordctl --config ingress.yaml config validate
@@ -211,15 +212,34 @@ pathchordctl --socket /tmp/pathchord-egress.sock enroll list
 ```
 
 示例的 `direct-path` 是到经过认证的 Egress 的直接传输。将它替换为 HTTP、HTTPS、SOCKS5、
-Shadowsocks Transit 时，只改变传输，端到端 Noise 和显式登记契约保持一致。
+Shadowsocks Transit 时，只改变传输，端到端 TLS 和显式登记契约保持一致。
 经由 Egress 的 UDP flow 要求 Egress 具有 UDP 能力，并具有 TCP Transit Path；普通第三方 UDP
 路由还要求所选节点自身支持原生 UDP。
 
 ### TLS 1.3 v2 登记
 
-在各自的主机上生成一份自签名 ML-DSA-65 证书及其 PKCS#8 私钥。将 `PATHCHORD-IDENTITY-V2`、PEM 证书和 PEM 私钥按顺序写入身份文件，首行以换行结束。在 Unix 上将文件权限设为 `0600`，然后沿用上面的 `--identity` 启动参数。Ingress 的 Egress `publicKey` 和 Egress 登记的 Ingress 公钥都填写对应公钥的 SHA-256 指纹。指纹对 1,952 字节的原始公钥计算，再用无填充 base64url 编码。两端应同时切换到 v2 身份。 [配置契约](../../openspec/specs/configuration/spec.zh-CN.md#tls-v2-身份与凭据轮换)
+`pathchordctl keygen` 写入 `PATHCHORD-IDENTITY-V2` 文件头、自签名 ML-DSA-65 PEM
+证书及对应的 PKCS#8 PEM 私钥。软件包中以 `.key.json` 结尾的路径也使用这一格式。
+身份文件须保密，Unix 权限设为 `0600`。
+命令输出和 JSON 的 `public_key` 字段是 1,952 字节原始公钥的 SHA-256 摘要，
+采用无填充 base64url 编码。
 
-轮换 Ingress 凭据时，在 Egress 上用 `pathchordctl enroll stage-key --ingress-id local-ingress --public-key NEXT_FINGERPRINT` 登记新指纹。切换 Ingress 身份并确认连通后，用 `pathchordctl enroll promote-key --ingress-id local-ingress` 提升新指纹。提升会撤销旧指纹并关闭用它认证的 Session。轮换 Egress 凭据时，先在 Ingress 的 Egress 资源中加入 `nextPublicKey`，再将原指纹写入 `EgressService.spec.previousIdentityFingerprint`，使用新身份重启 Egress，轮换完成后删除该字段。验证连接后，将新指纹移到 `publicKey` 并删除 `nextPublicKey`。
+两端须一起升级。替换 Noise 测试部署时，停止两个服务，另选未使用的路径生成新身份，
+指定新的 `authorizationDb`，更新两端身份路径和 Egress 的 `publicKey`，
+移除过时的 `nextPublicKey` 和 `previousIdentityFingerprint`，
+启动 Egress 并登记新的 Ingress 指纹后再启动 Ingress。单独保留旧文件。
+已有的 TLS v2 身份可继续使用。
+
+[轮换凭据](../../openspec/specs/configuration/spec.zh-CN.md#tls-v2-身份与凭据轮换)时，
+先在未使用的路径生成新身份，再独立核验新指纹。
+
+- **Ingress** — 在 Egress 上运行 `pathchordctl --socket /tmp/pathchord-egress.sock enroll stage-key --ingress-id local-ingress --public-key NEXT_FINGERPRINT`。
+  使用新身份重启 Ingress，验证连接后，在 Egress 上运行
+  `pathchordctl --socket /tmp/pathchord-egress.sock enroll promote-key --ingress-id local-ingress`。
+  提升操作会撤销旧指纹并关闭用它认证的 Session。
+- **Egress** — 在 Ingress 的 `Egress` 资源中设置 `nextPublicKey` 并重启 Ingress。
+  将原指纹写入 `EgressService.spec.previousIdentityFingerprint`，使用新身份重启 Egress。
+  验证连接并移除原指纹字段后，将新指纹移到 `publicKey`，删除 `nextPublicKey` 并重启 Ingress。
 
 ## 凭据、管理与关停
 

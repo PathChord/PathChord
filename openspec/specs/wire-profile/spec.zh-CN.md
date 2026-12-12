@@ -1,14 +1,12 @@
-# PathChord wire profile v1
+# PathChord wire profile v2
 
 [English](spec.md) | **简体中文**
 
 ## Purpose
 
-定义逐字节一致的 `wire-profile-v1` 记录和帧封装、payload 注册表、标识符、能力、限制、错误和确定性一致性测试向量，使独立实现能够互操作。
+定义逐字节一致的 `wire-profile-v2` 记录和帧封装、payload 注册表、标识符、能力、限制、错误和确定性一致性测试向量，使独立实现能够互操作。
 
 ## Requirements
-
-两个 profile 共用帧和载荷注册表。配置的身份决定 Session 使用的 profile。Noise 记录封装、显式 nonce 和 EgressID prologue 适用于 v1；TLS 记录、Session 建立、票据和加入要求适用于 v2。v1 实现 MUST 逐字节复现详细契约中发布的 Noise 兼容向量。
 
 ### Requirement: Complete canonical wire contract
 
@@ -35,7 +33,7 @@ v2 实现 SHALL 遵循详细契约中的每一项布局、注册表、限额、�
 
 #### Scenario: Negotiated limit exceeds hard cap
 
-- **WHEN** 对端提出超过 profile 硬上限的 `PATH_READY` 限制
+- **WHEN** 对端提出超过 profile 硬上限的 `PATH_READY_CAPABILITIES` 限制
 - **THEN** 拒绝该限制，不会扩大解码器允许分配的范围
 
 ### Requirement: Independent authenticated nonce and replay state
@@ -47,7 +45,7 @@ v2 实现 SHALL 遵循详细契约中的每一项布局、注册表、限额、�
 - **WHEN** 某条 Path 先前已接受的密文在其后续 TLS 序列位置再次出现
 - **THEN** TLS 认证失败，Session 不会收到重复载荷
 
-#### Scenario: Nonce and frame sequence disagree
+#### Scenario: Nonce and TLS record sequence disagree
 
 - **WHEN** 发送端使用与预期 TLS 记录序号不符的 nonce 保护记录
 - **THEN** TLS 在解码其中任何 PathChord 帧之前拒绝该记录
@@ -101,7 +99,7 @@ Stream 和 UDP payload SHALL 使用已注册的字段顺序、目标形式、地
 
 ### Requirement: Sequenced and fresh status reports
 
-`STATUS_REPORT` SHALL 包含完整 v1 schema、一致的连接/服务状态、有界 basis-point 比率、序列和新鲜度字段。接收方 SHALL 忽略重复或更旧的报告序号，并 SHALL 禁止使用过期报告准入新流或触发缩容。
+`STATUS_REPORT` SHALL 包含完整 v2 schema、一致的连接/服务状态、有界 basis-point 比率、序列和新鲜度字段。接收方 SHALL 忽略重复或更旧的报告序号，并 SHALL 禁止使用过期报告准入新流或触发缩容。
 
 #### Scenario: Status sample is stale
 
@@ -254,21 +252,28 @@ Ingress SHALL 以 v2 帧类型 16 发送空载荷的 TICKET_REFILL。Egress SHAL
 - **WHEN** 对端在请求和发送记录过期后再次使用原有 StreamID
 - **THEN** Egress 拒绝打开操作，不再创建第二条目标连接
 
-## Detailed contract
+### Requirement: Exclusive TLS wire version
 
-以下各节定义 v1 基线。v2 对共用的载荷编码应用 [TLS 1.3 线路协议 v2](#tls-13-线路协议-v2) 中的成帧、身份、注册表和准入规则。每种 profile 都 MUST 在 PATH_READY 前拒绝版本不匹配的帧。
+对端 SHALL 仅使用 TLS 1.3 和版本 2 的帧。
+
+#### Scenario: A peer sends an unsupported frame version
+
+- **WHEN** 受保护帧的版本不等于 2
+- **THEN** 接收端在业务分发之前拒绝该帧，不回退到其他 profile
+
+## Detailed contract
 
 [协议规范](../protocol/spec.zh-CN.md)定义行为模型；本文档定义实现该模型所需的字节、
 注册表、限制和失败处理。
 
 ### 摘要
 
-本文档定义 PathChord `wire-profile-v1` 的规范表示，包括记录、帧、载荷、标识符、
+本文档定义 PathChord `wire-profile-v2` 的规范表示，包括记录、帧、载荷、标识符、
 能力和错误，目标是使独立实现逐字节互操作。
 
 ### 本规范的状态
 
-本文档是最终 v1 线协议契约。符合规范的实现 MUST 使用本文档中的注册表和布局，
+本文档是最终 v2 线协议契约。符合规范的实现 MUST 使用本文档中的注册表和布局，
 MUST NOT 替换为实现自定义的封装、字段顺序、数字编码或扩展规则。
 
 ### 约定和要求
@@ -281,7 +286,7 @@ MUST NOT 替换为实现自定义的封装、字段顺序、数字编码或扩�
 ### 注册表所有权
 
 PathChord 协议注册表由 PathChord 规范维护者维护。帧类型编码、能力位、错误编码和
-profile 限制只能由新的版本化 profile 分配。v1 实现 MUST 按本文档的未知值规则处理
+profile 限制只能由新的版本化 profile 分配。v2 实现 MUST 按本文档的未知值规则处理
 未分配的编码和位。
 
 ### 编码原语
@@ -290,44 +295,27 @@ profile 限制只能由新的版本化 profile 分配。v1 实现 MUST 按本文
 - 定宽整数使用网络字节序。
 - 长度以字节计数，MUST 在任何分配前检查 profile 限制。
 - 字符串是前置 varint 字节长度的 UTF-8 字节。 REQUIRED 的标识符和主机名 MUST NOT 为空。
-- v1 payload 没有隐式字段或尾随扩展字节。解码器 MUST 消费完整 payload。
+- v2 payload 没有隐式字段或尾随扩展字节。解码器 MUST 消费完整 payload。
   后续字段 MUST 使用新的 profile，或由该 profile 定义、经协商的带长度扩展。
 
-### Noise 记录封装
+### TLS 成帧
 
-每条 Path 记录恰好包含一个加密的 Path 帧。规范记录封装为：
+TLS 应用字节流中的每一帧都采用以下封装。一个 TLS 记录可以包含帧片段或多帧。
+接收方 MUST 在分配前检查 [TLS 1.3 线路协议 v2](#tls-13-线路协议-v2) 规定的边界。
 
 ~~~text
-nonce             8 bytes, unsigned big-endian transport nonce
-ciphertext_len    2 bytes, unsigned big-endian length
-ciphertext        exactly ciphertext_len bytes
+frame_length      2 bytes, unsigned big-endian length
+frame             exactly frame_length bytes
 ~~~
-
-密文包含 16 字节 ChaCha20-Poly1305 认证标签。ciphertext_len 取值范围为
-16..=65535，因此完整封装最大为 65545 字节。明文是编码后的 Path 帧，最大
-为 65519 字节。nonce 不使用隐式计数器；v1 不存在明文帧头或关联数据布局的
-替代方案。截断、超限或带尾随字节的封装 MUST 在分配解密缓冲区前拒绝。
-
-Noise 模式为 Noise_IK_25519_ChaChaPoly_SHA256。握手完成后，每个方向拥有
-独立的 nonce 序列并从零开始。发送方 MUST NOT 在同一方向密钥和 nonce 下加密
-不同明文。同一条已封装记录的重传复用完整原始封装；语义上的重传 MAY 创建
-新的帧和 nonce，但 MUST 保留其控制序列或 Stream 范围标识。
-
-Noise provider MUST 在私钥、DH 和传输密钥离开使用状态时清零其缓冲区，
-包括 resolver 拥有的状态。记录层 MUST NOT 在不同 Path 之间共享传输密码状态。
-
-认证后，接收方对每个方向使用 64 条记录的重放窗口。重复或过旧的 nonce
-MUST 在 Session 处理前丢弃。认证失败、nonce/帧序号不匹配或帧格式错误 MUST NOT
-推进重放窗口。nonce 耗尽时关闭 Path，并要求在新 Path 上重新 Noise 握手。
 
 ### 帧封装
 
 解密后的帧自定界，精确布局如下：
 
 ~~~text
-version           varint, exactly 1
+version           varint, exactly 2
 frame_type        varint, registered value below
-flags             varint, zero in v1
+flags             varint, zero in v2
 session_id        16 bytes, opaque random identifier
 path_id           16 bytes, opaque random identifier
 frame_seq         varint, 0..=(2^62 - 1)
@@ -335,8 +323,8 @@ payload_len       varint
 payload           exactly payload_len bytes
 ~~~
 
-frame_seq 等于该方向对应记录的出站 nonce。session_id 和 path_id 由 Noise
-及帧头认证。未知且非零的 flag、未知强制类型、非规范 varint、超过适用限制
+发送方按每条 Path 的方向分别分配从零开始的 frame_seq。TLS 认证帧头和载荷。
+未知且非零的 flag、未知强制类型、非规范 varint、超过适用限制
 的 payload 或尾随字节都 MUST 关闭 Path。
 
 帧类型注册表如下：
@@ -347,7 +335,6 @@ frame_seq 等于该方向对应记录的出站 nonce。session_id 和 path_id �
 | 2 | SESSION_ATTACH | control |
 | 3 | SESSION_ATTACH_OK | control |
 | 4 | SESSION_ATTACH_REJECT | control |
-| 5 | PATH_READY | control |
 | 6 | PATH_DRAIN | control |
 | 7 | PATH_CLOSE | control |
 | 8 | SESSION_CLOSE | control |
@@ -358,6 +345,7 @@ frame_seq 等于该方向对应记录的出站 nonce。session_id 和 path_id �
 | 13 | SESSION_CONTROL | control |
 | 14 | SESSION_CONTROL_ACK | control |
 | 15 | SESSION_CONTROL_CANCEL | control |
+| 16 | TICKET_REFILL | control |
 | 32 | STREAM_OPEN | control |
 | 33 | STREAM_OPEN_OK | control |
 | 34 | STREAM_OPEN_ERR | control |
@@ -372,7 +360,7 @@ frame_seq 等于该方向对应记录的出站 nonce。session_id 和 path_id �
 | 67 | UDP_DATAGRAM | bulk |
 | 68 | UDP_CLOSE | control |
 
-PATH_HELLO 携带的 v1 capability 位集合如下：
+PATH_HELLO 携带的 v2 capability 位集合如下：
 
 | Bit | Capability |
 |---:|---|
@@ -385,7 +373,7 @@ Session 中所有 Path 使用同一组已协商语义。
 
 ### Profile 限制
 
-v1 硬限制和默认协商值如下：
+v2 硬限制和默认协商值如下：
 
 | Name | Value | Applies to |
 |---|---:|---|
@@ -397,13 +385,13 @@ v1 硬限制和默认协商值如下：
 | max_endpoint_addresses | 16 | 目标地址候选 |
 | max_ack_ranges | 256 | 单个 ACK payload |
 
-对端 MAY 在 PATH_READY 中协商更低的 frame、control 和 Session 缓冲限制，
+对端 MAY 在 PATH_READY_CAPABILITIES 中协商更低的 frame、control 和 Session 缓冲限制，
 但 MUST NOT 超过上述值。control 限制 MUST NOT 超过 frame 限制，Stream 重排限制
 MUST NOT 超过 Session 缓冲限制。限制 MUST 在分配前执行。限制违规属于协议错误，
 关闭 Path；对合法帧的本地资源耗尽由状态机和流量控制规则处理，MUST NOT 静默
 丢弃。
 
-### 标识符和 prologue 规则
+### 标识符规则
 
 SessionID、PathID 和 RequestID 是 128 位随机值，以 16 个原始字节编码。
 StreamID 是本地分配的 62 位 varint，在一个 Session 内 MUST NOT 复用。
@@ -421,9 +409,8 @@ control_seqno 是 Session 作用域内单调递增的 varint，在该 Session �
 [A-Za-z0-9][A-Za-z0-9._-]{0,127}
 ~~~
 
-Noise prologue 是 ASCII 字节 PathChord/wire-v1/egress/，后接按配置原样
-编码的 EgressID UTF-8 字节。不进行 Unicode 规范化、大小写折叠或尾随 NUL
-处理。双方 MUST 使用相同的非空 EgressID 和 profile 字符串。
+SESSION_ATTACH 在经过认证的 TLS 流内绑定配置的非空 EgressID 和 IngressID。
+对端 MUST 比较原始 UTF-8 字节，不进行规范化、大小写折叠或追加尾随 NUL。
 
 ### Payload 注册表
 
@@ -436,10 +423,10 @@ Noise prologue 是 ASCII 字节 PathChord/wire-v1/egress/，后接按配置原�
 PATH_HELLO：
 
 ~~~text
-version              varint, exactly 1
+version              varint, exactly 2
 capabilities         varint bitset
 path_id              id128; MUST equal the frame header PathID
-transport_metadata   bytes(max_control_payload)
+transport_metadata   bytes(0)
 ~~~
 
 SESSION_ATTACH：
@@ -448,7 +435,7 @@ SESSION_ATTACH：
 ingress_id           bytes(max_target_name), non-empty UTF-8
 session_id           id128; MUST equal the frame header SessionID
 egress_id            bytes(max_target_name), non-empty UTF-8
-control_seqno        varint
+control_seqno        varint, zero
 replication_budget_bytes_per_second  varint
 ~~~
 
@@ -469,18 +456,10 @@ error_class          u8, error registry below
 reason               bytes(max_control_payload), diagnostic only
 ~~~
 
-PATH_READY：
+TICKET_REFILL 的载荷为空。编码 5 未分配。
 
-~~~text
-max_frame_payload        varint
-max_control_payload      varint
-max_session_buffering    varint
-~~~
-
-每个值 MUST 为正数且不超过 profile 限制。只有接受 PATH_READY 后才允许
-发送业务帧。
-
-PATH_READY_CAPABILITIES 在 PATH_READY 后附加一个 capability 位集合：
+PATH_READY_CAPABILITIES 携带协商限制和 capability 位集合。每项限制 MUST
+为正数且不超过 profile 限制。Session 所有者 MUST 先准入 Path 才能分发业务帧。
 
 ~~~text
 max_frame_payload        varint
@@ -546,9 +525,9 @@ UDP_OPEN_OK、UDP_OPEN_ERR 或 UDP_CLOSE。
 不得缩小公共池，也不得阻塞后续有效控制操作。
 每个发送方向拥有独立的 Session 范围控制序号，从零开始。接收方按序应用操作并
 丢弃重复项；应用操作前必须先应用其依赖。发送方保留并重传操作直到收到确认。
-在其他符合条件的 Path 上发送副本时，使用新的 Path 帧序号和 Noise nonce，同时保留
-控制序号和 payload。Path HELLO、attach、readiness、DRAIN、CLOSE、STATUS_REPORT、
-HEARTBEAT 和 CONTROL_ACK 仍属于 Path 本地消息，不进行此封装。
+在其他符合条件的 Path 上发送副本时，使用新的 Path 帧序号和独立 TLS 记录，同时保留
+控制序号和 payload。PATH_HELLO、附加和就绪帧、PATH_DRAIN、PATH_CLOSE、STATUS_REPORT、
+HEARTBEAT、CONTROL_ACK 和 TICKET_REFILL 仍属于 Path 本地消息，不进行此封装。
 
 SESSION_CONTROL_ACK 使用与 CONTROL_ACK 相同的 payload 编码，但其范围属于认证
 发送方对端方向的 Session 控制序号空间。`highest_contiguous` 确认直到该值的所有序号；
@@ -572,7 +551,7 @@ flow_id               varint
 
 #### 状态报告
 
-STATUS_REPORT 是经过认证的 Egress 到 Ingress 健康样本。v1 payload 为：
+STATUS_REPORT 是经过认证的 Egress 到 Ingress 健康样本。v2 payload 为：
 
 ~~~text
 connected                    u8 (0 or 1)
@@ -602,7 +581,7 @@ expires_after_ms             varint, positive
 不得超过配置容量。当 sample_age_ms > expires_after_ms 时，Ingress MUST 将报告视为
 过期；过期报告不能准入新流，也不能触发缩容。报告按 report_seqno 顺序应用，重复或
 更旧的报告忽略。省略容量、准入、服务状态、利用率、序列或新鲜度字段的状态 payload
-不是 v1 payload，与本 profile 不互操作。
+不是 v2 payload，与本 profile 不互操作。
 
 准入原因的稳定线码如下。
 
@@ -696,30 +675,16 @@ reason 字节仅用于诊断，MUST NOT 作为分支 API。格式错误帧、未
 
 ### 一致性测试向量
 
-声称符合 v1 的实现 MUST 为通用帧头、Noise 记录封装、注册表中的每个 payload、
-每个错误类别及 EgressID prologue 提供确定性向量。测试 MUST 覆盖截断、尾随
-字节、非规范 varint、未知类型和 flag、无效地址族、零端口、超长字段、重放
-窗口重复/过旧记录、nonce/帧序号不匹配和过期状态报告。只有编码和解码都还原
-完全相同字节时，向量才有效。
-
-规范 IK 兼容向量使用 `Noise_IK_25519_ChaChaPoly_SHA256`，prologue 为
-`PathChord/wire-v1/egress/egress-id`；initiator 静态私钥为重复 32 次的 `01`，
-responder 静态私钥为重复 32 次的 `02`，initiator 和 responder 临时私钥分别为
-重复 32 次的 `04` 和 `05`。握手 payload 为空。传输明文为 ASCII
-`PathChord transport vector`，使用 initiator 到 responder 方向的 nonce 7。
-
-```text
-message_1 = ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b5ff672297d0d3ade1dd319d94628c4340bb85d86f62343c56fe841734b841fb6026f297def6e19ed47946e13d165de43d0225e93eb0f307b235dc8a202b3603b
-message_2 = 50a61409b1ddd0325e9b16b700e719e9772c07000b1bd7786e907c653d20495dc5e12927491c58f5730f88bf3154bd48
-transport_nonce_7 = d8cd46c9df78dbd4bc8cebae020320f9bde5dba394c98104938b74b93ba7c5b808580283263e7b5df5ac
-```
+实现 MUST 为通用帧头、TLS 成帧、各注册载荷和错误类别提供逐字节一致的向量。
+测试 MUST 覆盖截断、尾随字节、非规范 varint、未知类型和标志、无效地址族、
+零端口、超长字段、认证失败、重复控制消息及过期状态报告。
+下文向量覆盖两种密码套件、建立与恢复加入。
 
 ### 安全考虑
 
-记录 nonce 是显式的，并通过帧序列认证。发送方 MUST NOT 在同一方向密钥下使用
-同一 nonce 加密不同明文。接收方 MUST 在提交重放状态前完成记录认证，并 MUST 按
-profile 限制约束所有分配。实现 MUST 清零 provider 拥有的密钥材料，MUST 为每条
-Path 使用独立传输状态，并 MUST 在 `PATH_READY` 之前拒绝 prologue 或授权不匹配。
+每条 Path MUST 使用独立的 TLS 状态。TLS 实现管理记录 nonce 和序号。
+认证、Session 绑定或授权失败时，双方 MUST 在准入前拒绝。双方 MUST 在按不可信长度分配前
+检查上限，使用后清零密码提供方持有的秘密材料。
 
 ### IANA 考虑
 

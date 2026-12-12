@@ -483,6 +483,15 @@ Geodata 配置 SHALL 遵循完整的[详细契约](#geodata-数据库)。
 - **WHEN** EgressService 声明名称和 Path 监听，且省略身份和私有文件路径
 - **THEN** 服务以资源名称为默认 Egress ID，从角色默认值解析身份、授权库和控制 socket 路径
 
+### Requirement: Explicit TLS peer fingerprints
+
+Egress 的 publicKey 和 nextPublicKey SHALL 为 ML-DSA-65 原始公钥的 SHA-256 指纹，采用无填充 base64url 编码。
+
+#### Scenario: A second pin is staged
+
+- **WHEN** 配置了两个不同的指纹
+- **THEN** 只有证明持有其中一个对应私钥的对端才能通过认证
+
 ## Detailed contract
 
 本文档是人工编写 YAML 配置的规范性版本化 schema。[配置规范](../configuration/spec.zh-CN.md)
@@ -536,7 +545,7 @@ items:
 除非字段另有说明，字符串均为 UTF-8、不做规范化，且不得包含 NUL 或控制字符。资源身份由
 `metadata.name` 承载，不在 spec 中重复 id 字段。资源名必须小写且在 namespace 内唯一。端口范围是
 `1..=65535`，端口 0 必须拒绝；CIDR 必须是有效 IPv4/IPv6 网络前缀；主机名最多 255 字节并按
-DNS 名称验证；字节密钥使用无填充 base64url，解码后必须恰好 32 字节。
+DNS 名称验证。PathChord 对端指纹使用区分大小写的无填充 base64url，解码后必须恰好 32 字节。
 
 当 spec 内需要非资源标识符时，必须匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`；资源引用仍然使用
 前述小写的 `metadata.name` 语法。
@@ -574,7 +583,7 @@ mutation 写入。导入的 source、observed、quota 和 billing 值均由运�
 | `spec.host` | 条件 | 主机名或 IP 字面量；没有 `endpoints` 时必须与 `port` 一起提供 |
 | `spec.port` | 条件 | endpoint 端口；没有 `endpoints` 时必须与 `host` 一起提供 |
 | `spec.endpoints` | 条件 | 1..=32 个有序 `{host, port}` 候选；与 `host`/`port` 互斥 |
-| `spec.publicKey` | 是 | 无填充 base64url 的 32 字节值。v1 为 Curve25519 公钥，v2 为 ML-DSA-65 公钥指纹。 |
+| `spec.publicKey` | 是 | ML-DSA-65 原始公钥的 SHA-256 指纹，使用无填充 base64url 编码。 |
 | `spec.nextPublicKey` | 否 | v2 轮换期间额外允许的一个不同指纹，编码与 `publicKey` 相同。 |
 | `spec.capabilities` | 否 | `tcp`/`udp` 布尔映射，默认均为 false |
 | `spec.pathPool` | 否 | `minUsablePaths` 和 `targetUsablePaths`；默认 minimum 为 1，请求基线为 2 |

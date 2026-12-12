@@ -4,7 +4,7 @@ mod layout;
 mod private_file;
 mod transaction;
 pub use private_file::{
-    PathIdentityFile, PrivateFileError, read_identity_key, read_path_identity, read_web_token,
+    IDENTITY_FILE_HEADER, PrivateFileError, read_path_identity, read_web_token,
 };
 pub use transaction::{ResourceChange, SourceTransaction};
 

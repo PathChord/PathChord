@@ -1387,7 +1387,7 @@ mod tests {
         let snapshot = rotated.snapshot().unwrap();
         assert_eq!(snapshot.egress_public_key(), &[8; 32]);
         assert_eq!(
-            snapshot.authorize_tls(&IngressId::new("ingress-a"), &[1; 32]),
+            snapshot.authorize(&IngressId::new("ingress-a"), &[1; 32]),
             AuthorizationDecision::Authorized { generation: 2 },
         );
     }
@@ -1418,12 +1418,12 @@ mod tests {
         let overlap = store.snapshot().unwrap();
         for pin in [old, next] {
             assert_eq!(
-                overlap.authorize_tls(&ingress, &pin),
+                overlap.authorize(&ingress, &pin),
                 AuthorizationDecision::Authorized { generation: 2 }
             );
         }
         assert!(matches!(
-            overlap.authorize(&ingress, &next),
+            overlap.authorize(&ingress, &[9; 32]),
             AuthorizationDecision::Denied(_)
         ));
         let result = store
@@ -1433,11 +1433,11 @@ mod tests {
         let promoted = store.snapshot().unwrap();
         assert_eq!(promoted.tls_keys().collect::<Vec<_>>(), [next]);
         assert!(matches!(
-            promoted.authorize_tls(&ingress, &old),
+            promoted.authorize(&ingress, &old),
             AuthorizationDecision::Denied(_)
         ));
         assert_eq!(
-            promoted.authorize_tls(&ingress, &next),
+            promoted.authorize(&ingress, &next),
             AuthorizationDecision::Authorized { generation: 3 }
         );
     }

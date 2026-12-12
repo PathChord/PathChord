@@ -386,6 +386,7 @@ subscriptions.delete   subscriptions.enable
 subscriptions.disable  subscriptions.refresh
 authorizations.list    authorizations.get
 authorizations.enroll  authorizations.enable
+authorizations.stage_key  authorizations.promote_key
 authorizations.disable authorizations.revoke
 authorizations.delete
 metrics.snapshot       metrics.paths
@@ -508,9 +509,19 @@ Egress authorization dispatcher. An Ingress Web Gateway deliberately omits
 `/api/v1/authorizations*`; authorization remains an Egress-local operation and
 must not be presented as an Ingress capability.
 
-An enrollment body contains `ingress_id`, a 32-byte public key encoded as
-lowercase base64url without padding, the canonical `egress_id`, optional admin
-labels/limits, and `expected_generation`. Enable permits new Paths. Disable
+An enrollment body contains `ingress_id`, the canonical `egress_id`,
+`public_key` and optional `administrator_labels`. The `public_key` value is
+the 32-byte SHA-256 digest of the raw Ingress ML-DSA-65 public key, encoded
+as case-sensitive unpadded base64url. The authorization generation belongs
+in the request envelope's `expected_generation` or the REST
+`X-PathChord-Generation` header.
+
+The Egress local operation `authorizations.stage_key` uses both IDs and
+`public_key` to authorize one additional fingerprint.
+`authorizations.promote_key` takes `ingress_id` and withdraws the previous
+fingerprint, terminating its Sessions and invalidating their tickets.
+Both operations preserve the record's authorization state.
+Enable permits new Paths. Disable
 and revoke both immediately reject new handshakes and terminate matching live
 Paths, Sessions, Streams, UDP Associations, and Egress target connections.
 Revoke is terminal for that record identity; delete removes the record only

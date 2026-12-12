@@ -3,7 +3,7 @@ mod relay;
 
 use super::{Directory, Process, binaries};
 
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -44,6 +44,7 @@ fn spawn(daemon: &str, arguments: &[&str], directory: &Path) -> Process {
     command
         .args(arguments)
         .current_dir(directory)
+        .env("PATHCHORD_LOG_LEVEL", "info")
         .env_remove("PATHCHORD_CONFIG")
         .env_remove("PATHCHORD_CONFIG_DIR");
     if daemon == "pathchord-ingressd" {
@@ -142,6 +143,79 @@ async fn check_server_first_and_terminal_result(proxy: u16, socks: bool, reset: 
         let mut tail = Vec::new();
         target.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, b"final");
+    }
+}
+
+#[tokio::test]
+async fn both_roles_reject_obsolete_identities_without_replacing_them() {
+    use std::io::{Read, Write};
+
+    let directory = Directory(std::env::temp_dir().join(format!(
+        "pc-legacy-{}-{}",
+        std::process::id(),
+        unused_port()
+    )));
+    let config_dir = directory.0.join("conf");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let identity = directory.0.join("identity.key");
+    let legacy = b"PATHCHORD-IDENTITY-V1\nBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc\n";
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&identity)
+        .unwrap()
+        .write_all(legacy)
+        .unwrap();
+    for (daemon, config) in [
+        (
+            "pathchord-ingressd",
+            concat!(
+                "apiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {name: entry}\nspec: {dataDir: ../data, credentialsDir: ../credentials, controlSocket: ../ingress.sock}\n---\n",
+                include_str!("../../../../examples/ingress-direct.yaml"),
+            ),
+        ),
+        (
+            "pathchord-egressd",
+            "apiVersion: pathchord.io/v1\nkind: EgressService\nmetadata: {name: exit}\nspec: {bind: '127.0.0.1:7443', authorizationDb: ../auth.db, controlSocket: ../egress.sock}\n",
+        ),
+    ] {
+        let source = config_dir.join(format!("{daemon}.yaml"));
+        std::fs::write(&source, config).unwrap();
+        let mut process = spawn(
+            daemon,
+            &[
+                "-c",
+                source.to_str().unwrap(),
+                "--identity",
+                identity.to_str().unwrap(),
+            ],
+            &directory.0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(1));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{daemon} accepted an obsolete identity"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut output = String::new();
+        process
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut output)
+            .unwrap();
+        let event: Value = serde_json::from_str(output.lines().next_back().unwrap()).unwrap();
+        assert_eq!(event["fields"]["reason"], "invalid_identity");
+        assert_eq!(std::fs::read(&identity).unwrap(), legacy);
+        assert!(!directory.0.join("auth.db").exists());
     }
 }
 

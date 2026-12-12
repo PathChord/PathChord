@@ -2,7 +2,7 @@
 //!
 //! This crate deliberately contains no listener, operating-system, transport,
 //! subscription, or asynchronous runtime integration. Its frame and payload
-//! values implement wire-profile-v1; its management module defines the shared,
+//! values implement wire-profile-v2; its management module defines the shared,
 //! transport-independent local control envelope.
 
 mod error;
@@ -18,7 +18,7 @@ mod varint;
 pub use error::{ErrorClass, UnknownErrorClass};
 pub use frame::{
     FrameCodecError, FrameFlags, FrameType, PathFrame, PathFrameHeader, ProtocolVersion,
-    WIRE_PROFILE_V1_VERSION, WIRE_PROFILE_V2_VERSION,
+    WIRE_PROFILE_V2_VERSION,
 };
 pub use id::{IdError, PathId, RequestId, SessionId, StreamId};
 pub use limits::{LimitsError, ProtocolLimits};

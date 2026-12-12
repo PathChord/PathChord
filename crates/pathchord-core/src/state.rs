@@ -448,7 +448,7 @@ pub enum EgressServiceState {
 }
 
 impl EgressServiceState {
-    /// Returns the wire-profile-v1 status code.
+    /// Returns the wire-profile-v2 status code.
     pub const fn wire_code(self) -> u8 {
         match self {
             Self::Down => 0,
@@ -458,7 +458,7 @@ impl EgressServiceState {
         }
     }
 
-    /// Decodes the wire-profile-v1 status code.
+    /// Decodes the wire-profile-v2 status code.
     pub const fn from_wire_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(Self::Down),

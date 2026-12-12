@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-/// Stable error classes exposed by wire-profile-v1.
+/// Stable error classes exposed by wire-profile-v2.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum ErrorClass {
@@ -64,7 +64,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v1_error_codes_round_trip() {
+    fn v2_error_codes_round_trip() {
         for class in [
             ErrorClass::LocalPolicy,
             ErrorClass::PathFailure,

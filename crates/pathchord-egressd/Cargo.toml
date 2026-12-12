@@ -19,7 +19,6 @@ pathchord-config = { path = "../pathchord-config" }
 pathchord-control = { path = "../pathchord-control" }
 pathchord-core = { path = "../pathchord-core" }
 pathchord-egress = { path = "../pathchord-egress" }
-pathchord-noise = { path = "../pathchord-noise" }
 pathchord-path = { path = "../pathchord-path" }
 pathchord-policy = { path = "../pathchord-policy" }
 serde_json.workspace = true

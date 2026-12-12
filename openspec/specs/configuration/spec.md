@@ -427,7 +427,7 @@ items:
       endpoints:
         - host: egress.example.net
           port: 443
-      publicKey: <curve25519-public-key>
+      publicKey: <ml-dsa-65-fingerprint>
       capabilities:
         tcp: true
         udp: true
@@ -512,7 +512,7 @@ spec:
       port: 8443
     - host: egress.example.net
       port: 443
-  publicKey: <curve25519-public-key>
+  publicKey: <ml-dsa-65-fingerprint>
   capabilities:
     tcp: true
     udp: true

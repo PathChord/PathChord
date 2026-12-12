@@ -8,8 +8,6 @@
 
 ## Requirements
 
-v1 在每条 Path 上通过 Noise IK 认证已登记的密钥。v2 通过 TLS 建立 Session，并通过一次性票据准入替换 Path。下文的混合密钥建立和加入要求适用于 v2。
-
 ### Requirement: Complete protocol contract
 
 声称符合 v2 协议的实现 SHALL 同时满足完整的[详细契约](#detailed-contract)及其引用的 [v2 线协议](../wire-profile/spec.zh-CN.md#tls-13-线路协议-v2)。这些要求和场景补充详细契约中的不变量、消息语义和管理边界。
@@ -187,7 +185,7 @@ Egress SHALL 等待 Ingress 确认 Stream 打开后再发送下行业务字节�
 
 ## Detailed contract
 
-两个版本的可互操作线字节由[线协议 profile](../wire-profile/spec.zh-CN.md)定义。下文的 Noise 握手、prologue、载体和显式 nonce 规则描述 v1。v2 在可靠有序的载体上采用 [TLS v2 Session 认证](#tls-v2-session-认证)。两个版本共用 Session 和流语义。
+[线协议](../wire-profile/spec.zh-CN.md)定义可靠有序载体上 TLS 1.3 的成帧、准入与互操作规则。
 
 ### 摘要
 
@@ -215,23 +213,17 @@ Association、控制消息和健康报告。本文档定义协议行为、生命
 * **Transit Proxy**：用于到达 Egress 的非受控传输。
 * **Egress**：经过认证的最终流量出口。
 * **Session**：恰好由一个 Ingress 和一个 Egress 共享的逻辑通道。
-* **Path**：Session 中一条经过认证的长连接物理链路。
+* **Path**：Session 中一条独立认证的长连接双向字节流。多条 Path 可以共用同一底层传输连接。
 * **Stream**：Session 中一条有序的目标 TCP 字节流。
 * **UDP Association**：Session 中一个 Egress 端 UDP 套接字上下文。
 
 ### 1. 密码学
 
-实现 MUST 通过成熟的实现使用 `Noise_IK_25519_ChaChaPoly_SHA256`。
-
-- Ingress 和 Egress 各自拥有一对静态 Curve25519 密钥。
-- Egress 公钥是 Ingress 的静态配置。
-- Egress 存储已授权的 Ingress 公钥列表；注册操作会动态更改此列表。
-- 每条 Path 都执行自己的 Noise 握手，并获得独立的传输密钥。
-- 实现 MUST NOT 将 WireGuard 私钥复用于 PathChord。
-- PathChord MUST NOT 使用 X.509 CA、PGP、TOFU 或自动的首次使用信任。
-- 密码学 provider MUST 清零其拥有的全部私钥、DH 和传输密钥缓冲区，包括
-  resolver 拥有的状态。无法作出该保证的 provider 不符合已部署 PathChord
-  Path 的规范要求。
+双方 MUST 使用 TLS 1.3 和各自预先登记的 ML-DSA-65 公钥指纹建立 Session。
+加入时使用一次性有状态票据。每条 Path MUST 协商新的 X25519MLKEM768 密钥份额和独立的方向密钥。
+双方 MUST 验证对端持有与已登记公钥对应的私钥。Transit Proxy、X.509 CA 或 PGP 签名均不能
+替代登记。实现 MUST NOT 复用 WireGuard 密钥或接受 TOFU。密码提供方 MUST 在使用后清零
+自己持有的私钥、密钥协商及流量密钥缓冲区。
 
 ### 2. 协议分层
 
@@ -244,7 +236,7 @@ Session / Stream layer
         |
 Path framing and scheduling
         |
-Noise transport per Path
+TLS 1.3 per Path
         |
 Transit Proxy transport
 ```
@@ -262,7 +254,8 @@ StreamID
 RequestID
 ```
 
-新 Path 通过 Noise 完成身份认证，协商协议版本和能力，然后发送 Session 附加请求。Egress 将 Path 绑定到已认证的 Ingress 身份和选定的 Egress Session。Path 不能加入由其他身份拥有的 Session。
+Path 完成 TLS 握手并发送受保护的 HELLO 和附加帧。Egress MUST 校验对端身份和选定的
+Egress 与活动 Session 匹配，且当前授权允许附加。
 
 ### 4. 控制消息
 
@@ -273,7 +266,7 @@ PATH_HELLO
 SESSION_ATTACH
 SESSION_ATTACH_OK
 SESSION_ATTACH_REJECT
-PATH_READY
+PATH_READY_CAPABILITIES
 PATH_DRAIN
 PATH_CLOSE
 STATUS_REPORT
@@ -282,6 +275,7 @@ CONTROL_ACK
 SESSION_CONTROL
 SESSION_CONTROL_ACK
 SESSION_CONTROL_CANCEL
+TICKET_REFILL
 SESSION_CLOSE
 ```
 
@@ -340,42 +334,44 @@ Ingress 负责 Path 的创建和准入。Path 状态对 Stream 和 UDP Session �
 
 ### 8. 版本控制
 
-创建 Session 时协商 `wire-profile-v1` 及其注册能力。如果 REQUIRED 能力不匹配，则从有效规则集中排除该 Egress。 OPTIONAL 能力取交集。一个 Session 中的所有 Path 使用相同的 Session 语义。版本、能力 ID 以及拒绝行为由 [wire-profile-v1](../wire-profile/spec.zh-CN.md) 定义。
+创建 Session 时协商 `wire-profile-v2` 及其注册能力。如果 REQUIRED 能力不匹配，则从有效规则集中排除该 Egress。 OPTIONAL 能力取交集。一个 Session 中的所有 Path 使用相同的 Session 语义。版本、能力 ID 以及拒绝行为由 [wire-profile-v2](../wire-profile/spec.zh-CN.md) 定义。
 
 ### 9. 帧格式与编号
 
-每条加密 Path 记录包含一个 Path 帧。Noise 提供机密性和完整性。规范记录封装、帧头、帧注册表和格式错误输入的处理由 [wire-profile-v1](../wire-profile/spec.zh-CN.md#noise-记录封装) 定义；v1 只有一种布局，不允许替代的明文帧头或关联数据形式。
-
-Path 记录使用显式 Noise 传输 nonce，因此整条记录的丢失、重复和乱序不会导致密码状态失步。记录封装携带解密前所需的 nonce。每个方向分配单调递增的出站 nonce，并将每个 nonce 与已认证的 `frame_seq` 绑定。nonce MUST NOT 回绕；耗尽时关闭 Path，并在新 Path 上重新握手。发送端 MUST NOT 在同一方向的 Path 密钥下使用相同 nonce 加密不同明文；重传同一条加密记录 MUST 复用原始密文。认证成功后，每个方向应用有界重放窗口。重复或过旧的序列号在进入 Session/控制处理前被丢弃；认证失败或 nonce 与帧头不匹配时 MUST NOT 推进窗口。重放窗口上限 MUST 与 ACK 和重传保留规则兼容。控制消息或 Stream 范围的新加密副本使用新的 Path 帧序号，同时保留 Session 级控制序列号或 Stream 范围标识。
+TLS 保护带长度前缀的[帧](../wire-profile/spec.zh-CN.md#帧封装)。
+帧序号按每条 Path 的每个方向独立分配。经另一条 Path 重试时分配新的帧序号，
+并保留 Session 控制序号或 Stream 字节范围。帧序号 MUST NOT 回绕。
 
 通用帧头包含 profile 规定的字段：
 
 ~~~text
 version        protocol version
 type           frame type
-flags          frame-specific flags
+flags          zero in v2
 session_id     logical Session identifier
 path_id        sending Path identifier
 frame_seq      monotonically increasing sequence on this Path
 payload_len    payload length
 ~~~
 
-`session_id` 标识 Ingress 到 Egress 的逻辑通道。`path_id` 仅标识物理 Path，对 Stream 没有意义。`frame_seq` 用于 Path 级重复检测、诊断和丢失统计；它不是 Stream 字节偏移量。SessionID 和 PathID 是 128 位随机值；RequestID 是 128 位随机值；StreamID 是本地分配的 62 位值，在一个 Session 内绝不复用。
+`session_id` 标识 Ingress 到 Egress 的逻辑通道。`path_id` 标识一条经过认证的 Path。
+`frame_seq` 为帧编号，独立于 TLS 记录序号和 Stream 偏移量。SessionID、PathID 和 RequestID
+均为 128 位随机值。StreamID 是本地分配的 62 位值，在一个 Session 内绝不复用。
 
 TCP 和其他可靠字节流使用单独的数据头：
 
 ```text
 stream_id      Stream identifier within the Session
 offset         first byte offset in this frame
-data_len       number of bytes represented by the frame
-stream_flags   FIN, RST, or half-close flags
+stream_flags   FIN or RST bits
+data_len       number of data bytes following this header
 ```
 
-方向由发送该 Path 帧的、经过认证的端点推导；v1 载荷不会再次编码方向。
+方向由发送该 Path 帧的、经过认证的端点推导；v2 载荷不会再次编码方向。
 `STREAM_ACK` 确认从对端接收的范围，因此被确认的方向是经过认证的发送端方向的
 反方向。对端 MUST NOT 提供冲突的 direction 字段。
 
-ACK 帧携带针对由经过认证的发送端角色推导出的方向的一个或多个闭区间偏移范围。
+`STREAM_ACK` 帧携带一个或多个闭区间偏移范围，方向由经认证的发送端角色推导。
 接收方 MAY 乱序确认范围。重复范围无害，也 MAY 在多条 Path 上重复发送。
 发送方在释放保留字节前 MUST 将每个范围与本地已发送区间集合校验。覆盖未发送
 间隙或未来偏移的认证 ACK 属于 Session 信任失败：关闭所有 Path 和业务资源，废弃
@@ -391,14 +387,11 @@ Path 管理帧使用 Path 本地管理序列号，并且仅对承载它们的 Pa
 
 ### 10. 控制消息序列
 
-Noise 握手后，一条 Path 执行以下交换：
-
-1. `PATH_HELLO`：协议版本、能力、Path 身份和传输元数据。
-2. `SESSION_ATTACH`：Ingress 身份、Session 身份、选定的 Egress 身份、当前控制序列和请求的 Session 复制上限。
-3. `SESSION_ATTACH_OK` 或 `SESSION_ATTACH_REJECT`。
-4. `PATH_READY`：Path 级限制、观测到的地址族支持和初始调度器报告。
-
-只有处于 `PATH_READY` 状态的 Path 才能承载业务流量。加入现有 Session 的新 Path 不会重放 Stream 状态。它接收当前 Session 策略快照，并 MAY 立即承载新调度的帧。
+TLS 握手后，Ingress 发送包含版本 2、能力、PathID 和空传输元数据的 PATH_HELLO。
+随后发送 SESSION_ATTACH，包含双方身份、SessionID、值为零的初始控制序号和请求的复制上限。
+Egress 以 SESSION_ATTACH_REJECT 拒绝请求，或提交 Path 并依次发送 SESSION_ATTACH_OK
+和 PATH_READY_CAPABILITIES。加入时可流水发送可靠重试，但 Egress MUST 在准入后才分发。
+加入无需重放现有 Stream 状态。
 
 Path 生命周期消息为：
 
@@ -407,7 +400,7 @@ PATH_HELLO
 SESSION_ATTACH
 SESSION_ATTACH_OK
 SESSION_ATTACH_REJECT
-PATH_READY
+PATH_READY_CAPABILITIES
 PATH_DRAIN       stop admitting new data, finish acknowledged work
 PATH_CLOSE       close this Path
 SESSION_CLOSE    close the Session and all related Streams
@@ -417,18 +410,19 @@ CONTROL_ACK      applied Path heartbeat sequence and selective ranges
 SESSION_CONTROL  Session-scoped control operation and sequence
 SESSION_CONTROL_ACK  applied Session control sequence and selective ranges
 SESSION_CONTROL_CANCEL  opaque cancellation of a flow's control sequence
+TICKET_REFILL    replenishment request on a surviving Path
 ```
 
-`PATH_DRAIN` 是建议性的，可能被紧急故障中断。`PATH_CLOSE` 对该 Path 而言是最终状态。`SESSION_CLOSE` 对该 Session 而言是最终状态；最后一条 Path 消失或任一端点重启后，MUST 建立新 Session。载荷布局和排空原因由 [wire-profile-v1](../wire-profile/spec.zh-CN.md#path-和-session-控制) 定义。
+`PATH_DRAIN` 是建议性的，可能被紧急故障中断。`PATH_CLOSE` 对该 Path 而言是最终状态。`SESSION_CLOSE` 对该 Session 而言是最终状态；最后一条 Path 消失或任一端点重启后，MUST 建立新 Session。载荷布局和排空原因由 [wire-profile-v2](../wire-profile/spec.zh-CN.md#path-和-session-控制) 定义。
 
 ### 11. TCP Stream 消息
 
 ```text
-STREAM_OPEN      stream_id, target endpoint, transport options
+STREAM_OPEN      request_id, stream_id, target endpoint
 STREAM_OPEN_OK   stream_id, target result metadata
 STREAM_OPEN_ERR  stream_id, normalized error code
-STREAM_DATA      stream_id, offset, bytes, stream flags
-STREAM_ACK       stream_id, 针对对端方向的 ACK ranges
+STREAM_DATA      stream_id, offset, stream flags, length-prefixed bytes
+STREAM_ACK       stream_id, ACK ranges for the peer direction
 STREAM_WINDOW    stream/session receive limits
 STREAM_FIN       half-close one direction
 STREAM_RST       abort the Stream with error code
@@ -446,7 +440,7 @@ UDP_DATAGRAM      association identifier, datagram sequence, payload
 UDP_CLOSE         close association
 ```
 
-UDP 数据报保留边界并独立于 Path 身份。数据报 MAY 使用任何可用 Path，且 Path 迁移不会重新创建或重新绑定 Egress 端套接字。数据报序列号用于诊断和 OPTIONAL 的重复抑制；它们并不表示可靠重传。确切的 UDP 载荷由 [wire-profile-v1](../wire-profile/spec.zh-CN.md#udp-session) 定义。
+UDP 数据报保留边界并独立于 Path 身份。数据报 MAY 使用任何可用 Path，且 Path 迁移不会重新创建或重新绑定 Egress 端套接字。数据报序列号用于诊断和 OPTIONAL 的重复抑制；它们并不表示可靠重传。确切的 UDP 载荷由 [wire-profile-v2](../wire-profile/spec.zh-CN.md#udp-session) 定义。
 
 ### 13. 错误模型
 
@@ -472,7 +466,7 @@ RESOURCE_LIMIT     a bounded Egress or local resource is exhausted
 - 长度计算字节数，而不是编码元素数；
 - 字符串使用 UTF-8 并带长度前缀；
 - 端点地址使用显式的地址族判别字段；
-- v1 不包含未注册的 OPTIONAL 字段或标志；未来扩展 MUST 由 profile 定义带长度的扩展；
+- v2 不包含未注册的 OPTIONAL 字段或标志；未来扩展 MUST 由 profile 定义带长度的扩展；
 - 未知的强制帧类型或格式错误的长度会终止 Path；
 - 分配前检查所有长度字段；
 - 实现 MUST 同时执行每帧和 Session 聚合限制；
@@ -480,7 +474,7 @@ RESOURCE_LIMIT     a bounded Egress or local resource is exhausted
 
 用于签名、哈希、RequestID 派生或控制消息幂等性的字段 MUST 使用规范编码。在这些上下文中，重复的映射键和非规范整数编码会被拒绝。
 
-v1 的硬上限、协商限制规则和一致性测试向量由 [wire-profile-v1](../wire-profile/spec.zh-CN.md#profile-限制) 规范定义。对等方 MAY 协商不高于这些上限的值，MUST NOT 协商更高的值；每个解码器都 MUST 在分配内存前执行限制。
+v2 的硬上限、协商限制规则和一致性测试向量由 [wire-profile-v2](../wire-profile/spec.zh-CN.md#profile-限制) 规范定义。对等方 MAY 协商不高于这些上限的值，MUST NOT 协商更高的值；每个解码器都 MUST 在分配内存前执行限制。
 
 ### 15. 协议不变量
 
@@ -499,11 +493,9 @@ v1 的硬上限、协商限制规则和一致性测试向量由 [wire-profile-v1
 
 ### 16. Path 传输抽象
 
-PathChord 线路格式面向字节，但不要求 Path 可靠。完整编码帧是最小交付单元：Path MAY 丢失、复制或重排完整帧，但 MUST NOT 向协议核心暴露部分帧或载荷被修改的帧。Path 层使用 `frame_seq` 和帧边界检测这些情况；Session 级可靠性负责恢复控制消息和可靠 Stream 数据。
-
-每个 Path 适配器读写其底层传输，但只向协议核心呈现完整且已认证的记录封装和解码后的 PathChord 帧。TCP 等可靠字节流上游 MAY 在内部保持顺序。不可靠或面向数据报的上游可能交付完整记录、丢失记录、复制记录或重排记录，但不能静默修改记录载荷。适配器或记录解码器执行保持完整记录所需的分段和重组；不完整或损坏的记录会在交付前被丢弃。
-
-这样可将 TCP、TLS、WebSocket、VLESS、VMess、XTLS 和其他传输适配器统一在一个成帧模型中，同时允许直接使用不可靠传输。数据报语义只存在于成帧层之上的 `UDP_DATAGRAM` 消息中。
+每个 Transit 适配器 MUST 为 TLS 提供可靠有序的双向字节流。截断帧或 TLS 错误使该 Path
+失败。独立 Path 上的帧可能乱序到达。Session 通过幸存 Path 保证控制消息和 Stream 数据可靠。
+UDP_DATAGRAM 保留数据报边界，Session 层不重传。
 
 ### 17. 注册与授权
 
@@ -513,19 +505,17 @@ PathChord 线路格式面向字节，但不要求 Path 可靠。完整编码帧�
 
 ```text
 IngressID
-Ingress static public key
+Ingress ML-DSA-65 public-key fingerprint
 EgressID
-Egress static public key
+Egress ML-DSA-65 public-key fingerprint
 authorization state: enabled | disabled | revoked
-OPTIONAL administrator labels and limits
+OPTIONAL administrator labels
 record generation
 ```
 
-Ingress 在其静态 Egress 拓扑中存储预期的 Egress 公钥和规范 EgressID。Egress 在读取 Path 握手前已知自己的规范 EgressID，并在其本地授权数据库或配置中存储已授权的 Ingress 公钥列表。在 Path MAY 进入 `PATH_READY` 状态之前，双方 MUST 各自独立完成配置。
-
-Noise 模式为 `Noise_IK_25519_ChaChaPoly_SHA256`。每条 Path 执行全新握手并获得独立的传输密钥。双方在 responder 读取第一条 IK 消息前，将配置的非空 EgressID 绑定到 [wire-profile-v1](../wire-profile/spec.zh-CN.md#标识符和-prologue-规则) 定义的确切 v1 prologue。profile 缺失、不匹配或无效时，Path 不能通过认证，也不能承载业务流量。
-
-第一条消息之后，Egress 验证 initiator 静态公钥，并从启用的授权记录中解析对应的 IngressID；随后 `SESSION_ATTACH` MUST 携带完全匹配的 IngressID。IngressID 不由 responder 侧的 prologue 猜测或选择。仅成功完成 Noise 握手并不足够：Egress 还 MUST 在已启用的授权列表中找到 Ingress 静态公钥。
+Ingress 固定规范 EgressID 和已核验的指纹。Egress 将经过认证的 Ingress 指纹映射至启用的
+IngressID。加密的 SESSION_ATTACH MUST 与两个逻辑 ID 匹配。恢复加入 MUST 绑定到同一
+活动 Session 及其当前授权。
 
 授权变更基于代次：
 
@@ -583,17 +573,13 @@ OPTIONAL 的认证 Web Gateway 为前端提供接入点。它调用同一个类�
 
 ### 安全考虑
 
-Noise IK 独立认证每条 Path，并在 responder 处理握手前绑定已配置的 Egress 身份。
-Noise 握手成功本身不足以完成授权；Egress MUST 根据启用的授权记录验证 initiator
-密钥。实现 MUST NOT 将 Transit Proxy 视为经过认证的对等方，MUST NOT 使用 TOFU，
-也 MUST NOT 通过管理 API 暴露私钥、握手材料、持有者令牌、订阅凭据、密文或应用载荷。
-
-重放窗口、显式 nonce、帧序列绑定、有界分配和带代次检查的授权更新都是安全属性，
-不是 OPTIONAL 诊断。实现 SHOULD 在进程终止和传输丢失条件下测试密钥清零及失败清理。
+Egress MUST 在业务分发前验证已登记的身份、当前授权与 Session 绑定。不得将 Transit Proxy
+作为受信对端，不得使用 TOFU。管理接口 MUST NOT 暴露私钥、握手材料、持有者令牌、订阅凭据、
+密文或应用载荷。实现 SHOULD 测试有界分配、票据失效、密钥清零以及终止或传输丢失后的清理。
 
 ### 注册表和扩展策略
 
-`wire-profile-v1` 拥有帧类型、能力、错误和数值限制注册表。实现 MUST NOT 在本地分配
+`wire-profile-v2` 拥有帧类型、能力、错误和数值限制注册表。实现 MUST NOT 在本地分配
 未注册值。新增值或载荷字段 MUST 使用新的版本化 profile 或 profile 定义的带长度扩展；
 扩展 MUST 定义协商方式、边界、未知值处理和安全影响。
 

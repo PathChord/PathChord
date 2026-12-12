@@ -13,7 +13,7 @@ pathchordctl \- PathChord local management client
 .B get status
 .br
 .B pathchordctl keygen --identity-file
-.I identity.json
+.I path
 .SH DESCRIPTION
 PathChord provides local HTTP forwarding, HTTP CONNECT, SOCKS4/4a/5, and
 same-port mixed listeners through the Ingress service.  The Egress service
@@ -45,11 +45,13 @@ and public Path listener.
 Query the local control endpoint.
 .TP
 .B pathchordctl keygen
-Create a new private static identity.  Existing output files are never
-overwritten; the public key is printed to standard output.
+Create a private TLS identity with an ML-DSA-65 certificate and key.
+Existing files are never overwritten.  Only the public-key fingerprint is printed.
+The file contains tagged PEM data even for paths ending in .key.json.
 .TP
 .B pathchordctl enroll
 Manage Egress authorization records from a protected local control endpoint.
+Supply the independently verified Ingress fingerprint to --public-key.
 .TP
 .B pathchordctl config
 Initialize, validate, inspect, and edit the local configuration. Resource changes
@@ -127,10 +129,10 @@ are placed under ~/.config/pathchord/.
 .I /var/run/pathchord/
 FreeBSD runtime directory for the local control sockets.
 .TP
-.I %ProgramData%\\PathChord\\config\\ingress\\
+.I %ProgramData%\ePathChord\econfig\eingress\e
 Packaged Windows Ingress configuration directory.
 .TP
-.I %ProgramData%\\PathChord\\config\\egress\\
+.I %ProgramData%\ePathChord\econfig\eegress\e
 Packaged Windows Egress configuration directory.
 .SH EXAMPLES
 .EX
@@ -146,7 +148,10 @@ service account and administrators.  Replace the loopback default before
 exposing a listener to another network.
 .SH PACKAGE LIFECYCLE
 Upgrade and rollback preserve operator configuration, identities, credentials
-and authorization data.  Uninstall the selected role explicitly before
+and authorization data.  Upgrade both roles to wire version 2 together.
+For a Noise installation, generate fresh identities, select a new authorization
+database, replace the Egress fingerprint and enroll the new Ingress fingerprint.
+Uninstall the selected role explicitly before
 installing another role; uninstall retains private state and the service
 account.  Opposite-role installation is rejected before modifying the
 installed service or private files.

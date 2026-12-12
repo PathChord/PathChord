@@ -21,7 +21,8 @@ serde_yaml.workspace = true
 noyalib = "=0.0.64"
 pathchord-control = { path = "../pathchord-control" }
 pathchord-core = { path = "../pathchord-core" }
-pathchord-noise = { path = "../pathchord-noise" }
+orion.workspace = true
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs_unstable", "pem", "zeroize"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "macros", "time"] }

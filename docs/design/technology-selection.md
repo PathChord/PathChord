@@ -11,8 +11,6 @@ This document defines the selected technologies and implementation boundaries. P
 | Language | Rust | Strong control over buffers, concurrency, platform integration, and long-lived networking services |
 | Async runtime | Tokio | Mature async I/O, timers, cancellation, task supervision, and Linux/Windows/FreeBSD support |
 | v2 cryptography | TLS 1.3 through vendored Rustls and AWS-LC | Mutual ML-DSA-65 authentication at Session establishment and independent X25519MLKEM768 key agreement on each Path |
-| v1 cryptography | `Noise_IK_25519_ChaChaPoly_SHA256` through Clatter, with zeroizing key/cipher containers and an Orion SHA-256/HMAC adapter | Direct Noise pattern support, independent handshake state per Path, explicit-nonce transport, and enforceable secret-state cleanup |
-| v1 symmetric primitives | ChaCha20-Poly1305 through the Noise implementation | Matches the selected Noise pattern |
 | Serialization | `serde` for configuration and management API models | Shared typed models without coupling the wire protocol to a text format |
 | Wire framing | Dedicated Rust codec using QUIC-style unsigned varints | Protocol requires explicit framing and does not depend on a general RPC schema |
 | Configuration | YAML for human-authored files, normalized into typed Rust snapshots | Readable static configuration while keeping runtime evaluation typed |
@@ -43,7 +41,7 @@ One Egress runtime may own multiple public listener sockets under the same
 identity and authorization store. Ingress keeps an ordered endpoint candidate
 list and selects a candidate per Path, while the Session, policy, wire budget,
 and target limits remain shared. The endpoint candidate is local transport
-metadata and does not enter the Noise prologue or wire status layout.
+metadata and does not enter the TLS handshake or wire status layout.
 
 The Egress resource surface is intentionally small: authored configuration
 provides only the aggregate wire cap and global inbound target-connection cap.
@@ -57,8 +55,7 @@ The implementation is divided into crates or equivalent modules:
 
 ```text
 pathchord-core       protocol types, frame codec, Session, Stream, UDP
-pathchord-noise      Noise handshakes and per-Path cryptographic records
-pathchord-path       Path lifecycle, loss handling, scheduling, congestion reports
+pathchord-path       TLS authentication, Path lifecycle, loss handling, scheduling, congestion reports
 pathchord-policy     configuration snapshots, rule compiler, selectors
 pathchord-transit    Transit Proxy adapters and subscription normalization
 pathchord-egress     target dialing, Egress status, authorization store
@@ -107,7 +104,7 @@ Egress resource and admission state. It is not the management API, carries no
 Ingress rule or TrafficClass metadata, and is not the authoritative source for
 Path-local quality; Ingress derives directional Path observations locally.
 
-TLS construction loads system roots by default and accepts an ordered
+Transit adapter TLS construction loads system roots by default and accepts an ordered
 `truststore` list of `system` and local PEM/DER sources. Source validation is
 atomic and fail-closed, with bounded reads and symlink-to-regular-file checks.
 Local control transports use separate bounded deadlines for framing, dispatch,
@@ -123,7 +120,8 @@ semantics, including native UDP and optional engine lifecycle.
 ## v2 TLS and record handling
 
 The v2 Path profile uses TLS 1.3 from the vendored Rustls library with its
-AWS-LC provider. Session bootstrap uses mutual ML-DSA-65 authentication and
+AWS-LC provider. Path endpoints verify the peer against enrolled public-key
+fingerprints. Session bootstrap uses mutual ML-DSA-65 authentication and
 X25519MLKEM768 key exchange. Each replacement Path resumes with a single-use
 stateful ticket and performs its own X25519MLKEM768 key exchange. TLS records
 protect the length-delimited PathChord frames directly. Session control
@@ -134,25 +132,10 @@ ready Path loss retires its tickets. A surviving Path can carry a refill
 request. New application frames become eligible for dispatch only after the
 Session owner commits the Path.
 
-## v1 Noise and record handling
-
-Each Path owns an independent Noise session and transport cipher state. The record layer must:
-
-- authenticate the Path before `PATH_READY`;
-- bind the configured EgressID in the Noise prologue, then map the authenticated initiator key to an authorized IngressID before `SESSION_ATTACH`;
-- use explicit record nonces so loss and reordering do not desynchronize the per-Path cipher;
-- allocate outbound nonces inside the per-Path sender and retain sealed nonce/ciphertext records for retransmission;
-- reject oversized records before allocation;
-- cap frame plaintext so the encoded header, payload, and authentication tag fit the Noise implementation's message limit;
-- expose complete PathChord frames only;
-- report authentication failure as a Path failure;
-- never reuse transport cipher state across Paths.
-
-Each Path has an ordered, bounded writer. Session routing reads a compact
-admission view. Detailed observations reflect changes to Paths and Streams
-within the same published Session snapshot.
-
-Clatter owns the IK state machine, X25519 secret/DH-output containers, and transport cipher states. Its secret-bearing containers zeroize on drop. The SHA-256/HMAC adapter uses Orion with zeroization enabled so keyed hash state, chaining-key intermediates, and HMAC pads are cleared as well. PathChord explicitly clears live transport ciphers on teardown and freezes deterministic compatibility vectors in the wire profile. The record layer uses a bounded replay window whose size and retention semantics accommodate Session-level ACK retention and retransmission behavior.
+Each Path uses an independent TLS connection with a bounded ordered writer.
+The decoder checks length limits before allocation and delivers only complete
+authenticated frames. The compact routing view and detailed observations
+share one published Session snapshot.
 
 The implementation must not reuse WireGuard key material or treat the Transit Proxy as an authenticated peer.
 

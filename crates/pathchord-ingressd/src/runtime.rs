@@ -31,8 +31,6 @@ use pathchord_ingress::{
 use pathchord_ingress::{RuntimeError, WebBearerToken};
 #[cfg(test)]
 use pathchord_ingress::{TargetAddress, TargetHost};
-use pathchord_noise::StaticKeypair;
-use pathchord_noise::generate_static_keypair;
 use pathchord_path::diagnostics::{
     DiagnosticLevel, DiagnosticRole, configure_diagnostic_logging, log_service_event,
 };
@@ -99,8 +97,6 @@ pub enum ServiceError {
     IdentityIo(#[from] std::io::Error),
     #[error("diagnostic logging failed: {0}")]
     DiagnosticLogging(std::io::Error),
-    #[error("Noise identity operation failed: {0}")]
-    Noise(#[from] pathchord_noise::NoiseError),
     #[error("Ingress data plane failed: {0}")]
     DataPlane(#[from] pathchord_ingress::DataPlaneError),
     #[error("shutdown signal failed: {0}")]
@@ -136,6 +132,7 @@ impl ServiceError {
                 "invalid_log_level"
             }
             Self::DiagnosticLogging(_) => "log_initialization_failed",
+            Self::InvalidIdentity => "invalid_identity",
             Self::ConfigurationLoad { .. } | Self::SharedConfiguration(_) | Self::Config(_) => {
                 "configuration_failed"
             }
@@ -200,11 +197,11 @@ pub async fn run_ingress_service(
         source.validate_private_path("identity", path)?;
     }
     let identity = match identity_path {
-        Some(path) => load_identity(&path)?,
+        Some(path) => Some(load_identity(&path)?),
         None if layout.identity.try_exists()? || !policy_config.egresses.is_empty() => {
-            load_identity(&layout.identity)?
+            Some(load_identity(&layout.identity)?)
         }
-        None => generate_static_keypair()?.into(),
+        None => None,
     };
     let ingress_id = settings
         .and_then(|spec| spec.ingress_id.clone())
@@ -1365,9 +1362,7 @@ fn parse_bind(host: &str, port: u16) -> Option<std::net::SocketAddr> {
 
 fn load_identity(
     path: &std::path::Path,
-) -> Result<pathchord_ingress::IngressPathIdentity, ServiceError> {
-    use pathchord_config::PathIdentityFile;
-
+) -> Result<pathchord_path::PathTlsCredentials, ServiceError> {
     let identity = pathchord_config::read_path_identity(path).map_err(|error| match error {
         pathchord_config::PrivateFileError::Invalid
         | pathchord_config::PrivateFileError::TooLarge
@@ -1377,14 +1372,8 @@ fn load_identity(
         }
         pathchord_config::PrivateFileError::Io(err) => ServiceError::IdentityIo(err),
     })?;
-    match identity {
-        PathIdentityFile::Noise(key) => Ok(pathchord_ingress::IngressPathIdentity::Noise(
-            StaticKeypair::from_private(*key),
-        )),
-        PathIdentityFile::Tls(pem) => pathchord_path::PathTlsCredentials::from_pem(&pem)
-            .map(pathchord_ingress::IngressPathIdentity::Tls)
-            .map_err(|_| ServiceError::InvalidIdentity),
-    }
+    pathchord_path::PathTlsCredentials::from_pem(&identity)
+        .map_err(|_| ServiceError::InvalidIdentity)
 }
 
 fn load_web_token(path: &std::path::Path) -> Result<WebBearerToken, ServiceError> {

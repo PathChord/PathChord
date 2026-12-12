@@ -716,7 +716,7 @@ impl SessionActor {
         completion: &mut Option<UdpWrite>,
     ) -> Result<(), SessionRuntimeError> {
         // UDP Associations retain their own policy snapshot even though the
-        // current v1 scheduler does not create optional datagram replicas.
+        // current scheduler does not create optional datagram replicas.
         // Keeping the read here prevents a later Session-wide policy update
         // from silently changing that flow's accounting context.
         let _flow_replication_budget = self

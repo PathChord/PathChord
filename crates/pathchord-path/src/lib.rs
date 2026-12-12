@@ -8,20 +8,13 @@ use std::collections::{BTreeMap, VecDeque};
 
 use async_trait::async_trait;
 use pathchord_core::PathFrame;
-use pathchord_noise::{
-    MAX_NOISE_MESSAGE_LEN, NoiseError, NoiseTransport, RECORD_ENVELOPE_HEADER_LEN,
-    TRANSPORT_TAG_LEN,
-};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 mod admission;
 mod autoscale;
 pub mod diagnostics;
 mod multipath;
 mod runtime;
-mod session;
-mod single_path;
 mod tls_admission;
 mod tls_profile;
 mod tls_records;
@@ -30,10 +23,7 @@ mod traffic_queue;
 mod udp;
 mod wire_budget;
 
-pub use admission::{
-    EgressAdmittedPath, EgressPathAdmissionConfig, IngressAdmittedPath, IngressPathAdmissionConfig,
-    PathAdmissionError, PathAdmissionOutcome, PathAuthorizer, accept_path, dial_path,
-};
+pub use admission::{PathAdmissionError, PathAdmissionOutcome};
 pub use autoscale::{AutoscaleDecision, AutoscaleInput, PathAutoscaler, PathAutoscalerConfig};
 pub use multipath::{
     DEFAULT_MAX_SESSION_PATHS, DEFAULT_SESSION_REPLICATION_BUDGET_BYTES_PER_SECOND, DemandKey,
@@ -47,19 +37,14 @@ pub use runtime::{
     EgressStreamFactory, EgressStreamOpenError, IngressSessionHandle, IngressUdpHandle,
     OpenStreamError, OpenUdpError, PathExclusionReason, PathQualitySnapshot,
     SessionAdmissionSummary, SessionDiagnostics, SessionRuntimeError, SessionSnapshot,
-    SessionStream, StreamSnapshot, TlsPathAdmission, run_egress_session,
-};
-pub use session::{EgressPathSession, IngressPathSession, PathSessionConfig, PathSessionError};
-pub use single_path::{
-    AuthorizationState, PathAuthorization, SinglePathError, SinglePathHandshakeConfig,
-    SinglePathOutcome, SinglePathReady, StreamOpenDecision, StreamOpener, establish_single_path,
+    SessionStream, StreamSnapshot, TlsPathAdmission,
 };
 pub use tls_admission::TlsAttach;
 pub use tls_profile::{
     PathTlsCredentials, PathTlsMode, PathTlsPins, accept_path_tls, connect_path_tls,
 };
 pub use tls_records::{TlsRecordStream, TlsRecordStreamError};
-pub use tls_tickets::SessionTicketStore;
+pub use tls_tickets::{MAX_TICKETS_PER_SESSION, SessionTicketStore};
 pub use udp::{
     BoxedUdpTargetSocket, SessionUdpError, SessionUdpHandle, UdpAssociationRuntime,
     UdpAssociationSnapshot, UdpRuntimeError, UdpTargetError, UdpTargetFactory, UdpTargetSocket,
@@ -81,123 +66,6 @@ pub trait CompleteFrameTransport: Send {
 
     /// Receives one complete frame, or `None` when none is currently available.
     async fn receive_frame(&mut self) -> Result<Option<PathFrame>, Self::Error>;
-}
-
-/// Errors from the byte-stream record adapter.
-#[derive(Debug, Error)]
-pub enum NoiseRecordStreamError {
-    #[error("Path byte stream I/O failed: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("Noise record failed: {0}")]
-    Noise(#[from] NoiseError),
-    #[error("Noise record ciphertext length {actual} is outside {minimum}..={maximum}")]
-    InvalidCiphertextLength {
-        actual: usize,
-        minimum: usize,
-        maximum: usize,
-    },
-}
-
-/// A real byte-stream adapter for one already-authenticated Path.
-///
-/// Handshake orchestration and Session ownership remain above this type. The
-/// adapter owns record segmentation, bounded allocation, Noise authentication,
-/// and complete-frame delivery.
-pub struct NoiseRecordStream<S> {
-    io: S,
-    transport: NoiseTransport,
-    limits: pathchord_core::ProtocolLimits,
-}
-
-impl<S> std::fmt::Debug for NoiseRecordStream<S>
-where
-    S: std::fmt::Debug,
-{
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("NoiseRecordStream")
-            .field("io", &self.io)
-            .field("transport", &self.transport)
-            .field("limits", &self.limits)
-            .finish()
-    }
-}
-
-// Five maximum-width varints and two opaque 16-byte IDs form the frame header.
-fn max_ciphertext_length(limits: pathchord_core::ProtocolLimits) -> usize {
-    (limits.max_frame_payload() + 5 * 8 + 2 * 16 + TRANSPORT_TAG_LEN).min(MAX_NOISE_MESSAGE_LEN)
-}
-
-impl<S> NoiseRecordStream<S>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin,
-{
-    #[must_use]
-    pub fn new(io: S, transport: NoiseTransport, limits: pathchord_core::ProtocolLimits) -> Self {
-        Self {
-            io,
-            transport,
-            limits,
-        }
-    }
-
-    pub fn into_parts(self) -> (S, NoiseTransport) {
-        (self.io, self.transport)
-    }
-
-    #[must_use]
-    pub const fn limits(&self) -> pathchord_core::ProtocolLimits {
-        self.limits
-    }
-
-    async fn send_record(&mut self, frame: PathFrame) -> Result<(), NoiseRecordStreamError> {
-        let record = self.transport.seal_frame(&frame, self.limits)?;
-        self.io.write_all(&record.encode()).await?;
-        self.io.flush().await?;
-        Ok(())
-    }
-
-    async fn receive_record(&mut self) -> Result<Option<PathFrame>, NoiseRecordStreamError> {
-        let mut header = [0_u8; RECORD_ENVELOPE_HEADER_LEN];
-        let first = self.io.read(&mut header[..1]).await?;
-        if first == 0 {
-            return Ok(None);
-        }
-        self.io.read_exact(&mut header[1..]).await?;
-        let ciphertext_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
-        let maximum = max_ciphertext_length(self.limits);
-        if !(TRANSPORT_TAG_LEN..=maximum).contains(&ciphertext_len) {
-            return Err(NoiseRecordStreamError::InvalidCiphertextLength {
-                actual: ciphertext_len,
-                minimum: TRANSPORT_TAG_LEN,
-                maximum,
-            });
-        }
-        let mut encoded = Vec::with_capacity(RECORD_ENVELOPE_HEADER_LEN + ciphertext_len);
-        encoded.extend_from_slice(&header);
-        let mut ciphertext = vec![0_u8; ciphertext_len];
-        self.io.read_exact(&mut ciphertext).await?;
-        encoded.extend_from_slice(&ciphertext);
-        Ok(Some(
-            self.transport.open_encoded_frame(&encoded, self.limits)?,
-        ))
-    }
-}
-
-#[async_trait]
-impl<S> CompleteFrameTransport for NoiseRecordStream<S>
-where
-    S: AsyncRead + AsyncWrite + Send + Unpin,
-{
-    type Error = NoiseRecordStreamError;
-
-    async fn send_frame(&mut self, frame: PathFrame) -> Result<(), Self::Error> {
-        self.send_record(frame).await
-    }
-
-    async fn receive_frame(&mut self) -> Result<Option<PathFrame>, Self::Error> {
-        self.receive_record().await
-    }
 }
 
 /// Fault applied to a particular zero-based send ordinal.

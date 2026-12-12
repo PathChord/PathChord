@@ -12,18 +12,16 @@ use pathchord_core::{
     AdmissionReason, CapacityState, ErrorClass, PathReady, ProtocolLimits, SessionId,
     TargetEndpoint,
 };
-use pathchord_noise::{StaticKeypair, WIRE_PROFILE_V1_PROLOGUE_PREFIX};
 use pathchord_path::diagnostics::{
     DiagnosticHistory, DiagnosticLevel, DiagnosticRole, DiagnosticSnapshot, PathAttribution,
 };
 use pathchord_path::{
-    AuthorizationState as PathAuthorizationState, BoxedSessionStream, BoxedUdpTargetSocket,
-    EgressPathAdmissionConfig, EgressSessionController, EgressSessionHandle, EgressStatusConfig,
-    EgressStatusProvider, EgressStatusSample, EgressStreamFactory, EgressStreamOpenError,
-    MultipathPathObservation, PathAdmissionOutcome, PathAuthorization, PathAuthorizer,
-    PathTlsCredentials, PathTlsMode, PathTlsPins, SessionDiagnostics, SessionRuntimeError,
-    SessionTicketStore, TlsAttach, TlsPathAdmission, TlsRecordStream, UdpTargetError,
-    UdpTargetFactory, UdpTargetSocket, WireBudget, WirePriority, accept_path, accept_path_tls,
+    BoxedSessionStream, BoxedUdpTargetSocket, EgressSessionController, EgressSessionHandle,
+    EgressStatusConfig, EgressStatusProvider, EgressStatusSample, EgressStreamFactory,
+    EgressStreamOpenError, MultipathPathObservation, PathTlsCredentials, PathTlsMode, PathTlsPins,
+    SessionDiagnostics, SessionRuntimeError, SessionTicketStore, TlsAttach, TlsPathAdmission,
+    TlsRecordStream, UdpTargetError, UdpTargetFactory, UdpTargetSocket, WireBudget, WirePriority,
+    accept_path_tls,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -32,25 +30,18 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::{
-    AuthorizationCleanup, AuthorizationDecision, AuthorizationState, AuthorizationStore,
-    AuthorizationStoreError, BoxedTargetConnection, IngressId, TargetConnectError, TargetConnector,
-    TargetRequest,
+    AuthorizationCleanup, AuthorizationDecision, AuthorizationStore, AuthorizationStoreError,
+    BoxedTargetConnection, IngressId, TargetConnectError, TargetConnector, TargetRequest,
 };
 
 const DEFAULT_PATH_ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PATH_ADMISSION_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
-pub enum EgressPathIdentity {
-    Noise(Arc<StaticKeypair>),
-    Tls(Arc<PathTlsCredentials>),
-}
-
-#[derive(Debug, Clone)]
 pub struct EgressNodeConfig {
     pub binds: Vec<SocketAddr>,
     pub egress_id: String,
-    pub identity: EgressPathIdentity,
+    pub identity: Arc<PathTlsCredentials>,
     pub authorizations: Arc<AuthorizationStore>,
     pub protocol_limits: ProtocolLimits,
     pub ready_limits: PathReady,
@@ -145,8 +136,7 @@ pub struct EgressNode<C> {
     local_addr: SocketAddr,
     local_addrs: Vec<SocketAddr>,
     listeners_state: Arc<Mutex<Vec<EgressListenerSnapshot>>>,
-    config: EgressNodeConfig,
-    admission: EgressPathAdmissionConfig,
+    config: Arc<EgressNodeConfig>,
     admission_timeout: Duration,
     tickets: Arc<SessionTicketStore>,
     tls_configs: Arc<TlsConfigCache>,
@@ -177,12 +167,10 @@ where
     pub async fn bind(config: EgressNodeConfig, connector: C) -> Result<Self, EgressNodeError> {
         validate_config(&config)?;
         let snapshot = config.authorizations.snapshot()?;
-        let public_key = match &config.identity {
-            EgressPathIdentity::Noise(keypair) => *keypair.public(),
-            EgressPathIdentity::Tls(credentials) => credentials
-                .fingerprint()
-                .map_err(|_| EgressNodeError::InvalidConfig("invalid TLS identity"))?,
-        };
+        let public_key = config
+            .identity
+            .fingerprint()
+            .map_err(|_| EgressNodeError::InvalidConfig("invalid TLS identity"))?;
         if snapshot.egress_id().as_str() != config.egress_id
             || *snapshot.egress_public_key() != public_key
         {
@@ -190,17 +178,6 @@ where
                 "authorization store identity does not match the node key",
             ));
         }
-        let mut egress_identity = WIRE_PROFILE_V1_PROLOGUE_PREFIX.to_vec();
-        egress_identity.extend_from_slice(config.egress_id.as_bytes());
-        let admission = EgressPathAdmissionConfig {
-            egress_identity,
-            egress_id: config.egress_id.as_bytes().to_vec(),
-            required_capabilities: config.required_capabilities,
-            supported_capabilities: config.supported_capabilities,
-            max_replication_budget_bytes_per_second: config.capacity_bps / 8,
-            local_limits: config.protocol_limits,
-            ready_limits: config.ready_limits.clone(),
-        };
         let mut listeners = Vec::with_capacity(config.binds.len());
         let mut local_addrs = Vec::with_capacity(config.binds.len());
         for bind in &config.binds {
@@ -254,8 +231,7 @@ where
             local_addr,
             local_addrs,
             listeners_state,
-            config,
-            admission,
+            config: Arc::new(config),
             admission_timeout: DEFAULT_PATH_ADMISSION_TIMEOUT,
             tickets,
             tls_configs: Arc::new(TlsConfigCache::default()),
@@ -274,7 +250,7 @@ where
         self.local_addr
     }
 
-    /// Bounds the complete Noise, HELLO and ATTACH exchange before a Path
+    /// Bounds the complete TLS handshake and ATTACH exchange before a Path
     /// can retain a live Session. Cancellation also releases its Path permit.
     pub fn with_admission_timeout(mut self, timeout: Duration) -> Result<Self, EgressNodeError> {
         if timeout.is_zero() || timeout > MAX_PATH_ADMISSION_TIMEOUT {
@@ -557,17 +533,11 @@ where
                 continue;
             };
             let ingress = IngressId::new(metadata.ingress_id.clone());
-            let decision = if matches!(self.config.identity, EgressPathIdentity::Tls(_)) {
-                snapshot.authorize_tls(&ingress, &metadata.ingress_public_key)
-            } else {
-                snapshot.authorize(&ingress, &metadata.ingress_public_key)
-            };
+            let decision = snapshot.authorize(&ingress, &metadata.ingress_public_key);
             if !matches!(decision, AuthorizationDecision::Authorized { .. }) {
                 cleanup.paths += 1;
                 if cleaned_sessions.insert((metadata.ingress_id.clone(), metadata.session_id)) {
-                    if matches!(self.config.identity, EgressPathIdentity::Tls(_)) {
-                        self.tickets.retire_session(metadata.session_id);
-                    }
+                    self.tickets.retire_session(metadata.session_id);
                     cleanup.sessions += 1;
                     let target_count = metadata
                         .controller
@@ -698,17 +668,14 @@ where
                         guard,
                         endpoint_index,
                         stream,
-                        self.config.identity.clone(),
+                        Arc::clone(&self.config),
                         Arc::clone(&self.tickets),
                         Arc::clone(&self.tls_configs),
-                        self.admission.clone(),
                         self.admission_timeout,
-                        Arc::clone(&self.config.authorizations),
                         Arc::clone(&self.connector),
                         Arc::clone(&self.observations),
                         Arc::clone(&active_targets),
                         self.session_status,
-                        self.config.remote_dns_only,
                         Arc::clone(&self.status_provider),
                         events_tx.clone(),
                     ));
@@ -787,11 +754,7 @@ where
                     .map_err(|_| EgressNodeError::RuntimeStateLock)?;
                 let authorization = self.config.authorizations.snapshot()?;
                 let ingress = IngressId::new(ingress_id.clone());
-                let decision = if mode.is_some() {
-                    authorization.authorize_tls(&ingress, &ingress_public_key)
-                } else {
-                    authorization.authorize(&ingress, &ingress_public_key)
-                };
+                let decision = authorization.authorize(&ingress, &ingress_public_key);
                 if !matches!(decision, AuthorizationDecision::Authorized { .. }) {
                     self.observations.rejected.fetch_add(1, Ordering::Relaxed);
                     let _ = reply.send(ClaimDecision::Reject);
@@ -808,8 +771,8 @@ where
                     let _ = reply.send(ClaimDecision::Reject);
                     return Ok(());
                 }
-                if matches!(mode, Some(PathTlsMode::Bootstrap)) && existing.is_some()
-                    || matches!(mode, Some(PathTlsMode::Join)) && existing.is_none()
+                if mode == PathTlsMode::Bootstrap && existing.is_some()
+                    || mode == PathTlsMode::Join && existing.is_none()
                 {
                     self.observations.rejected.fetch_add(1, Ordering::Relaxed);
                     let _ = reply.send(ClaimDecision::Reject);
@@ -1344,7 +1307,7 @@ enum NodeEvent {
         session_id: SessionId,
         path_id: pathchord_core::PathId,
         active_targets: Arc<AtomicU64>,
-        mode: Option<PathTlsMode>,
+        mode: PathTlsMode,
         reply: oneshot::Sender<ClaimDecision>,
     },
     RegisterController {
@@ -1423,48 +1386,6 @@ impl TlsCandidate {
     }
 }
 
-enum Candidate {
-    Noise(Box<pathchord_path::EgressAdmittedPath<TcpStream>>),
-    Tls(Box<TlsCandidate>),
-}
-
-impl Candidate {
-    fn ingress_id(&self) -> &[u8] {
-        match self {
-            Self::Noise(path) => path.ingress_id(),
-            Self::Tls(path) => &path.request.ingress_id,
-        }
-    }
-
-    fn session_id(&self) -> SessionId {
-        match self {
-            Self::Noise(path) => path.session_id(),
-            Self::Tls(path) => path.request.session_id,
-        }
-    }
-
-    fn path_id(&self) -> pathchord_core::PathId {
-        match self {
-            Self::Noise(path) => path.path_id(),
-            Self::Tls(path) => path.request.path_id,
-        }
-    }
-
-    fn public_key(&self) -> [u8; 32] {
-        match self {
-            Self::Noise(path) => *path.authenticated_remote_key(),
-            Self::Tls(path) => path.fingerprint,
-        }
-    }
-
-    fn mode(&self) -> Option<PathTlsMode> {
-        match self {
-            Self::Noise(_) => None,
-            Self::Tls(path) => Some(path.mode),
-        }
-    }
-}
-
 #[derive(Clone)]
 struct TlsConfigs {
     generation: u64,
@@ -1512,8 +1433,8 @@ impl TlsConfigCache {
 async fn accept_tls_candidate(
     stream: TcpStream,
     tls_configs: TlsConfigs,
-    config: &EgressPathAdmissionConfig,
-) -> Result<Option<Candidate>, pathchord_path::PathAdmissionError> {
+    config: &EgressNodeConfig,
+) -> Result<Option<TlsCandidate>, pathchord_path::PathAdmissionError> {
     use pathchord_path::PathAdmissionError;
 
     let (mode, stream) = accept_path_tls(
@@ -1538,15 +1459,15 @@ async fn accept_tls_candidate(
     } else {
         None
     };
-    let mut records = TlsRecordStream::new(stream, config.local_limits);
-    let request = TlsAttach::receive(&mut records, config.local_limits, ticket_session).await?;
+    let mut records = TlsRecordStream::new(stream, config.protocol_limits);
+    let request = TlsAttach::receive(&mut records, config.protocol_limits, ticket_session).await?;
     let capabilities = request.capabilities & config.supported_capabilities;
-    if request.egress_id != config.egress_id {
+    if request.egress_id != config.egress_id.as_bytes() {
         return Err(PathAdmissionError::InvalidSessionAttach);
     }
     if capabilities & config.required_capabilities != config.required_capabilities {
         request
-            .reject_capabilities(&mut records, config.local_limits)
+            .reject_capabilities(&mut records, config.protocol_limits)
             .await?;
         return Ok(None);
     }
@@ -1557,18 +1478,18 @@ async fn accept_tls_candidate(
         capabilities,
         replication_budget_bytes_per_second: request
             .replication_budget_bytes_per_second
-            .min(config.max_replication_budget_bytes_per_second),
-        limits: config.local_limits,
+            .min(config.capacity_bps / 8),
+        limits: config.protocol_limits,
         next_frame_seq: 2,
     };
-    Ok(Some(Candidate::Tls(Box::new(TlsCandidate {
+    Ok(Some(TlsCandidate {
         records,
         request,
         admission,
         fingerprint,
         generation: tls_configs.generation,
         mode,
-    }))))
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1576,17 +1497,14 @@ async fn run_path_task<C>(
     guard: PathTaskGuard,
     endpoint_index: usize,
     stream: TcpStream,
-    identity: EgressPathIdentity,
+    config: Arc<EgressNodeConfig>,
     tickets: Arc<SessionTicketStore>,
     tls_configs: Arc<TlsConfigCache>,
-    admission: EgressPathAdmissionConfig,
     admission_timeout: Duration,
-    authorizations: Arc<AuthorizationStore>,
     connector: Arc<C>,
     observations: Arc<NodeObservations>,
     active_targets: Arc<AtomicU64>,
     session_status: EgressStatusConfig,
-    remote_dns_only: bool,
     status_provider: Arc<NodeStatusProvider>,
     events: NodeEventSender,
 ) where
@@ -1594,24 +1512,14 @@ async fn run_path_task<C>(
 {
     let token = guard.token;
     let _guard = guard;
-    let authorizer = StorePathAuthorizer {
-        store: Arc::clone(&authorizations),
-    };
     let started = Instant::now();
     let result = tokio::time::timeout(admission_timeout, async {
-        match &identity {
-            EgressPathIdentity::Noise(keypair) => {
-                match accept_path(stream, keypair.private(), &admission, &authorizer).await? {
-                    PathAdmissionOutcome::Ready(path) => Ok(Some(Candidate::Noise(Box::new(path)))),
-                    PathAdmissionOutcome::Rejected { .. } => Ok(None),
-                }
-            }
-            EgressPathIdentity::Tls(credentials) => {
-                let configs =
-                    tls_configs.load(credentials, Arc::clone(&tickets), &authorizations)?;
-                accept_tls_candidate(stream, configs, &admission).await
-            }
-        }
+        let configs = tls_configs.load(
+            &config.identity,
+            Arc::clone(&tickets),
+            &config.authorizations,
+        )?;
+        accept_tls_candidate(stream, configs, &config).await
     })
     .await;
     let attribution = PathAttribution {
@@ -1626,7 +1534,7 @@ async fn run_path_task<C>(
         };
         history.log(level, "path_admission", || {
             let (outcome, session, path) = match &result {
-                Ok(Ok(Some(path))) => ("success", Some(path.session_id().to_string()), Some(path.path_id().to_string())),
+                Ok(Ok(Some(path))) => ("success", Some(path.request.session_id.to_string()), Some(path.request.path_id.to_string())),
                 Ok(Ok(None)) => ("rejected", None, None),
                 Ok(Err(_)) => ("error", None, None),
                 Err(_) => ("timeout", None, None),
@@ -1647,14 +1555,14 @@ async fn run_path_task<C>(
             return;
         }
     };
-    let Ok(ingress_id) = std::str::from_utf8(path.ingress_id()).map(str::to_owned) else {
+    let Ok(ingress_id) = std::str::from_utf8(&path.request.ingress_id).map(str::to_owned) else {
         let _ = events.send(NodeEvent::Failed);
         return;
     };
-    let ingress_public_key = path.public_key();
-    let session_id = path.session_id();
-    let path_id = path.path_id();
-    let mode = path.mode();
+    let ingress_public_key = path.fingerprint;
+    let session_id = path.request.session_id;
+    let path_id = path.request.path_id;
+    let mode = path.mode;
     let (claim, claimed) = oneshot::channel();
     if events
         .send(NodeEvent::Claim {
@@ -1678,12 +1586,20 @@ async fn run_path_task<C>(
         session_targets: Arc::clone(&active_targets),
         global_targets: Arc::clone(&observations.active_targets),
         target_slots: Arc::clone(&target_slots),
-        remote_dns_only,
+        remote_dns_only: config.remote_dns_only,
     };
-    match claimed.await.unwrap_or(ClaimDecision::Reject) {
+    let decision = claimed.await.unwrap_or(ClaimDecision::Reject);
+    if matches!(decision, ClaimDecision::Reject) {
+        return;
+    }
+    let Ok(confirmation) = path.prepare_confirmation() else {
+        let _ = events.send(NodeEvent::Failed);
+        return;
+    };
+    match decision {
         ClaimDecision::New => {
             let udp_factory = TokioUdpTargetFactory {
-                remote_dns_only,
+                remote_dns_only: config.remote_dns_only,
                 target_slots: Arc::clone(&target_slots),
                 session_targets: Arc::clone(&active_targets),
                 global_targets: Arc::clone(&observations.active_targets),
@@ -1693,38 +1609,21 @@ async fn run_path_task<C>(
                 .as_ref()
                 .map(|history| SessionDiagnostics {
                     history: Arc::clone(history),
-                    egress_id: String::from_utf8_lossy(&admission.egress_id).into_owned(),
+                    egress_id: config.egress_id.clone(),
                     attribution: Some(attribution),
                 });
-            let handle = match path {
-                Candidate::Noise(path) => EgressSessionHandle::start_observed(
-                    *path,
-                    factory,
-                    udp_factory,
-                    session_status,
-                    status_provider,
-                    target_slots,
-                    diagnostics,
-                ),
-                Candidate::Tls(path) => {
-                    let Ok(confirmation) = path.prepare_confirmation() else {
-                        let _ = events.send(NodeEvent::Failed);
-                        return;
-                    };
-                    EgressSessionHandle::start_tls(
-                        path.records.into_inner(),
-                        path.admission,
-                        confirmation,
-                        Arc::clone(&tickets),
-                        factory,
-                        Some(Arc::new(udp_factory)),
-                        session_status,
-                        Some(status_provider),
-                        Some(target_slots),
-                        diagnostics,
-                    )
-                }
-            };
+            let handle = EgressSessionHandle::start_tls(
+                path.records.into_inner(),
+                path.admission,
+                confirmation,
+                Arc::clone(&tickets),
+                factory,
+                Some(Arc::new(udp_factory)),
+                session_status,
+                Some(status_provider),
+                Some(target_slots),
+                diagnostics,
+            );
             let Ok(handle) = handle else {
                 let _ = events.send(NodeEvent::Failed);
                 return;
@@ -1757,33 +1656,16 @@ async fn run_path_task<C>(
             }
         }
         ClaimDecision::Existing(controller) => {
-            let attached = match path {
-                Candidate::Noise(path) => {
-                    controller
-                        .add_path_observed(
-                            *path,
-                            MultipathPathObservation::default(),
-                            Some(attribution),
-                        )
-                        .await
-                }
-                Candidate::Tls(path) => {
-                    let Ok(confirmation) = path.prepare_confirmation() else {
-                        let _ = events.send(NodeEvent::Failed);
-                        return;
-                    };
-                    controller
-                        .add_tls_path(
-                            path.records.into_inner(),
-                            path.admission,
-                            confirmation,
-                            Arc::clone(&tickets),
-                            MultipathPathObservation::default(),
-                            Some(attribution),
-                        )
-                        .await
-                }
-            };
+            let attached = controller
+                .add_tls_path(
+                    path.records.into_inner(),
+                    path.admission,
+                    confirmation,
+                    Arc::clone(&tickets),
+                    MultipathPathObservation::default(),
+                    Some(attribution),
+                )
+                .await;
             if attached.is_err() {
                 let _ = events.send(NodeEvent::Failed);
                 return;
@@ -1803,13 +1685,10 @@ fn session_end_reason(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::PathWrite { .. } => "path_write",
         SessionRuntimeError::Io(_) => "io",
         SessionRuntimeError::PathWriteTimeout { .. } => "write_timeout",
-        SessionRuntimeError::Noise(_) => "noise",
         SessionRuntimeError::Tls(_) => "tls_record_error",
         SessionRuntimeError::Frame(_) => "frame",
         SessionRuntimeError::Message(_) => "message",
         SessionRuntimeError::Reliability(_) => "reliability",
-        SessionRuntimeError::InvalidCiphertextLength { .. } => "ciphertext_length",
-        SessionRuntimeError::NoiseStatePoisoned => "noise_state",
         SessionRuntimeError::FrameSequenceExhausted => "sequence_exhausted",
         SessionRuntimeError::WrongPathIdentity | SessionRuntimeError::WrongSession => "identity",
         SessionRuntimeError::UnexpectedFrame(_) => "unexpected_frame",
@@ -1820,33 +1699,6 @@ fn session_end_reason(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::Multipath(_) => "multipath",
         SessionRuntimeError::Udp(_) => "udp",
         SessionRuntimeError::ShutdownTimeout => "shutdown_timeout",
-    }
-}
-
-struct StorePathAuthorizer {
-    store: Arc<AuthorizationStore>,
-}
-
-impl PathAuthorizer for StorePathAuthorizer {
-    fn authorization_for(&self, authenticated_key: &[u8; 32]) -> Option<PathAuthorization> {
-        let snapshot = self.store.snapshot().ok()?;
-        let mut records = snapshot
-            .records()
-            .filter(|record| &record.ingress_public_key == authenticated_key);
-        let record = records.next()?;
-        if records.next().is_some() {
-            return None;
-        }
-        Some(PathAuthorization {
-            ingress_id: record.ingress_id.as_str().as_bytes().to_vec(),
-            public_key: record.ingress_public_key,
-            state: match record.state {
-                AuthorizationState::Enabled => PathAuthorizationState::Enabled,
-                AuthorizationState::Disabled => PathAuthorizationState::Disabled,
-                AuthorizationState::Revoked => PathAuthorizationState::Revoked,
-            },
-            generation: snapshot.generation(),
-        })
     }
 }
 
@@ -2148,10 +2000,9 @@ mod tests {
     use crate::{
         AuthorizationMutation, AuthorizationMutationRequest, EgressId, TargetConnectError,
     };
-    use pathchord_noise::generate_static_keypair;
     use pathchord_path::{
-        IngressPathAdmissionConfig, IngressSessionHandle, OpenStreamError, PathAdmissionOutcome,
-        dial_path,
+        CompleteFrameTransport, IngressSessionHandle, OpenStreamError, PathAdmissionError,
+        PathAdmissionOutcome, connect_path_tls,
     };
     use std::collections::BTreeMap;
     use std::path::PathBuf;
@@ -2184,7 +2035,17 @@ mod tests {
         ))
     }
 
-    fn enroll(store: &AuthorizationStore, ingress: &StaticKeypair) {
+    fn test_identity() -> PathTlsCredentials {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+        let certificate = rcgen::CertificateParams::new(Vec::new())
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pem = zeroize::Zeroizing::new(certificate.pem() + &key.serialize_pem());
+        PathTlsCredentials::from_pem(pem.as_bytes()).unwrap()
+    }
+
+    fn enroll(store: &AuthorizationStore, ingress: &PathTlsCredentials) {
         store
             .mutate(AuthorizationMutationRequest {
                 actor_id: "test-admin".to_owned(),
@@ -2192,7 +2053,7 @@ mod tests {
                 expected_generation: 0,
                 ingress_id: IngressId::new("runtime-ingress"),
                 mutation: AuthorizationMutation::Enroll {
-                    public_key: *ingress.public(),
+                    public_key: ingress.fingerprint().unwrap(),
                     administrator_labels: BTreeMap::new(),
                 },
             })
@@ -2200,13 +2061,13 @@ mod tests {
     }
 
     fn node_config(
-        keypair: Arc<StaticKeypair>,
+        keypair: Arc<PathTlsCredentials>,
         store: Arc<AuthorizationStore>,
     ) -> EgressNodeConfig {
         EgressNodeConfig {
             binds: vec!["127.0.0.1:0".parse().expect("bind address")],
             egress_id: "runtime-egress".to_owned(),
-            identity: EgressPathIdentity::Noise(keypair),
+            identity: keypair,
             authorizations: store,
             protocol_limits: ProtocolLimits::default(),
             ready_limits: PathReady {
@@ -2228,12 +2089,12 @@ mod tests {
 
     #[test]
     fn path_safety_ceiling_is_constrained_by_profile_buffering() {
-        let keypair = generate_static_keypair().unwrap();
+        let keypair = test_identity();
         let store = Arc::new(
             AuthorizationStore::open(
                 database_path(),
                 EgressId::new("runtime-egress"),
-                *keypair.public(),
+                keypair.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -2245,18 +2106,15 @@ mod tests {
         assert_eq!(path_safety_ceiling(&config), 1);
     }
 
-    fn ingress_config(session: u128, path: u128) -> IngressPathAdmissionConfig {
-        IngressPathAdmissionConfig {
-            egress_identity: b"PathChord/wire-v1/egress/runtime-egress".to_vec(),
+    fn ingress_attach(session: u128, path: u128) -> TlsAttach {
+        TlsAttach {
             egress_id: b"runtime-egress".to_vec(),
             ingress_id: b"runtime-ingress".to_vec(),
             session_id: SessionId::new(session),
             path_id: pathchord_core::PathId::new(path),
-            offered_capabilities: pathchord_core::CAPABILITY_TCP_STREAM
+            capabilities: pathchord_core::CAPABILITY_TCP_STREAM
                 | pathchord_core::CAPABILITY_UDP_SESSION,
-            required_capabilities: 1,
             replication_budget_bytes_per_second: 8 * 1024 * 1024,
-            local_limits: ProtocolLimits::default(),
         }
     }
 
@@ -2273,49 +2131,82 @@ mod tests {
         .await
     }
 
+    struct TestPath {
+        stream: tokio_rustls::client::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        client: tokio_rustls::rustls::ClientConfig,
+    }
+
+    impl TestPath {
+        fn start(self) -> IngressSessionHandle {
+            IngressSessionHandle::start_tls(self.stream, self.admission, None, None).unwrap()
+        }
+    }
+
+    fn client_config(
+        ingress: &PathTlsCredentials,
+        egress: &PathTlsCredentials,
+    ) -> tokio_rustls::rustls::ClientConfig {
+        let pins = PathTlsPins::from_fingerprints([egress.fingerprint().unwrap()]);
+        ingress.client_config(Arc::new(pins), false).unwrap()
+    }
+
     async fn dial_ingress<C>(
         node: &EgressNode<C>,
-        ingress: &StaticKeypair,
-        egress: &StaticKeypair,
+        ingress: &PathTlsCredentials,
+        egress: &PathTlsCredentials,
         session: u128,
         path: u128,
-    ) -> pathchord_path::PathAdmissionOutcome<pathchord_path::IngressAdmittedPath<TcpStream>>
+    ) -> Result<TestPath, PathAdmissionError>
     where
         C: TargetConnector + 'static,
     {
-        dial_ingress_at(node.local_addr(), ingress, egress, session, path).await
+        dial_ingress_at(
+            node.local_addr(),
+            client_config(ingress, egress),
+            PathTlsMode::Bootstrap,
+            session,
+            path,
+        )
+        .await
     }
 
     async fn dial_ingress_at(
         address: SocketAddr,
-        ingress: &StaticKeypair,
-        egress: &StaticKeypair,
+        client: tokio_rustls::rustls::ClientConfig,
+        mode: PathTlsMode,
         session: u128,
         path: u128,
-    ) -> pathchord_path::PathAdmissionOutcome<pathchord_path::IngressAdmittedPath<TcpStream>> {
-        let stream = TcpStream::connect(address).await.expect("connect Egress");
-        stream
-            .set_nodelay(true)
-            .expect("disable test handshake Nagle delay");
-        dial_path(
-            stream,
-            ingress.private(),
-            egress.public(),
-            &ingress_config(session, path),
-        )
-        .await
-        .expect("Ingress admission result")
+    ) -> Result<TestPath, PathAdmissionError> {
+        let stream = TcpStream::connect(address).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let stream =
+            connect_path_tls(Box::new(stream) as BoxedSessionStream, &client, mode).await?;
+        let limits = ProtocolLimits::default();
+        let mut records = TlsRecordStream::new(stream, limits);
+        let attach = ingress_attach(session, path);
+        attach.send(&mut records, limits).await?;
+        let PathAdmissionOutcome::Ready(admission) =
+            attach.receive_ready(&mut records, limits, 1, 2).await?
+        else {
+            panic!("unexpected capability rejection")
+        };
+        Ok(TestPath {
+            stream: records.into_inner(),
+            admission,
+            client,
+        })
     }
 
     #[tokio::test]
     async fn one_identity_accepts_authenticated_paths_on_multiple_listeners() {
-        let egress_key = Arc::new(generate_static_keypair().unwrap());
-        let ingress_key = generate_static_keypair().unwrap();
+        let egress_key = Arc::new(test_identity());
+        let ingress_key = test_identity();
         let store = Arc::new(
             AuthorizationStore::open(
                 ":memory:",
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -2337,8 +2228,24 @@ mod tests {
         assert_eq!(addresses.len(), 2);
         let (shutdown, signal) = oneshot::channel();
         let task = tokio::spawn(run_node(Arc::clone(&node), signal));
-        let _first = dial_ingress_at(addresses[0], &ingress_key, &egress_key, 1, 1).await;
-        let _second = dial_ingress_at(addresses[1], &ingress_key, &egress_key, 2, 2).await;
+        let _first = dial_ingress_at(
+            addresses[0],
+            client_config(&ingress_key, &egress_key),
+            PathTlsMode::Bootstrap,
+            1,
+            1,
+        )
+        .await
+        .unwrap();
+        let _second = dial_ingress_at(
+            addresses[1],
+            client_config(&ingress_key, &egress_key),
+            PathTlsMode::Bootstrap,
+            2,
+            2,
+        )
+        .await
+        .unwrap();
         let snapshot = node.snapshot().unwrap();
         assert!(snapshot.active_paths >= 2);
         let resources = node.management_resource_snapshot().unwrap();
@@ -2363,12 +2270,12 @@ mod tests {
 
     #[tokio::test]
     async fn failed_multi_listener_bind_does_not_leave_an_earlier_socket_open() {
-        let egress_key = Arc::new(generate_static_keypair().unwrap());
+        let egress_key = Arc::new(test_identity());
         let store = Arc::new(
             AuthorizationStore::open(
                 ":memory:",
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -2500,12 +2407,12 @@ mod tests {
 
     #[tokio::test]
     async fn status_config_updates_the_provider_used_by_sessions() {
-        let egress_key = Arc::new(generate_static_keypair().unwrap());
+        let egress_key = Arc::new(test_identity());
         let store = Arc::new(
             AuthorizationStore::open(
                 ":memory:",
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -2716,14 +2623,14 @@ mod tests {
 
     #[tokio::test]
     async fn stale_handshake_cannot_claim_reenrolled_identity() {
-        let old_key = generate_static_keypair().unwrap();
-        let new_key = generate_static_keypair().unwrap();
-        let egress_key = Arc::new(generate_static_keypair().unwrap());
+        let old_key = test_identity();
+        let new_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let store = Arc::new(
             AuthorizationStore::open(
                 ":memory:",
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -2749,7 +2656,7 @@ mod tests {
             (
                 3,
                 AuthorizationMutation::Enroll {
-                    public_key: *new_key.public(),
+                    public_key: new_key.fingerprint().unwrap(),
                     administrator_labels: Default::default(),
                 },
                 "reenroll",
@@ -2769,11 +2676,11 @@ mod tests {
         node.handle_event(NodeEvent::Claim {
             token: 99,
             ingress_id: "runtime-ingress".into(),
-            ingress_public_key: *old_key.public(),
+            ingress_public_key: old_key.fingerprint().unwrap(),
             session_id: SessionId::new(1),
             path_id: pathchord_core::PathId::new(1),
             active_targets: Arc::new(AtomicU64::new(0)),
-            mode: None,
+            mode: PathTlsMode::Bootstrap,
             reply,
         })
         .unwrap();
@@ -2786,13 +2693,13 @@ mod tests {
 
     #[tokio::test]
     async fn revocation_waits_for_pending_handshake_to_be_cancelled() {
-        let ingress_key = generate_static_keypair().unwrap();
-        let egress_key = Arc::new(generate_static_keypair().unwrap());
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let store = Arc::new(
             AuthorizationStore::open(
                 ":memory:",
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -2856,13 +2763,13 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_admission_releases_the_only_path_permit() {
-        let ingress_key = generate_static_keypair().unwrap();
-        let egress_key = Arc::new(generate_static_keypair().unwrap());
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let store = Arc::new(
             AuthorizationStore::open(
                 ":memory:",
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .unwrap(),
         );
@@ -2879,64 +2786,52 @@ mod tests {
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
 
-        for stage in 0..5 {
-            let mut peer = TcpStream::connect(node.local_addr()).await.unwrap();
+        for stage in 0_u64..5 {
+            let peer = TcpStream::connect(node.local_addr()).await.unwrap();
             peer.set_nodelay(true).unwrap();
-            match stage {
-                0 => {}                                          // No prefix.
-                1 => peer.write_all(&[0]).await.unwrap(),        // Incomplete prefix.
-                2 => peer.write_all(&[0, 96, 1]).await.unwrap(), // Incomplete Noise body.
-                _ => {
-                    let config = ingress_config(10 + stage, 20 + stage);
-                    let mut handshake = pathchord_noise::InitiatorHandshake::new(
-                        ingress_key.private(),
-                        egress_key.public(),
-                        &config.egress_identity,
+            let mut peer: BoxedSessionStream = if stage < 3 {
+                let mut socket = peer;
+                // Stop before ClientHello, inside the header, or inside its record body.
+                let prefix: &[u8] = match stage {
+                    0 => &[],
+                    1 => &[22],
+                    _ => &[22, 3, 1, 0, 96, 1],
+                };
+                socket.write_all(prefix).await.unwrap();
+                Box::new(socket)
+            } else {
+                let config = client_config(&ingress_key, &egress_key);
+                let stream = connect_path_tls(peer, &config, PathTlsMode::Bootstrap)
+                    .await
+                    .unwrap();
+                let limits = ProtocolLimits::default();
+                let mut records = TlsRecordStream::new(stream, limits);
+                if stage == 4 {
+                    // Complete PATH_HELLO but withhold SESSION_ATTACH.
+                    let attach = ingress_attach(10, 20);
+                    let message = pathchord_core::Message::PathHello(pathchord_core::PathHello {
+                        version: pathchord_core::WIRE_PROFILE_V2_VERSION,
+                        capabilities: attach.capabilities,
+                        path_id: attach.path_id,
+                        transport_metadata: Vec::new(),
+                    });
+                    let frame = pathchord_core::PathFrame::new(
+                        message.frame_type(),
+                        pathchord_core::FrameFlags::empty(),
+                        attach.session_id,
+                        attach.path_id,
+                        0,
+                        message.encode(limits).unwrap(),
+                        limits,
                     )
                     .unwrap();
-                    let request = handshake.write_message(&[]).unwrap();
-                    peer.write_all(&(request.len() as u16).to_be_bytes())
-                        .await
-                        .unwrap();
-                    peer.write_all(&request).await.unwrap();
-                    let mut prefix = [0_u8; 2];
-                    peer.read_exact(&mut prefix).await.unwrap();
-                    let mut response = vec![0; u16::from_be_bytes(prefix) as usize];
-                    peer.read_exact(&mut response).await.unwrap();
-                    handshake.read_message(&response).unwrap();
-                    if stage == 4 {
-                        let mut noise = handshake.into_transport().unwrap();
-                        let message =
-                            pathchord_core::Message::PathHello(pathchord_core::PathHello {
-                                version: pathchord_core::WIRE_PROFILE_V1_VERSION,
-                                capabilities: 1,
-                                path_id: config.path_id,
-                                transport_metadata: Vec::new(),
-                            });
-                        let frame = pathchord_core::PathFrame::new(
-                            message.frame_type(),
-                            pathchord_core::FrameFlags::empty(),
-                            config.session_id,
-                            config.path_id,
-                            0,
-                            message.encode(config.local_limits).unwrap(),
-                            config.local_limits,
-                        )
-                        .unwrap();
-                        peer.write_all(
-                            &noise
-                                .seal_frame(&frame, config.local_limits)
-                                .unwrap()
-                                .encode(),
-                        )
-                        .await
-                        .unwrap();
-                    }
+                    records.send_frame(frame).await.unwrap();
                 }
-            }
+                Box::new(records.into_inner())
+            };
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
-                    if node.snapshot().unwrap().failed_paths > stage as u64
+                    if node.snapshot().unwrap().failed_paths > stage
                         && node.runtime.lock().unwrap().paths.is_empty()
                     {
                         break;
@@ -2948,16 +2843,18 @@ mod tests {
             .expect("admission must expire and release the permit");
             match peer.read(&mut [0_u8; 1]).await {
                 Ok(0) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
                 outcome => panic!("expired admission must close its socket: {outcome:?}"),
             }
         }
-        let PathAdmissionOutcome::Ready(path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 100, 101).await
-        else {
-            panic!("valid admission should recover")
-        };
-        let ingress = IngressSessionHandle::start(path).unwrap();
+        let path = dial_ingress(&node, &ingress_key, &egress_key, 100, 101)
+            .await
+            .expect("valid admission should recover");
+        let ingress = path.start();
         ingress.shutdown().await.unwrap();
         shutdown.send(()).unwrap();
         let result = runner.await.unwrap().unwrap();
@@ -2967,14 +2864,14 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_node_admits_and_proxies_a_real_path() {
-        let ingress_key = generate_static_keypair().expect("Ingress key");
-        let egress_key = Arc::new(generate_static_keypair().expect("Egress key"));
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let database = database_path();
         let store = Arc::new(
             AuthorizationStore::open(
                 &database,
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .expect("authorization store"),
         );
@@ -2991,12 +2888,10 @@ mod tests {
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
 
-        let PathAdmissionOutcome::Ready(path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 1, 1).await
-        else {
-            panic!("Path should be admitted");
-        };
-        let ingress = IngressSessionHandle::start(path).expect("Ingress Session");
+        let path = dial_ingress(&node, &ingress_key, &egress_key, 1, 1)
+            .await
+            .expect("Path should be admitted");
+        let ingress = path.start();
         let mut stream = ingress
             .open_tcp(TargetEndpoint {
                 hostname: b"echo.test".to_vec(),
@@ -3035,13 +2930,13 @@ mod tests {
     #[tokio::test]
     async fn loopback_node_readmits_after_idle_capacity_expires() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let ingress_key = generate_static_keypair().expect("Ingress key");
-            let egress_key = Arc::new(generate_static_keypair().expect("Egress key"));
+            let ingress_key = test_identity();
+            let egress_key = Arc::new(test_identity());
             let store = Arc::new(
                 AuthorizationStore::open(
                     ":memory:",
                     EgressId::new("runtime-egress"),
-                    *egress_key.public(),
+                    egress_key.fingerprint().unwrap(),
                 )
                 .unwrap(),
             );
@@ -3063,12 +2958,10 @@ mod tests {
                 resolved_addresses: Vec::new(),
             };
 
-            let PathAdmissionOutcome::Ready(path) =
-                dial_ingress(&node, &ingress_key, &egress_key, 1, 1).await
-            else {
-                panic!("initial Path should be admitted");
-            };
-            let ingress = IngressSessionHandle::start(path).unwrap();
+            let path = dial_ingress(&node, &ingress_key, &egress_key, 1, 1)
+                .await
+                .expect("initial Path should be admitted");
+            let ingress = path.start();
             let mut stream = ingress.open_tcp(target.clone()).await.unwrap();
             stream.write_all(b"first").await.unwrap();
             let mut reply = [0; 5];
@@ -3099,12 +2992,10 @@ mod tests {
                 estimator.last_rate_bps = node.config.capacity_bps;
             }
 
-            let PathAdmissionOutcome::Ready(path) =
-                dial_ingress(&node, &ingress_key, &egress_key, 2, 2).await
-            else {
-                panic!("idle Egress should admit a new Path");
-            };
-            let ingress = IngressSessionHandle::start(path).unwrap();
+            let path = dial_ingress(&node, &ingress_key, &egress_key, 2, 2)
+                .await
+                .expect("idle Egress should admit a new Path");
+            let ingress = path.start();
             let mut stream = ingress.open_tcp(target).await.unwrap();
             stream.write_all(b"again").await.unwrap();
             stream.read_exact(&mut reply).await.unwrap();
@@ -3122,14 +3013,14 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_node_proxies_udp_datagrams_bidirectionally() {
-        let ingress_key = generate_static_keypair().expect("Ingress key");
-        let egress_key = Arc::new(generate_static_keypair().expect("Egress key"));
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let database = database_path();
         let store = Arc::new(
             AuthorizationStore::open(
                 &database,
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .expect("authorization store"),
         );
@@ -3158,12 +3049,10 @@ mod tests {
         });
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
-        let PathAdmissionOutcome::Ready(path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 20, 20).await
-        else {
-            panic!("Path should be admitted");
-        };
-        let ingress = IngressSessionHandle::start(path).expect("Ingress Session");
+        let path = dial_ingress(&node, &ingress_key, &egress_key, 20, 20)
+            .await
+            .expect("Path should be admitted");
+        let ingress = path.start();
         let mut association = ingress
             .open_udp(TargetEndpoint {
                 hostname: Vec::new(),
@@ -3186,14 +3075,14 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_node_rejects_an_unenrolled_ingress() {
-        let ingress_key = generate_static_keypair().expect("Ingress key");
-        let egress_key = Arc::new(generate_static_keypair().expect("Egress key"));
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let database = database_path();
         let store = Arc::new(
             AuthorizationStore::open(
                 &database,
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .expect("authorization store"),
         );
@@ -3207,17 +3096,15 @@ mod tests {
         );
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
-        assert!(matches!(
-            dial_ingress(&node, &ingress_key, &egress_key, 2, 2).await,
-            PathAdmissionOutcome::Rejected {
-                error: ErrorClass::EgressFailure,
-                ..
-            }
-        ));
+        assert!(
+            dial_ingress(&node, &ingress_key, &egress_key, 2, 2)
+                .await
+                .is_err()
+        );
         shutdown.send(()).expect("node shutdown");
         let snapshot = runner.await.expect("node task").expect("node runtime");
         assert_eq!(snapshot.admitted_paths, 0);
-        assert!(snapshot.rejected_paths >= 1);
+        assert!(snapshot.failed_paths >= 1);
         drop(node);
         drop(store);
         std::fs::remove_file(database).expect("remove authorization database");
@@ -3225,14 +3112,14 @@ mod tests {
 
     #[tokio::test]
     async fn target_open_failure_is_returned_without_stopping_the_node() {
-        let ingress_key = generate_static_keypair().expect("Ingress key");
-        let egress_key = Arc::new(generate_static_keypair().expect("Egress key"));
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let database = database_path();
         let store = Arc::new(
             AuthorizationStore::open(
                 &database,
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .expect("authorization store"),
         );
@@ -3246,12 +3133,10 @@ mod tests {
         );
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
-        let PathAdmissionOutcome::Ready(path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 3, 3).await
-        else {
-            panic!("Path should be admitted");
-        };
-        let ingress = IngressSessionHandle::start(path).expect("Ingress Session");
+        let path = dial_ingress(&node, &ingress_key, &egress_key, 3, 3)
+            .await
+            .expect("Path should be admitted");
+        let ingress = path.start();
         let open = ingress.open_tcp(TargetEndpoint {
             hostname: b"refused.test".to_vec(),
             port: 443,
@@ -3294,14 +3179,14 @@ mod tests {
 
     #[tokio::test]
     async fn node_shutdown_aborts_and_joins_active_sessions() {
-        let ingress_key = generate_static_keypair().expect("Ingress key");
-        let egress_key = Arc::new(generate_static_keypair().expect("Egress key"));
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let database = database_path();
         let store = Arc::new(
             AuthorizationStore::open(
                 &database,
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .expect("authorization store"),
         );
@@ -3316,12 +3201,10 @@ mod tests {
         );
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
-        let PathAdmissionOutcome::Ready(path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 4, 4).await
-        else {
-            panic!("Path should be admitted");
-        };
-        let ingress = IngressSessionHandle::start(path).expect("Ingress Session");
+        let path = dial_ingress(&node, &ingress_key, &egress_key, 4, 4)
+            .await
+            .expect("Path should be admitted");
+        let ingress = path.start();
         shutdown.send(()).expect("node shutdown");
         let snapshot = runner.await.expect("node task").expect("node runtime");
         assert_eq!(snapshot.active_paths, 0);
@@ -3334,14 +3217,14 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_disables_existing_and_new_sessions() {
-        let ingress_key = generate_static_keypair().expect("Ingress key");
-        let egress_key = Arc::new(generate_static_keypair().expect("Egress key"));
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let database = database_path();
         let store = Arc::new(
             AuthorizationStore::open(
                 &database,
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .expect("authorization store"),
         );
@@ -3357,12 +3240,11 @@ mod tests {
         );
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
-        let PathAdmissionOutcome::Ready(path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 5, 5).await
-        else {
-            panic!("Path should be admitted");
-        };
-        let ingress = IngressSessionHandle::start(path).expect("Ingress Session");
+        let path = dial_ingress(&node, &ingress_key, &egress_key, 5, 5)
+            .await
+            .expect("Path should be admitted");
+        let client = path.client.clone();
+        let ingress = path.start();
         let mut stream = ingress
             .open_tcp(TargetEndpoint {
                 hostname: b"cleanup.test".to_vec(),
@@ -3374,13 +3256,16 @@ mod tests {
         stream.write_all(b"live").await.unwrap();
         let mut echoed = [0_u8; 4];
         stream.read_exact(&mut echoed).await.unwrap();
-        let PathAdmissionOutcome::Ready(second_path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 5, 55).await
-        else {
-            panic!("second Path should be admitted");
-        };
+        let second_path = dial_ingress_at(node.local_addr(), client, PathTlsMode::Join, 5, 55)
+            .await
+            .unwrap();
         ingress
-            .add_path(second_path, MultipathPathObservation::default())
+            .add_tls_path(
+                second_path.stream,
+                second_path.admission,
+                MultipathPathObservation::default(),
+                None,
+            )
             .await
             .expect("add second cleanup Path");
         store
@@ -3400,10 +3285,11 @@ mod tests {
         assert_eq!(cleanup.sessions, 1);
         assert_eq!(cleanup.streams, 1);
         assert_eq!(cleanup.target_connections, 1);
-        assert!(matches!(
-            dial_ingress(&node, &ingress_key, &egress_key, 6, 6).await,
-            PathAdmissionOutcome::Rejected { .. }
-        ));
+        assert!(
+            dial_ingress(&node, &ingress_key, &egress_key, 6, 6)
+                .await
+                .is_err()
+        );
         drop(stream);
         drop(ingress);
         shutdown.send(()).expect("node shutdown");
@@ -3416,14 +3302,14 @@ mod tests {
 
     #[tokio::test]
     async fn node_attaches_a_second_path_to_the_existing_session() {
-        let ingress_key = generate_static_keypair().expect("Ingress key");
-        let egress_key = Arc::new(generate_static_keypair().expect("Egress key"));
+        let ingress_key = test_identity();
+        let egress_key = Arc::new(test_identity());
         let database = database_path();
         let store = Arc::new(
             AuthorizationStore::open(
                 &database,
                 EgressId::new("runtime-egress"),
-                *egress_key.public(),
+                egress_key.fingerprint().unwrap(),
             )
             .expect("authorization store"),
         );
@@ -3440,12 +3326,11 @@ mod tests {
         let (shutdown, shutdown_rx) = oneshot::channel();
         let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
 
-        let PathAdmissionOutcome::Ready(first_path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 7, 7).await
-        else {
-            panic!("first Path should be admitted");
-        };
-        let first = IngressSessionHandle::start(first_path).expect("first Session");
+        let first_path = dial_ingress(&node, &ingress_key, &egress_key, 7, 7)
+            .await
+            .expect("first Path should be admitted");
+        let client = first_path.client.clone();
+        let first = first_path.start();
         let mut probe = first
             .open_tcp(TargetEndpoint {
                 hostname: b"probe.test".to_vec(),
@@ -3459,13 +3344,16 @@ mod tests {
         probe.read_exact(&mut echoed).await.unwrap();
         drop(probe);
 
-        let PathAdmissionOutcome::Ready(second_path) =
-            dial_ingress(&node, &ingress_key, &egress_key, 7, 8).await
-        else {
-            panic!("second Path should complete admission");
-        };
+        let second_path = dial_ingress_at(node.local_addr(), client, PathTlsMode::Join, 7, 8)
+            .await
+            .unwrap();
         first
-            .add_path(second_path, MultipathPathObservation::default())
+            .add_tls_path(
+                second_path.stream,
+                second_path.admission,
+                MultipathPathObservation::default(),
+                None,
+            )
             .await
             .expect("attach second Ingress Path");
         assert_eq!(first.snapshot().ready_paths, 2);

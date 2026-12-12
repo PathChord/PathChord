@@ -22,7 +22,6 @@ pathchord-config = { path = "../pathchord-config" }
 pathchord-control = { path = "../pathchord-control" }
 pathchord-core = { path = "../pathchord-core" }
 pathchord-ingress = { path = "../pathchord-ingress" }
-pathchord-noise = { path = "../pathchord-noise" }
 pathchord-path = { path = "../pathchord-path" }
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-transit = { path = "../pathchord-transit" }

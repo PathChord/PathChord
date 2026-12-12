@@ -1,4 +1,4 @@
-//! wire-profile-v1 payload schemas.
+//! wire-profile-v2 payload schemas.
 //!
 //! The outer [`PathFrame`](crate::PathFrame) codec owns the common header. This
 //! module owns the canonical payload encoding for control and stream messages.
@@ -19,7 +19,7 @@ use crate::varint::{MAX_VARINT, VarIntError, decode_varint, encode_varint};
 const MAX_ENDPOINT_ADDRESSES: usize = ProtocolLimits::HARD_MAX_ENDPOINT_ADDRESSES;
 const MAX_ACK_RANGES: usize = ProtocolLimits::HARD_MAX_ACK_RANGES;
 
-/// A v1 target endpoint. Hostname bytes are UTF-8 by contract but remain
+/// A v2 target endpoint. Hostname bytes are UTF-8 by contract but remain
 /// opaque here so DNS policy stays above the wire codec.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TargetEndpoint {
@@ -341,7 +341,7 @@ pub struct UdpClose {
     pub reason: Vec<u8>,
 }
 
-/// All v1 payloads carried by the canonical frame registry.
+/// All v2 payloads carried by the canonical frame registry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Message {
     SessionControl(SessionControl),
@@ -352,7 +352,6 @@ pub enum Message {
     SessionAttach(SessionAttach),
     SessionAttachOk(SessionAttachOk),
     SessionAttachReject(SessionAttachReject),
-    PathReady(PathReady),
     PathDrain(PathDrain),
     PathClose(PathClose),
     StatusReport(StatusReport),
@@ -387,7 +386,6 @@ impl Message {
             Self::SessionAttach(_) => FrameType::SessionAttach,
             Self::SessionAttachOk(_) => FrameType::SessionAttachOk,
             Self::SessionAttachReject(_) => FrameType::SessionAttachReject,
-            Self::PathReady(_) => FrameType::PathReady,
             Self::PathDrain(_) => FrameType::PathDrain,
             Self::PathClose(_) => FrameType::PathClose,
             Self::StatusReport(_) => FrameType::StatusReport,
@@ -460,7 +458,7 @@ impl Message {
             FrameType::PathReadyCapabilities => {
                 Self::PathReadyCapabilities(PathReadyCapabilities::decode(&mut reader, limits)?)
             }
-            FrameType::PathHello => Self::PathHello(PathHello::decode(&mut reader, limits)?),
+            FrameType::PathHello => Self::PathHello(PathHello::decode(&mut reader)?),
             FrameType::SessionAttach => {
                 Self::SessionAttach(SessionAttach::decode(&mut reader, limits)?)
             }
@@ -470,7 +468,6 @@ impl Message {
             FrameType::SessionAttachReject => {
                 Self::SessionAttachReject(SessionAttachReject::decode(&mut reader, limits)?)
             }
-            FrameType::PathReady => Self::PathReady(PathReady::decode(&mut reader)?),
             FrameType::PathDrain => Self::PathDrain(PathDrain::decode(&mut reader)?),
             FrameType::PathClose => Self::PathClose(PathClose::decode(&mut reader, limits)?),
             FrameType::StatusReport => Self::StatusReport(StatusReport::decode(&mut reader)?),
@@ -512,11 +509,10 @@ impl Message {
             Self::SessionControlAck(value) => value.encode(output),
             Self::SessionControlCancel(value) => value.encode(output),
             Self::PathReadyCapabilities(value) => value.encode(output, limits),
-            Self::PathHello(value) => value.encode(output, limits),
+            Self::PathHello(value) => value.encode(output),
             Self::SessionAttach(value) => value.encode(output, limits),
             Self::SessionAttachOk(value) => value.encode(output),
             Self::SessionAttachReject(value) => value.encode(output, limits),
-            Self::PathReady(value) => value.encode(output),
             Self::PathDrain(value) => value.encode(output),
             Self::PathClose(value) => value.encode(output, limits),
             Self::StatusReport(value) => value.encode(output),
@@ -604,7 +600,7 @@ impl fmt::Display for MessageCodecError {
             Self::UnsupportedFrameType { frame_type } => {
                 write!(
                     formatter,
-                    "frame type {frame_type:?} has no wire-profile-v1 payload schema"
+                    "frame type {frame_type:?} has no wire-profile-v2 payload schema"
                 )
             }
         }
@@ -980,41 +976,25 @@ macro_rules! impl_simple_codec {
 }
 
 impl PathHello {
-    fn encode(
-        &self,
-        output: &mut Vec<u8>,
-        limits: ProtocolLimits,
-    ) -> Result<(), MessageCodecError> {
-        if !matches!(
-            self.version,
-            crate::frame::WIRE_PROFILE_V1_VERSION | crate::frame::WIRE_PROFILE_V2_VERSION
-        ) {
+    fn encode(&self, output: &mut Vec<u8>) -> Result<(), MessageCodecError> {
+        if self.version != crate::frame::WIRE_PROFILE_V2_VERSION {
             return Err(MessageCodecError::InvalidField { field: "version" });
         }
         put_varint(self.version.get(), output)?;
         put_varint(self.capabilities, output)?;
         put_id128(self.path_id.to_be_bytes(), output);
-        put_bytes(
-            &self.transport_metadata,
-            limits.max_control_payload(),
-            "transport_metadata",
-            output,
-        )
+        put_bytes(&self.transport_metadata, 0, "transport_metadata", output)
     }
 
-    fn decode(reader: &mut Reader<'_>, limits: ProtocolLimits) -> Result<Self, MessageCodecError> {
+    fn decode(reader: &mut Reader<'_>) -> Result<Self, MessageCodecError> {
         let version = ProtocolVersion::try_new(reader.varint("version")?)
             .map_err(MessageCodecError::VarInt)?;
-        if !matches!(
-            version,
-            crate::frame::WIRE_PROFILE_V1_VERSION | crate::frame::WIRE_PROFILE_V2_VERSION
-        ) {
+        if version != crate::frame::WIRE_PROFILE_V2_VERSION {
             return Err(MessageCodecError::InvalidField { field: "version" });
         }
         let capabilities = reader.varint("capabilities")?;
         let path_id = PathId::from_be_bytes(reader.id128("path_id")?);
-        let transport_metadata =
-            reader.bytes(limits.max_control_payload(), "transport_metadata")?;
+        let transport_metadata = reader.bytes(0, "transport_metadata")?;
         Ok(Self {
             version,
             capabilities,
@@ -1025,27 +1005,38 @@ impl PathHello {
 }
 
 impl SessionAttach {
+    fn validate_fields(
+        ingress_id: &[u8],
+        egress_id: &[u8],
+        control_seq: u64,
+    ) -> Result<(), MessageCodecError> {
+        if ingress_id.is_empty() || std::str::from_utf8(ingress_id).is_err() {
+            return Err(MessageCodecError::InvalidField {
+                field: "ingress_id",
+            });
+        }
+        if egress_id.len() > 128
+            || !egress_id.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !egress_id
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-'))
+        {
+            return Err(MessageCodecError::InvalidField { field: "egress_id" });
+        }
+        if control_seq != 0 {
+            return Err(MessageCodecError::InvalidField {
+                field: "control_seq",
+            });
+        }
+        Ok(())
+    }
+
     fn encode(
         &self,
         output: &mut Vec<u8>,
         limits: ProtocolLimits,
     ) -> Result<(), MessageCodecError> {
-        if self.ingress_id.is_empty() {
-            return Err(MessageCodecError::InvalidField {
-                field: "ingress_id",
-            });
-        }
-        if std::str::from_utf8(&self.ingress_id).is_err() {
-            return Err(MessageCodecError::InvalidField {
-                field: "ingress_id",
-            });
-        }
-        if self.egress_id.is_empty() {
-            return Err(MessageCodecError::InvalidField { field: "egress_id" });
-        }
-        if std::str::from_utf8(&self.egress_id).is_err() {
-            return Err(MessageCodecError::InvalidField { field: "egress_id" });
-        }
+        Self::validate_fields(&self.ingress_id, &self.egress_id, self.control_seq)?;
         put_bytes(
             &self.ingress_id,
             limits.max_target_name(),
@@ -1067,27 +1058,13 @@ impl SessionAttach {
         let ingress_id = reader.bytes(limits.max_target_name(), "ingress_id")?;
         let session_id = SessionId::from_be_bytes(reader.id128("session_id")?);
         let egress_id = reader.bytes(limits.max_target_name(), "egress_id")?;
-        if ingress_id.is_empty() {
-            return Err(MessageCodecError::InvalidField {
-                field: "ingress_id",
-            });
-        }
-        if std::str::from_utf8(&ingress_id).is_err() {
-            return Err(MessageCodecError::InvalidField {
-                field: "ingress_id",
-            });
-        }
-        if egress_id.is_empty() {
-            return Err(MessageCodecError::InvalidField { field: "egress_id" });
-        }
-        if std::str::from_utf8(&egress_id).is_err() {
-            return Err(MessageCodecError::InvalidField { field: "egress_id" });
-        }
+        let control_seq = reader.varint("control_seq")?;
+        Self::validate_fields(&ingress_id, &egress_id, control_seq)?;
         Ok(Self {
             ingress_id,
             session_id,
             egress_id,
-            control_seq: reader.varint("control_seq")?,
+            control_seq,
             replication_budget_bytes_per_second: reader
                 .varint("replication_budget_bytes_per_second")?,
         })
@@ -1977,7 +1954,7 @@ mod tests {
             ingress_id: b"ingress".to_vec(),
             session_id: SessionId::new(5),
             egress_id: b"egress".to_vec(),
-            control_seq: 6,
+            control_seq: 0,
             replication_budget_bytes_per_second: 7,
         });
         let mut expected = vec![7];
@@ -1985,7 +1962,7 @@ mod tests {
         expected.extend_from_slice(&SessionId::new(5).to_be_bytes());
         expected.push(6);
         expected.extend_from_slice(b"egress");
-        expected.extend_from_slice(&[6, 7]);
+        expected.extend_from_slice(&[0, 7]);
         assert_eq!(attach.encode(limits).unwrap(), expected);
         assert_eq!(
             Message::decode(FrameType::SessionAttach, &expected, limits).unwrap(),
@@ -1996,6 +1973,43 @@ mod tests {
             replication_budget_bytes_per_second: 8,
         });
         assert_eq!(attach_ok.encode(limits).unwrap(), vec![7, 8]);
+    }
+
+    #[test]
+    fn session_attach_requires_a_canonical_egress_and_zero_control_sequence() {
+        let limits = ProtocolLimits::default();
+        let mut attach = SessionAttach {
+            ingress_id: b"ingress".to_vec(),
+            session_id: SessionId::new(5),
+            egress_id: vec![b'e'; 128],
+            control_seq: 0,
+            replication_budget_bytes_per_second: 7,
+        };
+        let mut encoded = Message::SessionAttach(attach.clone())
+            .encode(limits)
+            .unwrap();
+        let control_index = encoded.len() - 2;
+        encoded[control_index] = 1;
+        assert!(matches!(
+            Message::decode(FrameType::SessionAttach, &encoded, limits),
+            Err(MessageCodecError::InvalidField {
+                field: "control_seq"
+            })
+        ));
+        attach.control_seq = 1;
+        assert!(
+            Message::SessionAttach(attach.clone())
+                .encode(limits)
+                .is_err()
+        );
+        attach.control_seq = 0;
+        for invalid in [vec![b'e'; 129], b"-egress".to_vec(), b"bad/name".to_vec()] {
+            attach.egress_id = invalid;
+            assert!(matches!(
+                Message::SessionAttach(attach.clone()).encode(limits),
+                Err(MessageCodecError::InvalidField { field: "egress_id" })
+            ));
+        }
     }
 
     #[test]
@@ -2139,20 +2153,57 @@ mod tests {
     }
 
     #[test]
-    fn all_v1_message_kinds_round_trip() {
+    fn legacy_hello_and_bare_ready_are_not_registered() {
+        let limits = ProtocolLimits::default();
+        assert!(FrameType::try_from(5).is_err());
+        let hello = PathHello {
+            version: crate::WIRE_PROFILE_V2_VERSION,
+            capabilities: 1,
+            path_id: PathId::new(12),
+            transport_metadata: Vec::new(),
+        };
+        let mut encoded = Message::PathHello(hello.clone()).encode(limits).unwrap();
+        encoded[0] = 1;
+        assert!(Message::decode(FrameType::PathHello, &encoded, limits).is_err());
+        let old = PathHello {
+            version: ProtocolVersion::try_new(1).unwrap(),
+            ..hello
+        };
+        assert!(Message::PathHello(old).encode(limits).is_err());
+    }
+
+    #[test]
+    fn path_hello_requires_empty_transport_metadata() {
+        let limits = ProtocolLimits::default();
+        let mut hello = PathHello {
+            version: crate::WIRE_PROFILE_V2_VERSION,
+            capabilities: 1,
+            path_id: PathId::new(12),
+            transport_metadata: Vec::new(),
+        };
+        let mut encoded = Message::PathHello(hello.clone()).encode(limits).unwrap();
+        assert_eq!(encoded.pop(), Some(0));
+        encoded.extend_from_slice(&[1, 42]);
+        assert!(Message::decode(FrameType::PathHello, &encoded, limits).is_err());
+        hello.transport_metadata.push(42);
+        assert!(Message::PathHello(hello).encode(limits).is_err());
+    }
+
+    #[test]
+    fn all_v2_message_kinds_round_trip() {
         let limits = ProtocolLimits::default();
         let messages = vec![
             Message::PathHello(PathHello {
-                version: ProtocolVersion::try_new(1).unwrap(),
+                version: crate::WIRE_PROFILE_V2_VERSION,
                 capabilities: 3,
                 path_id: PathId::new(4),
-                transport_metadata: b"direct".to_vec(),
+                transport_metadata: Vec::new(),
             }),
             Message::SessionAttach(SessionAttach {
                 ingress_id: b"ingress".to_vec(),
                 session_id: SessionId::new(5),
                 egress_id: b"egress".to_vec(),
-                control_seq: 6,
+                control_seq: 0,
                 replication_budget_bytes_per_second: 7,
             }),
             Message::SessionAttachOk(SessionAttachOk {
@@ -2163,10 +2214,10 @@ mod tests {
                 error: ErrorClass::LocalPolicy,
                 reason: b"denied".to_vec(),
             }),
-            Message::PathReady(PathReady {
-                max_frame_payload: 1024,
-                max_control_payload: 512,
-                max_session_buffering: 4096,
+            Message::TicketRefill,
+            Message::SessionControlAck(ControlAck {
+                highest_contiguous: 42,
+                ranges: vec![],
             }),
             Message::PathDrain(PathDrain {
                 drain_reason: 1,
@@ -2313,7 +2364,7 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_payloads_are_decoded_by_the_v1_registry() {
+    fn lifecycle_payloads_are_decoded_by_the_v2_registry() {
         assert!(matches!(
             Message::decode(FrameType::PathDrain, &[], ProtocolLimits::default()),
             Err(MessageCodecError::VarInt(VarIntError::Truncated { .. }))

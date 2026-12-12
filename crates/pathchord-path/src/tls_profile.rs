@@ -712,7 +712,7 @@ mod tests {
             let mut discard_config = config.clone();
             discard_config.alpn_protocols = vec![PathTlsMode::Join.alpn().to_vec()];
             let discard_config = Arc::new(discard_config);
-            for _ in 0..8 {
+            for _ in 0..crate::MAX_TICKETS_PER_SESSION {
                 // The attempt consumes a client ticket but sends nothing to Egress.
                 ClientConnection::new(
                     Arc::clone(&discard_config),

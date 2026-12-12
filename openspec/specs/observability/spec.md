@@ -309,7 +309,7 @@ control_pending, control_retransmissions
 ```
 
 Path, Session, and Transit Proxy IDs are bounded-cardinality labels. Raw Transit
-credentials, secret-bearing proxy URLs, Noise keys, and ciphertext are never
+credentials, secret-bearing proxy URLs, TLS keys, and ciphertext are never
 metric fields.
 
 ### Session, Stream, and connection metrics
@@ -512,7 +512,7 @@ are represented by `subscription.changed` with a typed result.
 
 Before a Web Gateway is exposed, the observability layer MUST define redaction:
 
-- never expose private keys, Noise handshake material, bearer tokens,
+- never expose private keys, TLS handshake material, bearer tokens,
   subscription credentials, signed subscription URLs, ciphertext, or payloads;
 - redact target hostnames and process metadata for roles that do not need them;
 - normalize errors, removing filesystem paths and peer-provided arbitrary text;

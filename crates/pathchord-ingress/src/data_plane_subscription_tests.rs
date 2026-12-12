@@ -119,12 +119,7 @@ async fn setup() -> (
     )
     .unwrap();
     let plane = Arc::new(
-        IngressDataPlane::new(IngressDataPlaneConfig::new(
-            "ingress",
-            pathchord_noise::generate_static_keypair().unwrap(),
-            policy,
-        ))
-        .unwrap(),
+        IngressDataPlane::new(IngressDataPlaneConfig::new("ingress", None, policy)).unwrap(),
     );
     plane
         .register_dynamic_transit_adapter(source_node(), Arc::new(EchoAdapter), ready())

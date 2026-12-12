@@ -10,7 +10,7 @@ Start with the example closest to your routing goal, then split it into files if
 | --- | --- | --- |
 | Local HTTP/SOCKS proxy with direct target connections | [ingress-direct.yaml](../../examples/ingress-direct.yaml) | The Mixed listener binds `127.0.0.1:7890`; DNS uses the configured local resolver and unmatched traffic goes direct. |
 | Ordinary proxy nodes from a subscription | [ingress-subscriptions.yaml](../../examples/ingress-subscriptions.yaml) | Replace the provider URL. The ProxyRule selects an available node; the fallback rejects unmatched traffic. |
-| Forward through an enrolled Egress | [ingress-egress.yaml](../../examples/ingress-egress.yaml) | Set the Egress address and verified public key, then complete enrollment using the [deployment guide](deployment.md). |
+| Forward through an enrolled Egress | [ingress-egress.yaml](../../examples/ingress-egress.yaml) | Set the Egress address and verified public-key fingerprint, then complete enrollment using the [deployment guide](deployment.md). |
 | Egress service limits and private paths | [egress-service.yaml](../../examples/egress-service.yaml) | Use this source only with `pathchord-egressd`; keep the referenced identity and database outside the resource tree. |
 | Linux transparent TCP/UDP interception | [ingress-tproxy.yaml](../../examples/ingress-tproxy.yaml) | Review the listener address, packet mark, routing table, and host packet-filter setup. |
 | Linux interception with the optional eBPF classifier | [ingress-tproxy-ebpf.yaml](../../examples/ingress-tproxy-ebpf.yaml) | Replace `lan0` and `192.168.1.0/24` with the actual ingress interface and allowed source network. |
@@ -24,6 +24,12 @@ Use `config init --role ingress` or `config init --role egress` to create
 the role directories and a starter manifest. Use `--generate-identity` to
 explicitly generate the missing identity for unattended initialization.
 `config init --both` creates both layouts for local development.
+
+When initialization generates an identity, the role's result includes
+`public_key`, the same public-key fingerprint printed by `keygen`. Save this
+value for [enrollment](deployment.md#ingress-and-egress-enrollment). Verify it
+independently on the peer before use. A later initialization keeps the
+existing identity and omits this field.
 
 Use `config validate` to check the selected source, `config paths` to see
 resolved paths and permissions, and `config view` to inspect the resources.
@@ -289,7 +295,7 @@ IPv4 and IPv6 addresses on different ports. The older singular `bind` remains
 valid as a one-listener shorthand. On the Ingress side, use `endpoints` when
 one Egress ID has several reachable names or ports; each entry contains a
 `host` and `port`. A single Egress endpoint uses the same `host`/`port` fields.
-Keep the Egress ID, identity, public key, and authorization database the same
+Keep the Egress ID, identity, public-key fingerprint, and authorization database the same
 across every bind and endpoint. Endpoint topology is startup configuration
 and changes require a restart.
 

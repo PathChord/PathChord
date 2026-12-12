@@ -117,7 +117,7 @@ Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#�
 
 ### Requirement: Explicit identities and Egress enrollment
 
-每个服务 SHALL 在本地保留其私有身份，密钥生成 SHALL 只打印公钥。Egress 登记 SHALL 绑定 Ingress 公钥、规范 Egress 身份和期望授权代次。跨机器操作 SHALL 使用可达 Egress 地址，并保留显式核验的密钥与规范 Egress ID。更改 Transit 传输 SHALL 保留端到端 Noise 和登记语义。
+每个服务 SHALL 在本地保留其私有身份，密钥生成 SHALL 只打印公钥指纹。Egress 登记 SHALL 绑定 Ingress 公钥指纹、规范 Egress 身份和期望授权代次。跨机器操作 SHALL 使用可达 Egress 地址，并保留显式核验的密钥与规范 Egress ID。更改 Transit 传输 SHALL 保留端到端 TLS 和登记语义。
 
 #### Scenario: Enrollment after the initial authorization generation
 
@@ -186,7 +186,7 @@ Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#�
 
 #### Scenario: Configure an enrolled peer on Ingress
 
-- **WHEN** Ingress 操作者使用 `config create` 或 `config patch` 配置已核验的 Egress ID、公钥和可达端点
+- **WHEN** Ingress 操作者使用 `config create` 或 `config patch` 配置已核验的 Egress ID、公钥指纹和可达端点
 - **THEN** 客户端校验完整 Ingress 资源图，更新本地受管 `Egress` YAML，并在拓扑变化时提示重启。通过 Egress 管理接口写入授权
 
 ### Requirement: Local control endpoint discovery
@@ -428,3 +428,17 @@ Egress 配置编辑必须只操作唯一的 `EgressService`。Egress 授权由�
 
 - **WHEN** 软件包升级移除了旧守护进程的目录参数，且保留的资源未指定这些路径
 - **THEN** 守护进程和本地路径查询都解析到原有的软件包目录
+
+### Requirement: TLS identity provisioning
+
+密钥生成 SHALL 创建私有的 PATHCHORD-IDENTITY-V2 文件，其中包含 ML-DSA-65 证书和匹配的 PKCS#8 密钥，仅输出公钥指纹。守护进程 SHALL 拒绝其他身份格式。
+
+#### Scenario: Initialization creates a missing identity
+
+- **WHEN** `config init` 为角色生成缺失的身份
+- **THEN** 该角色的结果通过 `public_key` 返回对应的指纹，复用已有文件时则省略该字段
+
+#### Scenario: A service receives an obsolete identity
+
+- **WHEN** 配置的身份缺少规定的 v2 标记
+- **THEN** 启动失败，不生成或信任替代身份

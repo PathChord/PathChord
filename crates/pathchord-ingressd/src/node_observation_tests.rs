@@ -10,12 +10,7 @@ pub(super) fn observation_test_plane() -> Arc<IngressDataPlane> {
     )
     .unwrap();
     Arc::new(
-        IngressDataPlane::new(IngressDataPlaneConfig::new(
-            "test-ingress",
-            generate_static_keypair().unwrap(),
-            policy,
-        ))
-        .unwrap(),
+        IngressDataPlane::new(IngressDataPlaneConfig::new("test-ingress", None, policy)).unwrap(),
     )
 }
 
@@ -812,12 +807,7 @@ async fn rejected_refresh_restores_the_previous_verified_adapter() {
         },
     )
     .unwrap();
-    let plane = IngressDataPlane::new(IngressDataPlaneConfig::new(
-        "test",
-        generate_static_keypair().unwrap(),
-        policy,
-    ))
-    .unwrap();
+    let plane = IngressDataPlane::new(IngressDataPlaneConfig::new("test", None, policy)).unwrap();
     assert!(
         publish_dynamic_transit(&plane, &mut manager)
             .await
@@ -909,12 +899,7 @@ async fn static_node_conflict_revokes_dynamic_admission_and_reports_safe_diagnos
         },
     )
     .unwrap();
-    let plane = IngressDataPlane::new(IngressDataPlaneConfig::new(
-        "test",
-        generate_static_keypair().unwrap(),
-        policy,
-    ))
-    .unwrap();
+    let plane = IngressDataPlane::new(IngressDataPlaneConfig::new("test", None, policy)).unwrap();
     let diagnostics = publish_dynamic_transit(&plane, &mut manager).await;
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(manager.snapshot().selectable_nodes().count(), 0);

@@ -1,41 +1,20 @@
 use super::tests::{
-    EchoFactory, EchoUdpFactory, admitted_pair_for, authorization, egress_config, ingress_config,
-    keys, target, v2_actor_and_carrier, writer_test_actor,
+    EchoFactory, EchoUdpFactory, admitted_pair_for, target, v2_actor_and_carrier, writer_test_actor,
 };
 use super::*;
-use crate::{CompleteFrameTransport, PathAdmissionOutcome, accept_path, dial_path};
+use crate::{CompleteFrameTransport, TlsRecordStream};
 use std::task::{Context, Poll};
 use tokio::io::{DuplexStream, ReadBuf};
 
 async fn pair_with_capabilities(
     capabilities: u64,
-) -> (
-    IngressAdmittedPath<DuplexStream>,
-    EgressAdmittedPath<DuplexStream>,
-) {
-    let (ingress_key, egress_key) = keys();
-    let mut local = ingress_config();
-    local.offered_capabilities = capabilities;
-    local.required_capabilities = capabilities;
-    let mut remote = egress_config();
-    remote.required_capabilities = capabilities;
-    remote.supported_capabilities = capabilities;
-    let authorization = authorization(&ingress_key);
-    let (client, server) = duplex(512 * 1024);
-    let (client, server) = tokio::join!(
-        dial_path(client, ingress_key.private(), egress_key.public(), &local),
-        accept_path(server, egress_key.private(), &remote, &authorization),
-    );
-    let PathAdmissionOutcome::Ready(client) = client.unwrap() else {
-        panic!("client admission")
-    };
-    let PathAdmissionOutcome::Ready(server) = server.unwrap() else {
-        panic!("server admission")
-    };
-    (client, server)
+) -> (TestPath<DuplexStream>, TestPath<DuplexStream>) {
+    let mut attach = attachment();
+    attach.capabilities = capabilities;
+    admit_duplex_pair(attach, duplex(512 * 1024)).await
 }
 
-async fn receive_session_operation(peer: &mut NoiseRecordStream<DuplexStream>) -> SessionControl {
+async fn receive_session_operation(peer: &mut TlsRecordStream<DuplexStream>) -> SessionControl {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let frame = peer.receive_frame().await.unwrap().unwrap();
@@ -60,8 +39,9 @@ async fn ingress_rejects_unnegotiated_protocols_without_disrupting_negotiated_fl
         let (path, peer) = pair_with_capabilities(capabilities).await;
         let factory = EchoFactory::default();
         let egress =
-            EgressSessionHandle::start_with_udp(peer, factory.clone(), EchoUdpFactory).unwrap();
-        let ingress = IngressSessionHandle::start(path).unwrap();
+            EgressSessionHandle::start_test_with_udp(peer, factory.clone(), EchoUdpFactory)
+                .unwrap();
+        let ingress = IngressSessionHandle::start_test(path).unwrap();
         if capabilities == CAPABILITY_TCP_STREAM {
             let mut stream = ingress.open_tcp(target("allowed-tcp.test")).await.unwrap();
             assert_echo(&mut stream, b"before-denial").await;
@@ -106,9 +86,10 @@ async fn egress_rejects_authenticated_opens_outside_the_negotiated_protocols() {
         let (path, peer) = pair_with_capabilities(capabilities).await;
         let factory = EchoFactory::default();
         let egress =
-            EgressSessionHandle::start_with_udp(peer, factory.clone(), EchoUdpFactory).unwrap();
+            EgressSessionHandle::start_test_with_udp(peer, factory.clone(), EchoUdpFactory)
+                .unwrap();
         let path_id = path.path_id();
-        let mut peer = path.into_transport();
+        let mut peer = path.records;
         let mut wire_sequence = 2;
         for operation in 0..2 {
             let tcp = (capabilities == CAPABILITY_UDP_SESSION) == (operation == 0);
@@ -185,12 +166,11 @@ async fn egress_rejects_authenticated_opens_outside_the_negotiated_protocols() {
 
 #[tokio::test]
 async fn non_empty_open_path_list_is_rejected_without_target_dial() {
-    let (ingress_key, egress_key) = keys();
-    let (path, peer_path) = admitted_pair_for(&ingress_key, &egress_key, 1).await;
+    let (path, peer_path) = admitted_pair_for(1).await;
     let path_id = path.path_id();
-    let mut peer = path.into_transport();
+    let mut peer = path.records;
     let factory = EchoFactory::default();
-    let egress = EgressSessionHandle::start(peer_path, factory.clone()).unwrap();
+    let egress = EgressSessionHandle::start_test(peer_path, factory.clone()).unwrap();
     let limits = ProtocolLimits::default();
     let open = Message::StreamOpen(StreamOpen {
         stream_id: StreamId::new(1).unwrap(),
@@ -254,7 +234,7 @@ async fn non_empty_open_path_list_is_rejected_without_target_dial() {
 }
 
 async fn send_peer_message(
-    peer: &mut NoiseRecordStream<DuplexStream>,
+    peer: &mut TlsRecordStream<DuplexStream>,
     path_id: PathId,
     sequence: &mut u64,
     message: Message,
@@ -264,7 +244,7 @@ async fn send_peer_message(
         PathFrame::new(
             message.frame_type(),
             FrameFlags::empty(),
-            ingress_config().session_id,
+            attachment().session_id,
             path_id,
             *sequence,
             message.encode(limits).unwrap(),
@@ -312,40 +292,32 @@ async fn assert_echo(stream: &mut BoxedSessionStream, payload: &[u8]) {
 
 #[tokio::test]
 async fn malformed_authenticated_payload_closes_only_its_path() {
-    let (ingress_key, egress_key) = keys();
-    let (ingress_primary, egress_primary) = admitted_pair_for(&ingress_key, &egress_key, 1).await;
+    let (ingress_primary, egress_primary) = admitted_pair_for(1).await;
     let factory = EchoFactory::default();
-    let egress = EgressSessionHandle::start(egress_primary, factory.clone()).unwrap();
-    let ingress = IngressSessionHandle::start(ingress_primary).unwrap();
+    let egress = EgressSessionHandle::start_test(egress_primary, factory.clone()).unwrap();
+    let ingress = IngressSessionHandle::start_test(ingress_primary).unwrap();
     let mut stream = ingress
         .open_tcp(target("survives-malformed.test"))
         .await
         .unwrap();
     assert_echo(&mut stream, b"before").await;
-    let (secondary, peer) = admitted_pair_for(&ingress_key, &egress_key, 2).await;
+    let (secondary, peer) = admitted_pair_for(2).await;
     ingress
-        .add_path(secondary, MultipathPathObservation::default())
+        .add_test_path(secondary, MultipathPathObservation::default())
         .await
         .unwrap();
-    let (mut io, mut noise) = peer.into_transport().into_parts();
+    let mut io = peer.records;
     let frame = PathFrame::new(
         FrameType::Heartbeat,
         FrameFlags::empty(),
-        ingress_config().session_id,
+        attachment().session_id,
         PathId::new(2),
-        noise.next_send_nonce().unwrap(),
+        2,
         Vec::new(),
         ProtocolLimits::default(),
     )
     .unwrap();
-    io.write_all(
-        &noise
-            .seal_frame(&frame, ProtocolLimits::default())
-            .unwrap()
-            .encode(),
-    )
-    .await
-    .unwrap();
+    io.send_frame(frame).await.unwrap();
     wait_for_retired_path(&ingress, PathId::new(2), pathchord_core::PathState::Failed).await;
     assert_echo(&mut stream, b"after").await;
     assert!(!egress.controller().snapshot().closed);
@@ -358,45 +330,31 @@ async fn malformed_authenticated_payload_closes_only_its_path() {
 
 #[tokio::test]
 async fn a_path_with_different_non_class_capabilities_cannot_join() {
-    let (ingress_key, egress_key) = keys();
-    let (primary, peer) = admitted_pair_for(&ingress_key, &egress_key, 1).await;
+    let (primary, peer) = admitted_pair_for(1).await;
     let factory = EchoFactory::default();
-    let egress = EgressSessionHandle::start(peer, factory.clone()).unwrap();
-    let ingress = IngressSessionHandle::start(primary).unwrap();
+    let egress = EgressSessionHandle::start_test(peer, factory.clone()).unwrap();
+    let ingress = IngressSessionHandle::start_test(primary).unwrap();
     let mut stream = ingress
         .open_tcp(target("unchanged-capabilities.test"))
         .await
         .unwrap();
 
-    let mut local = ingress_config();
+    let mut local = attachment();
     local.path_id = PathId::new(2);
-    local.offered_capabilities = 1;
-    let mut remote = egress_config();
-    remote.supported_capabilities = 1;
-    let authorization = authorization(&ingress_key);
-    let (client, server) = duplex(512 * 1024);
-    let (client, server) = tokio::join!(
-        dial_path(client, ingress_key.private(), egress_key.public(), &local),
-        accept_path(server, egress_key.private(), &remote, &authorization),
-    );
-    let PathAdmissionOutcome::Ready(client) = client.unwrap() else {
-        panic!("client admission")
-    };
-    let PathAdmissionOutcome::Ready(server) = server.unwrap() else {
-        panic!("server admission")
-    };
-    assert_eq!(client.negotiated_capabilities(), 1);
-    assert_eq!(server.negotiated_capabilities(), 1);
+    local.capabilities = 1;
+    let (client, server) = admit_duplex_pair(local, duplex(512 * 1024)).await;
+    assert_eq!(client.admission.capabilities, 1);
+    assert_eq!(server.admission.capabilities, 1);
     assert!(matches!(
         ingress
-            .add_path(client, MultipathPathObservation::default())
+            .add_test_path(client, MultipathPathObservation::default())
             .await,
         Err(SessionRuntimeError::InvalidRuntimeLimit)
     ));
     assert!(matches!(
         egress
             .controller()
-            .add_path(server, MultipathPathObservation::default())
+            .add_test_path(server, MultipathPathObservation::default())
             .await,
         Err(SessionRuntimeError::InvalidRuntimeLimit)
     ));
@@ -460,10 +418,9 @@ impl EgressStreamFactory for ResetFactory {
 
 #[tokio::test]
 async fn target_io_reset_preserves_target_failure_on_the_peer() {
-    let (ingress_key, egress_key) = keys();
-    let (path, peer) = admitted_pair_for(&ingress_key, &egress_key, 1).await;
-    let egress = EgressSessionHandle::start(peer, ResetFactory).unwrap();
-    let ingress = IngressSessionHandle::start(path).unwrap();
+    let (path, peer) = admitted_pair_for(1).await;
+    let egress = EgressSessionHandle::start_test(peer, ResetFactory).unwrap();
+    let ingress = IngressSessionHandle::start_test(path).unwrap();
     let mut stream = ingress.open_tcp(target("target-reset.test")).await.unwrap();
     assert_eq!(
         stream
@@ -500,10 +457,9 @@ async fn target_io_reset_preserves_target_failure_on_the_peer() {
 
 #[tokio::test]
 async fn opens_use_random_request_ids_and_retries_preserve_them() {
-    let (ingress_key, egress_key) = keys();
-    let (path, peer) = admitted_pair_for(&ingress_key, &egress_key, 1).await;
-    let ingress = Arc::new(IngressSessionHandle::start(path).unwrap());
-    let mut peer = peer.into_transport();
+    let (path, peer) = admitted_pair_for(1).await;
+    let ingress = Arc::new(IngressSessionHandle::start_test(path).unwrap());
+    let mut peer = peer.records;
     let mut sequence = 2;
     let mut identifiers = BTreeSet::new();
     for index in 0_u64..16 {
@@ -642,7 +598,7 @@ async fn server_greeting_waits_for_the_openers_window_across_paths() {
 #[tokio::test]
 async fn peer_reset_before_data_reclaims_only_unacknowledged_session_credit() {
     let (peer, path) = pair_with_capabilities(CAPABILITY_TCP_STREAM).await;
-    let mut peer = peer.into_transport();
+    let mut peer = peer.records;
     let mut actor = writer_test_actor(path);
     let reset = StreamId::new(1).unwrap();
     let survivor = StreamId::new(2).unwrap();
@@ -706,7 +662,7 @@ async fn peer_reset_before_data_reclaims_only_unacknowledged_session_credit() {
 #[tokio::test]
 async fn a_local_reset_refunds_on_confirmation_and_recharges_each_late_ack_once() {
     let (peer, path) = pair_with_capabilities(CAPABILITY_TCP_STREAM).await;
-    let mut peer = peer.into_transport();
+    let mut peer = peer.records;
     let mut actor = writer_test_actor(path);
     let id = StreamId::new(1).unwrap();
     let (io, _app) = duplex(8);

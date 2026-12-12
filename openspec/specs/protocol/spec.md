@@ -8,8 +8,6 @@ Define the authenticated multipath behavior between one Ingress and one Egress, 
 
 ## Requirements
 
-v1 authenticates enrolled keys with Noise IK on every Path. v2 establishes a Session through TLS and admits replacement Paths using single-use tickets. The hybrid establishment and join requirements below apply to v2.
-
 ### Requirement: Complete protocol contract
 
 Implementations claiming v2 conformance SHALL satisfy the complete [detailed contract](#detailed-contract) and the [v2 wire profile](../wire-profile/spec.md#tls-13-wire-profile-v2) together. These requirements and scenarios supplement the detailed invariants, message semantics, and management boundaries.
@@ -187,7 +185,7 @@ Egress SHALL gate downstream business bytes on confirmation of the Stream open b
 
 ## Detailed contract
 
-The [wire profile](../wire-profile/spec.md) defines the interoperable bytes for both versions. The Noise handshake, prologue, carrier and explicit-nonce rules below describe v1. On reliable ordered carriers, v2 uses [Session authentication with TLS v2](#session-authentication-with-tls-v2). Both profiles share the Session and flow semantics.
+The [wire profile](../wire-profile/spec.md) defines framing, admission and interoperability for TLS 1.3 over reliable ordered carriers.
 
 ### Abstract
 
@@ -220,24 +218,19 @@ force only when they appear in uppercase.
 * **Transit Proxy** is an uncontrolled transport used to reach an Egress.
 * **Egress** is the authenticated final traffic exit.
 * **Session** is the logical channel between exactly one Ingress and one Egress.
-* **Path** is one authenticated, long-lived physical link in a Session.
+* **Path** is one independently authenticated, long-lived bidirectional byte stream in a Session. Several Paths can share an underlying transport connection.
 * **Stream** is one ordered target TCP byte stream in a Session.
 * **UDP Association** is one Egress-side UDP socket context in a Session.
 
 ### 1. Cryptography
 
-Implementations MUST use `Noise_IK_25519_ChaChaPoly_SHA256` through a mature
-implementation.
-
-- Ingress and Egress each have a static Curve25519 key pair.
-- The Egress public key is static Ingress configuration.
-- Egress stores the authorized Ingress public-key list; enrollment changes this list dynamically.
-- Every Path performs its own Noise handshake and receives independent transport keys.
-- Implementations MUST NOT reuse WireGuard private keys for PathChord.
-- PathChord MUST NOT use X.509 CA, PGP, TOFU, or automatic first-use trust.
-- The crypto provider MUST zeroize every private-key, DH, and traffic-key
-  buffer it owns, including resolver-owned state. A provider that cannot make
-  this guarantee is not conforming for deployed PathChord paths.
+Peers MUST establish a Session using TLS 1.3 and independently enrolled
+ML-DSA-65 public-key fingerprints. Joins require single-use stateful tickets. Each Path
+MUST negotiate fresh X25519MLKEM768 shares and independent directional keys.
+Peers MUST verify possession of the enrolled keys. A Transit Proxy, an X.509
+CA or a PGP signature cannot substitute for enrollment. Implementations MUST
+NOT reuse WireGuard keys or accept TOFU. The cryptographic provider MUST
+zeroize its private-key, key agreement and traffic-key buffers after use.
 
 ### 2. Protocol layers
 
@@ -250,7 +243,7 @@ Session / Stream layer
         |
 Path framing and scheduling
         |
-Noise transport per Path
+TLS 1.3 per Path
         |
 Transit Proxy transport
 ```
@@ -268,7 +261,9 @@ StreamID
 RequestID
 ```
 
-A new Path authenticates with Noise, negotiates protocol version and capabilities, then sends a session-attach request. Egress binds the Path to the authenticated Ingress identity and the selected Egress Session. A Path cannot join a Session owned by another identity.
+A Path performs its TLS handshake and sends protected HELLO and attach frames.
+Egress MUST check that the peer identity and selected Egress match the live
+Session and that current authorization permits the attachment.
 
 ### 4. Control messages
 
@@ -279,7 +274,7 @@ PATH_HELLO
 SESSION_ATTACH
 SESSION_ATTACH_OK
 SESSION_ATTACH_REJECT
-PATH_READY
+PATH_READY_CAPABILITIES
 PATH_DRAIN
 PATH_CLOSE
 STATUS_REPORT
@@ -288,6 +283,7 @@ CONTROL_ACK
 SESSION_CONTROL
 SESSION_CONTROL_ACK
 SESSION_CONTROL_CANCEL
+TICKET_REFILL
 SESSION_CLOSE
 ```
 
@@ -368,66 +364,52 @@ fairly serviced without a public business-class configuration.
 
 ### 8. Versioning
 
-Session creation negotiates `wire-profile-v1` and its registered TCP/UDP
+Session creation negotiates `wire-profile-v2` and its registered TCP/UDP
 capabilities. REQUIRED capability mismatch rejects the Egress from the
 effective rule set. All Paths in one Session use the same Session semantics.
 Version, capability IDs, and rejection behavior are defined in
-[wire-profile-v1](../wire-profile/spec.md).
+[wire-profile-v2](../wire-profile/spec.md).
 
 ### 9. Frame format and numbering
 
-Each encrypted Path record contains one Path frame. Noise provides
-confidentiality and integrity. The canonical record envelope, frame header,
-frame registry, and malformed-input behavior are defined by
-[wire-profile-v1](../wire-profile/spec.md#noise-record-envelope); v1 has one layout and
-does not permit an alternative clear-header or associated-data form.
-
-Path records use explicit Noise transport nonces so whole-record loss,
-duplication, and reordering do not desynchronize cipher state. The record
-envelope carries the nonce needed before decryption. Each direction allocates
-monotonically increasing outbound nonces and binds each nonce to the
-authenticated `frame_seq`. Nonces MUST NOT wrap; exhaustion closes the Path and
-requires a fresh handshake on a new Path. A sender MUST NOT encrypt different
-plaintexts with the same nonce and directional Path key; retransmission of the
-same encrypted record reuses its original ciphertext. After successful
-authentication, each direction applies a bounded replay window. Duplicate or
-stale sequences are discarded before Session/control processing, and an
-authentication failure or nonce/header mismatch MUST NOT advance the window.
-The replay bound and ACK/retransmission retention rules MUST be compatible. A
-new encrypted copy of a control message or Stream range uses a
-fresh Path frame sequence while preserving its Session-level control sequence
-or Stream range identity.
+TLS protects the length-delimited [frames](../wire-profile/spec.md#frame-envelope).
+Frame sequences are local to each direction of each Path. Retries on another
+Path get a new frame sequence and preserve their Session control sequence or
+Stream byte range. Frame sequences MUST NOT wrap.
 
 The common frame header contains the fields specified by the profile:
 
 ~~~text
 version        protocol version
 type           frame type
-flags          frame-specific flags
+flags          zero in v2
 session_id     logical Session identifier
 path_id        sending Path identifier
 frame_seq      monotonically increasing sequence on this Path
 payload_len    payload length
 ~~~
 
-`session_id` identifies the Ingress-to-Egress logical channel. `path_id` identifies only the physical Path and has no meaning to Streams. `frame_seq` is used for Path-level duplicate detection, diagnostics, and loss accounting; it is not a Stream byte offset. SessionID and PathID are 128-bit random values; RequestID is a 128-bit random value; StreamID is a 62-bit locally allocated value and is never reused within a Session.
+`session_id` identifies the Ingress-to-Egress logical channel. `path_id` identifies
+one authenticated Path. `frame_seq` numbers frames independently of TLS record
+sequences and Stream offsets. SessionID, PathID and RequestID are 128-bit random
+values. StreamID is a 62-bit locally allocated value never reused within a Session.
 
 TCP and other reliable byte streams use a separate data header:
 
 ```text
 stream_id      Stream identifier within the Session
 offset         first byte offset in this frame
-data_len       number of bytes represented by the frame
-stream_flags   FIN, RST, or half-close flags
+stream_flags   FIN or RST bits
+data_len       number of data bytes following this header
 ```
 
 The direction is derived from the authenticated endpoint that sent the Path
-frame; it is not encoded a second time in the v1 payload. `STREAM_ACK` confirms
+frame; it is not encoded a second time in the v2 payload. `STREAM_ACK` confirms
 ranges received from the peer, so its acknowledged direction is the opposite of
 the authenticated sender direction. A peer MUST NOT supply a conflicting
 direction field.
 
-ACK frames carry one or more inclusive offset ranges for the direction inferred
+`STREAM_ACK` frames carry one or more inclusive offset ranges for the direction inferred
 from the authenticated sender role. A receiver MAY acknowledge ranges out of
 order. Duplicate ranges are harmless and MAY be repeated on multiple Paths.
 The sender MUST validate each range against its locally emitted interval set
@@ -445,14 +427,13 @@ Flow-control frames report independent limits for Stream, Session, and Path scop
 
 ### 10. Control message sequence
 
-After the Noise handshake, a Path performs the following exchange:
-
-1. `PATH_HELLO`: protocol version, capabilities, Path identity, and transport metadata.
-2. `SESSION_ATTACH`: Ingress identity, Session identity, selected Egress identity, current control sequence, and requested Session replication cap.
-3. `SESSION_ATTACH_OK` or `SESSION_ATTACH_REJECT`.
-4. `PATH_READY`: Path-level limits, observed address-family support, and initial scheduler report.
-
-Only `PATH_READY` Paths can carry business traffic. A new Path joining an existing Session does not replay Stream state. It receives the current Session policy snapshot and can immediately carry newly scheduled frames.
+After the TLS handshake, Ingress sends PATH_HELLO with version 2, capabilities,
+PathID and empty transport metadata. SESSION_ATTACH follows with both peer IDs,
+the SessionID, initial control sequence zero and requested replication cap.
+Egress either rejects the request with SESSION_ATTACH_REJECT or commits the Path
+and sends SESSION_ATTACH_OK followed by PATH_READY_CAPABILITIES. A join may
+pipeline reliable retries, but Egress MUST defer dispatch until admission.
+Joining requires no replay of existing Stream state.
 
 Path lifecycle messages are:
 
@@ -461,7 +442,7 @@ PATH_HELLO
 SESSION_ATTACH
 SESSION_ATTACH_OK
 SESSION_ATTACH_REJECT
-PATH_READY
+PATH_READY_CAPABILITIES
 PATH_DRAIN       stop admitting new data, finish acknowledged work
 PATH_CLOSE       close this Path
 SESSION_CLOSE    close the Session and all related Streams
@@ -471,20 +452,21 @@ CONTROL_ACK      applied Path heartbeat sequence and selective ranges
 SESSION_CONTROL  Session-scoped control operation and sequence
 SESSION_CONTROL_ACK  applied Session control sequence and selective ranges
 SESSION_CONTROL_CANCEL  opaque cancellation of a flow's control sequence
+TICKET_REFILL    replenishment request on a surviving Path
 ```
 
 `PATH_DRAIN` is advisory and MAY be interrupted by an urgent failure. `PATH_CLOSE`
 is final for that Path. `SESSION_CLOSE` is final for the Session; a new Session
 is REQUIRED after the last Path disappears or either endpoint restarts. Payload
-layouts and drain reasons are defined by [wire-profile-v1](../wire-profile/spec.md#path-and-session-control).
+layouts and drain reasons are defined by [wire-profile-v2](../wire-profile/spec.md#path-and-session-control).
 
 ### 11. TCP Stream messages
 
 ```text
-STREAM_OPEN      stream_id, target endpoint, transport options
+STREAM_OPEN      request_id, stream_id, target endpoint
 STREAM_OPEN_OK   stream_id, target result metadata
 STREAM_OPEN_ERR  stream_id, normalized error code
-STREAM_DATA      stream_id, offset, bytes, stream flags
+STREAM_DATA      stream_id, offset, stream flags, length-prefixed bytes
 STREAM_ACK       stream_id, ACK ranges for the peer direction
 STREAM_WINDOW    stream/session receive limits
 STREAM_FIN       half-close one direction
@@ -503,7 +485,7 @@ UDP_DATAGRAM      association identifier, datagram sequence, payload
 UDP_CLOSE         close association
 ```
 
-UDP datagrams preserve boundaries and are independent of Path identity. A datagram MAY use any available Path, and Path migration does not recreate or rebind the Egress-side socket. Datagram sequence numbers are for diagnostics and OPTIONAL duplicate suppression; they do not imply reliable retransmission. The exact UDP payloads are defined in [wire-profile-v1](../wire-profile/spec.md#udp-session).
+UDP datagrams preserve boundaries and are independent of Path identity. A datagram MAY use any available Path, and Path migration does not recreate or rebind the Egress-side socket. Datagram sequence numbers are for diagnostics and OPTIONAL duplicate suppression; they do not imply reliable retransmission. The exact UDP payloads are defined in [wire-profile-v2](../wire-profile/spec.md#udp-session).
 
 ### 13. Error model
 
@@ -536,7 +518,7 @@ The protocol uses a compact binary encoding with the following rules:
 - lengths count bytes, not encoded elements;
 - strings are UTF-8 and are length-prefixed;
 - endpoint addresses use an explicit address-family discriminator;
-- v1 has no unregistered OPTIONAL fields or flags; future extensions require a
+- v2 has no unregistered OPTIONAL fields or flags; future extensions require a
   profile-defined length-delimited extension;
 - unknown mandatory frame types or malformed lengths terminate the Path;
 - all length fields are checked before allocation;
@@ -545,8 +527,8 @@ The protocol uses a compact binary encoding with the following rules:
 
 Canonical encoding is REQUIRED for fields used in signatures, hashes, RequestID derivation, or control-message idempotency. Duplicate map keys and non-canonical integer encodings are rejected in those contexts.
 
-The v1 hard caps, negotiated-limit rules, and conformance vectors are normative
-in [wire-profile-v1](../wire-profile/spec.md#profile-limits). A peer MAY negotiate
+The v2 hard caps, negotiated-limit rules, and conformance vectors are normative
+in [wire-profile-v2](../wire-profile/spec.md#profile-limits). A peer MAY negotiate
 values at or below those caps, never above them; every decoder enforces them
 before allocation.
 
@@ -567,11 +549,11 @@ The following invariants are normative:
 
 ### 16. Path transport abstraction
 
-The PathChord wire format is byte-oriented, but a Path is not REQUIRED to be reliable. The complete encoded frame is the minimum delivery unit: a Path MAY lose, duplicate, or reorder whole frames, but it MUST NOT expose a partial frame or a frame with modified payload to the protocol core. The Path layer uses `frame_seq` and frame boundaries to detect these conditions; Session-level reliability handles recovery for control messages and reliable Stream data.
-
-Each Path adapter reads and writes its underlying transport but presents only complete authenticated record envelopes and decoded PathChord frames to the protocol core. A reliable byte-stream upstream such as TCP MAY preserve ordering internally. An unreliable or datagram-oriented upstream MAY deliver complete records, lose records, duplicate records, or reorder records, but MUST NOT silently modify a record payload. The adapter or record decoder performs segmentation and reassembly needed to preserve complete records; incomplete or damaged records are discarded before delivery.
-
-This keeps TCP, TLS, WebSocket, VLESS, VMess, XTLS, and other transport adapters within one framing model while allowing direct use of unreliable transports. Datagram semantics exist only above the framing layer in `UDP_DATAGRAM` messages.
+Each Transit adapter MUST supply a reliable ordered bidirectional byte stream
+for TLS. A truncated frame or TLS error fails that Path. Independent Paths may
+deliver frames in different orders. The Session preserves reliable control and
+Stream data across surviving Paths. UDP_DATAGRAM preserves datagram boundaries
+and has no Session-level retransmission.
 
 ### 17. Enrollment and authorization
 
@@ -581,24 +563,18 @@ The enrollment record contains:
 
 ```text
 IngressID
-Ingress static public key
+Ingress ML-DSA-65 public-key fingerprint
 EgressID
-Egress static public key
+Egress ML-DSA-65 public-key fingerprint
 authorization state: enabled | disabled | revoked
-OPTIONAL administrator labels and limits
+OPTIONAL administrator labels
 record generation
 ```
 
-The Ingress stores the expected Egress public key and canonical EgressID in its static Egress topology. The Egress knows its own canonical EgressID before reading a Path handshake and stores the authorized Ingress public-key list in its local authorization database or configuration. Both sides MUST be configured independently before a Path can become `PATH_READY`.
-
-The Noise pattern is `Noise_IK_25519_ChaChaPoly_SHA256`. Each Path performs a
-fresh handshake and obtains independent transport keys. Both peers bind the
-configured, non-empty EgressID into the exact v1 prologue defined in
-[wire-profile-v1](../wire-profile/spec.md#identifier-and-prologue-rules) before the
-responder reads the first IK message. A missing, mismatched, or invalid profile
-prevents the Path from becoming authenticated or carrying business traffic.
-
-After message one, Egress authenticates the initiator static key, resolves its enabled authorization record to an IngressID, and requires `SESSION_ATTACH` to name that exact IngressID; the IngressID is not guessed or selected by the responder-side prologue. A successful Noise handshake alone is insufficient: the Egress MUST also find the Ingress static public key in its enabled authorization list.
+Ingress pins the canonical EgressID and its verified fingerprint. Egress maps
+the authenticated Ingress fingerprint to its enabled IngressID. The encrypted
+SESSION_ATTACH MUST match both logical IDs. A resumed join MUST bind to the
+same live Session and its current authorization.
 
 Authorization changes are generation-based:
 
@@ -692,22 +668,16 @@ Streams, and target connections.
 
 ### Security Considerations
 
-Noise IK authenticates each Path independently and binds the configured Egress
-identity before the responder processes the handshake. A successful Noise
-handshake alone is insufficient authorization; the Egress MUST verify the
-initiator key against its enabled authorization record. Implementations MUST
-NOT treat a Transit Proxy as an authenticated peer, MUST NOT use TOFU, and MUST
-NOT expose private keys, handshake material, bearer tokens, subscription
-credentials, ciphertext, or application payloads through management APIs.
-
-Replay windows, explicit nonces, frame sequence binding, bounded allocation,
-and generation-checked authorization updates are security properties, not
-OPTIONAL diagnostics. Implementations SHOULD test key erasure and failure
-cleanup under process termination and transport loss.
+Egress MUST validate the enrolled identity, current authorization and Session
+binding before any business dispatch. Never trust a Transit Proxy as a peer
+or use TOFU. Management interfaces MUST NOT expose private keys, handshake
+material, bearer tokens, subscription credentials, ciphertext or application
+payloads. Implementations SHOULD test bounded allocation, ticket invalidation,
+key erasure and cleanup after termination or transport loss.
 
 ### Registry and Extension Policy
 
-`wire-profile-v1` owns frame type, capability, error, and numeric-limit
+`wire-profile-v2` owns frame type, capability, error, and numeric-limit
 registries. An implementation MUST NOT assign an unregistered value locally.
 New values or payload fields require a new versioned profile or a profile-defined
 length-delimited extension; an extension MUST define its negotiation, bounds,

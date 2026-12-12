@@ -168,7 +168,7 @@ authentication:
 
 `credentialsRef` is required when `mode: required`, is resolved only through
 the local secret store, and is never sent over a data Path or returned by the
-control API. Listener authentication is independent of Ingress-to-Egress Noise
+control API. Listener authentication is independent of Ingress-to-Egress TLS
 authentication. Authentication failure is `LOCAL_POLICY` and MUST close or
 reject only the affected local connection.
 

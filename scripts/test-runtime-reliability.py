@@ -7,7 +7,6 @@ are needed. JSON output contains measurements and check names, never credentials
 """
 
 import argparse
-import base64
 import contextlib
 import hashlib
 import json
@@ -523,24 +522,6 @@ def keygen(binary, output):
     return json.loads(result.stdout)["public_key"]
 
 
-def tls_keygen(output):
-    with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
-        certificate = Path(temporary) / "certificate.pem"
-        key = Path(temporary) / "key.pem"
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "ML-DSA-65",
-                        "-noenc", "-keyout", str(key), "-out", str(certificate),
-                        "-subj", "/CN=PathChord test", "-days", "1"],
-                       capture_output=True, check=True, timeout=8)
-        public = subprocess.run(["openssl", "pkey", "-in", str(key), "-pubout",
-                                 "-outform", "DER"], capture_output=True, check=True, timeout=8).stdout
-        prefix = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
-        check(public.startswith(prefix) and len(public) == len(prefix) + 1952, "mldsa65_fixture_spki")
-        descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "wb") as identity:
-            identity.write(b"PATHCHORD-IDENTITY-V2\n" + certificate.read_bytes() + key.read_bytes())
-        return base64.urlsafe_b64encode(hashlib.sha256(public[len(prefix):]).digest()).decode().rstrip("=")
-
-
 def file_hash(path):
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -617,10 +598,10 @@ def check_tls_rotation(binary, directory, config, ingress_id, echo):
         second.close()
 
 
-def check_tls_credential_rotation(binary, directory, config, ingress_id, echo, egress):
+def check_tls_credential_rotation(binary, cli, directory, config, ingress_id, echo, egress):
     """Exercise both enrolled fingerprints and the cleanup on promotion."""
     next_identity = directory / "ingress-replacement.key"
-    next_pin = tls_keygen(next_identity)
+    next_pin = keygen(cli, next_identity)
     generation = egress.management.status()["authorization_generation"]
     egress.management.request("authorizations.stage_key", {
         "ingress_id": ingress_id, "egress_id": "exit", "public_key": next_pin,
@@ -726,7 +707,7 @@ def check_first_echo(ingress, egress, relays, proxy, echo, args):
 
     check(accepted_paths >= len(relays) * len(samples), "benchmark_path_count")
     emit(event="first_echo", evidence="local_process_relay",
-         wire_version=2 if args.wire_v2 else 1, samples=len(samples),
+         wire_version=2, samples=len(samples),
          relay_chunk_delay_ms=args.relay_delay_ms, ready_paths_per_sample=path_counts,
          carrier_to_first_echo_p50_ms=percentile(0.50), carrier_to_first_echo_p95_ms=percentile(0.95),
          admitted_paths=accepted_paths,
@@ -734,12 +715,12 @@ def check_first_echo(ingress, egress, relays, proxy, echo, args):
                                                       / accepted_paths, 2))
     if replacement_paths:
         emit(event="path_refill_cpu", evidence="local_process_relay",
-             wire_version=2 if args.wire_v2 else 1, samples=len(samples),
+             wire_version=2, samples=len(samples),
              relay_chunk_delay_ms=args.relay_delay_ms, replacement_paths=replacement_paths,
              combined_role_cpu_ms_per_replacement_path=round(1000 * refill_cpu / replacement_paths, 2))
 
 
-def check_steady_transfer(ingress, egress, proxy, echo, wire_v2, mib):
+def check_steady_transfer(ingress, egress, proxy, echo, mib):
     """Compare steady-state round-trip payload and role CPU on loopback."""
     # Count payload bytes received back from the target. Both roles forward
     # the same number of additional bytes in the outbound direction.
@@ -755,7 +736,7 @@ def check_steady_transfer(ingress, egress, proxy, echo, wire_v2, mib):
         elapsed = time.monotonic() - started
         cpu = role_cpu_seconds(ingress) + role_cpu_seconds(egress) - cpu_start
     emit(event="steady_transfer", evidence="local_process_loopback",
-         wire_version=2 if wire_v2 else 1, returned_mib=mib,
+         wire_version=2, returned_mib=mib,
          elapsed_seconds=round(elapsed, 4), returned_mib_per_second=round(mib / elapsed, 2),
          cpu_seconds_per_returned_gib=round(cpu * 1024 / mib, 2))
 
@@ -779,8 +760,6 @@ def run(args):
         emit(event="started", cycles=args.cycles, minimum_soak_seconds=args.duration_seconds,
              binary_sha256=binary_hashes, script_sha256=file_hash(Path(__file__)))
         def generate_identity(output):
-            if args.wire_v2:
-                return tls_keygen(output)
             return keygen(binaries["pathchordctl"], output)
 
         services, fixtures, traffic = [], [], []
@@ -825,13 +804,13 @@ def run(args):
                 resource("EgressRule", "all", {"order": 10, "catchAll": True, "egressRef": "exit"}),
                 resource("Listener", "explicit", {"type": "mixed", "bind": f"127.0.0.1:{path_port}", "protocols": ["tcp", "udp"]}),
                 resource("DNSPolicy", "dns", dns_spec), resource("FallbackPolicy", "fallback", {"action": "reject"})]
-            if args.wire_v2 and not (args.transfer_benchmark_mib or args.admission_benchmark_samples):
+            if not (args.transfer_benchmark_mib or args.admission_benchmark_samples):
                 check_tls_rotation(binaries["pathchord-ingressd"], directory, path_config,
                                    ingress_id, echo)
-                check_tls_credential_rotation(binaries["pathchord-ingressd"], directory,
+                check_tls_credential_rotation(binaries["pathchord-ingressd"], binaries["pathchordctl"], directory,
                                               path_config, ingress_id, echo, egress)
                 next_identity = directory / "egress-replacement.key"
-                next_pin = tls_keygen(next_identity)
+                next_pin = generate_identity(next_identity)
                 egress_spec = next(document["spec"] for document in path_config
                                    if document["kind"] == "Egress")
                 egress_spec["nextPublicKey"] = next_pin
@@ -864,7 +843,7 @@ def run(args):
                 wait_for(lambda: ingress.management.status()["ready_paths"] >= 1,
                          "benchmark_path_ready")
                 check_steady_transfer(ingress, egress, ("127.0.0.1", path_port), echo,
-                                      args.wire_v2, args.transfer_benchmark_mib)
+                                      args.transfer_benchmark_mib)
                 return
             ordinary_config = [
                 resource("Subscription", "provider", {"source": {"type": "clash", "url": f"http://127.0.0.1:{provider.address[1]}/?token={SENTINEL}"},
@@ -1095,7 +1074,6 @@ def main():
     parser.add_argument("--binary-dir", type=Path, default=Path("target/debug"))
     parser.add_argument("--duration-seconds", type=float, default=300)
     parser.add_argument("--cycles", type=int, default=12)
-    parser.add_argument("--wire-v2", action="store_true", help="use OpenSSL-generated ML-DSA-65 identities")
     parser.add_argument("--transfer-benchmark-mib", type=int, default=0,
                         help="measure a steady-state echo transfer instead of fault injection")
     parser.add_argument("--admission-benchmark-samples", type=int, default=0,

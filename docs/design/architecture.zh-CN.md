@@ -93,6 +93,10 @@ Path。Session 管理器可以保留一条 Path 数量为零、正在重连的�
 不能承载业务流量。Transit 关系与 Path 实例分离，因此同一个 Transit Proxy
 可以承载多条独立 Path。关系权重只计算一次，再由这些 Path 实例共享该关系分配。
 
+每条 Path 都在可靠有序的字节流上使用 TLS 1.3。建立 Session 时，双方使用各自预先登记的公钥
+指纹进行双向认证。后续每条 Path 使用绑定到该存活 Session 的一次性票据并协商独立的流量密钥。
+Transit Proxy 负责承载 TLS 字节流，不参与对端身份认证或授权决策。
+
 Ingress 创建、扩展、排空和关闭 Path。Stream 和 UDP 会话独立于 Path 标识，
 可以在公共 Egress Session 池的 Path 之间迁移。Egress 的
 `pathPool.minUsablePaths` 是公共准入最小值；只有非排空的 ready Path 计入新业务
@@ -178,7 +182,7 @@ Windows 系统代理集成是控制面开关，按 ID 选择一个 HTTP/SOCKS �
 一个文件或目录资源集合定义一张资源图。Ingress 按显式命令行来源、环境变量、账号默认值的
 优先级选择配置。目录文件按确定顺序加载、统一验证并发布为一个快照；候选失败时保留原图。
 
-Egress 拓扑、Egress 公钥、Transit 绑定、公共 Path 要求、已解析 TrafficPolicy 和 Ingress 本地私钥属于静态配置，发生变更时需要重启 Ingress。Transit Proxy 列表是运行时数据，从订阅刷新到磁盘缓存并热重载。刷新失败时保留当前列表；订阅中已删除的 Proxy 进入排空状态。Egress 容量和全局连接限制是资源上限；期望 Path 数由 Ingress 运行时决定。
+Egress 拓扑、Egress 公钥指纹、Transit 绑定、公共 Path 要求、已解析 TrafficPolicy 和 Ingress 本地私钥属于静态配置，发生变更时需要重启 Ingress。Transit Proxy 列表是运行时数据，从订阅刷新到磁盘缓存并热重载。刷新失败时保留当前列表；订阅中已删除的 Proxy 进入排空状态。Egress 容量和全局连接限制是资源上限；期望 Path 数由 Ingress 运行时决定。
 
 静态规则配置在启动时编译。订阅派生数据和获准的动态规则快照可以在后台编译并原子热重载。运行时分别维护策略、Egress、Proxy、认证和指标快照。Ingress 内部流量绕过自身的透明拦截，以防止形成环路。
 

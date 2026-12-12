@@ -13,12 +13,9 @@ use pathchord_control::{
     Actor, ErrorCode, GenerationExpectation, LocalProtocolError, RequestEnvelope, ResponseEnvelope,
     read_object, write_object,
 };
-use pathchord_noise::{StaticKeypair, generate_static_keypair};
 use serde_json::Value;
 use thiserror::Error;
 use zeroize::Zeroizing;
-
-const IDENTITY_FILE_HEADER: &[u8] = b"PATHCHORD-IDENTITY-V1\n";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -67,7 +64,7 @@ enum Command {
     SystemProxy(SystemProxyCommand),
     /// Manage Egress authorization records.
     Enroll(EnrollmentArgs),
-    /// Generate a local static identity file and print its public key.
+    /// Generate a private TLS identity and print its ML-DSA-65 public-key fingerprint.
     Keygen(KeygenArgs),
 }
 
@@ -134,6 +131,7 @@ struct EnrollmentAddArgs {
     ingress_id: String,
     #[arg(long)]
     egress_id: Option<String>,
+    /// Unpadded base64url ML-DSA-65 fingerprint printed by Ingress keygen.
     #[arg(long, allow_hyphen_values = true)]
     public_key: String,
     #[arg(long)]
@@ -148,6 +146,7 @@ struct EnrollmentStageKeyArgs {
     ingress_id: String,
     #[arg(long)]
     egress_id: Option<String>,
+    /// Unpadded base64url ML-DSA-65 fingerprint printed by Ingress keygen.
     #[arg(long, allow_hyphen_values = true)]
     public_key: String,
     #[arg(long)]
@@ -204,8 +203,8 @@ enum CliError {
     Json(#[from] serde_json::Error),
     #[error("identity file I/O failed: {0}")]
     IdentityIo(#[from] std::io::Error),
-    #[error("Noise identity operation failed: {0}")]
-    Noise(#[from] pathchord_noise::NoiseError),
+    #[error("TLS identity generation failed: {0}")]
+    Identity(#[from] rcgen::Error),
     #[error("required metadata is missing from the service status")]
     MissingMetadata,
     #[error("confirmation declined; use --yes for unattended revocation or deletion")]
@@ -891,9 +890,7 @@ fn print_human(value: &Value, detailed: bool) {
 }
 
 fn run_keygen(args: KeygenArgs, output: Output) -> Result<(), CliError> {
-    let identity = generate_static_keypair()?;
-    write_identity(&args.identity_file, &identity)?;
-    let key = URL_SAFE_NO_PAD.encode(identity.public());
+    let key = write_identity(&args.identity_file)?;
     let document = serde_json::json!({"public_key": key});
     match output {
         Output::Human => println!("{key}"),
@@ -903,12 +900,12 @@ fn run_keygen(args: KeygenArgs, output: Output) -> Result<(), CliError> {
     Ok(())
 }
 
-fn write_identity(path: &Path, identity: &StaticKeypair) -> Result<(), CliError> {
-    let encoded_private = Zeroizing::new(URL_SAFE_NO_PAD.encode(identity.private()));
-    let mut contents = Zeroizing::new(Vec::new());
-    contents.extend_from_slice(IDENTITY_FILE_HEADER);
-    contents.extend_from_slice(encoded_private.as_bytes());
-    contents.push(b'\n');
+fn write_identity(path: &Path) -> Result<String, CliError> {
+    let key = Zeroizing::new(rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?);
+    let certificate = rcgen::CertificateParams::new(Vec::new())?.self_signed(&*key)?;
+    let fingerprint = orion::hazardous::hash::sha2::sha256::Sha256::digest(key.public_key_raw())
+        .expect("fixed-size ML-DSA-65 public key");
+    let private_pem = Zeroizing::new(key.serialize_pem());
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -917,9 +914,11 @@ fn write_identity(path: &Path, identity: &StaticKeypair) -> Result<(), CliError>
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    file.write_all(&contents)?;
+    file.write_all(pathchord_config::IDENTITY_FILE_HEADER)?;
+    file.write_all(certificate.pem().as_bytes())?;
+    file.write_all(private_pem.as_bytes())?;
     file.sync_all()?;
-    Ok(())
+    Ok(URL_SAFE_NO_PAD.encode(fingerprint.as_ref()))
 }
 
 async fn call_local(socket: &Path, request: RequestEnvelope) -> Result<ResponseEnvelope, CliError> {

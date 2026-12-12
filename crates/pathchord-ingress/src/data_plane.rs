@@ -9,17 +9,16 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::stream::{self, StreamExt};
 use pathchord_core::{PathId, ProtocolLimits, SessionId, TargetEndpoint as WireTargetEndpoint};
-use pathchord_noise::{STATIC_KEY_LEN, StaticKeypair, WIRE_PROFILE_V1_PROLOGUE_PREFIX};
 use pathchord_path::diagnostics::{
     DiagnosticHistory, DiagnosticLevel, DiagnosticRole, DiagnosticSnapshot, PathAttribution,
 };
 use pathchord_path::{
     AutoscaleDecision, AutoscaleInput, BoxedSessionStream, DEFAULT_MAX_SESSION_PATHS,
-    IngressPathAdmissionConfig, IngressSessionHandle, MultipathConfig, MultipathPathObservation,
-    OpenStreamError, OpenUdpError, PathAdmissionError, PathAdmissionOutcome, PathAutoscaler,
-    PathAutoscalerConfig, PathEconomicStatus, PathQualitySnapshot, PathTlsCredentials, PathTlsMode,
-    PathTlsPins, SessionDiagnostics, SessionRuntimeError, SessionSnapshot, TlsAttach,
-    TlsPathAdmission, TlsRecordStream, connect_path_tls, dial_path,
+    IngressSessionHandle, MultipathConfig, MultipathPathObservation, OpenStreamError, OpenUdpError,
+    PathAdmissionError, PathAdmissionOutcome, PathAutoscaler, PathAutoscalerConfig,
+    PathEconomicStatus, PathQualitySnapshot, PathTlsCredentials, PathTlsMode, PathTlsPins,
+    SessionDiagnostics, SessionRuntimeError, SessionSnapshot, TlsAttach, TlsPathAdmission,
+    TlsRecordStream, connect_path_tls,
 };
 use pathchord_policy::{
     CompiledPolicy, EgressConfig, EgressId, EgressRouteCandidate, EgressRuntimeStatus, Evaluation,
@@ -45,7 +44,9 @@ use crate::{
 pub const DEFAULT_PATH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ORDINARY_PROXY_ATTEMPTS: usize = 8;
 const MAX_EGRESS_DIAL_ATTEMPTS: usize = 4;
-const MAX_CONCURRENT_REFILL_HANDSHAKES: usize = 16;
+// Every join consumes one ticket. Avoid launching a whole wave of TLS
+// connections that cannot possibly resume before a peer issues more.
+const MAX_CONCURRENT_REFILL_HANDSHAKES: usize = pathchord_path::MAX_TICKETS_PER_SESSION;
 const BACKGROUND_PATH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const TCP_CAPABILITY: u64 = 1;
 const UDP_CAPABILITY: u64 = 1 << 1;
@@ -85,15 +86,10 @@ impl std::fmt::Debug for PreparedStaticReload {
 }
 
 #[derive(Debug)]
-pub enum IngressPathIdentity {
-    Noise(StaticKeypair),
-    Tls(PathTlsCredentials),
-}
-
-#[derive(Debug)]
 pub struct IngressDataPlaneConfig {
     pub ingress_id: String,
-    pub identity: IngressPathIdentity,
+    /// May be omitted only when no Egress is configured.
+    pub identity: Option<PathTlsCredentials>,
     pub policy: ValidatedPolicySnapshot,
     pub path_connect_timeout: Duration,
 }
@@ -101,7 +97,7 @@ pub struct IngressDataPlaneConfig {
 impl IngressDataPlaneConfig {
     pub fn new(
         ingress_id: impl Into<String>,
-        identity: impl Into<IngressPathIdentity>,
+        identity: impl Into<Option<PathTlsCredentials>>,
         policy: ValidatedPolicySnapshot,
     ) -> Self {
         Self {
@@ -113,27 +109,9 @@ impl IngressDataPlaneConfig {
     }
 }
 
-impl From<StaticKeypair> for IngressPathIdentity {
-    fn from(identity: StaticKeypair) -> Self {
-        Self::Noise(identity)
-    }
-}
-
-enum DialedPath {
-    Noise(Box<pathchord_path::IngressAdmittedPath<pathchord_transit::BoxedTransitConnection>>),
-    Tls(
-        Box<tokio_rustls::client::TlsStream<BoxedSessionStream>>,
-        TlsPathAdmission,
-    ),
-}
-
-impl DialedPath {
-    fn path_id(&self) -> PathId {
-        match self {
-            Self::Noise(path) => path.path_id(),
-            Self::Tls(_, admission) => admission.path_id,
-        }
-    }
+struct DialedPath {
+    stream: tokio_rustls::client::TlsStream<BoxedSessionStream>,
+    admission: TlsPathAdmission,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -489,7 +467,7 @@ impl AdmissionChanges {
 pub struct IngressDataPlane {
     diagnostics: Arc<DiagnosticHistory>,
     ingress_id: String,
-    identity: IngressPathIdentity,
+    identity: Option<PathTlsCredentials>,
     compiled: RwLock<CompiledPolicy>,
     generation: std::sync::atomic::AtomicU64,
     egresses: BTreeMap<EgressId, EgressConfig>,
@@ -571,12 +549,8 @@ impl IngressDataPlane {
             .cloned()
             .map(|policy| (policy.id.clone(), policy))
             .collect();
-        if matches!(&config.identity, IngressPathIdentity::Noise(_))
-            && egresses
-                .values()
-                .any(|egress| egress.next_public_key.is_some())
-        {
-            return Err(DataPlaneError::InvalidEgressKey);
+        if config.identity.is_none() && !egresses.is_empty() {
+            return Err(DataPlaneError::InvalidIngressIdentity);
         }
         let sessions = egresses
             .iter()
@@ -2860,14 +2834,12 @@ impl IngressDataPlane {
         });
         let observer =
             Some(Box::new(move || changes.mark(&changed_egress)) as Box<dyn Fn() + Send + Sync>);
-        let session = Arc::new(match path {
-            DialedPath::Noise(path) => {
-                IngressSessionHandle::start_with_admission_observer(*path, diagnostics, observer)
-            }
-            DialedPath::Tls(stream, admission) => {
-                IngressSessionHandle::start_tls(*stream, admission, diagnostics, observer)
-            }
-        }?);
+        let session = Arc::new(IngressSessionHandle::start_tls(
+            path.stream,
+            path.admission,
+            diagnostics,
+            observer,
+        )?);
         let weight = slot
             .eligible_transits
             .lock()
@@ -2939,7 +2911,7 @@ impl IngressDataPlane {
         let dial_timeout = BACKGROUND_PATH_CONNECT_TIMEOUT.min(self.path_connect_timeout);
         let session_id = snapshot.session_id;
         let session = &*session;
-        // Keep the original pass deadline. Starting every Noise handshake at
+        // Keep the original pass deadline. Starting every TLS handshake at
         // once can exhaust that deadline before the Session can service its Paths.
         let deadline = Instant::now() + dial_timeout;
         let mut pending = stream::iter(candidates.iter())
@@ -2972,7 +2944,7 @@ impl IngressDataPlane {
         path: DialedPath,
         attribution: PathAttribution,
     ) -> Result<(), DataPlaneError> {
-        let path_id = path.path_id();
+        let path_id = path.admission.path_id;
         let endpoint = attribution.egress_endpoint_index;
         let weight = slot
             .eligible_transits
@@ -2986,18 +2958,9 @@ impl IngressDataPlane {
             weight_basis_points: weight,
             ..MultipathPathObservation::default()
         };
-        match path {
-            DialedPath::Noise(path) => {
-                session
-                    .add_path_observed(*path, observation, Some(attribution))
-                    .await?
-            }
-            DialedPath::Tls(stream, admission) => {
-                session
-                    .add_tls_path(*stream, admission, observation, Some(attribution))
-                    .await?
-            }
-        }
+        session
+            .add_tls_path(path.stream, path.admission, observation, Some(attribution))
+            .await?;
         slot.transit_paths
             .lock()
             .await
@@ -3057,26 +3020,22 @@ impl IngressDataPlane {
         let deadline = Instant::now() + dial_timeout;
         let responder_key = decode_key(&slot.egress.public_key)?;
         let replication_budget_bytes_per_second = self.session_replication_budget_bytes(slot).await;
-        let mut prologue = WIRE_PROFILE_V1_PROLOGUE_PREFIX.to_vec();
-        prologue.extend_from_slice(slot.egress.id.resource_name().as_bytes());
-        let admission = IngressPathAdmissionConfig {
-            egress_identity: prologue,
+        let attach = TlsAttach {
             egress_id: slot.egress.id.resource_name().as_bytes().to_vec(),
             ingress_id: self.ingress_id.as_bytes().to_vec(),
             session_id,
             path_id,
-            offered_capabilities: TCP_CAPABILITY | UDP_CAPABILITY,
-            required_capabilities: if slot.egress.capabilities.tcp {
-                TCP_CAPABILITY
-            } else {
-                0
-            } | if slot.egress.capabilities.udp {
-                UDP_CAPABILITY
-            } else {
-                0
-            },
+            capabilities: TCP_CAPABILITY | UDP_CAPABILITY,
             replication_budget_bytes_per_second,
-            local_limits: ProtocolLimits::default(),
+        };
+        let required_capabilities = if slot.egress.capabilities.tcp {
+            TCP_CAPABILITY
+        } else {
+            0
+        } | if slot.egress.capabilities.udp {
+            UDP_CAPABILITY
+        } else {
+            0
         };
         let mut last_error = None;
         for (endpoint_index, endpoint) in slot.endpoint_candidates() {
@@ -3133,7 +3092,7 @@ impl IngressDataPlane {
             let started = Instant::now();
             let outcome = match timeout(
                 remaining,
-                self.dial_admitted_path(io, slot, &responder_key, &admission),
+                self.dial_admitted_path(io, slot, &responder_key, &attach, required_capabilities),
             )
             .await
             {
@@ -3181,29 +3140,20 @@ impl IngressDataPlane {
         io: pathchord_transit::BoxedTransitConnection,
         slot: &SessionSlot,
         responder_key: &[u8; 32],
-        config: &IngressPathAdmissionConfig,
+        attach: &TlsAttach,
+        required_capabilities: u64,
     ) -> Result<PathAdmissionOutcome<DialedPath>, PathAdmissionError> {
-        let credentials = match &self.identity {
-            IngressPathIdentity::Noise(identity) => {
-                return Ok(
-                    match dial_path(io, identity.private(), responder_key, config).await? {
-                        PathAdmissionOutcome::Ready(path) => {
-                            PathAdmissionOutcome::Ready(DialedPath::Noise(Box::new(path)))
-                        }
-                        PathAdmissionOutcome::Rejected { error, reason } => {
-                            PathAdmissionOutcome::Rejected { error, reason }
-                        }
-                    },
-                );
-            }
-            IngressPathIdentity::Tls(credentials) => credentials,
-        };
+        let credentials = self
+            .identity
+            .as_ref()
+            .ok_or(PathAdmissionError::InvalidIdentity)?;
+        let limits = ProtocolLimits::default();
         let existing = slot
             .tls_session
             .lock()
             .await
             .as_ref()
-            .filter(|(id, _)| *id == config.session_id)
+            .filter(|(id, _)| *id == attach.session_id)
             .map(|(_, client)| client.clone());
         let (mode, client) = if let Some(client) = existing {
             (PathTlsMode::Join, client)
@@ -3224,49 +3174,36 @@ impl IngressDataPlane {
         if result.is_err()
             && mode == PathTlsMode::Join
             && let Some(session) = slot.session_handle().await
-            && session.admission_summary().session_id == config.session_id
+            && session.admission_summary().session_id == attach.session_id
         {
             session.request_tls_tickets();
         }
         let stream = result?;
-        let mut records = TlsRecordStream::new(stream, config.local_limits);
-        let attach = TlsAttach {
-            ingress_id: config.ingress_id.clone(),
-            egress_id: config.egress_id.clone(),
-            session_id: config.session_id,
-            path_id: config.path_id,
-            capabilities: config.offered_capabilities,
-            replication_budget_bytes_per_second: config.replication_budget_bytes_per_second,
-        };
+        let mut records = TlsRecordStream::new(stream, limits);
         let retries = if mode == PathTlsMode::Join
             && let Some(session) = slot.session_handle().await
-            && session.admission_summary().session_id == config.session_id
+            && session.admission_summary().session_id == attach.session_id
         {
             session.tls_join_retries().await
         } else {
             Vec::new()
         };
         let next_frame_seq = attach
-            .send_with_retries(&mut records, config.local_limits, retries)
+            .send_with_retries(&mut records, limits, retries)
             .await?;
         Ok(
             match attach
-                .receive_ready(
-                    &mut records,
-                    config.local_limits,
-                    config.required_capabilities,
-                    next_frame_seq,
-                )
+                .receive_ready(&mut records, limits, required_capabilities, next_frame_seq)
                 .await?
             {
                 PathAdmissionOutcome::Ready(admission) => {
                     if mode == PathTlsMode::Bootstrap {
-                        *slot.tls_session.lock().await = Some((config.session_id, client));
+                        *slot.tls_session.lock().await = Some((attach.session_id, client));
                     }
-                    PathAdmissionOutcome::Ready(DialedPath::Tls(
-                        Box::new(records.into_inner()),
+                    PathAdmissionOutcome::Ready(DialedPath {
+                        stream: records.into_inner(),
                         admission,
-                    ))
+                    })
                 }
                 PathAdmissionOutcome::Rejected { error, reason } => {
                     PathAdmissionOutcome::Rejected { error, reason }
@@ -3806,7 +3743,7 @@ async fn shutdown_session(session: Arc<IngressSessionHandle>) -> Result<(), Data
     }
 }
 
-fn decode_key(value: &str) -> Result<[u8; STATIC_KEY_LEN], DataPlaneError> {
+fn decode_key(value: &str) -> Result<[u8; 32], DataPlaneError> {
     let decoded = URL_SAFE_NO_PAD
         .decode(value)
         .map_err(|_| DataPlaneError::InvalidEgressKey)?;
@@ -3860,6 +3797,17 @@ fn valid_identifier(value: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+fn test_identity() -> PathTlsCredentials {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+    let certificate = rcgen::CertificateParams::new(Vec::new())
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let pem = zeroize::Zeroizing::new(certificate.pem() + &key.serialize_pem());
+    PathTlsCredentials::from_pem(pem.as_bytes()).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use pathchord_policy::{
@@ -3870,7 +3818,6 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn data_plane(fallback: FallbackAction) -> IngressDataPlane {
-        let identity = pathchord_noise::generate_static_keypair().expect("identity");
         let policy = ValidatedPolicySnapshot::new(
             Generation::new(1),
             PolicyConfig {
@@ -3879,7 +3826,7 @@ mod tests {
             },
         )
         .expect("policy");
-        IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", identity, policy))
+        IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", None, policy))
             .expect("data plane")
     }
 
@@ -3905,7 +3852,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 7443,
             }],
-            public_key: "key".into(),
+            public_key: URL_SAFE_NO_PAD.encode([1; 32]),
             next_public_key: None,
             labels: BTreeMap::new(),
             capabilities: pathchord_policy::Capabilities {
@@ -3999,7 +3946,7 @@ mod tests {
                     port: 8443,
                 },
             ],
-            public_key: "key".into(),
+            public_key: URL_SAFE_NO_PAD.encode([1; 32]),
             next_public_key: None,
             labels: BTreeMap::new(),
             capabilities: pathchord_policy::Capabilities {
@@ -4047,7 +3994,7 @@ mod tests {
         let mut egress = EgressConfig {
             id: EgressId::new("edge"),
             endpoints: vec![],
-            public_key: "key".into(),
+            public_key: URL_SAFE_NO_PAD.encode([1; 32]),
             next_public_key: None,
             labels: BTreeMap::new(),
             capabilities: pathchord_policy::Capabilities {
@@ -4193,7 +4140,7 @@ mod tests {
 
     #[tokio::test]
     async fn dns_selectors_and_session_bootstrap_stay_in_the_owners_namespace() {
-        let identity = pathchord_noise::generate_static_keypair().unwrap();
+        let identity = test_identity();
         let mut config = PolicyConfig {
             fallback: Some(FallbackAction::Reject),
             ..Default::default()
@@ -4206,7 +4153,7 @@ mod tests {
                     port: 9,
                 }],
                 public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .encode(identity.public()),
+                    .encode(identity.fingerprint().unwrap()),
                 next_public_key: None,
                 labels: BTreeMap::from([("region".into(), "jp".into())]),
                 capabilities: pathchord_policy::Capabilities {
@@ -4311,74 +4258,57 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn egress_dns_requires_the_session_path_minimum_and_fresh_status() {
         use pathchord_core::{FrameType, Message, PathReady};
-        use pathchord_path::{
-            AuthorizationState, CompleteFrameTransport, EgressPathAdmissionConfig,
-            PathAuthorization, accept_path,
-        };
-
+        use pathchord_path::{CompleteFrameTransport, SessionTicketStore, accept_path_tls};
         for minimum in [2, 1] {
-            let ingress_id = b"ingress-test".to_vec();
             let egress_id = EgressId::new("edge");
             let transit_id = TransitProxyId::new("tcp-only");
-            let ingress_key = pathchord_noise::generate_static_keypair().unwrap();
-            let egress_key = pathchord_noise::generate_static_keypair().unwrap();
+            let ingress_key = test_identity();
+            let egress_key = test_identity();
             let limits = ProtocolLimits::default();
             let session_id = SessionId::new(1);
             let path_id = PathId::new(2);
-            let capabilities = TCP_CAPABILITY | UDP_CAPABILITY;
-            let identity = [WIRE_PROFILE_V1_PROLOGUE_PREFIX, b"edge"].concat();
-            let ingress_admission = IngressPathAdmissionConfig {
-                egress_identity: identity.clone(),
-                egress_id: b"edge".to_vec(),
-                ingress_id: ingress_id.clone(),
+            let pins = |peer: &PathTlsCredentials| {
+                Arc::new(PathTlsPins::from_fingerprints([peer
+                    .fingerprint()
+                    .unwrap()]))
+            };
+            let client_config = ingress_key.client_config(pins(&egress_key), false).unwrap();
+            let server_config = Arc::new(
+                egress_key
+                    .server_config(
+                        pins(&ingress_key),
+                        Arc::new(SessionTicketStore::new(1)),
+                        false,
+                        PathTlsMode::Bootstrap,
+                    )
+                    .unwrap(),
+            );
+            let (client, server) = tokio::io::duplex(32768);
+            let (client, server) = tokio::join!(
+                connect_path_tls(
+                    Box::new(client) as BoxedSessionStream,
+                    &client_config,
+                    PathTlsMode::Bootstrap
+                ),
+                accept_path_tls(server, Arc::clone(&server_config), server_config),
+            );
+            let (_, server) = server.unwrap();
+            let admission = TlsPathAdmission {
                 session_id,
                 path_id,
-                offered_capabilities: capabilities,
-                required_capabilities: capabilities,
+                capabilities: TCP_CAPABILITY | UDP_CAPABILITY,
                 replication_budget_bytes_per_second: 0,
-                local_limits: limits,
-            };
-            let egress_admission = EgressPathAdmissionConfig {
-                egress_identity: identity,
-                egress_id: b"edge".to_vec(),
-                required_capabilities: capabilities,
-                supported_capabilities: capabilities,
-                max_replication_budget_bytes_per_second: 0,
-                local_limits: limits,
-                ready_limits: PathReady {
+                limits,
+                next_frame_seq: 2,
+                ready: PathReady {
                     max_frame_payload: 4096,
                     max_control_payload: 1024,
                     max_session_buffering: 65536,
                 },
             };
-            let authorization = PathAuthorization {
-                ingress_id,
-                public_key: *ingress_key.public(),
-                state: AuthorizationState::Enabled,
-                generation: 1,
-            };
-            let (client, server) = tokio::io::duplex(8192);
-            let (client, server) = tokio::join!(
-                dial_path(
-                    client,
-                    ingress_key.private(),
-                    egress_key.public(),
-                    &ingress_admission,
-                ),
-                accept_path(
-                    server,
-                    egress_key.private(),
-                    &egress_admission,
-                    &authorization
-                ),
+            let session = Arc::new(
+                IngressSessionHandle::start_tls(client.unwrap(), admission, None, None).unwrap(),
             );
-            let PathAdmissionOutcome::Ready(client) = client.unwrap() else {
-                panic!("Ingress must establish the Path");
-            };
-            let PathAdmissionOutcome::Ready(server) = server.unwrap() else {
-                panic!("Egress must establish the Path");
-            };
-            let session = Arc::new(IngressSessionHandle::start(client).unwrap());
             let policy_id = TrafficPolicyId::new("edge-policy");
             let policy = ValidatedPolicySnapshot::new(
                 Generation::new(1),
@@ -4389,7 +4319,7 @@ mod tests {
                             host: "127.0.0.1".into(),
                             port: 9,
                         }],
-                        public_key: URL_SAFE_NO_PAD.encode(egress_key.public()),
+                        public_key: URL_SAFE_NO_PAD.encode(egress_key.fingerprint().unwrap()),
                         next_public_key: None,
                         labels: BTreeMap::new(),
                         capabilities: pathchord_policy::Capabilities {
@@ -4453,7 +4383,7 @@ mod tests {
                 .await;
 
             let adapter = plane.dns_route_adapter();
-            let mut peer = server.into_transport();
+            let mut peer = TlsRecordStream::new(server, limits);
             let unexpected_open = async {
                 loop {
                     let frame = peer.receive_frame().await.unwrap().unwrap();
@@ -4581,12 +4511,8 @@ mod tests {
             },
         )
         .unwrap();
-        let plane = IngressDataPlane::new(IngressDataPlaneConfig::new(
-            "ingress-a",
-            pathchord_noise::generate_static_keypair().unwrap(),
-            policy,
-        ))
-        .unwrap();
+        let plane =
+            IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", None, policy)).unwrap();
         assert!(matches!(
             plane
                 .open_udp(&context("127.0.0.1:9".parse().unwrap()))
@@ -4672,12 +4598,8 @@ mod tests {
             },
         )
         .unwrap();
-        let plane = IngressDataPlane::new(IngressDataPlaneConfig::new(
-            "ingress-a",
-            pathchord_noise::generate_static_keypair().unwrap(),
-            policy,
-        ))
-        .unwrap();
+        let plane =
+            IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", None, policy)).unwrap();
         let sends = Arc::new(std::sync::atomic::AtomicU64::new(0));
         plane
             .register_transit_adapter(
@@ -4705,7 +4627,6 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_replication_requests_zero_even_with_a_positive_policy_budget() {
-        let identity = pathchord_noise::generate_static_keypair().expect("identity");
         let policy = ValidatedPolicySnapshot::new(
             Generation::new(1),
             PolicyConfig {
@@ -4722,9 +4643,8 @@ mod tests {
             },
         )
         .expect("policy");
-        let plane =
-            IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", identity, policy))
-                .expect("data plane");
+        let plane = IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", None, policy))
+            .expect("data plane");
         let config = plane
             .multipath_config_for(&TrafficPolicyId::in_namespace("tenant-a", "latency"))
             .await;
@@ -4736,7 +4656,6 @@ mod tests {
 
     #[tokio::test]
     async fn zero_replication_budget_remains_zero_even_when_replication_is_allowed() {
-        let identity = pathchord_noise::generate_static_keypair().expect("identity");
         let policy = ValidatedPolicySnapshot::new(
             Generation::new(1),
             PolicyConfig {
@@ -4753,9 +4672,8 @@ mod tests {
             },
         )
         .expect("policy");
-        let plane =
-            IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", identity, policy))
-                .expect("data plane");
+        let plane = IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", None, policy))
+            .expect("data plane");
         let config = plane
             .multipath_config_for(&TrafficPolicyId::new("none"))
             .await;
@@ -4766,7 +4684,6 @@ mod tests {
 
     #[tokio::test]
     async fn replication_budget_rounds_down_and_zero_class_is_never_bypassed() {
-        let identity = pathchord_noise::generate_static_keypair().expect("identity");
         let policy = ValidatedPolicySnapshot::new(
             Generation::new(1),
             PolicyConfig {
@@ -4794,7 +4711,7 @@ mod tests {
         )
         .unwrap();
         let plane =
-            IngressDataPlane::new(IngressDataPlaneConfig::new("test", identity, policy)).unwrap();
+            IngressDataPlane::new(IngressDataPlaneConfig::new("test", None, policy)).unwrap();
         let low = plane
             .multipath_config_for(&TrafficPolicyId::new("low-rate"))
             .await;
@@ -4861,7 +4778,6 @@ mod tests {
             stream.read_exact(&mut value).await.unwrap();
             stream.write_all(&value).await.unwrap();
         });
-        let identity = pathchord_noise::generate_static_keypair().unwrap();
         let policy = ValidatedPolicySnapshot::new(
             Generation::new(1),
             PolicyConfig {
@@ -4880,8 +4796,7 @@ mod tests {
         )
         .unwrap();
         let plane =
-            IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", identity, policy))
-                .unwrap();
+            IngressDataPlane::new(IngressDataPlaneConfig::new("ingress-a", None, policy)).unwrap();
         let mut untagged = context(address);
         assert!(matches!(
             plane.open_tcp(&untagged).await,
