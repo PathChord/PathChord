@@ -523,7 +523,7 @@ impl SessionActor {
                             open,
                             runtime,
                             self.udp_event_tx.clone(),
-                            Arc::clone(&self.send_budget),
+                            Arc::clone(&self.send_budget.bytes),
                             STREAM_COMMAND_QUEUE_CAPACITY,
                         ),
                     );
@@ -650,7 +650,7 @@ impl SessionActor {
             .get(&datagram.association_id)
             .and_then(|association| association.demand_key.clone());
         let demand_bytes = datagram.payload.len() as u64;
-        let permit = Arc::clone(&self.send_budget)
+        let permit = Arc::clone(&self.send_budget.bytes)
             .try_acquire_many_owned(datagram.payload.len().max(1) as u32);
         let queue = self
             .udp

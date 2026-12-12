@@ -1401,11 +1401,46 @@ struct FactoryCompletion {
     elapsed_ms: u64,
 }
 
+// Short reads also consume queue entries, retransmission metadata and
+// allocations. Bound their count independently of the shared TCP/UDP bytes.
+#[derive(Clone)]
+struct SendBudget {
+    bytes: Arc<Semaphore>,
+    stream_chunks: Arc<Semaphore>,
+}
+
+struct StreamReservation {
+    _bytes: OwnedSemaphorePermit,
+    _chunk: OwnedSemaphorePermit,
+}
+
+impl SendBudget {
+    fn new(bytes: usize) -> Self {
+        // At the maximum Session budget this permits four full batches
+        // of 16 KiB chunks, while bounding even a run of one-byte reads.
+        const MAX_CHUNKS: usize = 4 * ProtocolLimits::HARD_MAX_SESSION_BUFFERING / MAX_DATA_CHUNK;
+        Self {
+            bytes: Arc::new(Semaphore::new(bytes)),
+            stream_chunks: Arc::new(Semaphore::new(bytes.min(MAX_CHUNKS))),
+        }
+    }
+
+    async fn reserve_stream(
+        &self,
+        bytes: usize,
+    ) -> Result<StreamReservation, tokio::sync::AcquireError> {
+        Ok(StreamReservation {
+            _chunk: self.stream_chunks.clone().acquire_owned().await?,
+            _bytes: self.bytes.clone().acquire_many_owned(bytes as u32).await?,
+        })
+    }
+}
+
 enum StreamEvent {
     Data {
         stream_id: StreamId,
         data: Vec<u8>,
-        permit: OwnedSemaphorePermit,
+        permit: StreamReservation,
     },
     LocalFin {
         stream_id: StreamId,
@@ -1437,13 +1472,13 @@ enum StreamIoCommand {
 struct OutboundChunk {
     offset: u64,
     data: Vec<u8>,
-    _permit: OwnedSemaphorePermit,
+    _permit: StreamReservation,
 }
 
 struct RetainedChunk {
     data: Vec<u8>,
     queued_seq: Option<u64>,
-    _permit: OwnedSemaphorePermit,
+    _permit: StreamReservation,
     last_path: PathId,
     last_sent_at: Instant,
     attempts: u32,
@@ -1717,7 +1752,7 @@ struct SessionActor {
     buffer_limit: usize,
     chunk_size: usize,
     next_stream_id: u64,
-    send_budget: Arc<Semaphore>,
+    send_budget: SendBudget,
     inbound_budget: Arc<Semaphore>,
     remote_session_limit: u64,
     local_session_limit: u64,
@@ -1880,7 +1915,7 @@ impl SessionActor {
             buffer_limit,
             chunk_size,
             next_stream_id: 1,
-            send_budget: Arc::new(Semaphore::new(buffer_limit)),
+            send_budget: SendBudget::new(buffer_limit),
             inbound_budget: Arc::new(Semaphore::new(buffer_limit)),
             remote_session_limit: buffer_limit as u64,
             local_session_limit: buffer_limit as u64,
@@ -4195,7 +4230,7 @@ impl SessionActor {
         let receive = StreamReceiveBuffer::new(self.limits.max_stream_reordering())?;
         let (commands, command_rx) = mpsc::channel(STREAM_COMMAND_QUEUE_CAPACITY);
         let events = self.stream_event_tx.clone();
-        let budget = Arc::clone(&self.send_budget);
+        let budget = self.send_budget.clone();
         let chunk_size = self.chunk_size;
         let task = tokio::spawn(run_stream_io(
             stream_id,
@@ -4257,7 +4292,7 @@ impl SessionActor {
                                 "session_id": self.session_id.to_string(),
                                 "stream_id": stream_id.to_string(),
                                 "bytes": data.len(),
-                                "send_buffer_credit_bytes": self.send_budget.available_permits(),
+                                "send_buffer_credit_bytes": self.send_budget.bytes.available_permits(),
                             })
                         });
                 }
@@ -4334,7 +4369,7 @@ impl SessionActor {
         &mut self,
         stream_id: StreamId,
         data: Vec<u8>,
-        permit: OwnedSemaphorePermit,
+        permit: StreamReservation,
     ) -> Result<(), SessionRuntimeError> {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Ok(());
@@ -5592,7 +5627,7 @@ impl SessionActor {
 
     fn retained_outbound_bytes(&self) -> usize {
         self.buffer_limit
-            .saturating_sub(self.send_budget.available_permits())
+            .saturating_sub(self.send_budget.bytes.available_permits())
     }
 
     fn stream_snapshot(&self, id: StreamId) -> Option<StreamSnapshot> {
@@ -6002,7 +6037,7 @@ async fn run_stream_io(
     io: BoxedSessionStream,
     mut commands: mpsc::Receiver<StreamIoCommand>,
     events: mpsc::Sender<StreamEvent>,
-    send_budget: Arc<Semaphore>,
+    send_budget: SendBudget,
     chunk_size: usize,
     egress_target: bool,
 ) {
@@ -6091,7 +6126,7 @@ async fn stream_read_loop(
     stream_id: StreamId,
     mut read: ReadHalf<BoxedSessionStream>,
     events: mpsc::Sender<StreamEvent>,
-    send_budget: Arc<Semaphore>,
+    send_budget: SendBudget,
     chunk_size: usize,
 ) -> Result<(), ()> {
     loop {
@@ -6115,10 +6150,8 @@ async fn stream_read_loop(
             return Ok(());
         }
         data.truncate(read_count);
-        let Ok(used) = Arc::clone(&send_budget)
-            .acquire_many_owned(read_count as u32)
-            .await
-        else {
+        data.shrink_to_fit();
+        let Ok(used) = send_budget.reserve_stream(read_count).await else {
             return Err(());
         };
         if events
@@ -6325,7 +6358,7 @@ mod tests {
                 FlowReplicationBudget::unlimited(8 * 1024 * 1024),
             )
             .unwrap();
-        let permit = actor.send_budget.clone().try_acquire_many_owned(5).unwrap();
+        let permit = actor.send_budget.reserve_stream(5).await.unwrap();
         actor
             .queue_stream_data(stream_id, b"hello".to_vec(), permit)
             .await
@@ -6427,7 +6460,7 @@ mod tests {
             traffic_class: Some("interactive".into()),
         };
         actor.streams.get_mut(&stream_id).unwrap().demand_key = Some(demand_key.clone());
-        let permit = actor.send_budget.clone().try_acquire_many_owned(5).unwrap();
+        let permit = actor.send_budget.reserve_stream(5).await.unwrap();
         actor
             .queue_stream_data(stream_id, b"hello".to_vec(), permit)
             .await
@@ -7568,9 +7601,7 @@ mod tests {
                 FlowReplicationBudget::unlimited(0),
             )
             .unwrap();
-        let permit = Arc::clone(&actor.send_budget)
-            .try_acquire_many_owned(3)
-            .unwrap();
+        let permit = actor.send_budget.reserve_stream(3).await.unwrap();
         actor
             .queue_stream_data(id, b"tcp".to_vec(), permit)
             .await
@@ -9475,11 +9506,7 @@ mod tests {
                     .unwrap();
                 let count = if index == 1 { 192 } else { 64 };
                 for _ in 0..count {
-                    let permit = actor
-                        .send_budget
-                        .clone()
-                        .try_acquire_many_owned(128)
-                        .unwrap();
+                    let permit = actor.send_budget.reserve_stream(128).await.unwrap();
                     actor
                         .queue_stream_data(stream_id, vec![index as u8; 128], permit)
                         .await
@@ -9868,7 +9895,10 @@ mod tests {
                 }
             }
             assert!(actor.udp.is_empty());
-            assert_eq!(actor.send_budget.available_permits(), actor.buffer_limit);
+            assert_eq!(
+                actor.send_budget.bytes.available_permits(),
+                actor.buffer_limit
+            );
         }
     }
 

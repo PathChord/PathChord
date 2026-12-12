@@ -615,7 +615,7 @@ async fn peer_reset_before_data_reclaims_only_unacknowledged_session_credit() {
                 FlowReplicationBudget::unlimited(0),
             )
             .unwrap();
-        let permit = actor.send_budget.clone().try_acquire_many_owned(8).unwrap();
+        let permit = actor.send_budget.reserve_stream(8).await.unwrap();
         actor
             .queue_stream_data(id, vec![1; 8], permit)
             .await
@@ -675,7 +675,7 @@ async fn a_local_reset_refunds_on_confirmation_and_recharges_each_late_ack_once(
             FlowReplicationBudget::unlimited(0),
         )
         .unwrap();
-    let permit = actor.send_budget.clone().try_acquire_many_owned(8).unwrap();
+    let permit = actor.send_budget.reserve_stream(8).await.unwrap();
     actor
         .queue_stream_data(id, vec![1; 8], permit)
         .await
@@ -1294,7 +1294,7 @@ async fn quality_pause_preserves_pending_bytes_and_fin_order() {
     let mut actor = writer_test_actor(path);
     let id = StreamId::new(1).unwrap();
     let _app = spawn_delivery_stream(&mut actor, id, 64);
-    let permit = actor.send_budget.clone().try_acquire_many_owned(3).unwrap();
+    let permit = actor.send_budget.reserve_stream(3).await.unwrap();
     actor
         .queue_stream_data(id, b"tcp".to_vec(), permit)
         .await
@@ -1397,7 +1397,7 @@ async fn blocked_stream_write_keeps_reading_the_opposite_direction() {
             Box::new(io),
             rx,
             tx,
-            Arc::new(Semaphore::new(64)),
+            SendBudget::new(64),
             64,
             egress_target,
         ));
@@ -1432,4 +1432,45 @@ async fn blocked_stream_write_keeps_reading_the_opposite_direction() {
         ));
         task.await.unwrap();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_reads_use_exact_storage_and_wait_for_chunk_credit() {
+    let (io, mut app) = duplex(1);
+    let (read, _write) = split(Box::new(io) as BoxedSessionStream);
+    let budget = SendBudget::new(64 * 1024);
+    assert!(budget.stream_chunks.available_permits() < budget.bytes.available_permits());
+    let held = budget
+        .stream_chunks
+        .clone()
+        .acquire_many_owned(budget.stream_chunks.available_permits() as u32 - 1)
+        .await
+        .unwrap();
+    let (tx, mut rx) = mpsc::channel(2);
+    let task = tokio::spawn(stream_read_loop(
+        StreamId::new(1).unwrap(),
+        read,
+        tx,
+        budget.clone(),
+        MAX_DATA_CHUNK,
+    ));
+    app.write_all(b"a").await.unwrap();
+    let Some(StreamEvent::Data { data, permit, .. }) = rx.recv().await else {
+        panic!("expected data")
+    };
+    assert_eq!(data, b"a");
+    assert_eq!(data.capacity(), 1);
+    assert_eq!(budget.bytes.available_permits(), 65535);
+    app.write_all(b"b").await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), rx.recv())
+            .await
+            .is_err()
+    );
+    drop(permit);
+    assert!(matches!(rx.recv().await, Some(StreamEvent::Data {data,..}) if data == b"b"));
+    app.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+    drop(held);
+    assert_eq!(budget.bytes.available_permits(), 65536);
 }
