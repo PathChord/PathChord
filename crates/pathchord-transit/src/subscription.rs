@@ -34,6 +34,9 @@ const CACHE_ENVELOPE_VERSION: u8 = 4;
 const AUTO_LINE_FORMAT_VERSION: u8 = 2;
 const CACHE_INCOMPATIBLE_CODE: &str = "cache_incompatible";
 const MAX_BACKOFF_SECONDS: u64 = 3_600;
+const SOURCE_PREFIX_BYTES: usize = 24;
+// A hashed owner occupies 45 bytes plus the separator in a 63-byte ID.
+const HASHED_OWNER_NAME_BYTES: usize = 17;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscriptionFetchRequest {
@@ -1331,7 +1334,7 @@ impl SubscriptionManager {
                 return Err(SubscriptionError::InvalidCache);
             }
         }
-        let nodes: Vec<_> = cached
+        let mut nodes: Vec<_> = cached
             .nodes
             .into_iter()
             .map(|node| {
@@ -1354,6 +1357,7 @@ impl SubscriptionManager {
                 }
             })
             .collect();
+        providers::assign_provider_ids(&config.id, &mut nodes)?;
         self.validate_candidate(&config.id, &nodes)?;
         let diff = self.publish_validated(&config.id, &source_fingerprint, nodes);
         Ok(CacheLoadOutcome::Loaded { diff })
@@ -1886,7 +1890,7 @@ fn unique_node_id(
 ) -> String {
     use base64::Engine as _;
     let source_name = subscription.resource_name();
-    let canonical_source = canonical_segment(source_name, 24);
+    let canonical_source = canonical_segment(source_name, SOURCE_PREFIX_BYTES);
     let needs_owner_digest = canonical_source != source_name;
     let (prefix, maximum_name) = if !needs_owner_digest {
         // Preserve published/cache identities for ordinary short resource names.
@@ -1903,7 +1907,7 @@ fn unique_node_id(
                 "s_{}",
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.finalize())
             ),
-            17,
+            HASHED_OWNER_NAME_BYTES,
         )
     };
     let mut name = canonical_segment(display_name, maximum_name);
@@ -1912,7 +1916,10 @@ fn unique_node_id(
         // Bound the new representation without changing existing short IDs.
         name.truncate(maximum_name);
     }
-    let base = format!("{prefix}-{name}");
+    unique_candidate(format!("{prefix}-{name}"), index, used)
+}
+
+fn unique_candidate(base: String, index: usize, used: &mut BTreeSet<String>) -> String {
     let mut candidate = base.clone();
     let mut suffix = index + 1;
     while !used.insert(candidate.clone()) {

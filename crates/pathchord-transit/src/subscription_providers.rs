@@ -154,28 +154,56 @@ pub(super) async fn normalize_fetched(
     if nodes.len() > MAX_SUBSCRIPTION_NODES {
         return Err(SubscriptionError::TooManyNodes);
     }
-    let mut used = BTreeSet::new();
+    assign_provider_ids(&config.id, &mut nodes)?;
+    Ok(nodes)
+}
+
+/// Keep inline IDs intact. Version 4 caches have the provider path and full
+/// display name, so we can recompute provider IDs before consulting admin state.
+pub(super) fn assign_provider_ids(
+    subscription: &SubscriptionId,
+    nodes: &mut [NormalizedNode],
+) -> Result<(), SubscriptionError> {
+    use base64::Engine as _;
+    let mut used = nodes
+        .iter()
+        .filter(|node| !node.config.labels.contains_key("source.provider"))
+        .map(|node| node.config.id.resource_name().to_owned())
+        .collect::<BTreeSet<_>>();
+    let source = subscription.resource_name();
+    let hashed_owner = canonical_segment(source, SOURCE_PREFIX_BYTES) != source;
     for (index, node) in nodes.iter_mut().enumerate() {
+        let Some(provider) = node.config.labels.get("source.provider") else {
+            continue;
+        };
         let name = node
             .config
             .labels
             .get("source.name")
-            .cloned()
-            .unwrap_or_else(|| format!("node-{index}"));
-        let name = match node.config.labels.get("source.provider") {
-            Some(provider) => format!(
-                "{}-{:08x}",
-                canonical_segment(&name, 18),
-                hash(provider) as u32
-            ),
-            None => name,
-        };
-        node.config.id = TransitProxyId::in_namespace(
-            config.id.namespace(),
-            unique_node_id(&config.id, &name, index, &mut used),
+            .ok_or(SubscriptionError::InvalidCache)?;
+        let legacy = format!(
+            "{}-{:08x}",
+            canonical_segment(name, 18),
+            hash(provider) as u32
         );
+        let id = if hashed_owner && legacy.len() > HASHED_OWNER_NAME_BYTES {
+            // The previous 17-byte name budget could discard the provider
+            // suffix. Never reassign such an ID to another provider by order.
+            let mut digest = Sha256::new();
+            digest.update(b"PathChord/provider-node/v1\0");
+            for part in [subscription.as_str(), provider.as_str(), name.as_str()] {
+                digest.update((part.len() as u64).to_be_bytes());
+                digest.update(part.as_bytes());
+            }
+            let encoded =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.finalize());
+            unique_candidate(format!("p_{encoded}"), index, &mut used)
+        } else {
+            unique_node_id(subscription, &legacy, index, &mut used)
+        };
+        node.config.id = TransitProxyId::in_namespace(subscription.namespace(), id);
     }
-    Ok(nodes)
+    Ok(())
 }
 
 fn references_in(body: &[u8]) -> Vec<Reference> {

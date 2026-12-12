@@ -302,6 +302,97 @@ async fn repeated_display_names_across_providers_have_distinct_stable_ids() {
 }
 
 #[tokio::test]
+async fn long_subscription_ids_preserve_provider_ownership_after_removal_and_cache_restore() {
+    let fetcher = Arc::new(Fetcher::default());
+    let root = "proxy-providers: {one: {type: http, url: https://provider.invalid/one}, two: {type: http, url: https://provider.invalid/two}}";
+    let mut subscription = config();
+    subscription.id = SubscriptionId::in_namespace("tenant", "very-long-subscription-identity");
+    subscription.cache = Some(pathchord_policy::SubscriptionCache {
+        path: "nodes.json".into(),
+        max_age_seconds: 3600,
+    });
+    let directory = std::env::temp_dir().join(format!(
+        "pathchord-provider-ownership-{}",
+        std::process::id()
+    ));
+    let name = "abcdefghijklmnopq";
+    let mut first = manager(fetcher.clone());
+    first.cache_root = directory.clone();
+    fetcher.document(&subscription.source.url, root);
+    for provider in ["one", "two"] {
+        fetcher.document(&format!("https://provider.invalid/{provider}"), &node(name));
+    }
+    assert!(matches!(
+        first.refresh(&subscription).await,
+        RefreshOutcome::Published { .. }
+    ));
+    let by_provider = |instance: &SubscriptionManager| {
+        instance
+            .snapshot()
+            .candidate_nodes()
+            .map(|node| {
+                assert!(node.config.id.resource_name().len() <= 63);
+                assert_eq!(node.config.id.namespace(), "tenant");
+                (
+                    node.config.labels["source.provider"].clone(),
+                    node.config.id.clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let original = by_provider(&first);
+    assert_eq!(original.len(), 2);
+    let cache_path = directory.join("nodes.json");
+    let mut legacy: CacheEnvelope =
+        serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+    let mut used = BTreeSet::new();
+    let mut old_ids = BTreeSet::new();
+    for (index, entry) in legacy.nodes.iter_mut().enumerate() {
+        // The old 17-byte display-name budget lost the entire provider suffix.
+        entry.config.id = TransitProxyId::in_namespace(
+            "tenant",
+            unique_node_id(&subscription.id, name, index, &mut used),
+        );
+        old_ids.insert(entry.config.id.clone());
+    }
+    atomic_write(&cache_path, serde_json::to_vec(&legacy).unwrap())
+        .await
+        .unwrap();
+    let mut restored = manager(fetcher.clone());
+    restored.cache_root = directory.clone();
+    assert!(matches!(
+        restored.load_cache(&subscription).await.unwrap(),
+        CacheLoadOutcome::Loaded { .. }
+    ));
+    assert_eq!(by_provider(&restored), original);
+    assert!(original.values().all(|id| !old_ids.contains(id)));
+    // A failed sibling fetch must preserve provider identity too.
+    fetcher.document(&subscription.source.url, root);
+    fetcher.document("https://provider.invalid/one", &node(name));
+    assert!(matches!(
+        restored.refresh(&subscription).await,
+        RefreshOutcome::Published { .. }
+    ));
+    assert_eq!(by_provider(&restored), original);
+    fetcher.document(
+        &subscription.source.url,
+        &reference("two", "https://provider.invalid/two"),
+    );
+    fetcher.document("https://provider.invalid/two", &node(name));
+    assert!(matches!(
+        restored.refresh(&subscription).await,
+        RefreshOutcome::Published { .. }
+    ));
+    let remaining = by_provider(&restored);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[&provider_segment("two")],
+        original[&provider_segment("two")]
+    );
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn provider_fetch_credentials_do_not_cross_origin_boundaries() {
     let fetcher = Arc::new(Fetcher::default());
     fetcher.document(
