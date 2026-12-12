@@ -964,6 +964,7 @@ impl LocalControlDispatcher {
                     "last_refresh_at": subscription.last_refresh_at_ms,
                     "next_refresh_at": observations.subscription_runtime.get(&subscription.spec.id).and_then(|value| value.next_refresh_at_ms),
                     "imported_node_count": observations.subscription_runtime.get(&subscription.spec.id).map(|value| value.imported_node_count),
+                    "static_node_conflict_count": observations.subscription_runtime.get(&subscription.spec.id).map(|value| value.static_node_conflict_count),
                     "last_error": subscription.last_error,
                 })
             })
@@ -3840,10 +3841,22 @@ mod tests {
             .service_mut()
             .add_subscription("operator", RequestId::new(1), 0, spec)
             .unwrap();
+        dispatcher
+            .service()
+            .observation_handle()
+            .set_subscription_runtime(
+                crate::SubscriptionId::new("private-provider").unwrap(),
+                None,
+                0,
+                1,
+            )
+            .unwrap();
         let result = dispatcher
             .dispatch(request("subscriptions.list", &["status:read"], json!({})))
             .result
             .unwrap();
+        assert_eq!(result["items"][0]["imported_node_count"], 0);
+        assert_eq!(result["items"][0]["static_node_conflict_count"], 1);
         assert!(result["items"][0]["source"]["url"].is_null());
         assert_eq!(
             result["items"][0]["source"]["origin"],

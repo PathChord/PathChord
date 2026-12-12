@@ -475,6 +475,7 @@ pub struct NodeMetadata {
 pub struct SubscriptionRuntimeObservation {
     pub next_refresh_at_ms: Option<u64>,
     pub imported_node_count: usize,
+    pub static_node_conflict_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -803,6 +804,7 @@ impl IngressObservationHandle {
         id: SubscriptionId,
         next_refresh_at_ms: Option<u64>,
         imported_node_count: usize,
+        static_node_conflict_count: usize,
     ) -> Result<(), ControlError> {
         let mut state = self
             .state
@@ -818,6 +820,7 @@ impl IngressObservationHandle {
         let next = SubscriptionRuntimeObservation {
             next_refresh_at_ms,
             imported_node_count,
+            static_node_conflict_count,
         };
         if state.subscription_runtime.get(&id) != Some(&next) {
             state.subscription_runtime.insert(id, next);

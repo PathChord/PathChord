@@ -16,6 +16,8 @@ struct SourceSchedule {
     retry_after: Option<Instant>,
     running: Option<AbortHandle>,
     release: bool,
+    imported: usize,
+    static_conflicts: usize,
 }
 
 impl SourceSchedule {
@@ -26,6 +28,8 @@ impl SourceSchedule {
             retry_after: None,
             running: None,
             release: false,
+            imported: 0,
+            static_conflicts: 0,
         }
     }
 }
@@ -453,25 +457,34 @@ impl SubscriptionWorker {
                 &self.configs,
                 generation,
             )?;
+            // Report collisions on the source without attaching the rejected
+            // node's diagnostic to the declared node that owns the ID.
+            let declared: BTreeSet<_> = policy.transit_proxies.iter().map(|n| &n.id).collect();
+            for source in schedule.sources.values_mut() {
+                source.imported = 0;
+                source.static_conflicts = 0;
+            }
+            for node in self.manager.snapshot().nodes.values() {
+                if node.state == DynamicNodeState::Draining {
+                    continue;
+                }
+                if let Some(source) = schedule.sources.get_mut(&node.source_subscription) {
+                    if declared.contains(&node.config.id) {
+                        source.static_conflicts += 1;
+                    } else {
+                        source.imported += 1;
+                    }
+                }
+            }
             schedule.synced_generation = Some(synced);
         }
         let observations = dispatcher.service().observation_handle();
-        let mut counts = BTreeMap::new();
-        for node in self
-            .manager
-            .snapshot()
-            .nodes
-            .values()
-            .filter(|n| n.state != DynamicNodeState::Draining)
-        {
-            *counts.entry(&node.source_subscription).or_insert(0) += 1;
-        }
         for config in &self.configs {
-            let count = counts.get(&config.id).copied().unwrap_or(0);
+            let source = &schedule.sources[&config.id];
             let next = (config.enabled
                 && config.source.source_type != SubscriptionSourceType::Static)
                 .then(|| {
-                    let due = schedule.sources[&config.id].due;
+                    let due = source.due;
                     let wait = due.saturating_duration_since(Instant::now());
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -483,7 +496,8 @@ impl SubscriptionWorker {
             observations.set_subscription_runtime(
                 ControlSubscriptionId::new(config.id.as_str())?,
                 next,
-                count,
+                source.imported,
+                source.static_conflicts,
             )?;
         }
         Ok(())
@@ -639,6 +653,47 @@ mod tests {
         worker.publish(&mut schedule).await.unwrap();
         assert!(worker.dynamic_snapshot.read().await.nodes.is_empty());
         assert!(worker.data_plane.transit_observations().await.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscription_reports_static_conflict_without_claiming_the_node() {
+        let dir = directory("conflict");
+        let mut worker = fixture(&dir).await;
+        let yaml = format!(
+            "{}\n---\napiVersion: pathchord.io/v1\nkind: TransitProxy\nmetadata: {{name: provider-node}}\nspec: {{protocol: direct}}\n",
+            include_str!("../../../examples/ingress-direct.yaml")
+        );
+        worker.reload = ConfigReloadHandle::from_yaml(&yaml, 1).unwrap();
+        let mut policy = (*worker.reload.snapshot().unwrap().config).clone();
+        policy.subscriptions = worker.configs.clone();
+        worker
+            .control
+            .lock()
+            .await
+            .service_mut()
+            .reconcile_policy_resources(2, &policy)
+            .unwrap();
+        let snapshot =
+            pathchord_policy::ValidatedPolicySnapshot::new(Generation::new(1), policy).unwrap();
+        worker.data_plane = Arc::new(
+            IngressDataPlane::new(IngressDataPlaneConfig::new("test", None, snapshot)).unwrap(),
+        );
+        let mut schedule = Schedule::default();
+        worker.advance(&mut schedule, None).await.unwrap();
+        let refresh = schedule.jobs.join_next().await.unwrap().unwrap();
+        worker.advance(&mut schedule, Some(refresh)).await.unwrap();
+        worker.publish(&mut schedule).await.unwrap();
+        let observed = worker.control.lock().await.service().observation_snapshot();
+        let source =
+            &observed.subscription_runtime[&ControlSubscriptionId::new("provider").unwrap()];
+        assert_eq!(source.static_node_conflict_count, 1);
+        assert_eq!(source.imported_node_count, 0);
+        assert_eq!(worker.manager.snapshot().selectable_nodes().count(), 0);
+        let declared = &observed.node_metadata[&NodeId::new("provider-node").unwrap()];
+        assert_eq!(declared.protocol.as_deref(), Some("direct"));
+        assert_eq!(declared.source_subscription, None);
+        drop(worker);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

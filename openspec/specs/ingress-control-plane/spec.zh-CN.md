@@ -156,6 +156,15 @@ Ingress SHALL 立即阻止选择已删除或禁用的来源，重新验证再次
 - **WHEN** 准备已启用的订阅时节点编辑改变了控制代次
 - **THEN** worker 重新校验并发布当前来源，无需手动刷新
 
+### Requirement: Subscription static node conflicts
+
+因声明节点占用相同 ID 而被拒绝且未处于排空状态的导入节点必须（SHALL）计入对应订阅的 `static_node_conflict_count`。Ingress 必须（SHALL）在 `imported_node_count` 中排除这些节点，保留声明节点的元数据和健康状态。
+
+#### Scenario: A subscription contains a single colliding node
+
+- **WHEN** 订阅仅发布一个与声明节点 ID 相同的节点
+- **THEN** 订阅列表报告一个静态节点冲突和零个导入节点，声明节点保留自己的观测数据
+
 ### Requirement: Durable subscription cache ownership
 
 Ingress SHALL 仅在有证据证明当前订阅实例拥有该次发布时才恢复缓存节点。删除订阅 SHALL 使旧实例的回执失效。
@@ -273,7 +282,7 @@ sessions:       session_id、egress_id、state、ready_path_count、usable_path_
 connections:    connection_id、session_id、stream_id、listener_id、protocol、
                 target_kind、state、bytes_sent、bytes_received、close_reason
 subscriptions:  id、source_type、enabled、revision、state、last_refresh_at、
-                next_refresh_at、imported_node_count、last_error
+                next_refresh_at、imported_node_count、static_node_conflict_count、last_error
 authorizations: ingress_id、egress_id、public_key、state、generation、
                 active_path_count、active_session_count
 system-proxy:   enabled、listener_id、platform_effect、environment_applied、

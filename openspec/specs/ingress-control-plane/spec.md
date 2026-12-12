@@ -157,6 +157,15 @@ Ingress SHALL fence deleted or disabled sources immediately, revalidate re-enabl
 - **WHEN** a node edit changes the control generation while an enabled subscription is prepared
 - **THEN** the worker revalidates and publishes the current source without requiring a manual refresh
 
+### Requirement: Subscription static node conflicts
+
+Ingress SHALL report non-draining imports rejected because a declared node owns their ID in the source's `static_node_conflict_count`. It SHALL exclude those imports from `imported_node_count` and preserve the declared node's metadata and health.
+
+#### Scenario: A subscription contains a single colliding node
+
+- **WHEN** the subscription publishes one node with the same ID as a declared node
+- **THEN** the subscription list reports one static node conflict and zero imported nodes, and the declared node retains its own observation
+
 ### Requirement: Durable subscription cache ownership
 
 Ingress SHALL restore cached nodes only with evidence that the current subscription instance owns that publication. Deletion SHALL invalidate the previous instance's receipt.
@@ -293,7 +302,7 @@ sessions:       session_id, egress_id, state, ready_path_count, usable_path_coun
 connections:    connection_id, session_id, stream_id, listener_id, protocol,
                 target_kind, state, bytes_sent, bytes_received, close_reason
 subscriptions:  id, source_type, enabled, revision, state, last_refresh_at,
-                next_refresh_at, imported_node_count, last_error
+                next_refresh_at, imported_node_count, static_node_conflict_count, last_error
 authorizations: ingress_id, egress_id, public_key, state, generation,
                 active_path_count, active_session_count
 system-proxy:   enabled, listener_id, platform_effect, environment_applied,
