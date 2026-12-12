@@ -725,10 +725,16 @@ impl IngressObservationHandle {
         source_subscription: Option<String>,
         labels: BTreeMap<String, String>,
     ) -> Result<(), ControlError> {
-        if [&namespace, &protocol, &endpoint, &source_subscription]
+        // Both configured and imported hosts may contain 255 bytes before
+        // the runtime appends the separator and decimal u16 port.
+        const MAX_ENDPOINT_BYTES: usize = 255 + ":65535".len();
+        if [&namespace, &protocol, &source_subscription]
             .into_iter()
             .flatten()
             .any(|value| value.len() > 256 || value.chars().any(char::is_control))
+            || endpoint.as_ref().is_some_and(|value| {
+                value.len() > MAX_ENDPOINT_BYTES || value.chars().any(char::is_control)
+            })
             || labels.len() > 256
             || labels.iter().any(|(key, value)| {
                 key.is_empty()
@@ -3564,6 +3570,41 @@ mod tests {
         assert!(cached.is_live(5, REQUEST_CACHE_TTL_MS + 2));
         assert!(cached.is_live(6, REQUEST_CACHE_TTL_MS));
         assert!(!cached.is_live(6, REQUEST_CACHE_TTL_MS + 2));
+    }
+
+    #[test]
+    fn node_metadata_allows_the_port_in_addition_to_the_host_limit() {
+        let service = IngressControlService::new();
+        let handle = service.observation_handle();
+        let id = NodeId::new("node-a").unwrap();
+        let publish = |endpoint| {
+            handle.set_node_metadata(
+                id.clone(),
+                None,
+                None,
+                Some(endpoint),
+                None,
+                BTreeMap::new(),
+            )
+        };
+        let host = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        publish(format!("{host}:443")).unwrap();
+        let longest = format!("{}:65535", "a".repeat(255));
+        publish(longest.clone()).unwrap();
+        assert!(publish(format!("{longest}0")).is_err());
+        assert!(publish("host\n:80".into()).is_err());
+        assert_eq!(
+            service.observation_snapshot().node_metadata[&id]
+                .endpoint
+                .as_ref(),
+            Some(&longest)
+        );
     }
 
     #[test]
