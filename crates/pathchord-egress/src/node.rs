@@ -307,6 +307,17 @@ where
             .last_session_end
             .lock()
             .map_err(|_| EgressNodeError::RuntimeStateLock)?;
+        // Sample each controller once so connectivity cannot combine a closed
+        // Session's remaining Paths with another Session's live count.
+        let (active_paths, active_sessions) = runtime
+            .sessions
+            .values()
+            .filter_map(|session| session.controller.as_ref())
+            .map(|controller| controller.snapshot())
+            .filter(|snapshot| !snapshot.closed)
+            .fold((0, 0), |(paths, sessions), snapshot| {
+                (paths + snapshot.ready_paths, sessions + 1)
+            });
         Ok(EgressNodeSnapshot {
             local_addr: self.local_addr,
             local_addrs: self.local_addrs.clone(),
@@ -322,18 +333,8 @@ where
             failed_paths: self.observations.failed.load(Ordering::Relaxed),
             duplicate_sessions: self.observations.duplicates.load(Ordering::Relaxed),
             completed_sessions: self.observations.completed.load(Ordering::Relaxed),
-            active_paths: runtime
-                .sessions
-                .values()
-                .filter_map(|session| session.controller.as_ref())
-                .map(|controller| controller.snapshot().ready_paths)
-                .sum(),
-            active_sessions: runtime
-                .sessions
-                .values()
-                .filter_map(|session| session.controller.as_ref())
-                .filter(|controller| !controller.snapshot().closed)
-                .count(),
+            active_paths,
+            active_sessions,
             active_streams: runtime
                 .sessions
                 .values()

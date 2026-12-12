@@ -357,3 +357,68 @@ fn rejects_single_file_edits_and_invalid_output_and_reports_missing_socket() {
             .contains("could not discover a local egress endpoint")
     );
 }
+
+async fn serve_one(args: &[&str], data: Value) -> Output {
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("fixture.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut command = fixture.command();
+    command.arg("--socket").arg(socket).args(args);
+    let child = tokio::task::spawn_blocking(move || command.output().unwrap());
+    let (mut stream, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    let request: RequestEnvelope = read_object(&mut stream).await.unwrap();
+    write_object(
+        &mut stream,
+        &ResponseEnvelope::success(
+            request.request_id,
+            GenerationExpectation {
+                scope: "observation".into(),
+                value: 1,
+            },
+            data,
+        ),
+    )
+    .await
+    .unwrap();
+    child.await.unwrap()
+}
+
+#[tokio::test]
+async fn displays_nested_failures_and_role_specific_diagnostics() {
+    let diagnostics = json!({"last_path_termination":{"state":"failed","reason":"timeout"},"path_terminations":{"timeout":7}});
+    for data in [
+        json!({"diagnostics":diagnostics}),
+        json!({"path_diagnostics":diagnostics,"runtime":{"ready_paths":0}}),
+    ] {
+        let output = serve_one(&["get", "diagnostics"], data).await;
+        success(&output);
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.contains("timeout: 7") && text.contains("reason: timeout"),
+            "{text}"
+        );
+    }
+    let output=serve_one(&["describe","status"],json!({"configuration_generation":1,"ingress":{"state":"running"},"observations":{"state":"degraded"},"configuration_reload":{"reason":"错误\u{1b}[31m"}})).await;
+    success(&output);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("错误") && text.contains("degraded") && !text.contains('\u{1b}'),
+        "{text}"
+    );
+}
+
+#[path = "interaction/health.rs"]
+mod health;
+
+#[path = "interaction/runtime.rs"]
+mod runtime;
+
+#[path = "interaction/configuration.rs"]
+mod configuration;
+
+#[path = "interaction/terminal.rs"]
+mod terminal;

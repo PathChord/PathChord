@@ -47,7 +47,12 @@ struct EgressArgs {
     /// Temporary local identity override for this invocation.
     #[arg(long)]
     identity: Option<PathBuf>,
-    #[arg(long)]
+    /// Override the local Unix socket or Windows Named Pipe for this invocation.
+    #[arg(
+        long = "socket",
+        visible_alias = "control-socket",
+        value_name = "SOCKET"
+    )]
     control_socket: Option<PathBuf>,
 }
 
@@ -138,6 +143,7 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(args: EgressArgs) -> Result<(), ServiceError> {
+    let started = std::time::Instant::now();
     pathchord_egress::configure_diagnostic_logging(DiagnosticRole::Egress)
         .map_err(ServiceError::DiagnosticLogging)?;
     let args = resolve(args).await?;
@@ -207,7 +213,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
         })
         .with_status_hook(move || {
             let node = Arc::clone(&status_node);
-            let restart_required = Arc::clone(&restart_required);
+            let restart_required = restart_required.load(Ordering::Relaxed);
             async move {
                 let snapshot = node.snapshot().map_err(|error| error.to_string())?;
                 let sample = node.status_sample();
@@ -217,6 +223,13 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                     .map_err(|error| error.to_string())?;
                 Ok(serde_json::json!({
                     "running": snapshot.running,
+                    "uptime_seconds": started.elapsed().as_secs(),
+                    "restart_required": restart_required,
+                    // The node samples its bound listeners and Sessions for this request.
+                    // An idle bound listener stays configured until its first accept.
+                    "freshness": "fresh",
+                    "listeners_ready": snapshot.running && !snapshot.listeners.is_empty() &&
+                        snapshot.listeners.iter().all(|listener| matches!(listener.state, "configured" | "available")),
                     "egress": {
                         "configured_capacity_bps": sample.configured_capacity_bps,
                         "effective_capacity_bps": capacity_available.then_some(sample.effective_capacity_bps),
@@ -248,7 +261,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                     "quota_remaining": snapshot.quota_remaining,
                     "traffic_multiplier_basis_points": snapshot.traffic_multiplier_basis_points,
                     "configuration": {
-                        "state": if restart_required.load(Ordering::Relaxed) {
+                        "state": if restart_required {
                             "restart_required"
                         } else {
                             "active"
@@ -544,6 +557,26 @@ mod tests {
                 .chain(options.iter().copied()),
         )
         .args
+    }
+
+    #[test]
+    fn socket_aliases_select_one_endpoint() {
+        for flag in ["--socket", "--control-socket"] {
+            assert_eq!(
+                args(&[flag, "a.sock"]).control_socket.as_deref(),
+                Some(Path::new("a.sock"))
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "pathchord-egressd",
+                "--socket",
+                "a.sock",
+                "--control-socket",
+                "b.sock"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

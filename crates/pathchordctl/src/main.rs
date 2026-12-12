@@ -1,4 +1,12 @@
 mod config;
+mod health;
+mod reads;
+mod runtime;
+mod view;
+use clap::{CommandFactory, FromArgMatches};
+use health::{CheckArgs, ShowArgs, WaitArgs};
+use reads::split_selector;
+use view::display_value;
 
 use pathchord_config::{Role, RoleLayout, SelectedSource};
 use std::io::{IsTerminal, Write};
@@ -33,10 +41,19 @@ struct Cli {
     /// Requested actor; local control assigns the authenticated OS owner.
     #[arg(long, global = true, default_value = "local-admin")]
     actor: String,
+    /// Service role. Defaults to Ingress except for Egress enrollment.
+    #[arg(long, global = true, value_enum)]
+    role: Option<config::TargetRole>,
+    /// Omit column headings from list tables.
+    #[arg(long, global = true)]
+    no_headers: bool,
+    /// Output format. Wide and name apply to lists.
     #[arg(short, long, global = true, value_enum, default_value = "human")]
     output: Output,
+    /// Resource file or directory overriding PATHCHORD_CONFIG.
     #[arg(short, long, global = true, conflicts_with = "config_dir")]
     config: Option<PathBuf>,
+    /// Resource directory overriding PATHCHORD_CONFIG_DIR.
     #[arg(short = 'C', long, global = true, conflicts_with = "config")]
     config_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -47,16 +64,49 @@ struct Cli {
 enum Command {
     /// Initialize, validate, or edit local configuration.
     Config(config::ConfigArgs),
-    /// List local management resources.
-    #[command(subcommand)]
-    Get(GetCommand),
-    /// Show details for a local management resource.
-    #[command(subcommand)]
-    Describe(DescribeCommand),
-    /// Query local runtime status.
-    Status,
-    /// Query retained runtime diagnostics.
+    /// List or read a runtime resource. See api-resources for supported types.
+    #[command(
+        after_help = "Examples:\n  pathchordctl get status\n  pathchordctl get paths -o wide\n  pathchordctl get enrollment office"
+    )]
+    Get(ReadArgs),
+    /// Expand status or a named runtime resource.
+    #[command(
+        after_help = "Examples:\n  pathchordctl describe status\n  pathchordctl describe path SESSION_ID:PATH_ID"
+    )]
+    Describe(ReadArgs),
+    /// Show service health and connectivity (alias for get status).
+    Status {
+        /// Refresh the snapshot every second.
+        #[arg(short, long)]
+        watch: bool,
+    },
+    /// Show recent Path failures and counters (alias for get diagnostics).
     Diagnostics,
+    /// Check whether the service is running.
+    IsActive(CheckArgs),
+    /// Check the control service and required listeners.
+    IsReady(CheckArgs),
+    /// Check for a live Session with a ready or active Path.
+    IsConnected(CheckArgs),
+    /// Print stable status properties for scripts.
+    Show(ShowArgs),
+    /// Wait for a service condition until a deadline.
+    Wait(WaitArgs),
+    /// Discover resource types, aliases, roles and supported operations offline.
+    ApiResources,
+    /// Inspect a configuration schema offline.
+    Explain {
+        /// Kind or dotted field path, for example egress.spec.
+        field: String,
+    },
+    /// Generate a static shell completion script offline.
+    Completion {
+        /// Target shell.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+    /// Print the local client version.
+    Version,
     /// Export retained runtime diagnostics to a bounded JSON file.
     ExportDiagnostics(ExportDiagnosticsArgs),
     /// Manage the Windows system-proxy switch.
@@ -73,29 +123,38 @@ enum Output {
     Human,
     Json,
     Yaml,
+    Wide,
+    Name,
 }
 
-#[derive(Debug, Subcommand)]
-enum GetCommand {
-    Status,
-    Diagnostics,
-    Enrollments,
-}
-
-#[derive(Debug, Subcommand)]
-enum DescribeCommand {
-    Status,
-    Enrollment { ingress_id: String },
+#[derive(Debug, Args, Default, Clone)]
+struct ReadArgs {
+    /// Resource type or TYPE/NAME. Use SESSION_ID:ID for Paths and Streams.
+    resource: String,
+    /// Case-sensitive resource name.
+    name: Option<String>,
+    /// Refresh a get snapshot once per second.
+    #[arg(short, long)]
+    watch: bool,
+    /// Runtime list page size (1 through 1000, default 100).
+    #[arg(long)]
+    page_size: Option<u64>,
+    /// Opaque token from the preceding runtime page.
+    #[arg(long)]
+    page_token: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
 enum SystemProxyCommand {
+    /// Route system traffic through a listener.
     Enable(SystemProxyEnableArgs),
+    /// Restore previous system proxy settings.
     Disable,
 }
 
 #[derive(Debug, Args)]
 struct SystemProxyEnableArgs {
+    /// Configured listener identifier.
     #[arg(long)]
     listener_id: String,
 }
@@ -108,80 +167,91 @@ struct EnrollmentArgs {
 
 #[derive(Debug, Subcommand)]
 enum EnrollmentCommand {
+    /// List Egress authorizations (alias for get enrollments).
     List,
+    /// Read an Egress authorization by Ingress ID.
     Get(EnrollmentGetArgs),
+    /// Authorize a verified Ingress fingerprint.
     Add(EnrollmentAddArgs),
+    /// Stage a replacement fingerprint.
     StageKey(EnrollmentStageKeyArgs),
+    /// Confirm and activate a staged fingerprint.
     PromoteKey(EnrollmentMutationArgs),
+    /// Enable an existing authorization.
     Enable(EnrollmentMutationArgs),
+    /// Suspend an authorization.
     Disable(EnrollmentMutationArgs),
+    /// Revoke an authorization with confirmation.
     Revoke(EnrollmentMutationArgs),
+    /// Delete a record with confirmation.
     Delete(EnrollmentMutationArgs),
 }
 
 #[derive(Debug, Args)]
 struct EnrollmentGetArgs {
+    /// Exact Ingress identifier.
     #[arg(long)]
     ingress_id: String,
 }
 
 #[derive(Debug, Args)]
 struct EnrollmentAddArgs {
+    /// Exact Ingress identifier.
     #[arg(long)]
     ingress_id: String,
+    /// Expected Egress identifier. Defaults to the selected service.
     #[arg(long)]
     egress_id: Option<String>,
     /// Unpadded base64url ML-DSA-65 fingerprint printed by Ingress keygen.
     #[arg(long, allow_hyphen_values = true)]
     public_key: String,
+    /// Authorization generation. Defaults to the current generation.
     #[arg(long)]
     expected_generation: Option<u64>,
+    /// Repeat to attach administrator labels.
     #[arg(long = "label", value_name = "KEY=VALUE")]
     labels: Vec<String>,
 }
 
 #[derive(Debug, Args)]
 struct EnrollmentStageKeyArgs {
+    /// Exact Ingress identifier.
     #[arg(long)]
     ingress_id: String,
+    /// Expected Egress identifier. Defaults to the selected service.
     #[arg(long)]
     egress_id: Option<String>,
     /// Unpadded base64url ML-DSA-65 fingerprint printed by Ingress keygen.
     #[arg(long, allow_hyphen_values = true)]
     public_key: String,
+    /// Authorization generation. Defaults to the current generation.
     #[arg(long)]
     expected_generation: Option<u64>,
 }
 
 #[derive(Debug, Args)]
 struct EnrollmentMutationArgs {
+    /// Confirm promotion, revocation or deletion without prompting.
     #[arg(long)]
     yes: bool,
+    /// Exact Ingress identifier.
     #[arg(long)]
     ingress_id: String,
+    /// Authorization generation. Defaults to the current generation.
     #[arg(long)]
     expected_generation: Option<u64>,
 }
 
 #[derive(Debug, Args)]
 struct ExportDiagnosticsArgs {
-    // Keep the global format argument's ID and type, but reserve --output for the file here.
-    /// Format for reporting a control-plane error.
-    #[arg(
-        id = "output",
-        short = 'o',
-        value_enum,
-        default_value = "human",
-        value_name = "FORMAT"
-    )]
-    format: Output,
-    /// Destination for the JSON diagnostics snapshot.
-    #[arg(long = "output", value_name = "FILE")]
+    /// Create a new bounded JSON snapshot at this path.
+    #[arg(long)]
     file: PathBuf,
 }
 
 #[derive(Debug, Args)]
 struct KeygenArgs {
+    /// Create a private identity at a new file path.
     #[arg(long)]
     identity_file: PathBuf,
 }
@@ -234,16 +304,70 @@ enum CliError {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
-        Ok(()) => ExitCode::SUCCESS,
+    let (cli, legacy) = reads::parse(std::env::args_os());
+    let mut failure = 1;
+    let result = if matches!(
+        cli.command,
+        Command::IsActive(_)
+            | Command::IsReady(_)
+            | Command::IsConnected(_)
+            | Command::Wait(_)
+            | Command::Show(_)
+    ) {
+        if cli.no_headers || cli.output.list_only() || cli.retry_request.is_some() {
+            failure = 2;
+            Err(CliError::Config(
+                "unsupported health option, see --help".into(),
+            ))
+        } else {
+            failure = 3;
+            health::run(cli).await
+        }
+    } else if let Command::Config(mut args) = cli.command {
+        args.role = cli.role;
+        if args.is_diff() {
+            failure = 2;
+        }
+        if cli.retry_request.is_some() {
+            Err(CliError::Config(
+                "--retry-request requires a management mutation".into(),
+            ))
+        } else {
+            config::run(
+                args,
+                cli.output,
+                cli.config.as_deref(),
+                cli.config_dir.as_deref(),
+                cli.socket.as_deref(),
+                cli.no_headers,
+            )
+            .await
+            .map(|changed| ExitCode::from(u8::from(changed)))
+            .map_err(|e| {
+                CliError::Config(format!(
+                    "{e}. Check pathchordctl config paths and config validate"
+                ))
+            })
+        }
+    } else {
+        run(cli, legacy).await.map(|_| ExitCode::SUCCESS)
+    };
+    match result {
+        Ok(code) => code,
         Err(error) => {
-            eprintln!("pathchordctl: {error}");
-            ExitCode::FAILURE
+            eprintln!("pathchordctl: {}", view::safe(&error.to_string(), 4096));
+            ExitCode::from(failure)
         }
     }
 }
 
-async fn run(cli: Cli) -> Result<(), CliError> {
+impl Output {
+    fn list_only(self) -> bool {
+        matches!(self, Self::Wide | Self::Name)
+    }
+}
+
+async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
     let Cli {
         socket,
         retry_request,
@@ -251,8 +375,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         output,
         config,
         config_dir,
+        role,
+        no_headers,
         command,
     } = cli;
+    let selected = role.map(Role::from);
     let is_mutation = match &command {
         Command::SystemProxy(_) => true,
         Command::Enroll(args) => !matches!(
@@ -266,54 +393,94 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             "--retry-request requires a management mutation".into(),
         ));
     }
-    let detailed = matches!(command, Command::Describe(_));
-    let command = match command {
-        Command::Keygen(args) => return run_keygen(args, output),
-        Command::Config(args) => {
-            return config::run(
-                args,
-                output,
-                config.as_deref(),
-                config_dir.as_deref(),
-                socket.as_deref(),
-            )
-            .await
-            .map_err(|error| CliError::Config(error.to_string()));
-        }
-        Command::Get(GetCommand::Status) => Command::Status,
-        Command::Get(GetCommand::Diagnostics) => Command::Diagnostics,
-        Command::Get(GetCommand::Enrollments) => Command::Enroll(EnrollmentArgs {
+    let read = match &command {
+        Command::Get(args) => Some((args.clone(), false)),
+        Command::Describe(args) => Some((args.clone(), true)),
+        Command::Status { watch } => Some((
+            ReadArgs {
+                resource: "status".into(),
+                watch: *watch,
+                ..Default::default()
+            },
+            false,
+        )),
+        Command::Diagnostics => Some((
+            ReadArgs {
+                resource: "diagnostics".into(),
+                ..Default::default()
+            },
+            false,
+        )),
+        Command::Enroll(EnrollmentArgs {
             command: EnrollmentCommand::List,
-        }),
-        Command::Describe(DescribeCommand::Enrollment { ingress_id }) => {
-            Command::Enroll(EnrollmentArgs {
-                command: EnrollmentCommand::Get(EnrollmentGetArgs { ingress_id }),
-            })
+        }) => Some((
+            ReadArgs {
+                resource: "enrollments".into(),
+                ..Default::default()
+            },
+            false,
+        )),
+        Command::Enroll(EnrollmentArgs {
+            command: EnrollmentCommand::Get(a),
+        }) => Some((
+            ReadArgs {
+                resource: "enrollment".into(),
+                name: Some(a.ingress_id.clone()),
+                ..Default::default()
+            },
+            false,
+        )),
+        _ => None,
+    };
+    let target = reads::Target {
+        socket,
+        actor,
+        selected,
+        config,
+        config_dir,
+    };
+    if let Some((args, detailed)) = read {
+        return reads::run(target, args, detailed, output, no_headers).await;
+    }
+    if output.list_only() || no_headers {
+        return Err(CliError::Config(
+            "table options require a resource list".into(),
+        ));
+    }
+    match command {
+        Command::Keygen(args) => return run_keygen(args, output),
+        Command::Completion { shell } => {
+            use clap_complete::Generator;
+            let mut command = Cli::command().bin_name("pathchordctl");
+            command.build();
+            return shell
+                .try_generate(&command, &mut std::io::stdout().lock())
+                .or_else(output_error);
         }
-        command => command,
+        Command::Version => {
+            println!("pathchordctl {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Command::ApiResources => return reads::catalog(selected, output),
+        Command::Explain { field } => {
+            return config::explain(&field, selected.unwrap_or(Role::Ingress), output)
+                .map_err(|e| CliError::Config(e.to_string()));
+        }
+        _ => {}
+    }
+    let required = match command {
+        Command::Enroll(_) => Some(Role::Egress),
+        Command::SystemProxy(_) => Some(Role::Ingress),
+        _ => None,
     };
-    let role = if matches!(command, Command::Enroll(_)) {
-        Role::Egress
-    } else {
-        Role::Ingress
-    };
-    let (socket, status) = if let Some(socket) = socket {
-        (socket, None)
-    } else {
-        let (socket, status) =
-            discover(role, &actor, config.as_deref(), config_dir.as_deref()).await?;
-        (socket, Some(status))
-    };
+    let (socket, status) = target.resolve(required).await?;
+    let actor = target.actor;
     if let Some(status) = &status
         && !status.ok
     {
         return print_response(status, output, false);
     }
     let response = match command {
-        Command::Status | Command::Describe(DescribeCommand::Status) => match status {
-            Some(status) => status,
-            None => call_local(&socket, status_request(actor)).await?,
-        },
         Command::ExportDiagnostics(args) => {
             let response = call_local(
                 &socket,
@@ -326,28 +493,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )
             .await?;
             if !response.ok {
-                return print_response(&response, args.format, false);
+                return print_response(&response, output, false);
             }
             let envelope = serde_json::json!({
                 "format_version": 1,
                 "collected_at_unix_ms": now_unix_ms(),
                 "response": response,
             });
-            write_json_file(&args.file, &envelope)?;
-            println!("{}", args.file.display());
+            write_json_file(&args.file, &envelope).map_err(|e| {
+                CliError::Config(format!(
+                    "cannot create {}: {e}. Select a new --file path",
+                    args.file.display()
+                ))
+            })?;
+            if legacy || matches!(output, Output::Human) {
+                println!("{}", args.file.display());
+            } else {
+                reads::document(&serde_json::json!({"path":args.file}), output)?;
+            }
             return Ok(());
-        }
-        Command::Diagnostics => {
-            call_local(
-                &socket,
-                request(
-                    "diagnostics.get",
-                    actor,
-                    serde_json::json!({}),
-                    vec!["metrics:read"],
-                ),
-            )
-            .await?
         }
         Command::SystemProxy(command) => {
             let status = get_status(&socket, &actor, status).await?;
@@ -438,7 +602,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         }
         _ => unreachable!("normalized command"),
     };
-    print_response(&response, output, detailed)
+    print_response(&response, output, false)
 }
 
 fn confirm(action: &str, args: &EnrollmentMutationArgs) -> Result<(), CliError> {
@@ -765,10 +929,10 @@ fn now_unix_ms() -> u128 {
         .map_or(0, |duration| duration.as_millis())
 }
 
-fn write_json_file(path: &Path, value: &Value) -> Result<(), CliError> {
+fn write_json_file(path: &Path, value: &Value) -> std::io::Result<()> {
     let contents = serde_json::to_vec_pretty(value)?;
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -781,26 +945,51 @@ fn write_json_file(path: &Path, value: &Value) -> Result<(), CliError> {
     Ok(())
 }
 
+fn output_error(error: std::io::Error) -> Result<(), CliError> {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        Ok(())
+    } else {
+        Err(CliError::Config(format!("stdout: {error}")))
+    }
+}
+
 fn print_response(
     response: &ResponseEnvelope,
     output: Output,
     detailed: bool,
 ) -> Result<(), CliError> {
     match output {
-        Output::Json => println!("{}", serde_json::to_string_pretty(response)?),
-        Output::Yaml => print!("{}", serde_yaml::to_string(response)?),
+        Output::Json => writeln!(
+            std::io::stdout().lock(),
+            "{}",
+            serde_json::to_string_pretty(response)?
+        )
+        .or_else(output_error)?,
+        Output::Yaml => write!(
+            std::io::stdout().lock(),
+            "{}",
+            serde_yaml::to_string(response)?
+        )
+        .or_else(output_error)?,
         Output::Human if response.ok => {
             if let Some(result) = &response.result {
-                print_human(result, detailed);
+                print!("{}", view::human(result, detailed));
             } else {
                 println!("OK");
             }
         }
-        Output::Human => {}
+        Output::Human | Output::Wide | Output::Name => {}
     }
     if !response.ok {
         let error = response.error.as_ref().ok_or(CliError::InvalidResponse)?;
         let mut message = error.message.clone();
+        message.push_str(match error.code {
+            ErrorCode::NotFound => ". List available resources with get before retrying",
+            ErrorCode::CapabilityDenied => ". Check service access and the account permissions",
+            ErrorCode::UnsupportedOperation => ". Check the daemon version and selected role",
+            ErrorCode::GenerationConflict => ". Read the resource again before retrying",
+            _ => "",
+        });
         if error.code == ErrorCode::GenerationConflict {
             use std::fmt::Write as _;
             let _ = write!(
@@ -817,83 +1006,11 @@ fn print_response(
     Ok(())
 }
 
-fn display_value(value: Option<&Value>) -> String {
-    value.map_or_else(
-        || "-".to_owned(),
-        |value| match value {
-            Value::String(text) => text
-                .chars()
-                .take(160)
-                .flat_map(char::escape_default)
-                .collect(),
-            Value::Array(items) => format!("{} entries", items.len()),
-            Value::Object(_) | Value::Null => "-".to_owned(),
-            value => value.to_string(),
-        },
-    )
-}
-
-fn print_human(value: &Value, detailed: bool) {
-    if let Some(items) = value.get("items").and_then(Value::as_array) {
-        println!("INGRESS ID	EGRESS ID	STATE	GENERATION	LABELS");
-        for item in items {
-            let fields = ["ingress_id", "egress_id", "state", "generation"]
-                .map(|key| display_value(item.get(key)));
-            let labels = item
-                .get("administrator_labels")
-                .and_then(Value::as_object)
-                .map(|labels| {
-                    labels
-                        .iter()
-                        .take(8)
-                        .map(|(key, value)| format!("{key:?}={}", display_value(Some(value))))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            println!("{}	{labels}", fields.join("	"));
-        }
-        return;
-    }
-    let role = if value.get("authorization_generation").is_some() {
-        Some("Egress")
-    } else if value.get("configuration_generation").is_some() {
-        Some("Ingress")
-    } else {
-        None
-    };
-    if let Some(role) = role {
-        println!("Role: {role}");
-        if let Some(state) = value.pointer("/ingress/state") {
-            println!("State: {}", display_value(Some(state)));
-        }
-        if let Some(running) = value.pointer("/runtime/running").and_then(Value::as_bool) {
-            println!("State: {}", if running { "running" } else { "stopped" });
-        }
-        for (field, label) in [
-            ("active_paths", "Active Paths"),
-            ("active_sessions", "Active Sessions"),
-            ("restart_required", "Restart required"),
-        ] {
-            if let Some(entry) = value.get("runtime").and_then(|runtime| runtime.get(field)) {
-                println!("{label}: {}", display_value(Some(entry)));
-            }
-        }
-    }
-    if let Some(fields) = value.as_object() {
-        for (key, value) in fields {
-            if detailed || !value.is_object() {
-                println!("{}: {}", key.replace('_', " "), display_value(Some(value)));
-            }
-        }
-    }
-}
-
 fn run_keygen(args: KeygenArgs, output: Output) -> Result<(), CliError> {
     let key = write_identity(&args.identity_file)?;
     let document = serde_json::json!({"public_key": key});
     match output {
-        Output::Human => println!("{key}"),
+        Output::Human | Output::Name | Output::Wide => println!("{key}"),
         Output::Json => println!("{}", serde_json::to_string_pretty(&document)?),
         Output::Yaml => print!("{}", serde_yaml::to_string(&document)?),
     }
@@ -925,7 +1042,13 @@ async fn call_local(socket: &Path, request: RequestEnvelope) -> Result<ResponseE
     let id = request.request_id.clone();
     let response = tokio::time::timeout(Duration::from_secs(5), exchange(socket, request))
         .await
-        .map_err(|_| CliError::Timeout)??;
+        .unwrap_or(Err(CliError::Timeout))
+        .map_err(|e| {
+            CliError::Config(format!(
+                "{}: {e}. Check service state, endpoint permissions and pathchordctl config paths",
+                socket.display()
+            ))
+        })?;
     if response.request_id != id || response.api_version != pathchord_control::LOCAL_API_VERSION {
         return Err(CliError::InvalidResponse);
     }
@@ -1040,13 +1163,18 @@ mod tests {
     #[test]
     fn parses_diagnostic_export_file_independently_of_output_format() {
         let parse = |args: &[&str]| {
-            let cli = Cli::try_parse_from(["pathchordctl"].into_iter().chain(args.iter().copied()))
-                .unwrap();
+            let (cli, legacy) = reads::parse(
+                ["pathchordctl"]
+                    .into_iter()
+                    .chain(args.iter().copied())
+                    .map(Into::into),
+            );
+            assert!(legacy);
             let Command::ExportDiagnostics(export) = cli.command else {
                 panic!("expected export-diagnostics");
             };
             assert_eq!(export.file, Path::new("diagnostics.json"));
-            export.format
+            cli.output
         };
         assert!(matches!(
             parse(&["export-diagnostics", "--output", "diagnostics.json"]),

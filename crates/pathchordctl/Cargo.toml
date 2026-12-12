@@ -16,7 +16,7 @@ base64.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 pathchord-config = { path = "../pathchord-config" }
-pathchord-policy = { path = "../pathchord-policy" }
+pathchord-policy = { path = "../pathchord-policy", features = ["schema"] }
 serde_yaml.workspace = true
 noyalib = "=0.0.64"
 pathchord-control = { path = "../pathchord-control" }
@@ -24,9 +24,15 @@ pathchord-core = { path = "../pathchord-core" }
 orion.workspace = true
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs_unstable", "pem", "zeroize"] }
 serde_json.workspace = true
+schemars = "1.2.1"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "macros", "time"] }
 zeroize.workspace = true
+clap_complete = "4.6.7"
+unicode-width = "0.2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

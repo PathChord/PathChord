@@ -16,6 +16,7 @@ use crate::{
     ListenerDescriptor, NodeAdminPatch, PlatformProxyAdapter, RequestEnvelope, ResponseEnvelope,
     SubscriptionCacheSpec, SubscriptionRefreshSpec, SubscriptionSpec, SystemProxyPlatform,
 };
+use pathchord_control::{RUNTIME_RESOURCES, RuntimeResource};
 use pathchord_core::RequestId;
 use pathchord_policy::ListenerId;
 
@@ -248,17 +249,30 @@ impl LocalControlDispatcher {
             );
         }
 
+        if let Some(resource) = RUNTIME_RESOURCES
+            .iter()
+            .find(|r| r.list == request.operation || r.detail == request.operation)
+        {
+            if let Err(response) = self.require_capability(&request, resource.capability) {
+                return *response;
+            }
+            return match resource.kind {
+                "sessions" => self.dispatch_sessions(request, resource),
+                "listeners" => self.dispatch_listeners(request, resource),
+                "subscriptions" => self.dispatch_subscriptions(request, resource),
+                "paths" => self.dispatch_path_metrics(request, resource),
+                "streams" => self.dispatch_stream_metrics(request, resource),
+                _ => unreachable!("all registered Ingress resources are dispatched"),
+            };
+        }
+
         match request.operation.as_str() {
             "status.get" => self.dispatch_status(request),
             "nodes.list" => self.dispatch_nodes_list(request),
             "nodes.get" => self.dispatch_node_get(request),
             "nodes.patch_labels" => self.dispatch_node_patch(request, false),
             "nodes.patch_tags" => self.dispatch_node_patch(request, true),
-            "sessions.list" => self.dispatch_sessions_list(request),
-            "sessions.get" => self.dispatch_session_get(request),
             "connections.list" => self.dispatch_connections_list(request),
-            "listeners.list" => self.dispatch_listeners(request),
-            "subscriptions.list" => self.dispatch_subscriptions_list(request),
             "subscriptions.create" => self.dispatch_subscription_create(request),
             "subscriptions.delete" => self.dispatch_subscription_delete(request),
             "subscriptions.enable" => self.dispatch_subscription_enabled(request, true),
@@ -266,8 +280,6 @@ impl LocalControlDispatcher {
             "subscriptions.refresh" => self.dispatch_subscription_refresh(request),
             "metrics.snapshot" => self.dispatch_metrics_snapshot(request),
             "diagnostics.get" => self.dispatch_diagnostics(request),
-            "metrics.paths" => self.dispatch_path_metrics(request),
-            "metrics.streams" => self.dispatch_stream_metrics(request),
             "events.subscribe" => self.dispatch_events(request),
             "system_proxy.get" => self.dispatch_system_proxy_get(request),
             "system_proxy.enable" => self.dispatch_system_proxy_enable(request),
@@ -331,6 +343,24 @@ impl LocalControlDispatcher {
             }
             crate::control::RuntimeSnapshotState::Fresh => "down",
         };
+        let resolution_pending = self.protected_endpoints.resolution_pending();
+        let mut listeners_ready = Some(true);
+        for descriptor in self.service.listeners().values() {
+            match effective_listener_observation(
+                descriptor,
+                snapshot.listener_states.get(&descriptor.id),
+                resolution_pending,
+            )
+            .map(|observation| observation.state)
+            {
+                Some("available") => {}
+                Some("degraded" | "stopped") => {
+                    listeners_ready = Some(false);
+                    break;
+                }
+                _ => listeners_ready = None,
+            }
+        }
         let path_diagnostics = if request
             .actor
             .capabilities
@@ -349,7 +379,13 @@ impl LocalControlDispatcher {
             json!({
                 "ingress": {"state": "running", "uptime_seconds": self.service.uptime_seconds()},
                 "control_plane": {"state": if self.service.audit_degraded() {"degraded"} else {"running"}},
-                "runtime_snapshot": {"state": runtime_state, "generation": snapshot.generation, "data_plane": format!("{:?}", snapshot.data_plane_state).to_ascii_lowercase(), "listeners": format!("{:?}", snapshot.listener_state).to_ascii_lowercase()},
+                "runtime_snapshot": {
+                    "listeners_ready": listeners_ready,
+                    "state": runtime_state,
+                    "generation": snapshot.generation,
+                    "data_plane": format!("{:?}", snapshot.data_plane_state).to_ascii_lowercase(),
+                    "listeners": format!("{:?}", snapshot.listener_state).to_ascii_lowercase(),
+                },
                 "observations": {
                     "state": if snapshot.resource_limits.is_empty() {"running"} else {"degraded"},
                     "resource_limits": snapshot.resource_limits,
@@ -374,14 +410,16 @@ impl LocalControlDispatcher {
         )
     }
 
-    fn dispatch_listeners(&self, request: RequestEnvelope) -> ResponseEnvelope {
-        if let Err(response) = self.require_capability(&request, "listeners:read") {
-            return *response;
-        }
+    fn dispatch_listeners(
+        &self,
+        request: RequestEnvelope,
+        resource: &RuntimeResource,
+    ) -> ResponseEnvelope {
         let generation = self.service.snapshot().generation;
-        let query = match ListQuery::parse(
+        let query = match RuntimeQuery::parse(
+            &request.operation,
             &request.body,
-            "listeners",
+            resource,
             &["kind", "platform", "state"],
             &[
                 "id",
@@ -410,34 +448,20 @@ impl LocalControlDispatcher {
             .service
             .listeners()
             .into_values()
+            .filter(|descriptor| query.matches(descriptor.id.as_str(), None))
             .map(|descriptor| {
-                let observation = observations.listener_states.get(&descriptor.id);
-                let protection_degraded = crate::control::ListenerObservation {
-                    state: "degraded",
-                    reason: Some("protected_endpoint_resolution_pending"),
-                };
-                let observation = if resolution_pending
-                    && matches!(
-                        descriptor.kind,
-                        crate::ListenerKind::Tproxy
-                            | crate::ListenerKind::Redirect
-                            | crate::ListenerKind::Tun
-                    )
-                    && observation.is_some_and(|state| state.state == "available")
-                {
-                    Some(&protection_degraded)
-                } else {
-                    observation
-                };
-                listener_value(&descriptor, generation, observation)
+                let observation = effective_listener_observation(
+                    &descriptor,
+                    observations.listener_states.get(&descriptor.id),
+                    resolution_pending,
+                );
+                let mut value = listener_value(&descriptor, generation, observation);
+                value["freshness"] =
+                    json!(format!("{:?}", observations.listener_state).to_ascii_lowercase());
+                value
             })
             .collect();
-        let (items, next_page_token) = query.page(items);
-        Self::observed_success(
-            observations.generation,
-            request.request_id,
-            json!({"items": items, "next_page_token": next_page_token}),
-        )
+        query.respond(request.request_id, observations.generation, items)
     }
 
     fn dispatch_nodes_list(&self, request: RequestEnvelope) -> ResponseEnvelope {
@@ -897,13 +921,15 @@ impl LocalControlDispatcher {
         }
     }
 
-    fn dispatch_subscriptions_list(&self, request: RequestEnvelope) -> ResponseEnvelope {
-        if let Err(response) = self.require_capability(&request, "status:read") {
-            return *response;
-        }
-        let query = match ListQuery::parse(
+    fn dispatch_subscriptions(
+        &self,
+        request: RequestEnvelope,
+        resource: &RuntimeResource,
+    ) -> ResponseEnvelope {
+        let query = match RuntimeQuery::parse(
+            &request.operation,
             &request.body,
-            "subscriptions",
+            resource,
             &["state", "source_type", "enabled"],
             &[
                 "id",
@@ -932,6 +958,7 @@ impl LocalControlDispatcher {
         let items: Vec<_> = snapshot
             .subscriptions
             .values()
+            .filter(|subscription| query.matches(subscription.spec.id.as_str(), None))
             .map(|subscription| {
                 json!({
                     "id": subscription.spec.id.as_str(),
@@ -969,21 +996,18 @@ impl LocalControlDispatcher {
                 })
             })
             .collect();
-        let (items, next_page_token) = query.page(items);
-        Self::observed_success(
-            observations.generation,
-            request.request_id,
-            json!({"items": items, "next_page_token": next_page_token}),
-        )
+        query.respond(request.request_id, observations.generation, items)
     }
 
-    fn dispatch_sessions_list(&self, request: RequestEnvelope) -> ResponseEnvelope {
-        if let Err(response) = self.require_capability(&request, "status:read") {
-            return *response;
-        }
-        let query = match ListQuery::parse(
+    fn dispatch_sessions(
+        &self,
+        request: RequestEnvelope,
+        resource: &RuntimeResource,
+    ) -> ResponseEnvelope {
+        let query = match RuntimeQuery::parse(
+            &request.operation,
             &request.body,
-            "sessions",
+            resource,
             &["egress_id", "state", "admission_generation"],
             &[
                 "session_id",
@@ -1020,6 +1044,7 @@ impl LocalControlDispatcher {
         let items: Vec<_> = snapshot
             .sessions
             .values()
+            .filter(|session| query.matches(session.session_id, None))
             .map(|session| {
                 session_value(
                     session,
@@ -1029,51 +1054,7 @@ impl LocalControlDispatcher {
                 )
             })
             .collect();
-        let (items, next_page_token) = query.page(items);
-        Self::observed_success(
-            snapshot.generation,
-            request.request_id,
-            json!({"items": items, "next_page_token": next_page_token}),
-        )
-    }
-
-    fn dispatch_session_get(&self, request: RequestEnvelope) -> ResponseEnvelope {
-        if let Err(response) = self.require_capability(&request, "status:read") {
-            return *response;
-        }
-        let Some(session_id) = request.body.get("session_id").and_then(Value::as_str) else {
-            return self.failure(
-                request.request_id,
-                self.observed_generation(),
-                ErrorCode::ValidationFailed,
-                "session_id is required",
-                None,
-            );
-        };
-        let snapshot = self.service.observation_snapshot();
-        let Some(session) = snapshot
-            .sessions
-            .values()
-            .find(|session| session.session_id.to_string() == session_id)
-        else {
-            return self.failure(
-                request.request_id,
-                self.observed_generation(),
-                ErrorCode::NotFound,
-                "Session was not found",
-                None,
-            );
-        };
-        Self::observed_success(
-            snapshot.generation,
-            request.request_id,
-            session_value(
-                session,
-                snapshot.egress_runtime.get(&session.egress_id),
-                snapshot.generation,
-                snapshot.data_plane_state,
-            ),
-        )
+        query.respond(request.request_id, snapshot.generation, items)
     }
 
     fn dispatch_connections_list(&self, request: RequestEnvelope) -> ResponseEnvelope {
@@ -1443,13 +1424,15 @@ impl LocalControlDispatcher {
         )
     }
 
-    fn dispatch_path_metrics(&self, request: RequestEnvelope) -> ResponseEnvelope {
-        if let Err(response) = self.require_capability(&request, "metrics:read") {
-            return *response;
-        }
-        let query = match ListQuery::parse(
+    fn dispatch_path_metrics(
+        &self,
+        request: RequestEnvelope,
+        resource: &RuntimeResource,
+    ) -> ResponseEnvelope {
+        let query = match RuntimeQuery::parse(
+            &request.operation,
             &request.body,
-            "metrics.paths",
+            resource,
             &["session_id", "egress_id", "state"],
             &[
                 "path_id",
@@ -1487,6 +1470,7 @@ impl LocalControlDispatcher {
         let items: Vec<_> = snapshot
             .paths
             .values()
+            .filter(|path| query.matches(path.path_id, Some(path.session_id)))
             .map(|path| {
                 let mut row = json!({
                     "path_id": path.path_id.to_string(),
@@ -1535,21 +1519,18 @@ impl LocalControlDispatcher {
                 row
             })
             .collect();
-        let (items, next_page_token) = query.page(items);
-        Self::observed_success(
-            snapshot.generation,
-            request.request_id,
-            json!({"items": items, "next_page_token": next_page_token}),
-        )
+        query.respond(request.request_id, snapshot.generation, items)
     }
 
-    fn dispatch_stream_metrics(&self, request: RequestEnvelope) -> ResponseEnvelope {
-        if let Err(response) = self.require_capability(&request, "metrics:read") {
-            return *response;
-        }
-        let query = match ListQuery::parse(
+    fn dispatch_stream_metrics(
+        &self,
+        request: RequestEnvelope,
+        resource: &RuntimeResource,
+    ) -> ResponseEnvelope {
+        let query = match RuntimeQuery::parse(
+            &request.operation,
             &request.body,
-            "metrics.streams",
+            resource,
             &["session_id", "egress_id", "state"],
             &[
                 "stream_id",
@@ -1585,12 +1566,14 @@ impl LocalControlDispatcher {
             snapshot
                 .streams
                 .values()
+                .filter(|stream| query.matches(stream.stream_id, Some(stream.session_id)))
                 .map(|stream| {
                     json!({
                         "session_id": stream.session_id.to_string(),
                         "stream_id": stream.stream_id.to_string(),
                         "egress_id": snapshot.sessions.get(&stream.session_id).map(|session| &session.egress_id),
                         "generation": snapshot.generation,
+                        "freshness": format!("{:?}", snapshot.data_plane_state).to_ascii_lowercase(),
                         "state": format!("{:?}", stream.state).to_ascii_lowercase(),
                         "admitted_generation": stream.admitted_generation,
                         "direction_state": stream_direction_state(stream.state),
@@ -1618,12 +1601,7 @@ impl LocalControlDispatcher {
                 })
                 .collect()
         };
-        let (items, next_page_token) = query.page(items);
-        Self::observed_success(
-            snapshot.generation,
-            request.request_id,
-            json!({"items": items, "next_page_token": next_page_token}),
-        )
+        query.respond(request.request_id, snapshot.generation, items)
     }
 
     fn dispatch_events(&self, request: RequestEnvelope) -> ResponseEnvelope {
@@ -2198,6 +2176,27 @@ fn session_value(
     row
 }
 
+fn effective_listener_observation<'a>(
+    descriptor: &ListenerDescriptor,
+    observation: Option<&'a crate::control::ListenerObservation>,
+    resolution_pending: bool,
+) -> Option<&'a crate::control::ListenerObservation> {
+    if resolution_pending
+        && matches!(
+            descriptor.kind,
+            crate::ListenerKind::Tproxy | crate::ListenerKind::Redirect | crate::ListenerKind::Tun
+        )
+        && observation.is_some_and(|state| state.state == "available")
+    {
+        Some(&crate::control::ListenerObservation {
+            state: "degraded",
+            reason: Some("protected_endpoint_resolution_pending"),
+        })
+    } else {
+        observation
+    }
+}
+
 fn listener_value(
     descriptor: &ListenerDescriptor,
     generation: u64,
@@ -2260,6 +2259,92 @@ fn parse_string_map(
                 .ok_or_else(|| format!("{field} must be an object of string values"))
         })
         .collect()
+}
+
+// Select before building the row so detail lookup never walks pages or
+// serializes unrelated observations. Both modes share each resource renderer.
+enum RuntimeQuery<'a> {
+    List(ListQuery),
+    Detail {
+        id: &'a str,
+        session: Option<&'a str>,
+    },
+}
+
+impl<'a> RuntimeQuery<'a> {
+    fn parse(
+        operation: &str,
+        body: &'a Value,
+        resource: &RuntimeResource,
+        allowed_filters: &[&str],
+        allowed_sorts: &[&str],
+    ) -> Result<Self, String> {
+        if operation == resource.list {
+            let list_key = resource.list.strip_suffix(".list").unwrap_or(resource.list);
+            return ListQuery::parse(body, list_key, allowed_filters, allowed_sorts)
+                .map(Self::List);
+        }
+        let object = body.as_object().ok_or("expected an identity object")?;
+        let field = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| format!("{key} must be a nonempty string"))
+        };
+        let id = field(resource.id_key)?;
+        let session = resource
+            .session_scoped
+            .then(|| field("session_id"))
+            .transpose()?;
+        if object.len() != 1 + usize::from(resource.session_scoped) {
+            return Err("unexpected resource identity field".into());
+        }
+        Ok(Self::Detail { id, session })
+    }
+
+    fn matches(
+        &self,
+        key: impl std::fmt::Display,
+        owner: Option<pathchord_core::SessionId>,
+    ) -> bool {
+        match self {
+            Self::List(_) => true,
+            Self::Detail { id, session } => {
+                key.to_string() == *id
+                    && session.is_none_or(|session| {
+                        owner.is_some_and(|owner| owner.to_string() == session)
+                    })
+            }
+        }
+    }
+
+    fn respond(self, request_id: String, generation: u64, items: Vec<Value>) -> ResponseEnvelope {
+        let result = match self {
+            Self::List(query) => {
+                let (items, next_page_token) = query.page(items);
+                json!({"items": items, "next_page_token": next_page_token})
+            }
+            Self::Detail { .. } => {
+                let Some(item) = items.into_iter().next() else {
+                    return ResponseEnvelope::failure(
+                        request_id,
+                        GenerationExpectation {
+                            scope: "observation".into(),
+                            value: generation,
+                        },
+                        ErrorBody {
+                            code: ErrorCode::NotFound,
+                            message: "resource was not found".into(),
+                            details: None,
+                        },
+                    );
+                };
+                item
+            }
+        };
+        LocalControlDispatcher::observed_success(generation, request_id, result)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2967,6 +3052,118 @@ mod tests {
     }
 
     #[test]
+    fn runtime_queries_authorize_before_validating_and_require_exact_keys() {
+        let mut dispatcher = dispatcher(SystemProxyPlatform::Linux);
+        for resource in RUNTIME_RESOURCES {
+            let caps = [resource.capability];
+            for op in [resource.list, resource.detail] {
+                let denied = dispatcher.dispatch(request(op, &["nodes:read"], Value::Null));
+                assert!(denied.result.is_none());
+                assert_eq!(denied.error.unwrap().code, ErrorCode::CapabilityDenied);
+            }
+            for body in [
+                json!({"page_size":1001}),
+                json!({"filter":{"bogus":1}}),
+                json!({"page_token":"!"}),
+            ] {
+                let error = dispatcher
+                    .dispatch(request(resource.list, &caps, body))
+                    .error
+                    .unwrap();
+                assert_eq!(error.code, ErrorCode::ValidationFailed);
+            }
+            let mut key = json!({});
+            key[resource.id_key] = json!("missing");
+            if resource.session_scoped {
+                assert_eq!(
+                    dispatcher
+                        .dispatch(request(resource.detail, &caps, key.clone()))
+                        .error
+                        .unwrap()
+                        .code,
+                    ErrorCode::ValidationFailed
+                );
+                key["session_id"] = json!("absent");
+            }
+            assert_eq!(
+                dispatcher
+                    .dispatch(request(resource.detail, &caps, key.clone()))
+                    .error
+                    .unwrap()
+                    .code,
+                ErrorCode::NotFound
+            );
+            for invalid in [
+                json!({}),
+                json!({"extra":"unexpected"}),
+                json!({(resource.id_key):""}),
+                json!({(resource.id_key):2}),
+            ] {
+                let mut body = key.clone();
+                if invalid == json!({}) {
+                    body = invalid;
+                } else {
+                    body.as_object_mut()
+                        .unwrap()
+                        .extend(invalid.as_object().unwrap().clone());
+                }
+                assert_eq!(
+                    dispatcher
+                        .dispatch(request(resource.detail, &caps, body))
+                        .error
+                        .unwrap()
+                        .code,
+                    ErrorCode::ValidationFailed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn listeners_report_only_aggregate_readiness_to_status_readers() {
+        let mut dispatcher = dispatcher(SystemProxyPlatform::Linux);
+        let observations = dispatcher.service().observation_handle();
+        let mut ready = || {
+            let status = dispatcher
+                .dispatch(request("status.get", &["status:read"], json!({})))
+                .result
+                .unwrap();
+            assert!(status["runtime_snapshot"].get("listeners_ready").is_some());
+            status["runtime_snapshot"]["listeners_ready"].clone()
+        };
+        assert!(ready().is_null());
+        for name in ["local-http", "lan-tun"] {
+            observations
+                .apply_listener_event(crate::ListenerRuntimeEvent::ListenerStarted {
+                    listener_id: ListenerId::new(name),
+                    bind: None,
+                    interface: None,
+                    address: None,
+                    mtu: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(ready(), true);
+        observations
+            .apply_listener_event(crate::ListenerRuntimeEvent::ListenerStopped {
+                listener_id: ListenerId::new("lan-tun"),
+            })
+            .unwrap();
+        assert_eq!(ready(), false);
+        let listener = dispatcher
+            .dispatch(request(
+                "listeners.get",
+                &["listeners:read"],
+                json!({"id":"lan-tun"}),
+            ))
+            .result
+            .unwrap();
+        assert_eq!(listener["state"], "stopped");
+        assert_eq!(listener["authentication"], "disabled");
+        assert_eq!(listener["freshness"], "fresh");
+    }
+
+    #[test]
     fn status_and_listener_inventory_are_typed() {
         let mut dispatcher = dispatcher(SystemProxyPlatform::Windows);
         let status = dispatcher.dispatch(request("status.get", &["status:read"], json!({})));
@@ -2985,9 +3182,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn metrics_expose_path_quality_and_session_stream_fields() {
-        let mut dispatcher = dispatcher(SystemProxyPlatform::Linux);
+    fn with_session_and_path() -> LocalControlDispatcher {
+        let dispatcher = dispatcher(SystemProxyPlatform::Linux);
         let observations = dispatcher.service().observation_handle();
         let session_id = pathchord_core::SessionId::new(51);
         let path_id = pathchord_core::PathId::new(52);
@@ -3071,6 +3267,89 @@ mod tests {
                 }],
             )
             .unwrap();
+        dispatcher
+    }
+
+    #[test]
+    fn scoped_details_distinguish_reused_ids_and_do_not_scan_pages() {
+        let mut dispatcher = with_session_and_path();
+        let observations = dispatcher.service().observation_handle();
+        let snapshot = dispatcher.service().observation_snapshot();
+        let session = snapshot.sessions.values().next().unwrap();
+        let path = snapshot.paths.values().next().unwrap();
+        let repeated = (1..=101).map(pathchord_core::SessionId::new);
+        let sessions = repeated
+            .clone()
+            .map(|session_id| crate::SessionObservation {
+                session_id,
+                ..session.clone()
+            });
+        let paths = repeated.clone().map(|session_id| crate::PathObservation {
+            session_id,
+            ..path.clone()
+        });
+        let streams = repeated.map(|session_id| crate::StreamObservation {
+            session_id,
+            stream_id: pathchord_core::StreamId::new(53).unwrap(),
+            state: pathchord_core::StreamState::Open,
+            admitted_generation: None,
+            target_kind: "hostname",
+            target_port: 443,
+            target_display: "private.example:443".into(),
+            bytes_sent: 10,
+            bytes_received: 11,
+            bytes_acked: 9,
+            retransmissions: 1,
+            reorder_buffer_bytes: 2,
+            receive_window: 3,
+            opened_at_ms: 4,
+            closed_at_ms: None,
+            close_reason: None,
+        });
+        observations
+            .replace_data_plane_observations(BTreeMap::new(), sessions, paths, streams)
+            .unwrap();
+        for resource in RUNTIME_RESOURCES
+            .iter()
+            .filter(|r| matches!(r.kind, "sessions" | "paths" | "streams"))
+        {
+            let caps = [resource.capability];
+            let first = dispatcher
+                .dispatch(request(resource.list, &caps, json!({"sort":"state"})))
+                .result
+                .unwrap();
+            assert_eq!(first["items"].as_array().unwrap().len(), 100);
+            let second = dispatcher
+                .dispatch(request(
+                    resource.list,
+                    &caps,
+                    json!({"sort":"state","page_token":first["next_page_token"]}),
+                ))
+                .result
+                .unwrap();
+            assert_eq!(second["items"].as_array().unwrap().len(), 1);
+            assert!(second["next_page_token"].is_null());
+            let id = pathchord_core::SessionId::new(101).to_string();
+            let mut key = json!({"session_id":id});
+            if resource.session_scoped {
+                key[resource.id_key] = first["items"][0][resource.id_key].clone();
+            }
+            let detail = dispatcher
+                .dispatch(request(resource.detail, &caps, key))
+                .result
+                .unwrap();
+            assert_eq!(detail, second["items"][0]);
+            assert_eq!(detail["session_id"], id);
+            assert_eq!(detail["freshness"], "fresh");
+            assert!(!detail.to_string().contains("private.example"));
+        }
+    }
+
+    #[test]
+    fn metrics_expose_path_quality_and_session_stream_fields() {
+        let mut dispatcher = with_session_and_path();
+        let observations = dispatcher.service().observation_handle();
+        let session_id = pathchord_core::SessionId::new(51);
         let metrics =
             dispatcher.dispatch(request("metrics.snapshot", &["metrics:read"], json!({})));
         assert_eq!(
@@ -3866,6 +4145,15 @@ mod tests {
             result["items"][0]["source"]["url_redaction_reason"],
             "sensitive_source"
         );
+        let detail = dispatcher
+            .dispatch(request(
+                "subscriptions.get",
+                &["status:read"],
+                json!({"id":"private-provider"}),
+            ))
+            .result
+            .unwrap();
+        assert_eq!(detail, result["items"][0]);
         let serialized = result.to_string();
         assert!(!serialized.contains("token-in-path"));
         assert!(!serialized.contains("secret-query"));

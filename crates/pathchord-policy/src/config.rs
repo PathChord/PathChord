@@ -45,6 +45,7 @@ fn empty_map() -> BTreeMap<String, String> {
 }
 
 /// Kubernetes-compatible resource metadata used by all desired objects.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObjectMeta {
@@ -57,6 +58,7 @@ pub struct ObjectMeta {
     pub annotations: BTreeMap<String, String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Resource<T> {
@@ -75,6 +77,7 @@ struct ResourceList {
     items: Vec<Value>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EgressSpec {
@@ -90,10 +93,13 @@ pub struct EgressSpec {
     path_pool: EgressPathPoolSpec,
     #[serde(default)]
     admission: EgressAdmissionSpec,
+    #[cfg_attr(feature = "schema", schemars(required))]
     transit: Option<EgressTransitSpec>,
+    #[cfg_attr(feature = "schema", schemars(required))]
     traffic_policy_ref: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EgressEndpointSpec {
@@ -101,6 +107,7 @@ struct EgressEndpointSpec {
     port: u16,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EgressPathPoolSpec {
@@ -119,6 +126,7 @@ impl Default for EgressPathPoolSpec {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EgressAdmissionSpec {
@@ -133,6 +141,7 @@ where
     u32::deserialize(deserializer).map(Some)
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EgressTransitSpec {
@@ -142,6 +151,7 @@ struct EgressTransitSpec {
     reject: EgressTransitRejectSpec,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EgressTransitRejectSpec {
@@ -149,6 +159,7 @@ struct EgressTransitRejectSpec {
     tags: BTreeSet<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransitSourceSpec {
@@ -157,6 +168,7 @@ pub struct TransitSourceSpec {
     subscription_ref: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TransitProxySpec {
@@ -173,6 +185,7 @@ pub struct TransitProxySpec {
     options: crate::TransitOptions,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SubscriptionSourceSpec {
@@ -183,6 +196,7 @@ struct SubscriptionSourceSpec {
     user_agent: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RefreshSpec {
@@ -209,6 +223,7 @@ fn default_refresh_backoff() -> u64 {
     5
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CacheSpec {
@@ -225,6 +240,7 @@ fn default_weight() -> u32 {
     100
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FlowMatchSpec {
@@ -233,6 +249,7 @@ pub struct FlowMatchSpec {
     #[serde(default)]
     protocols: BTreeSet<FlowProtocol>,
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<String>"))]
     listener_refs: BTreeSet<ListenerId>,
     #[serde(default)]
     source_networks: Vec<String>,
@@ -294,6 +311,7 @@ fn qualified_match(value: Option<FlowMatchSpec>, namespace: &str) -> FlowMatch {
     matches
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SelectorSpec {
@@ -315,6 +333,7 @@ impl From<SelectorSpec> for Selector {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RequirementsSpec {
@@ -337,6 +356,7 @@ impl Default for RequirementsSpec {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EgressRuleSpec {
@@ -372,6 +392,7 @@ pub struct TransitRuleSpec {
     catch_all: bool,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProxyRuleSpec {
@@ -386,6 +407,7 @@ pub struct ProxyRuleSpec {
     catch_all: bool,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub enum ProxySelectSpec {
@@ -393,6 +415,7 @@ pub enum ProxySelectSpec {
     Selector(SelectorSpec),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum ReplicationSpec {
@@ -400,6 +423,7 @@ enum ReplicationSpec {
     Disabled,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrafficPolicySpec {
@@ -407,10 +431,12 @@ pub struct TrafficPolicySpec {
     scheduler: String,
     #[serde(default)]
     session_replication_budget_bps: u64,
+    #[cfg_attr(feature = "schema", schemars(skip))]
     class_replication_budget_bps: Option<u64>,
     #[serde(default = "default_replication")]
     retransmission_replication: ReplicationSpec,
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     classes: Option<BTreeMap<String, ClassSpec>>,
 }
 
@@ -429,6 +455,7 @@ fn default_replication() -> ReplicationSpec {
     ReplicationSpec::Disabled
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuthenticationSpec {
@@ -437,6 +464,7 @@ pub struct AuthenticationSpec {
     credentials_ref: Option<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListenerSpec {
@@ -474,6 +502,7 @@ pub struct ListenerSpec {
     process_metadata: Option<ProcessMetadataRequest>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 enum BindSpec {
@@ -481,6 +510,7 @@ enum BindSpec {
     Endpoint(Endpoint),
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 enum AuthenticationValue {
@@ -496,12 +526,14 @@ fn default_platform() -> String {
     "any".to_owned()
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DnsLocalSpec {
     servers: Vec<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DnsPolicySpec {
@@ -535,6 +567,7 @@ fn default_dns_max_inflight() -> Option<u64> {
     Some(1024)
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DnsSelectorSpec {
@@ -544,6 +577,7 @@ struct DnsSelectorSpec {
     servers: Vec<String>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DnsCacheSpec {
@@ -553,22 +587,26 @@ struct DnsCacheSpec {
     max_ttl_seconds: Option<u64>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FallbackPolicySpec {
     action: FallbackAction,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubscriptionSpec {
     #[serde(default = "default_enabled")]
     enabled: bool,
+    #[cfg_attr(feature = "schema", schemars(required))]
     source: Option<SubscriptionSourceSpec>,
     refresh: Option<RefreshSpec>,
     cache: Option<CacheSpec>,
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GeoDataDatabaseSpec {
@@ -579,6 +617,7 @@ fn default_enabled() -> bool {
     true
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KubeResource {
     IngressService(Resource<crate::IngressServiceSpec>),
@@ -590,10 +629,12 @@ pub enum KubeResource {
     GeoSiteDatabase(Resource<GeoDataDatabaseSpec>),
     GeoIpDatabase(Resource<GeoDataDatabaseSpec>),
     EgressRule(Resource<EgressRuleSpec>),
+    #[cfg_attr(feature = "schema", schemars(skip))]
     TransitRule(Resource<TransitRuleSpec>),
     ProxyRule(Resource<ProxyRuleSpec>),
     TrafficPolicy(Resource<TrafficPolicySpec>),
     Listener(Resource<ListenerSpec>),
+    #[cfg_attr(feature = "schema", schemars(rename = "DNSPolicy"))]
     DnsPolicy(Resource<DnsPolicySpec>),
     FallbackPolicy(Resource<FallbackPolicySpec>),
 }

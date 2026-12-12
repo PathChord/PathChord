@@ -11,11 +11,33 @@ use serde_json::{Value, json};
 
 use super::{Output, write_identity};
 
+mod declarative;
+mod schema;
+
+pub(super) fn plural(kind: &str) -> String {
+    let value = kind.to_ascii_lowercase();
+    if let Some(stem) = value.strip_suffix('y') {
+        format!("{stem}ies")
+    } else if value.ends_with('s') {
+        format!("{value}es")
+    } else {
+        format!("{value}s")
+    }
+}
+
+pub(super) fn kinds(role: Role) -> Vec<String> {
+    schema::kinds(role)
+}
+
+pub(super) fn explain(field: &str, role: Role, output: Output) -> Result<()> {
+    print(output, &schema::explain(field, role)?)
+}
+
 const MANAGED: &str = "managed.yaml";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum TargetRole {
+pub(super) enum TargetRole {
     Ingress,
     Egress,
 }
@@ -31,17 +53,23 @@ impl From<TargetRole> for Role {
 
 #[derive(Debug, Args)]
 pub(super) struct ConfigArgs {
-    /// Service role. Defaults to Ingress for inspection and editing.
-    #[arg(long, global = true, value_enum)]
-    role: Option<TargetRole>,
+    #[arg(skip)]
+    pub(super) role: Option<TargetRole>,
     #[command(subcommand)]
     command: ConfigCommand,
+}
+
+impl ConfigArgs {
+    pub(super) fn is_diff(&self) -> bool {
+        matches!(self.command, ConfigCommand::Diff { .. })
+    }
 }
 
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// Create a minimal role configuration and private directories.
     Init {
+        /// Initialize both roles in their separate default directories.
         #[arg(long)]
         both: bool,
         /// Explicitly generate missing identities without prompting.
@@ -54,15 +82,33 @@ enum ConfigCommand {
     Paths,
     /// Show effective settings and authored resources.
     View {
+        /// Include sensitive fields only in an interactive terminal.
         #[arg(long)]
         reveal_secrets: bool,
     },
-    /// Read a resource by kind and name.
-    Get(Selector),
-    /// Create a resource from a YAML manifest.
-    Create {
+    /// List authored resources or show one by KIND NAME or KIND/NAME.
+    Get(Query),
+    /// Compare complete resources with managed.yaml (0 unchanged, 1 changed, 2 error).
+    Diff {
+        /// YAML manifest path, or - for standard input.
         #[arg(short = 'f', long)]
         file: PathBuf,
+    },
+    /// Create or replace named managed resources without pruning unrelated ones.
+    Apply {
+        /// YAML manifest path, or - for standard input.
+        #[arg(short = 'f', long)]
+        file: PathBuf,
+        /// Validate and preview without writing files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Create a resource from a YAML manifest.
+    Create {
+        /// YAML manifest path, or - for standard input.
+        #[arg(short = 'f', long)]
+        file: PathBuf,
+        /// Validate and preview without writing files.
         #[arg(long)]
         dry_run: bool,
     },
@@ -70,8 +116,10 @@ enum ConfigCommand {
     Patch {
         #[command(flatten)]
         selector: Selector,
+        /// YAML manifest path, or - for standard input.
         #[arg(short = 'f', long)]
         file: PathBuf,
+        /// Validate and preview without writing files.
         #[arg(long)]
         dry_run: bool,
     },
@@ -79,24 +127,43 @@ enum ConfigCommand {
     Delete {
         #[command(flatten)]
         selector: Selector,
+        /// Validate and preview without writing files.
         #[arg(long)]
         dry_run: bool,
     },
     /// Move resources from a hand-authored YAML file into managed.yaml.
     Adopt {
+        /// Resource in KIND/NAME form.
         #[arg(required_unless_present = "all_from", conflicts_with = "all_from")]
         resource: Option<String>,
+        /// Namespace of the selected resource.
         #[arg(long, default_value = "default")]
         namespace: String,
+        /// Adopt all resources from this file.
         #[arg(long)]
         all_from: Option<PathBuf>,
     },
 }
 
 #[derive(Debug, Args)]
+struct Query {
+    /// Resource kind or KIND/NAME.
+    resource: String,
+    /// Exact resource name, when using KIND NAME.
+    name: Option<String>,
+    /// Namespace to inspect (defaults to default).
+    #[arg(short = 'n', long)]
+    namespace: Option<String>,
+    /// List every namespace.
+    #[arg(short = 'A', long, conflicts_with_all = ["namespace", "name"])]
+    all_namespaces: bool,
+}
+
+#[derive(Debug, Args)]
 struct Selector {
     /// Resource in KIND/NAME form.
     resource: String,
+    /// Namespace of the selected resource.
     #[arg(short = 'n', long, default_value = "default")]
     namespace: String,
 }
@@ -123,7 +190,12 @@ pub(super) async fn run(
     file: Option<&Path>,
     directory: Option<&Path>,
     socket: Option<&Path>,
-) -> Result<()> {
+    no_headers: bool,
+) -> Result<bool> {
+    let list_format = no_headers || matches!(output, Output::Name | Output::Wide);
+    if list_format && !matches!(args.command, ConfigCommand::Get(_)) {
+        return Err("table options and name output require a config get list".into());
+    }
     if let ConfigCommand::Init {
         both,
         generate_identity,
@@ -153,14 +225,41 @@ pub(super) async fn run(
             let selection = SelectedSource::resolve(&layout, file, directory)?;
             initialized.push(init(role, &layout, &selection, generate_identity).await?);
         }
-        return print(
+        print(
             output,
             &json!({"development": both, "initialized": initialized}),
-        );
+        )?;
+        return Ok(false);
     }
     let role = args.role.map_or(Role::Ingress, Role::from);
     let layout = RoleLayout::current(role)?;
     let selection = SelectedSource::resolve(&layout, file, directory)?;
+    if let ConfigCommand::Get(query) = &args.command {
+        let (kind, name) = super::split_selector(&query.resource, query.name.as_deref())?;
+        let kind = schema::resolve_kind(&kind, role)?;
+        if name.as_deref().is_some_and(|value| value.contains('/')) {
+            return Err("expected KIND NAME or KIND/NAME".into());
+        }
+        if name.is_some() && (query.all_namespaces || list_format) {
+            return Err("a named resource cannot use list options".into());
+        }
+        if no_headers && !matches!(output, Output::Human | Output::Wide) {
+            return Err("--no-headers requires table output".into());
+        }
+        let source = selection.bind().await?;
+        let loaded = source.load().await?;
+        validate(role, &source, &loaded.documents)?;
+        get(
+            &loaded,
+            &source,
+            &kind,
+            name.as_deref(),
+            query,
+            output,
+            no_headers,
+        )?;
+        return Ok(false);
+    }
     let source = selection.bind().await?;
     match args.command {
         ConfigCommand::Validate => {
@@ -220,22 +319,94 @@ pub(super) async fn run(
                 &paths(role, &layout, &selection, &source, &loaded, socket)?,
             )
         }
-        ConfigCommand::Get(selector) => {
-            let loaded = source.load().await?;
-            validate(role, &source, &loaded.documents)?;
-            for (file, text) in loaded.files.iter().zip(&loaded.documents) {
-                if let Some(mut resource) = resources(text)?
-                    .into_iter()
-                    .find(|resource| selector.matches(resource))
-                {
-                    redact(&mut resource);
-                    return print(output, &json!({"resource": resource, "source": file}));
-                }
+        command => return edit(role, &source, command, output).await,
+    }?;
+    Ok(false)
+}
+
+fn get(
+    loaded: &ConfigurationDocuments,
+    source: &ConfigurationSource,
+    kind: &str,
+    name: Option<&str>,
+    query: &Query,
+    output: Output,
+    no_headers: bool,
+) -> Result<()> {
+    let namespace = query.namespace.as_deref().unwrap_or("default");
+    let mut items = Vec::new();
+    for (file, text) in loaded.files.iter().zip(&loaded.documents) {
+        for mut resource in resources(text)? {
+            let (resource_kind, ns, resource_name) = declarative::identity(&resource)?;
+            if resource_kind != kind
+                || (!query.all_namespaces && ns != namespace)
+                || name.is_some_and(|name| name != resource_name)
+            {
+                continue;
             }
-            Err("resource not found".into())
+            if name.is_some() {
+                redact(&mut resource);
+                return print(output, &json!({"resource": resource, "source": file}));
+            }
+            items.push((ns.to_owned(), resource_name.to_owned(), file));
         }
-        command => edit(role, &source, command, output).await,
     }
+    if let Some(name) = name {
+        return Err(format!("{kind}/{name} not found in namespace {namespace:?}. Try pathchordctl config get {kind} -A").into());
+    }
+    items.sort();
+    if matches!(output, Output::Json | Output::Yaml) {
+        let items = items
+            .iter()
+            .map(|(ns, name, file)| json!({"kind":kind,"namespace":ns,"name":name,"source":file}))
+            .collect::<Vec<_>>();
+        return print(output, &json!({"items":items}));
+    }
+    if matches!(output, Output::Name) {
+        for (_, name, _) in items {
+            println!("{kind}/{name}");
+        }
+        return Ok(());
+    }
+    if items.is_empty() && !no_headers {
+        println!("No {} found.", plural(kind));
+        return Ok(());
+    }
+    let wide = matches!(output, Output::Wide);
+    let mut lines = Vec::new();
+    if !no_headers {
+        let mut header = vec![
+            "NAMESPACE".into(),
+            "KIND".into(),
+            "NAME".into(),
+            "SOURCE".into(),
+        ];
+        if wide {
+            header.push("OWNERSHIP".into());
+        }
+        lines.push(header);
+    }
+    for (ns, name, file) in items {
+        let mut row = vec![
+            super::display_value(Some(&json!(ns))),
+            kind.into(),
+            name,
+            super::display_value(Some(&json!(file))),
+        ];
+        if wide {
+            row.push(
+                if source.is_directory() && *file == source.path().join(MANAGED) {
+                    "managed"
+                } else {
+                    "authored"
+                }
+                .into(),
+            );
+        }
+        lines.push(row);
+    }
+    print!("{}", super::view::format_table(lines, no_headers));
+    Ok(())
 }
 
 fn validation_diagnostic(error: &(dyn std::error::Error + 'static)) -> (&'static str, String) {
@@ -497,7 +668,7 @@ async fn edit(
     source: &ConfigurationSource,
     command: ConfigCommand,
     output: Output,
-) -> Result<()> {
+) -> Result<bool> {
     if !source.is_directory() {
         return Err("resource edits require a configuration directory; migrate the single-file source to a directory first".into());
     }
@@ -514,7 +685,20 @@ async fn edit(
         .map(|index| before.documents[index].clone());
     let mut managed = resources(managed_before.as_deref().unwrap_or_default())?;
     let mut extra = None;
+    let diff = matches!(command, ConfigCommand::Diff { .. });
+    let dry_apply = matches!(command, ConfigCommand::Apply { dry_run: true, .. });
+    let mut preview = None;
     let dry_run = match command {
+        ConfigCommand::Diff { file } | ConfigCommand::Apply { file, .. } => {
+            let desired = resources(&read_manifest(&file)?)?;
+            preview = Some(declarative::plan(
+                &before,
+                &managed_path,
+                &mut managed,
+                desired,
+            )?);
+            diff || dry_apply
+        }
         ConfigCommand::Create { file, dry_run } => {
             managed.extend(resources(&read_manifest(&file)?)?);
             dry_run
@@ -612,6 +796,7 @@ async fn edit(
         }
         _ => unreachable!("mutating configuration command"),
     };
+    let changed = preview.as_ref().is_none_or(|changes| !changes.is_empty());
     let mut changes = vec![ResourceChange {
         path: MANAGED.into(),
         before: managed_before,
@@ -636,31 +821,50 @@ async fn edit(
     {
         return Err("candidate exceeds configuration source limits".into());
     }
-    let next = validate(role, source, &candidate)?;
+    let next = validate(role, source, &candidate).map_err(|error| {
+        let (code, message) = validation_diagnostic(error.as_ref());
+        format!("{code} in {}: {message}", source.path().display())
+    })?;
     if changes.len() > 1
         && (!confirm("Candidate validated. Proceed with adoption?")?
             || !confirm("Remove the previewed resources from the source YAML?")?)
     {
         return Err("adoption cancelled".into());
     }
-    if !dry_run {
-        let transaction = SourceTransaction::begin(source.path().to_owned()).await?;
-        let current = load_for_edit(source).await?;
-        if current.files != before.files || current.documents != before.documents {
-            return Err("configuration changed during editing; run the command again".into());
-        }
-        validate(role, source, &candidate)?;
-        transaction.commit(&changes)?;
+    if !dry_run && changed {
+        publish(role, source, &before, &candidate, &changes).await?;
     }
     let activation = match (original, next) {
+        _ if !changed => "configuration unchanged",
         (Some(original), Some(next)) if original == next => "configuration unchanged",
         (Some(original), Some(next)) if !original.requires_restart(&next) => "eligible for reload",
         _ => "restart required",
     };
-    print(
-        output,
-        &json!({"written": !dry_run, "path": managed_path, "activation": activation}),
-    )
+    let mut report =
+        json!({"written": !dry_run && changed, "path": managed_path, "activation": activation});
+    if let Some(preview) = preview {
+        report["changed"] = json!(changed);
+        report["changes"] = Value::Array(preview);
+    }
+    print(output, &report)?;
+    Ok(diff && changed)
+}
+
+async fn publish(
+    role: Role,
+    source: &ConfigurationSource,
+    before: &ConfigurationDocuments,
+    candidate: &[String],
+    changes: &[ResourceChange],
+) -> Result<()> {
+    let transaction = SourceTransaction::begin(source.path().to_owned()).await?;
+    let current = load_for_edit(source).await?;
+    if current.files != before.files || current.documents != before.documents {
+        return Err("configuration changed during editing; run the command again".into());
+    }
+    validate(role, source, candidate)?;
+    transaction.commit(changes)?;
+    Ok(())
 }
 
 async fn load_for_edit(source: &ConfigurationSource) -> Result<ConfigurationDocuments> {
@@ -773,23 +977,26 @@ fn confirm(prompt: &str) -> Result<bool> {
     ))
 }
 
+fn sensitive_field(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "password",
+        "secret",
+        "token",
+        "privatekey",
+        "authorization",
+        "cookie",
+    ]
+    .iter()
+    .any(|secret| key.contains(secret))
+        || matches!(key.as_str(), "url" | "headers" | "headervalues")
+}
+
 fn redact(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             for (key, value) in fields {
-                let key = key.to_ascii_lowercase();
-                if [
-                    "password",
-                    "secret",
-                    "token",
-                    "privatekey",
-                    "authorization",
-                    "cookie",
-                ]
-                .iter()
-                .any(|secret| key.contains(secret))
-                    || matches!(key.as_str(), "url" | "headers")
-                {
+                if sensitive_field(key) {
                     *value = json!("[redacted]");
                 } else {
                     redact(value);
@@ -806,6 +1013,7 @@ fn print(output: Output, value: &Value) -> Result<()> {
         Output::Json => println!("{}", serde_json::to_string_pretty(value)?),
         Output::Yaml => print!("{}", serde_yaml::to_string(value)?),
         Output::Human => print_fields(value, 0),
+        Output::Name | Output::Wide => return Err("name and wide require a resource list".into()),
     }
     Ok(())
 }
@@ -844,6 +1052,47 @@ fn print_fields(value: &Value, indent: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn publication_rechecks_all_files_and_leaves_no_partial_writes_on_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "pc-publish-{}",
+            super::super::request_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let source = ConfigurationSource::bind(root.clone()).await.unwrap();
+        let original =
+            "apiVersion: pathchord.io/v1\nkind: EgressService\nmetadata: {name: exit}\nspec: {}\n";
+        let candidate = original.replace("exit", "new");
+        let changes = [ResourceChange {
+            path: MANAGED.into(),
+            before: Some(original.to_owned()),
+            after: candidate.clone(),
+        }];
+        std::fs::write(root.join(MANAGED), original).unwrap();
+        let before = source.load().await.unwrap();
+        let files = [candidate];
+        std::fs::write(root.join("concurrent.yaml"), "# added by another writer").unwrap();
+        let error = publish(Role::Egress, &source, &before, &files, &changes)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("configuration changed"));
+        std::fs::remove_file(root.join("concurrent.yaml")).unwrap();
+        // Fail acquisition of the publication lock even when running as root.
+        let lock = root.join(".pathchord-lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert!(
+            publish(Role::Egress, &source, &before, &files, &changes)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(MANAGED)).unwrap(),
+            original
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn initialization_preserves_the_identity_and_manifest_on_reentry() {

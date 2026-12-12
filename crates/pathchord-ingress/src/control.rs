@@ -685,7 +685,7 @@ pub struct ObservationSnapshot {
     pub nodes: BTreeMap<NodeId, NodeObservation>,
     pub sessions: BTreeMap<SessionId, SessionObservation>,
     pub streams: BTreeMap<(SessionId, StreamId), StreamObservation>,
-    pub paths: BTreeMap<PathId, PathObservation>,
+    pub paths: BTreeMap<(SessionId, PathId), PathObservation>,
     pub connections: BTreeMap<String, ConnectionObservation>,
 }
 
@@ -715,7 +715,7 @@ struct SharedObservationState {
     nodes: BTreeMap<NodeId, NodeObservation>,
     sessions: BTreeMap<SessionId, SessionObservation>,
     streams: BTreeMap<(SessionId, StreamId), StreamObservation>,
-    paths: BTreeMap<PathId, PathObservation>,
+    paths: BTreeMap<(SessionId, PathId), PathObservation>,
     connections: BTreeMap<String, ConnectionObservation>,
     closed_connection_ids: VecDeque<String>,
     resource_limits: BTreeSet<&'static str>,
@@ -926,7 +926,10 @@ impl IngressObservationHandle {
             .into_iter()
             .map(|session| (session.session_id, session))
             .collect();
-        let paths: BTreeMap<_, _> = paths.into_iter().map(|path| (path.path_id, path)).collect();
+        let paths: BTreeMap<_, _> = paths
+            .into_iter()
+            .map(|path| ((path.session_id, path.path_id), path))
+            .collect();
         if sessions.len() > MAX_CONNECTION_OBSERVATIONS || paths.len() > MAX_CONNECTION_OBSERVATIONS
         {
             return Err(ControlError::ResourceLimit {
@@ -979,8 +982,10 @@ impl IngressObservationHandle {
             .into_iter()
             .map(|session| (session.session_id, session))
             .collect();
-        let mut paths: BTreeMap<_, _> =
-            paths.into_iter().map(|path| (path.path_id, path)).collect();
+        let mut paths: BTreeMap<_, _> = paths
+            .into_iter()
+            .map(|path| ((path.session_id, path.path_id), path))
+            .collect();
         let mut streams: BTreeMap<_, _> = streams
             .into_iter()
             .map(|stream| ((stream.session_id, stream.stream_id), stream))
@@ -1372,7 +1377,7 @@ impl SharedObservationState {
     fn publish_sessions_and_paths(
         &mut self,
         sessions: BTreeMap<SessionId, SessionObservation>,
-        paths: BTreeMap<PathId, PathObservation>,
+        paths: BTreeMap<(SessionId, PathId), PathObservation>,
     ) {
         let previous_sessions = std::mem::take(&mut self.sessions);
         let previous_paths = std::mem::take(&mut self.paths);
@@ -1425,9 +1430,9 @@ impl SharedObservationState {
                 queue_observation_event(
                     self,
                     ControlEventKind::PathChanged,
-                    id.to_string(),
+                    id.1.to_string(),
                     json!({
-                        "path_id": id.to_string(),
+                        "path_id": id.1.to_string(),
                         "session_id": path.session_id.to_string(),
                         "egress_id": path.egress_id,
                         "transit_proxy_id": path.transit_proxy_id,
@@ -1453,8 +1458,8 @@ impl SharedObservationState {
             queue_observation_event(
                 self,
                 ControlEventKind::PathChanged,
-                id.to_string(),
-                json!({"path_id": id.to_string(), "state": "removed"}),
+                id.1.to_string(),
+                json!({"session_id": id.0.to_string(), "path_id": id.1.to_string(), "state": "removed"}),
             );
         }
         self.runtime.sessions = sessions.len() as u64;
@@ -4372,7 +4377,10 @@ mod tests {
         let idle = service.observation_snapshot();
         assert_eq!(idle.generation, snapshot.generation + 1);
         assert_eq!(idle.runtime_state, RuntimeSnapshotState::Fresh);
-        let path = snapshot.paths.get(&path_id).expect("path observation");
+        let path = snapshot
+            .paths
+            .get(&(session_id, path_id))
+            .expect("path observation");
         assert_eq!(path.rtt_ms, Some(12));
         assert_eq!(path.jitter_ms, Some(3));
         assert_eq!(path.loss_ppm, Some(4_000));
