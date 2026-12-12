@@ -10,7 +10,7 @@ this snapshot records evidence rather than a second implementation plan.
 
 ## TLS-only Paths and reliable Session delivery
 
-The [Session delivery and Path selection change](changes/harden-session-delivery-and-path-selection/)
+The [Session delivery and Path selection change](changes/archive/2026-12-12-harden-session-delivery-and-path-selection/)
 removes the Noise wire profile and its crate. Both daemons use TLS 1.3 and
 frame version 2. The CLI generates tagged ML-DSA-65 identities and reports
 the public-key fingerprint. The configuration API remains `pathchord.io/v1`.
@@ -46,7 +46,7 @@ received 134, 133 and 133 out of 400 dispatches. Sharing each relationship's
 weight changed the allocation to 100, 100 and 200. When a sibling was
 excluded, drained or failed, the two remaining usable Paths split 200 each.
 The deterministic link model and loopback measurements are recorded in the
-[scheduling comparison](changes/harden-session-delivery-and-path-selection/research/2026-12-12-scheduling.md).
+[scheduling comparison](changes/archive/2026-12-12-harden-session-delivery-and-path-selection/research/2026-12-12-scheduling.md).
 
 On Linux, the role binaries passed HTTP forwarding and SOCKS5 UDP echo.
 The local reliability fixture replaced all three original Paths under a
@@ -78,7 +78,7 @@ role isolation and all 11 documented configuration examples passed. The
 local Docker monitoring smoke verified the scrape, missing-target alert and
 Grafana provisioning with the gateway bound to the Docker bridge.
 
-The [runtime lifecycle change](changes/repair-runtime-lifecycle-and-publication/)
+The [runtime lifecycle change](changes/archive/2026-12-12-repair-runtime-lifecycle-and-publication/)
 gates Egress payload on the opener's first window, carries target resets to
 the client socket, and retires emission intervals using terminal confirmation
 and the bounded control window. The 4,096-entry cumulative Stream cutoff has

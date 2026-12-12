@@ -13,7 +13,7 @@ Run from the workspace root.
 cargo test --locked -p pathchord-e2e --test scheduler_baseline -- --nocapture
 ```
 
-The [fixture](../../../../crates/pathchord-e2e/tests/scheduler_baseline.rs)
+The [fixture](../../../../../crates/pathchord-e2e/tests/scheduler_baseline.rs)
 sends 1,024 frames of 16 KiB under a 4 MiB credit limit. Each queue serves
 100 Mbit/s. A single Path uses the first queue. Standby switches halfway
 through the transfer without overlapping the two serialization intervals.
@@ -40,7 +40,7 @@ workload and do not introduce additional public scheduling modes.
 cargo test --locked -p pathchord-e2e --test pathchord_tcp loopback_worker_matrix -- --ignored --nocapture
 ```
 
-The [manual test](../../../../crates/pathchord-e2e/tests/support/worker_benchmark.rs)
+The [manual test](../../../../../crates/pathchord-e2e/tests/support/worker_benchmark.rs)
 keeps eight concurrent Streams on one or four Sessions, with one direct Path
 per Session. It checks every 4 KiB echo, discards eight warmup exchanges per
 Stream and records 128 timed exchanges per Stream. The echo target runs on
