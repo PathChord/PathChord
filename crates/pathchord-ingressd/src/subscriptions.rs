@@ -648,6 +648,9 @@ mod tests {
         let mut worker = fixture(&dir).await;
         let config = &mut worker.configs[0];
         config.cache = None;
+        // Mirror startup: install the effective graph before the first tick,
+        // including the absence of a cache path for this source.
+        worker.manager.reconcile(std::slice::from_ref(config));
         let owner = ControlSubscriptionId::new(config.id.as_str()).unwrap();
         let old = NodeId::new("provider-old").unwrap();
         let store = Arc::new(IngressControlStore::open(dir.join("control.sqlite")).unwrap());
@@ -694,6 +697,10 @@ mod tests {
         let current = worker.manager.snapshot().nodes.keys().next().unwrap();
         let current = NodeId::new(current.as_str()).unwrap();
         let mut reopened = IngressControlService::open(store).unwrap();
+        assert_eq!(
+            reopened.current_snapshot().subscriptions[&owner].revision,
+            2
+        );
         assert_eq!(reopened.current_snapshot().nodes.len(), MAX_NODE_COUNT);
         assert!(reopened.node_admin(&old).is_none());
         assert_eq!(

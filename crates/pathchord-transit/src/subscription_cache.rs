@@ -1,6 +1,7 @@
 //! A short-lived undo record in the configured private cache bridges file
 //! replacement and the owner's SQLite transaction. The ordinary on-disk format
 //! before and after a refresh remains the normalized cache envelope.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use pathchord_policy::SubscriptionId;
@@ -28,14 +29,15 @@ impl PreparedCache {
     pub async fn install(
         &self,
         prior_commit: Option<&str>,
-        active: impl Fn(&SubscriptionId) -> bool,
+        cache_paths: &BTreeMap<SubscriptionId, PathBuf>,
     ) -> Result<String, SubscriptionError> {
-        let previous = match read_committed(&self.path, &self.owner, prior_commit).await {
-            Ok(previous) => previous,
-            // A corrupt or oversized cache cannot supply a last-good snapshot.
-            Err(SubscriptionError::InvalidCache) => None,
-            Err(error) => return Err(error),
-        };
+        let previous =
+            match resolve_record(&self.path, &self.owner, prior_commit, Some(cache_paths)).await {
+                Ok(previous) => previous,
+                // A corrupt or oversized cache cannot supply a last-good snapshot.
+                Err(SubscriptionError::InvalidCache) => None,
+                Err(error) => return Err(error),
+            };
         // An absolute path can still alias a relative name after resolution.
         // Protect a live owner's compacted file just as we protect its journal.
         #[derive(serde::Deserialize)]
@@ -45,7 +47,8 @@ impl PreparedCache {
         if let Some(contents) = &previous
             && let Ok(owner) = serde_json::from_slice::<CacheOwner>(contents)
             && owner.subscription_id != self.owner
-            && active(&owner.subscription_id)
+            && let Some(current) = cache_paths.get(&owner.subscription_id)
+            && same_cache_file(&self.path, current).await?
         {
             return Err(SubscriptionError::InvalidCachePath);
         }
@@ -68,6 +71,23 @@ impl PreparedCache {
         atomic_write(&self.path, record).await?;
         Ok(format!("{:032x}", self.id))
     }
+}
+
+// The previous owner may have moved its cache to a new, not-yet-created
+// file. Resolve existing parent-directory aliases before allowing replacement.
+async fn same_cache_file(path: &Path, current: &Path) -> Result<bool, SubscriptionError> {
+    if path == current {
+        return Ok(true);
+    }
+    let current = match tokio::fs::canonicalize(current).await {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(SubscriptionError::CacheIo),
+    };
+    Ok(tokio::fs::canonicalize(path)
+        .await
+        .map_err(|_| SubscriptionError::CacheIo)?
+        == current)
 }
 
 async fn read_file(path: &Path) -> Result<Option<Vec<u8>>, SubscriptionError> {
@@ -103,6 +123,15 @@ pub(super) async fn read_committed(
     owner: &SubscriptionId,
     committed: Option<&str>,
 ) -> Result<Option<Vec<u8>>, SubscriptionError> {
+    resolve_record(path, owner, committed, None).await
+}
+
+async fn resolve_record(
+    path: &Path,
+    owner: &SubscriptionId,
+    committed: Option<&str>,
+    installing: Option<&BTreeMap<SubscriptionId, PathBuf>>,
+) -> Result<Option<Vec<u8>>, SubscriptionError> {
     let Some(contents) = read_file(path).await? else {
         return Ok(None);
     };
@@ -117,8 +146,21 @@ pub(super) async fn read_committed(
     }
     // Two configured sources can point at the same path. Only the owner of
     // an interrupted refresh has the receipt needed to compact its record.
-    if contents[MAGIC.len()..OWNER_END] != Sha256::digest(owner.as_str().as_bytes())[..] {
-        return Err(SubscriptionError::CacheIo);
+    let previous_owner = &contents[MAGIC.len()..OWNER_END];
+    if previous_owner != &Sha256::digest(owner.as_str().as_bytes())[..] {
+        // Never recover or compact a foreign transaction. A fresh publication
+        // may replace an abandoned journal only after its owner moved away.
+        let Some(paths) = installing else {
+            return Err(SubscriptionError::CacheIo);
+        };
+        for (id, current) in paths {
+            if previous_owner == &Sha256::digest(id.as_str().as_bytes())[..]
+                && same_cache_file(path, current).await?
+            {
+                return Err(SubscriptionError::InvalidCachePath);
+            }
+        }
+        return Ok(None);
     }
     let id = u128::from_be_bytes(
         contents[OWNER_END..ID_END]

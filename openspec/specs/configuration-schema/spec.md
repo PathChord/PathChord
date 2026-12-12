@@ -812,7 +812,10 @@ Each subscription MUST have exclusive use of its configured cache file.
 Validation rejects duplicate cache paths across declarations and control
 overrides, including paths differing only by redundant separators or `.`
 components. If a file alias is detected during refresh, the refresh MUST
-fail without overwriting another active subscription's cache.
+fail without overwriting another active subscription's cache. Neither a snapshot
+nor an interrupted transaction reserves the file after its owner moves
+to another path or removes its cache. The new owner can replace it after a
+successful refresh but cannot restore the previous owner's nodes.
 
 Refresh validates the document and each node before publication. Invalid or
 unsupported nodes remain visible and unselectable alongside valid nodes; a

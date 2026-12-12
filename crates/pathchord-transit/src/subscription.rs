@@ -875,6 +875,8 @@ pub struct SubscriptionManager {
     snapshot: DynamicTransitSnapshot,
     node_inventory: Option<(usize, BTreeSet<TransitProxyId>)>,
     current_sources: BTreeMap<SubscriptionId, String>,
+    // File ownership follows configuration, independently of source identity.
+    cache_paths: BTreeMap<SubscriptionId, PathBuf>,
     pending_nodes: BTreeMap<SubscriptionId, PendingSubscriptionNodes>,
 }
 
@@ -904,6 +906,7 @@ impl SubscriptionManager {
             snapshot: DynamicTransitSnapshot::default(),
             node_inventory: None,
             current_sources: BTreeMap::new(),
+            cache_paths: BTreeMap::new(),
             pending_nodes: BTreeMap::new(),
         }
     }
@@ -923,6 +926,7 @@ impl SubscriptionManager {
             snapshot: DynamicTransitSnapshot::default(),
             node_inventory: None,
             current_sources: BTreeMap::new(),
+            cache_paths: BTreeMap::new(),
             pending_nodes: BTreeMap::new(),
         }
     }
@@ -1064,7 +1068,7 @@ impl SubscriptionManager {
             };
         }
         let fingerprint = subscription_source_fingerprint(config);
-        self.set_current_source(&config.id, &fingerprint);
+        self.set_current_source(config, &fingerprint);
         match self.prepare_refresh(config, 0).await {
             Ok(prepared) => self.commit_prepared_refresh(prepared, 0).await,
             Err(outcome) => outcome,
@@ -1262,6 +1266,7 @@ impl SubscriptionManager {
         } = prepared;
         if captured_control_generation != current_control_generation
             || self.current_sources.get(&config.id) != Some(&source_fingerprint)
+            || self.cache_paths.get(&config.id) != staged_cache.as_ref().map(|cache| &cache.path)
         {
             return RefreshOutcome::Retained {
                 generation: self.snapshot.generation,
@@ -1278,9 +1283,7 @@ impl SubscriptionManager {
         }
         let cache_commit = if let Some(cache) = &staged_cache {
             match cache
-                .install(previous_cache_commit.as_deref(), |id| {
-                    self.current_sources.contains_key(id)
-                })
+                .install(previous_cache_commit.as_deref(), &self.cache_paths)
                 .await
             {
                 Ok(receipt) => Some(receipt),
@@ -1361,7 +1364,7 @@ impl SubscriptionManager {
             });
         }
         let source_fingerprint = subscription_source_fingerprint(config);
-        self.set_current_source(&config.id, &source_fingerprint);
+        self.set_current_source(config, &source_fingerprint);
         let Some(cache) = &config.cache else {
             return Ok(CacheLoadOutcome::NotConfigured);
         };
@@ -1492,6 +1495,16 @@ impl SubscriptionManager {
         for id in &draining {
             self.revoke_admission(id);
         }
+        self.cache_paths = configured
+            .iter()
+            .filter(|config| config.enabled)
+            .filter_map(|config| {
+                Some((
+                    config.id.clone(),
+                    self.cache_root.join(&config.cache.as_ref()?.path),
+                ))
+            })
+            .collect();
         self.current_sources = enabled;
         if !draining.is_empty() {
             self.snapshot.generation = self.snapshot.generation.saturating_add(1);
@@ -1566,7 +1579,14 @@ impl SubscriptionManager {
         }
     }
 
-    fn set_current_source(&mut self, id: &SubscriptionId, fingerprint: &str) {
+    fn set_current_source(&mut self, config: &SubscriptionConfig, fingerprint: &str) {
+        let id = &config.id;
+        if let Some(cache) = &config.cache {
+            self.cache_paths
+                .insert(id.clone(), self.cache_root.join(&cache.path));
+        } else {
+            self.cache_paths.remove(id);
+        }
         self.current_sources
             .insert(id.clone(), fingerprint.to_owned());
         if self
@@ -1598,6 +1618,7 @@ impl SubscriptionManager {
     /// replacement. Draining nodes cannot supply provider fallback data.
     pub fn retire_source(&mut self, id: &SubscriptionId) -> SnapshotDiff {
         self.current_sources.remove(id);
+        self.cache_paths.remove(id);
         self.pending_nodes.remove(id);
         let mut draining = Vec::new();
         for (node_id, node) in &mut self.snapshot.nodes {
@@ -2942,6 +2963,111 @@ proxies:
     }
 
     #[tokio::test]
+    async fn moving_or_removing_a_cache_releases_the_old_file_without_reusing_its_nodes() {
+        for next in [Some("new.snapshot"), None] {
+            let directory = temp_directory("cache-reassignment");
+            let mut first = config(
+                SubscriptionSourceType::Clash,
+                Some(SubscriptionCache {
+                    path: "old.snapshot".into(),
+                    max_age_seconds: 3600,
+                }),
+            );
+            let mut second = first.clone();
+            second.id = SubscriptionId::new("second");
+            let mut manager = SubscriptionManager::new(
+                Arc::new(ScriptedFetcher::new(std::iter::repeat_n(
+                    Ok(CLASH.as_bytes().to_vec()),
+                    3,
+                ))),
+                &directory,
+                BTreeSet::new(),
+            );
+            assert!(matches!(
+                manager.refresh(&first).await,
+                RefreshOutcome::Published { .. }
+            ));
+            let stale = manager.prepare_refresh(&first, 1).await.unwrap();
+            first.cache = next.map(|path| SubscriptionCache {
+                path: path.into(),
+                max_age_seconds: 3600,
+            });
+            manager.reconcile(&[first, second.clone()]);
+            assert!(matches!(
+                manager.commit_prepared_refresh(stale, 1).await,
+                RefreshOutcome::Retained {
+                    error: SubscriptionError::StaleCandidate,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                manager.load_cache(&second).await,
+                Err(SubscriptionError::InvalidCache)
+            ));
+            assert!(matches!(
+                manager.refresh(&second).await,
+                RefreshOutcome::Published { .. }
+            ));
+            assert!(matches!(
+                manager.load_cache(&second).await,
+                Ok(CacheLoadOutcome::Loaded { .. })
+            ));
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reassignment_after_interrupted_cache_write_respects_current_ownership() {
+        let directory = temp_directory("cache-interrupted-move");
+        let mut first = config(
+            SubscriptionSourceType::Clash,
+            Some(SubscriptionCache {
+                path: "old.snapshot".into(),
+                max_age_seconds: 3600,
+            }),
+        );
+        let mut second = first.clone();
+        second.id = SubscriptionId::new("other");
+        let mut manager = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new(std::iter::repeat_n(
+                Ok(CLASH.as_bytes().to_vec()),
+                3,
+            ))),
+            &directory,
+            BTreeSet::new(),
+        );
+        manager.reconcile(std::slice::from_ref(&first));
+        let pending = manager
+            .prepare_refresh(&first, 1)
+            .await
+            .unwrap()
+            .staged_cache
+            .unwrap();
+        pending.install(None, &manager.cache_paths).await.unwrap();
+        drop(pending);
+        let path = directory.join("old.snapshot");
+        let journal = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            manager.refresh(&second).await,
+            RefreshOutcome::Retained { .. }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), journal);
+        first.cache.as_mut().unwrap().path = "new.snapshot".into();
+        manager.reconcile(&[first, second.clone()]);
+        assert!(manager.load_cache(&second).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), journal);
+        assert!(matches!(
+            manager.refresh(&second).await,
+            RefreshOutcome::Published { .. }
+        ));
+        assert!(matches!(
+            manager.load_cache(&second).await,
+            Ok(CacheLoadOutcome::Loaded { .. })
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn cache_recovery_selects_the_durable_revision_after_interruption() {
         let directory = temp_directory("recover-cache-commit");
         let config = config(
@@ -2965,7 +3091,7 @@ proxies:
 
         // First-ever candidate installed on disk, owner never committed.
         let first = prepare().await.unwrap().staged_cache.unwrap();
-        first.install(None, |_| false).await.unwrap();
+        first.install(None, &BTreeMap::new()).await.unwrap();
         drop(first);
         let other = SubscriptionId::new("other");
         assert!(matches!(
@@ -2987,7 +3113,7 @@ proxies:
         prior["published_at_unix_seconds"] = serde_json::json!(1);
         let prior = serde_json::to_vec(&prior).unwrap();
         atomic_write(&path, prior.clone()).await.unwrap();
-        let installed = legacy.install(None, |_| false).await.unwrap();
+        let installed = legacy.install(None, &BTreeMap::new()).await.unwrap();
         drop(legacy);
         assert_eq!(
             cache_transaction::read_committed(&path, &config.id, None)
@@ -3000,7 +3126,7 @@ proxies:
         // SQLite committed, process exited before the final file replacement.
         let current = prepare().await.unwrap().staged_cache.unwrap();
         let expected = current.contents.clone();
-        let receipt = current.install(None, |_| false).await.unwrap();
+        let receipt = current.install(None, &BTreeMap::new()).await.unwrap();
         assert_ne!(installed, receipt);
         drop(current);
         assert!(matches!(
