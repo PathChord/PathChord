@@ -230,6 +230,11 @@ The complete candidate SHALL pass parsing, validation, normalization, compilatio
 
 Rules SHALL use explicit unique order values and deterministic, bounded, I/O-free evaluation. EgressRule output SHALL select only an Egress action and diagnostic rule identity. Each Egress SHALL resolve one TrafficPolicy during complete-bundle validation, independent of runtime candidate cardinality. Retired TransitRule and traffic-class configuration SHALL be rejected explicitly.
 
+#### Scenario: A direct rule declares node requirements
+
+- **WHEN** a rule combines `proxy: direct` with a nonempty `require`
+- **THEN** validation SHALL reject the candidate
+
 #### Scenario: Multiple Transit relationships lack a policy
 
 - **WHEN** an Egress with several possible Transit relationships omits `trafficPolicyRef`
@@ -495,6 +500,11 @@ The selected source SHALL support authoring startup settings for either role.
 Private values SHALL remain in separate files. Omitted private paths SHALL
 resolve from the role's directory layout.
 
+#### Scenario: Role-specific startup controls
+
+- **WHEN** an observation threshold or Egress rotation fingerprint is supplied
+- **THEN** Ingress SHALL accept positive seconds and Egress SHALL validate the 32-byte previous identity fingerprint
+
 #### Scenario: Ingress startup settings are authored with its policy graph
 
 - **WHEN** the selected Ingress bundle declares its service settings
@@ -656,6 +666,9 @@ configuration and are not hot-reloaded.
 
 ### IngressService
 
+Optional `observationStaleAfterSeconds` is a positive unsigned 32-bit integer,
+defaulting to 30 seconds for the independent listener and data-plane observations.
+
 An Ingress bundle accepts one optional `IngressService`. Its `spec` accepts
 `ingressId`, `identity`, `dataDir`, `credentialsDir`, `controlSocket`, and
 `web`. The default Ingress ID is `local-ingress`. The `web` mapping uses
@@ -665,6 +678,9 @@ files and state outside a scanned resource directory. These settings require
 restart.
 
 ### EgressService and NodeProbePolicy
+
+Optional EgressService field `previousIdentityFingerprint` is the 32-byte
+previous TLS identity fingerprint in unpadded base64url for explicit rotation.
 
 `EgressService.spec` accepts `bind` or `binds`, `egressId`, `identity`,
 `authorizationDb`, `controlSocket`, `maxWireBandwidthBps`,
@@ -851,7 +867,8 @@ then by ascending canonical ID for equal scores. The first candidate is tried
 first. Pre-admission retries follow the [ordinary Proxy failover contract](../configuration/spec.md#requirement-bounded-ordinary-proxy-pre-admission-failover).
 A rule may instead set `proxy: direct`, which selects the direct
 Transit adapter without a third-party node; `proxy` and `select` are mutually
-exclusive. `require` is a Proxy selector with the same label/tag/capability
+exclusive. With `proxy: direct`, `require` MUST be absent or empty.
+`require` is a Proxy selector with the same label/tag/capability
 matching semantics as the documented selector. `catchAll` explicitly marks
 an EgressRule or ProxyRule as a catch-all and cannot be combined with a match.
 The global `fallback.action` is required and is `reject` or `direct`.

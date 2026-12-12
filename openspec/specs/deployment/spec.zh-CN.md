@@ -131,7 +131,7 @@ Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#�
 
 ### Requirement: Private credentials and protected service lifecycle
 
-监听器和节点秘密 SHALL 是 `--credentials-dir` 下以不透明 `credentialsRef` 值命名的私有 JSON 文档，且 SHALL NOT 提交到仓库。本地控制 SHALL 使用 Unix 所有权/权限或 Windows Named Pipe ACL。显式启用的 Web Gateway SHALL 共用[控制服务](../ingress-control-plane/spec.zh-CN.md)的认证和 capability 边界。服务 SHALL 负责清理任务/连接，并在重载时报告仅启动时配置变更所需的重启。
+监听器和节点秘密 SHALL 是 `IngressService.spec.credentialsDir` 下以不透明 `credentialsRef` 值命名的私有 JSON 文档，且 SHALL NOT 提交到仓库。本地控制 SHALL 使用 Unix 所有权/权限或 Windows Named Pipe ACL。显式启用的 Web Gateway SHALL 共用[控制服务](../ingress-control-plane/spec.zh-CN.md)的认证和 capability 边界。服务 SHALL 负责清理任务/连接，并在重载时报告仅启动时配置变更所需的重启。
 
 #### Scenario: Required listener credentials meet SOCKS4
 
@@ -141,7 +141,7 @@ Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#�
 #### Scenario: Prometheus retains management authorization
 
 - **WHEN** 通过显式启用的 Web Gateway 请求 `/metrics`
-- **THEN** 请求与管理指标查询使用相同的 bearer 认证、Origin 检查和 `metrics:read` capability；配置的 `--web-token-file` 提供 bearer token。
+- **THEN** 请求与管理指标查询使用相同的 bearer 认证、Origin 检查和 `metrics:read` capability；配置的 `spec.web.tokenFile` 提供 bearer token。
 
 #### Scenario: Service shutdown
 

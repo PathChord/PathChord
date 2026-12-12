@@ -185,8 +185,7 @@ pub enum MultipathError {
 
 struct ManagedPath {
     observation: MultipathPathObservation,
-    status: StatusReportTracker,
-    status_elapsed_ms: u64,
+
     upstream_scheduled_bytes: u64,
     downstream_scheduled_bytes: u64,
     economics: PathEconomicStatus,
@@ -204,6 +203,8 @@ struct RetainedRange {
 pub struct MultipathSession {
     session_id: SessionId,
     lifecycle: SessionPathLifecycle,
+    status: StatusReportTracker,
+    received_status: Option<(StatusReport, Instant)>,
     config: MultipathConfig,
     paths: BTreeMap<PathId, ManagedPath>,
     retained: BTreeMap<(StreamId, u64), RetainedRange>,
@@ -247,6 +248,8 @@ impl MultipathSession {
         Ok(Self {
             session_id,
             lifecycle,
+            status: StatusReportTracker::new(),
+            received_status: None,
             config,
             paths: BTreeMap::new(),
             retained: BTreeMap::new(),
@@ -385,7 +388,7 @@ impl MultipathSession {
             .iter()
             .filter(|(path_id, path)| {
                 eligible.is_none_or(|paths| paths.contains_key(*path_id))
-                    && (!require_fresh_status || path.status.latest().is_some())
+                    && (!require_fresh_status || self.received_status.is_some())
                     && self.path_is_schedulable_by_id(**path_id, path)
                     && quality_exclusion(&path.observation).is_none()
             })
@@ -433,8 +436,6 @@ impl MultipathSession {
             path_id,
             ManagedPath {
                 observation,
-                status: StatusReportTracker::new(),
-                status_elapsed_ms: 0,
                 upstream_scheduled_bytes: 0,
                 downstream_scheduled_bytes: 0,
                 economics: PathEconomicStatus::default(),
@@ -700,59 +701,54 @@ impl MultipathSession {
         path_id: PathId,
         report: StatusReport,
     ) -> Result<StatusReportDisposition, MultipathError> {
-        let disposition;
-        let next_state = {
-            let path = self
-                .paths
-                .get_mut(&path_id)
-                .ok_or(MultipathError::UnknownPath(path_id))?;
-            disposition = path.status.apply(report.clone());
-            if disposition == StatusReportDisposition::Accepted {
-                path.status_elapsed_ms = 0;
-                let effective_capacity = if report.effective_capacity_bps > 0 {
-                    report.effective_capacity_bps
-                } else {
-                    report.configured_capacity_bps
-                };
-                if effective_capacity > 0 {
-                    path.observation.effective_capacity_bps = effective_capacity;
+        let path = self
+            .paths
+            .get_mut(&path_id)
+            .ok_or(MultipathError::UnknownPath(path_id))?;
+        let disposition = self.status.apply(report.clone());
+        let service_state = report.service_state;
+        let connected = report.connected;
+        if disposition == StatusReportDisposition::Accepted {
+            let capacity = if report.effective_capacity_bps > 0 {
+                report.effective_capacity_bps
+            } else {
+                report.configured_capacity_bps
+            };
+            if capacity > 0 {
+                path.observation.effective_capacity_bps = capacity;
+            }
+        }
+        if matches!(
+            disposition,
+            StatusReportDisposition::Accepted | StatusReportDisposition::Expired
+        ) {
+            self.received_status = Some((report, Instant::now()));
+        }
+        if disposition == StatusReportDisposition::Accepted
+            && self
+                .lifecycle
+                .path_state(path_id)
+                .is_some_and(PathState::can_admit_business)
+        {
+            match service_state {
+                EgressServiceState::Up if connected => {
+                    self.lifecycle.transition_path(path_id, PathState::Active)?;
                 }
-            } else if disposition == StatusReportDisposition::Expired {
-                path.status_elapsed_ms = path
-                    .status
-                    .latest()
-                    .map_or(0, |latest| latest.expires_after_ms.saturating_add(1));
-            }
-            if disposition == StatusReportDisposition::Accepted {
-                let current_state = self
-                    .lifecycle
-                    .path_state(path_id)
-                    .ok_or(MultipathError::UnknownPath(path_id))?;
-                matches!(current_state, PathState::Active | PathState::Degraded).then(|| {
-                    match report.service_state {
-                        EgressServiceState::Up if report.connected => PathState::Active,
-                        EgressServiceState::Draining => PathState::Draining,
-                        _ => PathState::Degraded,
-                    }
-                })
-            } else {
-                None
-            }
-        };
-        if let Some(next_state) = next_state {
-            if next_state == PathState::Draining {
-                self.drain_path(path_id)?;
-            } else {
-                self.lifecycle.transition_path(path_id, next_state)?;
+                EgressServiceState::Draining => self.drain_path(path_id)?,
+                _ => {
+                    self.lifecycle
+                        .transition_path(path_id, PathState::Degraded)?;
+                }
             }
         }
         Ok(disposition)
     }
 
-    pub fn advance_status_age(&mut self, elapsed_ms: u64) {
-        for path in self.paths.values_mut() {
-            path.status_elapsed_ms = path.status_elapsed_ms.saturating_add(elapsed_ms);
-        }
+    pub(crate) fn status_observation(&self) -> Option<(&StatusReport, u64)> {
+        self.received_status.as_ref().map(|(report, at)| {
+            let elapsed = at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            (report, report.sample_age_ms.saturating_add(elapsed))
+        })
     }
 
     pub fn schedule(
@@ -1217,12 +1213,12 @@ impl MultipathSession {
         {
             return false;
         }
-        let Some(status) = path.status.latest() else {
+        let Some((status, age_ms)) = self.status_observation() else {
             return !self.config.require_fresh_status_report;
         };
         status.admission_allowed
-            && status.sample_age_ms.saturating_add(path.status_elapsed_ms)
-                <= status.expires_after_ms
+            && status.service_state != EgressServiceState::Draining
+            && age_ms <= status.expires_after_ms
     }
 
     fn path_can_carry_existing(&self, path_id: PathId, path: &ManagedPath) -> bool {
@@ -1237,7 +1233,7 @@ impl MultipathSession {
         if !path.economics.hard_available {
             return false;
         }
-        let Some(status) = path.status.latest() else {
+        let Some(status) = self.status.latest() else {
             return true;
         };
         status.connected
@@ -1836,8 +1832,8 @@ mod tests {
         assert_eq!(session.ready_path_count(), 2);
     }
 
-    #[test]
-    fn stale_status_removes_a_path_from_admission() {
+    #[tokio::test(start_paused = true)]
+    async fn stale_status_removes_a_path_from_admission() {
         let mut session = MultipathSession::new(
             SessionId::new(1),
             MultipathConfig {
@@ -1876,7 +1872,7 @@ mod tests {
             StatusReportDisposition::Accepted
         );
         assert!(session.schedule(ScheduleDirection::Upstream, 1).is_ok());
-        session.advance_status_age(101);
+        tokio::time::advance(Duration::from_millis(101)).await;
         assert_eq!(
             session.schedule(ScheduleDirection::Upstream, 1),
             Err(MultipathError::NoSchedulablePath)
@@ -1890,10 +1886,29 @@ mod tests {
         );
         report.report_seqno += 1;
         assert_eq!(
-            session.apply_status_report(PathId::new(1), report).unwrap(),
+            session
+                .apply_status_report(PathId::new(1), report.clone())
+                .unwrap(),
             StatusReportDisposition::Accepted
         );
         assert!(session.has_admissible_path(None, true));
+        let other = PathId::new(2);
+        session.add_path(other, observation(1_000, 10, 0)).unwrap();
+        assert_eq!(session.admissible_path_count(None, true), 2);
+        let mut old = report.clone();
+        old.report_seqno -= 1;
+        old.sample_age_ms = 500;
+        assert_eq!(
+            session.apply_status_report(other, old).unwrap(),
+            StatusReportDisposition::Stale
+        );
+        assert_eq!(session.admissible_path_count(None, true), 2);
+        report.report_seqno += 1;
+        report.admission_allowed = false;
+        report.admission_reason = pathchord_core::AdmissionReason::ResourceLimit;
+        session.apply_status_report(other, report).unwrap();
+        assert_eq!(session.admissible_path_count(None, true), 0);
+        assert_eq!(session.existing_path_ids().len(), 2);
     }
 
     #[test]

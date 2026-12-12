@@ -4,11 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use clap::{ArgAction, Args, Parser};
+use clap::{Args, Parser};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use pathchord_config::{
-    EgressServiceResource, Role, RoleLayout, SelectedSource, SourceOrigin,
-    parse_egress_service_documents,
+    EgressServiceResource, Role, RoleLayout, SelectedSource, parse_egress_service_documents,
 };
 use pathchord_control::{
     DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS, LocalControlServer, WebBearerToken, WebGateway,
@@ -46,39 +45,16 @@ struct EgressArgs {
     /// Egress resource directory; mutually exclusive with --config.
     #[arg(short = 'C', long, conflicts_with = "config")]
     config_dir: Option<PathBuf>,
-    #[arg(long = "bind", action = ArgAction::Append)]
-    binds: Vec<SocketAddr>,
-    #[arg(long)]
-    egress_id: Option<String>,
+    /// Temporary local identity override for this invocation.
     #[arg(long)]
     identity: Option<PathBuf>,
-    #[arg(long, allow_hyphen_values = true)]
-    previous_identity_fingerprint: Option<String>,
-    #[arg(long)]
-    authorization_db: Option<PathBuf>,
     #[arg(long)]
     control_socket: Option<PathBuf>,
-    #[arg(long)]
-    max_wire_bandwidth_bps: Option<u64>,
-    #[arg(long)]
-    max_inbound_target_connections: Option<usize>,
-    #[arg(long)]
-    quota_remaining: Option<u64>,
-    #[arg(long)]
-    traffic_multiplier_basis_points: Option<u32>,
-    #[arg(long)]
-    web_bind: Option<SocketAddr>,
-    #[arg(long)]
-    web_token_file: Option<PathBuf>,
-    #[arg(long = "web-origin")]
-    web_origins: Vec<String>,
-    #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
-    web_protected_transport: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
 struct EgressConfiguration {
-    source_path: Option<PathBuf>,
+    source: (PathBuf, EgressServiceResource),
     binds: Vec<SocketAddr>,
     egress_id: String,
     identity: PathBuf,
@@ -169,7 +145,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
     let args = resolve(args).await?;
     let restart_required = Arc::new(AtomicBool::new(false));
     let (watcher_stop, watcher_task) =
-        start_restart_watcher(args.source_path.clone(), Arc::clone(&restart_required));
+        start_restart_watcher(args.source, Arc::clone(&restart_required));
     let identity = load_identity(&args.identity)?;
     let fingerprint = match &identity {
         pathchord_egress::EgressPathIdentity::Noise(keypair) => *keypair.public(),
@@ -389,22 +365,15 @@ async fn resolve_selected(
     selected: SelectedSource,
     layout: &RoleLayout,
 ) -> Result<EgressConfiguration, ServiceError> {
-    if selected.origin == SourceOrigin::AccountDefault
-        && !selected.path.try_exists()?
-        && args.identity.is_some()
-        && args.egress_id.is_some()
-    {
-        return merge(args, None, Path::new("."), None, layout);
-    }
     let source = selected.bind().await?;
     let documents = source.load().await?;
     let service = parse_egress_service_documents(documents.documents.iter().map(String::as_str))
         .map_err(|error| ServiceError::Configuration(error.to_string()))?;
     let resolved = merge(
         args,
-        Some(service),
+        service,
         source.base_directory(),
-        Some(source.path().to_owned()),
+        source.path().to_owned(),
         layout,
     )?;
     source.validate_private_path("identity", &resolved.identity)?;
@@ -417,76 +386,54 @@ async fn resolve_selected(
 
 fn merge(
     args: EgressArgs,
-    service: Option<EgressServiceResource>,
+    service: EgressServiceResource,
     base: &Path,
-    source_path: Option<PathBuf>,
+    source_path: PathBuf,
     layout: &RoleLayout,
 ) -> Result<EgressConfiguration, ServiceError> {
-    let defaults = EgressServiceSpec::default();
-    let service_name = service.as_ref().map(|service| service.name.as_str());
-    let spec = service.as_ref().map_or(&defaults, |service| &service.spec);
+    let spec = &service.spec;
     let path = |cli: Option<PathBuf>, configured: &Option<PathBuf>, fallback: &Path| {
         cli.unwrap_or_else(|| RoleLayout::resolve_path(base, configured.as_deref(), fallback))
     };
     let egress_id = spec
         .egress_id
         .clone()
-        .or_else(|| service_name.map(str::to_owned))
-        .or(args.egress_id)
-        .ok_or_else(|| ServiceError::Configuration("egressId or --egress-id is required".into()))?;
+        .unwrap_or_else(|| service.name.clone());
     let identity = path(args.identity, &spec.identity, &layout.identity);
     let control_socket = path(args.control_socket, &spec.control_socket, &layout.socket);
     let resolved = EgressConfiguration {
-        source_path,
+        source: (source_path, service.clone()),
         binds: if let Some(binds) = &spec.binds {
             binds.clone()
         } else if let Some(bind) = spec.bind {
             vec![bind]
-        } else if args.binds.is_empty() {
-            vec![DEFAULT_BIND.parse().expect("constant address")]
         } else {
-            args.binds
+            vec![DEFAULT_BIND.parse().expect("constant address")]
         },
         egress_id,
         identity,
-        previous_identity_fingerprint: args.previous_identity_fingerprint,
-        authorization_db: path(
-            args.authorization_db
-                .filter(|_| spec.authorization_db.is_none()),
-            &spec.authorization_db,
-            &layout.authorization_db,
-        ),
+        previous_identity_fingerprint: spec.previous_identity_fingerprint.clone(),
+        authorization_db: path(None, &spec.authorization_db, &layout.authorization_db),
         control_socket,
         max_concurrent_paths: DEFAULT_MAX_CONCURRENT_PATHS,
-        max_wire_bandwidth_bps: spec
-            .max_wire_bandwidth_bps
-            .or(args.max_wire_bandwidth_bps)
-            .unwrap_or(1_000_000_000),
-        max_inbound_target_connections: spec
-            .max_inbound_target_connections
-            .or(args.max_inbound_target_connections)
-            .unwrap_or(4096),
+        max_wire_bandwidth_bps: spec.max_wire_bandwidth_bps.unwrap_or(1_000_000_000),
+        max_inbound_target_connections: spec.max_inbound_target_connections.unwrap_or(4096),
         remote_dns_only: spec.remote_dns_only.unwrap_or(false),
-        quota_remaining: spec.quota_remaining.or(args.quota_remaining),
-        traffic_multiplier_basis_points: spec
-            .traffic_multiplier_basis_points
-            .or(args.traffic_multiplier_basis_points)
-            .unwrap_or(10_000),
-        web_bind: spec.web.as_ref().and_then(|web| web.bind).or(args.web_bind),
+        quota_remaining: spec.quota_remaining,
+        traffic_multiplier_basis_points: spec.traffic_multiplier_basis_points.unwrap_or(10_000),
+        web_bind: spec.web.as_ref().and_then(|web| web.bind),
         web_token_file: spec
             .web
             .as_ref()
             .and_then(|web| web.token_file.as_ref())
-            .map(|value| base.join(value))
-            .or(args.web_token_file),
-        web_origins: spec.web.as_ref().map_or(args.web_origins, |web| {
+            .map(|value| base.join(value)),
+        web_origins: spec.web.as_ref().map_or_else(Vec::new, |web| {
             web.allowed_origins.iter().cloned().collect()
         }),
         web_protected_transport: spec
             .web
             .as_ref()
             .and_then(|web| web.protected_transport)
-            .or(args.web_protected_transport)
             .unwrap_or(false),
     };
     validate(resolved)
@@ -516,54 +463,41 @@ fn validate(config: EgressConfiguration) -> Result<EgressConfiguration, ServiceE
 }
 
 fn start_restart_watcher(
-    source_path: Option<PathBuf>,
+    (source_path, initial): (PathBuf, EgressServiceResource),
     restart_required: Arc<AtomicBool>,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     let (stop, stop_receiver) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let Some(source_path) = source_path else {
-            let _ = stop_receiver.await;
-            return;
-        };
-        let (events, mut event_receiver) = mpsc::unbounded_channel();
-        let mut watcher: RecommendedWatcher = match notify::recommended_watcher(move |event| {
-            let _ = events.send(event);
-        }) {
-            Ok(watcher) => watcher,
-            Err(_) => {
-                let _ = stop_receiver.await;
-                return;
+        // Coalesce filesystem bursts. A periodic comparison also covers lost
+        // events, failed watcher registration and replacement of the root.
+        let (events, mut receiver) = mpsc::channel(1);
+        let mut watcher: Option<RecommendedWatcher> =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                if !matches!(event, Ok(event) if event.kind.is_access()) {
+                    let _ = events.try_send(());
+                }
+            })
+            .ok();
+        if let Some(watcher) = watcher.as_mut() {
+            if source_path.is_dir() {
+                let _ = watcher.watch(&source_path, RecursiveMode::Recursive);
+            } else if let Some(parent) = source_path.parent() {
+                let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
             }
-        };
-        let watch_path = if source_path.is_dir() {
-            source_path.clone()
-        } else {
-            source_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."))
-        };
-        let mode = if watch_path.is_dir() {
-            RecursiveMode::Recursive
-        } else {
-            RecursiveMode::NonRecursive
-        };
-        if watcher.watch(&watch_path, mode).is_err() {
-            let _ = stop_receiver.await;
-            return;
         }
+        let mut poll = tokio::time::interval(Duration::from_secs(2));
         tokio::pin!(stop_receiver);
         loop {
             tokio::select! {
                 _ = &mut stop_receiver => break,
-                event = event_receiver.recv() => {
-                    if event.is_some() {
-                        restart_required.store(true, Ordering::Relaxed);
-                    } else {
-                        break;
-                    }
-                }
+                Some(()) = receiver.recv() => {},
+                _ = poll.tick() => {},
             }
+            let changed = match pathchord_config::load_egress_service(&source_path).await {
+                Ok((_, current)) => current != initial,
+                Err(_) => true,
+            };
+            restart_required.store(changed, Ordering::Relaxed);
         }
     });
     (stop, task)
@@ -640,18 +574,12 @@ spec:
 "#])
         .unwrap();
         let args = args(&[
-            "--bind",
-            "192.0.2.1:8443",
-            "--egress-id",
-            "cli",
             "--identity",
             "temporary.key",
             "--control-socket",
             "temporary.sock",
-            "--authorization-db",
-            "cli.db",
         ]);
-        let result = merge(args, Some(service), &base, None, &layout).unwrap();
+        let result = merge(args, service, &base, base.clone(), &layout).unwrap();
         assert_eq!(
             result.binds,
             ["127.0.0.1:7443", "[::1]:8443"].map(|addr| addr.parse::<SocketAddr>().unwrap())
@@ -666,36 +594,23 @@ spec:
     }
 
     #[tokio::test]
-    async fn repeated_cli_binds_preserve_order_when_default_source_is_missing() {
-        let layout = RoleLayout::current(Role::Egress).unwrap();
-        let path =
-            std::env::temp_dir().join(format!("pathchord-missing-egress-{}", std::process::id()));
-        let source = |origin| SelectedSource {
-            path: path.clone(),
+    async fn missing_source_and_legacy_overrides_are_rejected() {
+        assert!(Cli::try_parse_from(["pathchord-egressd", "--bind", "127.0.0.1:7443"]).is_err());
+        let selected = SelectedSource {
+            path: std::env::temp_dir()
+                .join(format!("pathchord-missing-egress-{}", std::process::id())),
             directory_required: true,
-            origin,
+            origin: pathchord_config::SourceOrigin::AccountDefault,
         };
-        let args = args(&[
-            "--bind",
-            "[::1]:8443",
-            "--bind",
-            "127.0.0.1:7443",
-            "--egress-id",
-            "edge",
-            "--identity",
-            "identity.key",
-        ]);
-        let result = resolve_selected(args.clone(), source(SourceOrigin::AccountDefault), &layout)
+        assert!(
+            resolve_selected(
+                args(&["--identity", "temporary.key"]),
+                selected,
+                &RoleLayout::current(Role::Egress).unwrap()
+            )
             .await
-            .unwrap();
-        assert_eq!(
-            result.binds,
-            ["[::1]:8443", "127.0.0.1:7443"].map(|addr| addr.parse::<SocketAddr>().unwrap())
+            .is_err()
         );
-        assert!(matches!(
-            resolve_selected(args, source(SourceOrigin::CommandLine), &layout).await,
-            Err(ServiceError::ConfigurationSource(_))
-        ));
     }
 
     #[test]
@@ -705,7 +620,7 @@ spec:
             "apiVersion: pathchord.io/v1\nkind: EgressService\nmetadata: {name: edge}\nspec: {bind: '127.0.0.1:7444'}\n",
         ]).unwrap();
         let args = Cli::parse_from(["pathchord-egressd"]).args;
-        let result = merge(args, Some(service), Path::new("."), None, &layout).unwrap();
+        let result = merge(args, service, Path::new("."), PathBuf::from("."), &layout).unwrap();
         assert_eq!(result.egress_id, "edge");
         assert_eq!(result.identity, layout.identity);
         assert_eq!(result.authorization_db, layout.authorization_db);

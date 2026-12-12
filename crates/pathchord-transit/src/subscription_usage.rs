@@ -15,8 +15,11 @@ pub struct SubscriptionUsage {
 impl SubscriptionUsage {
     #[must_use]
     pub fn remaining_bytes(&self) -> Option<u64> {
-        let used = self.upload_bytes?.checked_add(self.download_bytes?)?;
-        self.total_bytes.map(|total| total.saturating_sub(used))
+        Some(
+            self.total_bytes?
+                .saturating_sub(self.upload_bytes?)
+                .saturating_sub(self.download_bytes?),
+        )
     }
 
     #[must_use]
@@ -101,7 +104,6 @@ fn parse_statistics(headers: &HeaderMap) -> Option<(u64, u64, Option<u64>, Optio
     }
     let upload = facts.get("upload").copied().flatten()?;
     let download = facts.get("download").copied().flatten()?;
-    upload.checked_add(download)?;
     Some((
         upload,
         download,
@@ -186,7 +188,7 @@ mod tests {
             "upload=no; download=1",
             "upload=1; upload=2; download=1",
             "upload=-1; download=0",
-            "upload=18446744073709551615; download=1",
+            "upload=18446744073709551616; download=1",
         ] {
             assert!(usage(text, None).is_none());
         }
@@ -210,6 +212,21 @@ mod tests {
                 .remaining_ratio(),
             None
         );
+    }
+
+    #[test]
+    fn valid_counters_can_exceed_u64_when_combined() {
+        let facts = usage(
+            "upload=18446744073709551615; download=1; total=100; expire=7",
+            None,
+        )
+        .unwrap();
+        assert_eq!(facts.upload_bytes, Some(u64::MAX));
+        assert_eq!(facts.download_bytes, Some(1));
+        assert_eq!(facts.total_bytes, Some(100));
+        assert_eq!(facts.expires_at, Some(7));
+        assert_eq!(facts.remaining_bytes(), Some(0));
+        assert_eq!(facts.remaining_ratio(), Some(0.0));
     }
 
     #[test]

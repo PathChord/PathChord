@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-11.
+Status snapshot: 2026-12-12.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -29,6 +29,23 @@ TCP/UDP loopback fixture, and interrupted adoption recovery. Windows GNU
 cross-checks for the CLI and Egress compile their platform-specific paths.
 Native package lifecycle and deployed interoperability evidence are recorded
 separately.
+
+## Runtime contract follow-up
+
+The [runtime contract changes](changes/archive/2026-12-12-close-runtime-contract-gaps/) enforce
+per-Stream reorder limits and Session-wide admission using monotonic sample age.
+Ingress retains live observations and sheds optional terminal history under
+pressure. Endpoint mappings follow the bounded Path lifecycle history.
+Both daemons read startup settings from resources. Existing installations
+need to [migrate legacy service arguments](../docs/guides/deployment.md#migrate-daemon-startup-arguments).
+
+The Linux workspace run passed 1,265 tests with 114 ignored by default.
+Eleven example configurations and four packaging templates passed validation.
+Process checks covered HTTP and SOCKS5 UDP, Egress configuration edits and
+unrelated file writes, TLS v2 Path and credential rotation, and one local
+fault-injection cycle including restart, revoke, reload and DNS failure.
+Package templates were checked locally. Native package lifecycle evidence
+below belongs to earlier builds.
 
 ## Capability conformance repairs
 

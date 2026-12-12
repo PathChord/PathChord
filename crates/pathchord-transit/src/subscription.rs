@@ -31,7 +31,7 @@ pub const MAX_SUBSCRIPTION_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_SUBSCRIPTION_NODES: usize = 10_000;
 const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
 const CACHE_ENVELOPE_VERSION: u8 = 4;
-const AUTO_LINE_FORMAT_VERSION: u8 = 1;
+const AUTO_LINE_FORMAT_VERSION: u8 = 2;
 const CACHE_INCOMPATIBLE_CODE: &str = "cache_incompatible";
 const MAX_BACKOFF_SECONDS: u64 = 3_600;
 
@@ -1304,24 +1304,8 @@ impl SubscriptionManager {
             }
             Some(_) => {}
         }
-        // Before positional Loon detection, auto could cache Loon nodes as
-        // failed Surge imports. Normalized entries lack their original fields.
         if config.source.source_type == SubscriptionSourceType::Auto
-            && cached.auto_line_format_version != Some(AUTO_LINE_FORMAT_VERSION)
-            && cached.nodes.iter().any(|node| {
-                node.config
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| source.source_type == "surge")
-                    && !import::loon_credential_fields(&node.protocol).is_empty()
-                    && node.diagnostic.as_ref().is_some_and(|diagnostic| {
-                        diagnostic.code == NodeUnavailableReason::InvalidNode
-                            || diagnostic
-                                .fields
-                                .iter()
-                                .any(|field| field == "positional_parameter")
-                    })
-            })
+            && cached.needs_line_redetection()
         {
             return Ok(CacheLoadOutcome::Incompatible {
                 code: CACHE_INCOMPATIBLE_CODE,
@@ -1725,6 +1709,41 @@ struct CacheEnvelope {
     #[serde(default)]
     source_fingerprint: Option<String>,
     nodes: Vec<CachedNode>,
+}
+
+impl CacheEnvelope {
+    fn needs_line_redetection(&self) -> bool {
+        let version = self.auto_line_format_version.unwrap_or(0);
+        // Version 0 parsed Loon positional credentials as unsupported Surge
+        // fields. Version 1 could mistake URLs inside node lists for URI lists.
+        // Neither cache stores the raw lines needed to recover their values.
+        (version == 0
+            && self.nodes.iter().any(|node| {
+                node.config
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| source.source_type == "surge")
+                    && !import::loon_credential_fields(&node.protocol).is_empty()
+                    && node.diagnostic.as_ref().is_some_and(|diagnostic| {
+                        diagnostic.code == NodeUnavailableReason::InvalidNode
+                            || diagnostic
+                                .fields
+                                .iter()
+                                .any(|field| field == "positional_parameter")
+                    })
+            }))
+            || (version < 2
+                && !self.nodes.is_empty()
+                && self.nodes.iter().all(|node| {
+                    node.config
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.source_type == "uri")
+                        && node.diagnostic.as_ref().is_some_and(|diagnostic| {
+                            diagnostic.fields.iter().any(|field| field == "uri")
+                        })
+                }))
+    }
 }
 
 fn has_retired_native_option_fields(envelope: &serde_json::Value) -> bool {
@@ -2926,6 +2945,52 @@ proxies:
                 .all(|node| node.diagnostic.is_none()
                     && node.config.labels["source.format"] == "loon")
         );
+    }
+
+    #[tokio::test]
+    async fn auto_cache_with_node_lists_misclassified_as_uri_requires_refresh() {
+        let root = temp_directory("auto-uri-list-cache");
+        let cache = SubscriptionCache {
+            path: "auto.snapshot".into(),
+            max_age_seconds: 3600,
+        };
+        let explicit = config(SubscriptionSourceType::Uri, Some(cache.clone()));
+        let auto = config(SubscriptionSourceType::Auto, Some(cache.clone()));
+        let source = b"Node = http, proxy.test, 80, username=user, password=https://example.test/";
+        let mut manager = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new([
+                Ok(source.to_vec()),
+                Ok(source.to_vec()),
+            ])),
+            &root,
+            BTreeSet::from(["http".into()]),
+        );
+        assert!(matches!(
+            manager.refresh(&explicit).await,
+            RefreshOutcome::Published { .. }
+        ));
+        let path = root.join(&cache.path);
+        let mut stored: CacheEnvelope =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stored.auto_line_format_version = Some(1);
+        stored.source_fingerprint = Some(subscription_source_fingerprint(&auto));
+        atomic_write(&path, serde_json::to_vec(&stored).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.load_cache(&auto).await.unwrap(),
+            CacheLoadOutcome::Incompatible {
+                code: CACHE_INCOMPATIBLE_CODE
+            }
+        );
+        assert!(matches!(
+            manager.refresh(&auto).await,
+            RefreshOutcome::Published { .. }
+        ));
+        let restored: CacheEnvelope =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored.nodes[0].config.labels["source.format"], "surge");
+        assert!(restored.nodes[0].diagnostic.is_none());
     }
 
     #[tokio::test]

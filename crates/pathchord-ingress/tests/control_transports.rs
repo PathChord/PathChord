@@ -596,6 +596,10 @@ async fn sse_replays_events_updates_after_mutation_and_bounds_clients() {
         .await
         .unwrap();
     assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(second.headers().contains_key("retry-after"));
+    let rejected = second.json::<ResponseEnvelope>().await.unwrap();
+    assert_eq!(rejected.observed_generation.scope, "observation");
+    assert_eq!(rejected.error.unwrap().details.unwrap()["retryable"], true);
     drop(first_stream);
 
     let mutation = client

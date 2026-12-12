@@ -503,6 +503,13 @@ def resource(kind, name, spec):
             "metadata": {"name": name}, "spec": spec}
 
 
+def ingress_service(name, data_dir, ingress_id=None):
+    spec = {"dataDir": data_dir, "credentialsDir": f"{name}-secrets"}
+    if ingress_id is not None:
+        spec["ingressId"] = ingress_id
+    return resource("IngressService", name, spec)
+
+
 def write_config(path, documents):
     candidate = path.with_suffix(".candidate")
     candidate.write_text(json.dumps({"apiVersion": "pathchord.io/v1", "kind": "List",
@@ -571,10 +578,9 @@ def check_tls_rotation(binary, directory, config, ingress_id, echo):
                                           "protocols": ["tcp"]}),
     ])
     config_path = directory / "rotation.json"
-    write_config(config_path, overlap_config)
+    write_config(config_path, overlap_config + [ingress_service("rotation", "rotation-data", ingress_id)])
     ingress = Service(binary, ["--socket", directory / "rotation.sock",
-                               "--ingress-id", ingress_id, "--identity", directory / "ingress.key",
-                               "--config", config_path, "--data-dir", directory / "rotation-data"],
+                               "--identity", directory / "ingress.key", "-c", config_path],
                       directory, "rotation.sock")
 
     def changed(previous):
@@ -624,12 +630,12 @@ def check_tls_credential_rotation(binary, directory, config, ingress_id, echo, e
         listen_port = port()
         path = directory / f"{name}.json"
         write_config(path, [document for document in config if document["kind"] != "Listener"] + [
+            ingress_service(name, f"{name}-data", ingress_id),
             resource("Listener", name, {"type": "mixed", "bind": f"127.0.0.1:{listen_port}",
                                        "protocols": ["tcp"]}),
         ])
         service = Service(binary, ["--socket", directory / f"{name}.sock",
-                                   "--ingress-id", ingress_id, "--identity", identity,
-                                   "--config", path, "--data-dir", directory / f"{name}-data"],
+                                   "--identity", identity, "-c", path],
                           directory, f"{name}.sock")
         return service, ("127.0.0.1", listen_port)
 
@@ -799,9 +805,12 @@ def run(args):
             egress_public = generate_identity(directory / "egress.key")
             key = generate_identity(directory / "ingress.key")
             ingress_id = "entry-0"
-            egress = Service(binaries["pathchord-egressd"], ["--egress-id", "exit", "--identity", directory / "egress.key",
-                             "--bind", f"127.0.0.1:{egress_port}", "--authorization-db", directory / "authorization.db",
-                             "--control-socket", directory / "e.sock"], directory, "e.sock")
+            egress_config = resource("EgressService", "exit", {
+                "egressId": "exit", "bind": f"127.0.0.1:{egress_port}", "authorizationDb": "authorization.db"})
+            write_config(directory / "egress.json", [egress_config])
+            egress = Service(binaries["pathchord-egressd"], ["-c", directory / "egress.json",
+                             "--identity", directory / "egress.key", "--control-socket", directory / "e.sock"],
+                             directory, "e.sock")
             services.append(egress)
             egress.start()
             enroll(egress.management, ingress_id, key)
@@ -828,7 +837,8 @@ def run(args):
                 egress_spec["nextPublicKey"] = next_pin
                 egress.stop()
                 next_identity.replace(directory / "egress.key")
-                egress.arguments.extend(["--previous-identity-fingerprint", egress_public])
+                egress_config["spec"]["previousIdentityFingerprint"] = egress_public
+                write_config(directory / "egress.json", [egress_config])
                 egress.start()
                 check(egress.management.status()["authorization_generation"] > 0,
                       "egress_identity_rotation_preserves_authorization_generation")
@@ -838,10 +848,12 @@ def run(args):
                     path_config.append(resource("TransitProxy", f"benchmark-relay-{index}",
                                                 {"protocol": "http", "host": "127.0.0.1",
                                                  "port": extra_relay.address[1]}))
+            path_service = ingress_service("entry", "path-data", ingress_id)
+            path_config.append(path_service)
             write_config(directory / "path.json", path_config)
-            ingress = Service(binaries["pathchord-ingressd"], ["--socket", directory / "i.sock", "--ingress-id", ingress_id,
-                              "--identity", directory / "ingress.key", "--config", directory / "path.json",
-                              "--data-dir", directory / "path-data"], directory, "i.sock")
+            ingress = Service(binaries["pathchord-ingressd"], ["--socket", directory / "i.sock",
+                              "--identity", directory / "ingress.key", "-c", directory / "path.json"],
+                              directory, "i.sock")
             services.append(ingress)
             if args.admission_benchmark_samples:
                 check_first_echo(ingress, egress, admission_relays,
@@ -862,9 +874,10 @@ def run(args):
                 resource("ProxyRule", "unused", {"order": 20, "match": {"targetPorts": [1]}, "proxy": "direct"}),
                 resource("Listener", "explicit", {"type": "mixed", "bind": f"127.0.0.1:{ordinary_port}", "protocols": ["tcp", "udp"]}),
                 resource("DNSPolicy", "dns", dns_spec), resource("FallbackPolicy", "fallback", {"action": "reject"})]
+            ordinary_config.append(ingress_service("ordinary", "ordinary-data"))
             write_config(directory / "ordinary.json", ordinary_config)
-            ordinary = Service(binaries["pathchord-ingressd"], ["--socket", directory / "o.sock", "--config", directory / "ordinary.json",
-                               "--data-dir", directory / "ordinary-data"], directory, "o.sock")
+            ordinary = Service(binaries["pathchord-ingressd"], ["--socket", directory / "o.sock",
+                               "-c", directory / "ordinary.json"], directory, "o.sock")
             services.append(ordinary)
             ordinary.start()
             path_address, ordinary_address = ("127.0.0.1", path_port), ("127.0.0.1", ordinary_port)
@@ -1018,7 +1031,8 @@ def run(args):
                 (directory / "ingress.key").unlink()
                 key = generate_identity(directory / "ingress.key")
                 enroll(egress.management, ingress_id, key)
-                ingress.arguments[3] = ingress_id
+                path_service["spec"]["ingressId"] = ingress_id
+                write_config(directory / "path.json", path_config)
                 ingress.start()
                 path_traffic.progress()
                 path_traffic.phase = "stable"

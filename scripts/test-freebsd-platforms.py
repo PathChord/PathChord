@@ -247,9 +247,17 @@ export HOME=$root/home TMPDIR=$root/tmp PATH=$root/bin:/bin:/sbin:/usr/bin:/usr/
 test "$(id -un)" = pathchord
 test "$(id -u)" != 0
 pathchordctl -o json keygen --identity-file identity > public.json
-pathchord-egressd --egress-id native-check --identity "$work/identity" \
-  --authorization-db "$work/authorizations.db" --control-socket "$work/control.sock" \
-  --bind 127.0.0.1:37443 > service.log 2>&1 &
+cat > egress.yaml <<'YAML'
+apiVersion: pathchord.io/v1
+kind: EgressService
+metadata: {name: native-check}
+spec:
+  egressId: native-check
+  bind: 127.0.0.1:37443
+  authorizationDb: authorizations.db
+YAML
+pathchord-egressd -c "$work/egress.yaml" --identity "$work/identity" \
+  --control-socket "$work/control.sock" > service.log 2>&1 &
 daemon_pid=$!
 trap 'kill -TERM "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT HUP INT TERM
 attempt=0

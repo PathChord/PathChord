@@ -907,6 +907,9 @@ fn config_diagnostic(error: ConfigError) -> ReloadDiagnostic {
 
 fn validation_diagnostic(error: ValidationError) -> ReloadDiagnostic {
     let (code, field_path) = match error {
+        ValidationError::InvalidSelector {
+            kind, owner, field, ..
+        } => ("CONFIG_INVALID_FIELD", resource_field(kind, &owner, field)),
         ValidationError::InvalidEgressPathPool { egress_id, field } => (
             "CONFIG_INVALID_FIELD",
             resource_field("Egress", &egress_id, field),

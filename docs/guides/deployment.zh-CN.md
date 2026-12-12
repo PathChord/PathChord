@@ -8,6 +8,13 @@
 拥有独立进程。普通示例使用显式代理监听器，不需要流量拦截或 TUN 权限。Linux 透明代理和 TUN 示例
 单独提供，需要下面描述的平台权限和路由设置。
 
+## 迁移守护进程启动参数
+
+升级前，先将原有启动参数迁入所选配置中的 `IngressService` 或 `EgressService`。
+保留原来的数据、凭据、身份和授权库路径。已有安装请检查软件包保留的本地配置，
+将新模板中的服务字段合并到同一角色资源。使用 `pathchordctl config paths` 检查生效路径。
+命令行可选择配置源、控制端点或临时身份。Egress 启动需要一份 `EgressService`。
+
 ## 配置目录与覆写
 
 没有显式配置选项时，Ingress 为普通账号加载 `~/.config/pathchord/ingress`，为软件包服务账号加载
@@ -27,7 +34,7 @@ pathchord-ingressd --config /opt/pathchord/single.yaml
 
 可以把资源拆到所选树中的 `.yaml`、`.yml` 或 `.json` 文件，子目录也会载入。所有资源组成一张
 经过统一验证的资源图，因此 Listener、DNSPolicy、FallbackPolicy、节点和路由规则可以放在
-不同文件中。私钥/凭据 JSON 和 `--data-dir` 应放在该树外。文件新增、修改、删除和重命名后，
+不同文件中。私钥/凭据 JSON 和 `IngressService.spec.dataDir` 应放在该树外。文件新增、修改、删除和重命名后，
 只在完整资源图有效时原子替换；候选失败时保留原配置。
 
 ## 本地显式代理
@@ -144,15 +151,27 @@ pathchordctl keygen --identity-file egress.key.json
 
 在独立终端中启动 Egress。Unix 控制 socket 位于 Egress 本机：
 
-```sh
-pathchord-egressd --egress-id exit --identity egress.key.json \
-  --bind 127.0.0.1:9443 --control-socket /tmp/pathchord-egress.sock
+将以下资源保存为 `egress.yaml`，多地址监听可使用 `spec.binds`。
+
+```yaml
+# pathchord-check: egress
+apiVersion: pathchord.io/v1
+kind: EgressService
+metadata: {name: exit}
+spec:
+  bind: 127.0.0.1:9443
+  identity: egress.key.json
+  authorizationDb: authorizations.db
+  controlSocket: /tmp/pathchord-egress.sock
 ```
 
-一个 Egress 进程拥有多个公共 Path listener 时，可以重复使用 `--bind`。相同的列表也可以在
-`EgressService` 中写成 `spec.binds`。Ingress 使用一份 Egress 资源及有序的 `spec.endpoints` 列表，
+```sh
+pathchord-egressd --config egress.yaml
+```
+
+Ingress 使用一份 Egress 资源及有序的 `spec.endpoints` 列表，
 表达不同的 IPv4、IPv6、域名或端口候选。所有项都使用相同、已经核验的 Egress ID 和公钥。
-部署单个端点时，在 Egress 上指定一个 `--bind`，在 Ingress 的 `Egress` 资源中使用
+部署单个端点时，在 Egress 上指定一个 `spec.bind`，在 Ingress 的 `Egress` 资源中使用
 `spec.host` 和 `spec.port`。
 
 在 Egress 主机上登记独立核验过的 Ingress 公钥。CLI 从所选服务读取 Egress ID 和当前授权代次。
@@ -163,7 +182,7 @@ pathchord-egressd --egress-id exit --identity egress.key.json \
 
 ```sh
 pathchordctl --socket /tmp/pathchord-egress.sock enroll add \
-  --ingress-id entry --public-key INGRESS_PUBLIC_KEY
+  --ingress-id local-ingress --public-key INGRESS_PUBLIC_KEY
 ```
 
 在 Ingress 主机上，把 [ingress-egress.yaml](../../examples/ingress-egress.yaml) 复制为
@@ -174,7 +193,7 @@ pathchordctl --socket /tmp/pathchord-egress.sock enroll add \
 ```sh
 pathchordctl --config ingress.yaml config validate
 pathchord-ingressd --socket /tmp/pathchord-ingress.sock \
-  --ingress-id entry --identity ingress.key.json \
+  --identity ingress.key.json \
   --config ingress.yaml
 ```
 
@@ -194,17 +213,17 @@ Shadowsocks Transit 时，只改变传输，端到端 Noise 和显式登记契�
 
 在各自的主机上生成一份自签名 ML-DSA-65 证书及其 PKCS#8 私钥。将 `PATHCHORD-IDENTITY-V2`、PEM 证书和 PEM 私钥按顺序写入身份文件，首行以换行结束。在 Unix 上将文件权限设为 `0600`，然后沿用上面的 `--identity` 启动参数。Ingress 的 Egress `publicKey` 和 Egress 登记的 Ingress 公钥都填写对应公钥的 SHA-256 指纹。指纹对 1,952 字节的原始公钥计算，再用无填充 base64url 编码。两端应同时切换到 v2 身份。 [配置契约](../../openspec/specs/configuration/spec.zh-CN.md#tls-v2-身份与凭据轮换)
 
-轮换 Ingress 凭据时，在 Egress 上用 `pathchordctl enroll stage-key --ingress-id entry --public-key NEXT_FINGERPRINT` 登记新指纹。切换 Ingress 身份并确认连通后，用 `pathchordctl enroll promote-key --ingress-id entry` 提升新指纹。提升会撤销旧指纹并关闭用它认证的 Session。轮换 Egress 凭据时，先在 Ingress 的 Egress 资源中加入 `nextPublicKey`，再重启 Egress 并使用新身份及 `--previous-identity-fingerprint OLD_FINGERPRINT`。验证连接后，将新指纹移到 `publicKey` 并删除 `nextPublicKey`。
+轮换 Ingress 凭据时，在 Egress 上用 `pathchordctl enroll stage-key --ingress-id local-ingress --public-key NEXT_FINGERPRINT` 登记新指纹。切换 Ingress 身份并确认连通后，用 `pathchordctl enroll promote-key --ingress-id local-ingress` 提升新指纹。提升会撤销旧指纹并关闭用它认证的 Session。轮换 Egress 凭据时，先在 Ingress 的 Egress 资源中加入 `nextPublicKey`，再将原指纹写入 `EgressService.spec.previousIdentityFingerprint`，使用新身份重启 Egress，轮换完成后删除该字段。验证连接后，将新指纹移到 `publicKey` 并删除 `nextPublicKey`。
 
 ## 凭据、管理与关停
 
-监听器和节点秘密存储在 `--credentials-dir` 指定目录的私有 JSON 文件中，文件以不透明的
+监听器和节点秘密存储在 `IngressService.spec.credentialsDir` 指定目录的私有 JSON 文件中，文件以不透明的
 `credentialsRef` 值命名。Basic 或 SOCKS5 凭据文档包含 `username` 和 `password`，不得提交到
 仓库。要求监听器认证时必须拒绝 SOCKS4/4a。
 
 Unix socket 的所有权/权限和 Windows Named Pipe ACL 保护本地管理接口。Socket 路径位于服务
-所在机器。Windows 对应控制端点使用 Named Pipe 名称。Web Gateway 通过 `--web-bind` 显式
-启用，并共用本地 dispatcher；配置的 `--web-token-file` 提供 bearer token。Prometheus 在
+所在机器。Windows 对应控制端点使用 Named Pipe 名称。Web Gateway 通过 `spec.web.bind` 显式
+启用，并共用本地 dispatcher；配置的 `spec.web.tokenFile` 提供 bearer token。Prometheus 在
 `/metrics` 抓取，使用相同的认证、Origin 检查和 `metrics:read` 能力。
 Path pool gauge 汇总 live Session 的请求/有效空闲基线、当前需求目标和基线缺口。具体字段和
 指标语义见[可观测性契约](../../openspec/specs/observability/spec.zh-CN.md)。

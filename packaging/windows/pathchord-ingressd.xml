@@ -9,7 +9,7 @@
   <!-- The installer registers the wrapper first, then assigns the virtual
        service account through SCM once the service SID exists. -->
   <executable>%BASE%\pathchord-ingressd.exe</executable>
-  <arguments>--socket "\\.\pipe\pathchord-ingress" --config-dir "%ProgramData%\PathChord\config\ingress" --data-dir "%ProgramData%\PathChord\data\ingress" --credentials-dir "%ProgramData%\PathChord\credentials\ingress"</arguments>
+  <arguments>--socket "\\.\pipe\pathchord-ingress" --config-dir "%ProgramData%\PathChord\config\ingress"</arguments>
   <workingdirectory>%ProgramData%\PathChord</workingdirectory>
   <logpath>%ProgramData%\PathChord\logs\ingress</logpath>
   <log mode="roll" />

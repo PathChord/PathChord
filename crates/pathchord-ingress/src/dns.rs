@@ -542,6 +542,8 @@ impl LocalDnsAdapter {
         response.truncate(received);
         let message = Message::from_vec(&response).map_err(|_| DnsAdapterError::Protocol)?;
         if message.metadata.truncation {
+            let request = Message::from_vec(query).map_err(|_| DnsAdapterError::Protocol)?;
+            validate_response(&request, &message).map_err(|_| DnsAdapterError::Protocol)?;
             tcp_dns_exchange(address, query).await
         } else {
             Ok(response)
@@ -1168,6 +1170,37 @@ mod tests {
                 .unwrap();
         assert!(matches!(response.answers[0].data, RData::AAAA(_)));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unrelated_truncated_replies_do_not_open_tcp() {
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        let udp = UdpSocket::bind(address).await.unwrap();
+        let adapter = LocalDnsAdapter::new(vec![Endpoint {
+            host: address.ip().to_string(),
+            port: address.port(),
+        }])
+        .unwrap();
+        let request = query(21, RecordType::A);
+        let wrong_id = answer(&query(22, RecordType::A), 60);
+        let wrong_question = answer(&query(21, RecordType::AAAA), 60);
+        for wire in [&wrong_id, &wrong_question, &request] {
+            let mut reply = Message::from_vec(wire).unwrap();
+            reply.metadata.truncation = true;
+            let server = async {
+                let mut buffer = [0; 512];
+                let (_, peer) = udp.recv_from(&mut buffer).await.unwrap();
+                udp.send_to(&reply.to_vec().unwrap(), peer).await.unwrap();
+            };
+            let client = async {
+                tokio::select! {
+                    result = adapter.exchange_address(address, &request) => assert_eq!(result, Err(DnsAdapterError::Protocol)),
+                    _ = tcp.accept() => panic!("unrelated UDP reply triggered a TCP retry"),
+                }
+            };
+            tokio::join!(server, client);
+        }
     }
 
     #[tokio::test]

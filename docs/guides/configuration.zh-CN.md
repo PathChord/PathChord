@@ -224,8 +224,8 @@ web:
   protectedTransport: true
 ```
 
-省略 `web` 时，Web Gateway 保持关闭。Token 文件应保存在配置目录之外。现有
-`--web-token-file` 等 CLI 参数仍会覆盖相应的嵌套配置项。
+省略 `web` 时，Web Gateway 保持关闭。Token 文件应保存在配置目录之外。使用 `spec.web.tokenFile` 指定令牌文件。
+可通过 `IngressService.spec.observationStaleAfterSeconds` 修改默认 30 秒的运行时观测过期阈值。
 
 STATUS_REPORT 提供配置/有效/当前容量、容量可信度、准入状态和当前复制 allowance；它不提供
 Ingress Path 目标，也不携带规则或 TrafficClass 元数据。

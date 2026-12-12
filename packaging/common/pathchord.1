@@ -68,12 +68,6 @@ Use a configuration directory.  Subdirectories are included.
 .BI --identity\  path
 Use the private identity file required by an enrolled topology.
 .TP
-.BI --data-dir\  path
-Select the runtime cache and durable data directory for Ingress.
-.TP
-.BI --credentials-dir\  path
-Select the directory containing private credential documents.
-.TP
 .BI --socket\  path
 Select the local Unix socket or Windows Named Pipe used for control requests.
 .TP
@@ -101,6 +95,11 @@ packaged services pass an explicit configuration directory.
 Set only one of PATHCHORD_CONFIG and PATHCHORD_CONFIG_DIR.  The two variables
 cannot be combined, and a directory source does not have last-file-wins
 semantics.
+.PP
+IngressService.spec.dataDir and IngressService.spec.credentialsDir select the
+Ingress state and private credential directories. EgressService.spec sets the
+Egress identity name, authorization database, bind addresses, and capacity.
+The Egress daemon accepts --control-socket for its control endpoint.
 .SH FILES
 .TP
 .I /etc/pathchord/ingress/

@@ -172,13 +172,17 @@ pub enum StatusReportDisposition {
 /// Tracks report ordering and freshness independently of wire decoding.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct StatusReportTracker {
+    highest_seen: Option<u64>,
     latest: Option<StatusReport>,
 }
 
 impl StatusReportTracker {
     #[must_use]
     pub const fn new() -> Self {
-        Self { latest: None }
+        Self {
+            highest_seen: None,
+            latest: None,
+        }
     }
 
     #[must_use]
@@ -189,16 +193,17 @@ impl StatusReportTracker {
     /// Applies a report only when it is newer and within its advertised
     /// freshness window. Stale/duplicate reports do not replace current state.
     pub fn apply(&mut self, report: StatusReport) -> StatusReportDisposition {
-        if report.sample_age_ms > report.expires_after_ms {
-            return StatusReportDisposition::Expired;
-        }
-        if let Some(previous) = &self.latest {
-            if report.report_seqno == previous.report_seqno {
+        if let Some(highest) = self.highest_seen {
+            if report.report_seqno == highest {
                 return StatusReportDisposition::Duplicate;
             }
-            if report.report_seqno < previous.report_seqno {
+            if report.report_seqno < highest {
                 return StatusReportDisposition::Stale;
             }
+        }
+        self.highest_seen = Some(report.report_seqno);
+        if report.sample_age_ms > report.expires_after_ms {
+            return StatusReportDisposition::Expired;
         }
         self.latest = Some(report);
         StatusReportDisposition::Accepted
@@ -2028,6 +2033,14 @@ mod tests {
         assert_eq!(
             tracker.apply(report(3, 101)),
             StatusReportDisposition::Expired
+        );
+        assert_eq!(
+            tracker.apply(report(1, 101)),
+            StatusReportDisposition::Stale
+        );
+        assert_eq!(
+            tracker.apply(report(3, 0)),
+            StatusReportDisposition::Duplicate
         );
         assert_eq!(tracker.latest().expect("latest").report_seqno, 2);
     }

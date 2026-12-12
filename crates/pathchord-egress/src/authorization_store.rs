@@ -357,6 +357,19 @@ impl AuthorizationStore {
         Ok(response.clone())
     }
 
+    pub(crate) fn generation(&self) -> Result<u64, AuthorizationStoreError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| AuthorizationStoreError::Lock)?;
+        let value = connection.query_row(
+            "SELECT generation FROM authorization_metadata WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        from_sql_u64(value, "generation")
+    }
+
     pub fn snapshot(&self) -> Result<AuthorizationSnapshot, AuthorizationStoreError> {
         let connection = self
             .connection

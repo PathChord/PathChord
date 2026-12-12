@@ -165,7 +165,8 @@ impl WebGateway {
         let listener = TcpListener::bind(config.bind)
             .await
             .map_err(WebGatewayError::Io)?;
-        let app = build_router(WebState::new(config, dispatcher));
+        let generation = dispatcher.lock().await.observed_generation_reader();
+        let app = build_router(WebState::new(config, dispatcher, generation));
         Ok(Self { listener, app })
     }
 
@@ -201,6 +202,7 @@ impl WebGateway {
 }
 
 struct WebState<D> {
+    generation: Arc<dyn Fn() -> GenerationExpectation + Send + Sync>,
     dispatcher: SharedManagementDispatcher<D>,
     config: Arc<WebGatewayConfig>,
     requests: Arc<Semaphore>,
@@ -212,6 +214,7 @@ impl<D> Clone for WebState<D> {
     fn clone(&self) -> Self {
         Self {
             dispatcher: Arc::clone(&self.dispatcher),
+            generation: Arc::clone(&self.generation),
             config: Arc::clone(&self.config),
             requests: Arc::clone(&self.requests),
             sse_clients: Arc::clone(&self.sse_clients),
@@ -221,11 +224,16 @@ impl<D> Clone for WebState<D> {
 }
 
 impl<D> WebState<D> {
-    fn new(config: WebGatewayConfig, dispatcher: SharedManagementDispatcher<D>) -> Self {
+    fn new(
+        config: WebGatewayConfig,
+        dispatcher: SharedManagementDispatcher<D>,
+        generation: Arc<dyn Fn() -> GenerationExpectation + Send + Sync>,
+    ) -> Self {
         let requests = Arc::new(Semaphore::new(config.max_concurrent_requests));
         let sse_clients = Arc::new(Semaphore::new(config.max_sse_clients));
         Self {
             dispatcher,
+            generation,
             config: Arc::new(config),
             requests,
             sse_clients,
@@ -404,15 +412,18 @@ where
             .await
             .record_authentication_failure("web-origin")
             .await;
-        return gateway_failure(
-            StatusCode::FORBIDDEN,
-            "CAPABILITY_DENIED",
+        return state.failure(
+            request.headers(),
+            ErrorCode::CapabilityDenied,
             "origin is not allowed",
         );
     }
     if request.method() == Method::OPTIONS {
         return cors_response(preflight().await, origin.as_deref());
     }
+    let headers = request.headers();
+    let failure =
+        |code, message| cors_response(state.failure(headers, code, message), origin.as_deref());
     if let Some(token) = &state.config.bearer_token {
         let supplied = request
             .headers()
@@ -426,19 +437,14 @@ where
                 .await
                 .record_authentication_failure("web-bearer")
                 .await;
-            return gateway_failure(
-                StatusCode::UNAUTHORIZED,
-                "AUTHENTICATION_REQUIRED",
+            return failure(
+                ErrorCode::AuthenticationRequired,
                 "bearer authentication is required",
             );
         }
     }
     if !take_rate_slot(&state) {
-        let mut response = gateway_failure(
-            StatusCode::TOO_MANY_REQUESTS,
-            "RESOURCE_LIMIT",
-            "request rate limit exceeded",
-        );
+        let mut response = failure(ErrorCode::ResourceLimit, "request rate limit exceeded");
         response
             .headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from_static("60"));
@@ -447,9 +453,8 @@ where
     let permit = match Arc::clone(&state.requests).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return gateway_failure(
-                StatusCode::TOO_MANY_REQUESTS,
-                "RESOURCE_LIMIT",
+            return failure(
+                ErrorCode::ResourceLimit,
                 "concurrent request limit exceeded",
             );
         }
@@ -501,6 +506,12 @@ fn cors_response(mut response: Response, origin: Option<&str>) -> Response {
         response
             .headers_mut()
             .insert(VARY, HeaderValue::from_static("Origin"));
+        if response.headers().contains_key(RETRY_AFTER) {
+            response.headers_mut().insert(
+                axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static("Retry-After"),
+            );
+        }
     }
     response
 }
@@ -674,18 +685,12 @@ where
         .dispatch_from(request, ManagementSource::Web)
         .await;
     if !response.ok {
-        let status = response
-            .error
-            .as_ref()
-            .map_or(StatusCode::INTERNAL_SERVER_ERROR, |error| {
-                error_status(error.code)
-            });
-        return (status, Json(response)).into_response();
+        return management_response(response, StatusCode::OK);
     }
     let Some(snapshot) = response.result else {
-        return gateway_failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "UNAVAILABLE",
+        return state.failure(
+            &headers,
+            ErrorCode::PersistenceUnavailable,
             "metric snapshot is unavailable",
         );
     };
@@ -821,7 +826,7 @@ async fn create_subscription<D>(
 where
     D: ManagementDispatcher,
 {
-    let body = match json_body(payload) {
+    let body = match json_body(&state, &headers, payload) {
         Ok(body) => body,
         Err(response) => return *response,
     };
@@ -930,7 +935,7 @@ async fn enroll_authorization<D>(
 where
     D: ManagementDispatcher,
 {
-    let body = match json_body(payload) {
+    let body = match json_body(&state, &headers, payload) {
         Ok(body) => body,
         Err(response) => return *response,
     };
@@ -1017,7 +1022,7 @@ async fn enable_system_proxy<D>(
 where
     D: ManagementDispatcher,
 {
-    let body = match json_body(payload) {
+    let body = match json_body(&state, &headers, payload) {
         Ok(body) => body,
         Err(response) => return *response,
     };
@@ -1059,12 +1064,12 @@ async fn mutation_with_resource<D>(
 where
     D: ManagementDispatcher,
 {
-    let mut body = match json_body(payload) {
+    let mut body = match json_body(state, headers, payload) {
         Ok(Value::Object(body)) => body,
         Ok(_) => {
-            return gateway_failure(
-                StatusCode::BAD_REQUEST,
-                "MALFORMED_REQUEST",
+            return state.failure(
+                headers,
+                ErrorCode::MalformedRequest,
                 "JSON body must be an object",
             );
         }
@@ -1074,13 +1079,25 @@ where
     dispatch_http(state, operation, headers, Value::Object(body), true, status).await
 }
 
-fn json_body(payload: Result<Json<Value>, JsonRejection>) -> Result<Value, Box<Response>> {
-    payload.map(|Json(value)| value).map_err(|_| {
-        Box::new(gateway_failure(
-            StatusCode::BAD_REQUEST,
-            "MALFORMED_REQUEST",
-            "JSON body is malformed",
-        ))
+fn json_body<D>(
+    state: &WebState<D>,
+    headers: &HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Result<Value, Box<Response>> {
+    payload.map(|Json(value)| value).map_err(|rejection| {
+        Box::new(if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            state.failure(
+                headers,
+                ErrorCode::ResourceLimit,
+                "JSON body exceeds the size limit",
+            )
+        } else {
+            state.failure(
+                headers,
+                ErrorCode::MalformedRequest,
+                "JSON body is malformed",
+            )
+        })
     })
 }
 
@@ -1099,7 +1116,13 @@ where
     let expected_generation = if mutation {
         match expected_generation(headers, operation) {
             Ok(value) => value,
-            Err(response) => return *response,
+            Err(()) => {
+                return state.failure(
+                    headers,
+                    ErrorCode::ValidationFailed,
+                    "generation header is invalid",
+                );
+            }
         }
     } else {
         None
@@ -1112,6 +1135,10 @@ where
         .dispatch_from(request, ManagementSource::Web)
         .await;
     redact_response(operation, &state.config.actor_capabilities, &mut response);
+    management_response(response, success_status)
+}
+
+fn management_response(mut response: ResponseEnvelope, success_status: StatusCode) -> Response {
     let status = if response.ok {
         success_status
     } else {
@@ -1122,6 +1149,20 @@ where
                 error_status(error.code)
             })
     };
+    if let Some(error) = &mut response.error
+        && error.code == ErrorCode::ResourceLimit
+    {
+        if error.details.is_none() {
+            error.details = Some(json!({"retryable": true}));
+        } else if let Some(details) = error.details.as_mut().and_then(Value::as_object_mut) {
+            details.entry("retryable").or_insert(Value::Bool(true));
+        }
+        let mut response = (status, Json(response)).into_response();
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        return response;
+    }
     (status, Json(response)).into_response()
 }
 
@@ -1163,7 +1204,7 @@ fn request_id(headers: &HeaderMap) -> String {
 fn expected_generation(
     headers: &HeaderMap,
     operation: &str,
-) -> Result<Option<GenerationExpectation>, Box<Response>> {
+) -> Result<Option<GenerationExpectation>, ()> {
     let Some(value) = headers.get("x-pathchord-generation") else {
         return Ok(None);
     };
@@ -1171,13 +1212,7 @@ fn expected_generation(
         .to_str()
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .ok_or_else(|| {
-            Box::new(gateway_failure(
-                StatusCode::BAD_REQUEST,
-                "VALIDATION_FAILED",
-                "generation header is invalid",
-            ))
-        })?;
+        .ok_or(())?;
     Ok(Some(GenerationExpectation {
         scope: if operation.starts_with("authorizations.") {
             "authorization"
@@ -1248,15 +1283,19 @@ fn error_status(code: ErrorCode) -> StatusCode {
     }
 }
 
-fn gateway_failure(status: StatusCode, code: &'static str, message: &'static str) -> Response {
-    (
-        status,
-        Json(json!({
-            "ok": false,
-            "error": {"code": code, "message": message}
-        })),
-    )
-        .into_response()
+impl<D> WebState<D> {
+    fn failure(&self, headers: &HeaderMap, code: ErrorCode, message: &'static str) -> Response {
+        let body = ResponseEnvelope::failure(
+            request_id(headers),
+            (self.generation)(),
+            pathchord_core::management::ErrorBody {
+                code,
+                message: message.into(),
+                details: None,
+            },
+        );
+        management_response(body, StatusCode::OK)
+    }
 }
 
 async fn events<D>(State(state): State<WebState<D>>, headers: HeaderMap) -> Response
@@ -1266,9 +1305,9 @@ where
     let permit = match Arc::clone(&state.sse_clients).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            return gateway_failure(
-                StatusCode::TOO_MANY_REQUESTS,
-                "RESOURCE_LIMIT",
+            return state.failure(
+                &headers,
+                ErrorCode::ResourceLimit,
                 "SSE client limit exceeded",
             );
         }
@@ -1280,9 +1319,9 @@ where
         Some(value) => match value.parse::<u64>() {
             Ok(value) => Some(value),
             Err(_) => {
-                return gateway_failure(
-                    StatusCode::BAD_REQUEST,
-                    "VALIDATION_FAILED",
+                return state.failure(
+                    &headers,
+                    ErrorCode::ValidationFailed,
                     "Last-Event-ID is invalid",
                 );
             }
@@ -1294,13 +1333,7 @@ where
     let initial_events =
         dispatch_for_sse(&state, "events.subscribe", json!({"last_event_id": cursor})).await;
     if !initial_events.ok {
-        let status = initial_events
-            .error
-            .as_ref()
-            .map_or(StatusCode::INTERNAL_SERVER_ERROR, |error| {
-                error_status(error.code)
-            });
-        return (status, Json(initial_events)).into_response();
+        return management_response(initial_events, StatusCode::OK);
     }
     let heartbeat = state.config.heartbeat_interval;
     let stream_state = state.clone();
@@ -1668,10 +1701,16 @@ mod tests {
         let second = client
             .get(gateway.url("/api/v1/status"))
             .bearer_auth("0123456789abcdef")
+            .header("x-request-id", "retry-operator")
             .send()
             .await
             .unwrap();
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(second.headers()[RETRY_AFTER], "60");
+        let rejected: ResponseEnvelope = second.json().await.unwrap();
+        assert_eq!(rejected.request_id, "retry-operator");
+        assert_eq!(rejected.api_version, LOCAL_API_VERSION);
+        assert_eq!(rejected.error.unwrap().details.unwrap()["retryable"], true);
         gateway.stop().await;
     }
 

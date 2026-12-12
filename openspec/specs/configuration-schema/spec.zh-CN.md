@@ -197,6 +197,11 @@ Egress 必须先选择显式命令行资源来源，其次选择 `PATHCHORD_CONF
 
 规则必须（SHALL）使用显式且唯一的顺序值，并进行确定、有界且无 I/O 的求值。EgressRule 输出只能选择 Egress 动作并携带诊断规则身份。每个 Egress 必须在完整资源集合验证期间解析一个 TrafficPolicy，不依赖运行时候选数量。已退休的 TransitRule 和流量类别配置必须明确拒绝。
 
+#### Scenario: A direct rule declares node requirements
+
+- **WHEN** `proxy: direct` 与非空 `require` 同时出现
+- **THEN** 校验 SHALL 拒绝该候选配置
+
 #### Scenario: Multiple Transit relationships lack a policy
 
 - **WHEN** 一个 Egress 有多个可能 Transit 关系却省略 `trafficPolicyRef`
@@ -463,6 +468,11 @@ Geodata 配置 SHALL 遵循完整的[详细契约](#geodata-数据库)。
 所选来源必须支持声明对应角色的启动设置。私有值保存在独立文件中。
 省略的私有文件路径从角色目录布局解析。
 
+#### Scenario: Role-specific startup controls
+
+- **WHEN** 指定观测过期阈值或 Egress 身份轮换指纹
+- **THEN** Ingress SHALL 接受正整数秒，Egress SHALL 校验原身份的 32 字节指纹
+
 #### Scenario: Ingress startup settings are authored with its policy graph
 
 - **WHEN** 所选 Ingress 资源包声明了服务设置
@@ -584,6 +594,8 @@ mutation 写入。导入的 source、observed、quota 和 billing 值均由运�
 
 ### IngressService
 
+可选字段 `observationStaleAfterSeconds` 是正的 32 位无符号整数，默认 30 秒，分别用于监听器和数据面观测。
+
 每个 Ingress 资源包最多可声明一个 `IngressService`，其 `spec` 接受
 `ingressId`、`identity`、`dataDir`、`credentialsDir`、`controlSocket` 和 `web`。
 默认 Ingress ID 为 `local-ingress`。`web` 接受 `bind`、`tokenFile`、
@@ -591,6 +603,8 @@ mutation 写入。导入的 source、observed、quota 和 billing 值均由运�
 私有文件和状态保存在扫描目录之外。这些设置变更后需重启。
 
 ### EgressService 和 NodeProbePolicy
+
+EgressService 可选字段 `previousIdentityFingerprint` 是原 TLS 身份的 32 字节指纹，使用无填充 base64url 编码，仅用于显式轮换。
 
 `EgressService.spec` 接受 `bind` 或 `binds`、`egressId`、`identity`、`authorizationDb`、
 `controlSocket`、`maxWireBandwidthBps`、`maxInboundTargetConnections`、
@@ -719,7 +733,7 @@ mode none 是普通 Proxy 模式，不得创建 Session。EgressRule 不接受 r
 ProxyRule 的 `require` 使用相同的 label/tag/capability 选择器语义过滤普通 Proxy。`select` 默认是
 `any`，也可指定选择器。将符合条件的候选节点按加权分数降序排列，同分时按规范 ID 升序排列，先尝试第一项。
 准入前的失败重试遵循[普通 Proxy 故障转移契约](../configuration/spec.zh-CN.md#requirement-bounded-ordinary-proxy-pre-admission-failover)。
-规则也可使用 `proxy: direct` 选择 direct 适配器。`proxy` 与 `select` 互斥。
+规则也可使用 `proxy: direct` 选择 direct 适配器。`proxy` 与 `select` 互斥。使用 `proxy: direct` 时必须省略 `require` 或使用空选择器。
 EgressRule 和 ProxyRule 均可用 `catchAll` 显式标记全匹配规则；全匹配规则不得同时提供 `match`。
 规则求值必须确定、有界且无 I/O，编译器必须拒绝未知字段、无界表达式和无效引用，编译失败保留上一快照。
 

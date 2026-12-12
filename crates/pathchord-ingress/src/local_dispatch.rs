@@ -347,7 +347,7 @@ impl LocalControlDispatcher {
             snapshot.generation,
             request.request_id,
             json!({
-                "ingress": {"state": "running"},
+                "ingress": {"state": "running", "uptime_seconds": self.service.uptime_seconds()},
                 "control_plane": {"state": if self.service.audit_degraded() {"degraded"} else {"running"}},
                 "runtime_snapshot": {"state": runtime_state, "generation": snapshot.generation, "data_plane": format!("{:?}", snapshot.data_plane_state).to_ascii_lowercase(), "listeners": format!("{:?}", snapshot.listener_state).to_ascii_lowercase()},
                 "observations": {
@@ -447,7 +447,7 @@ impl LocalControlDispatcher {
         let query = match ListQuery::parse(
             &request.body,
             "nodes",
-            &["id", "state", "namespace", "source.subscription"],
+            &["state", "namespace", "source.subscription"],
             &[
                 "id",
                 "state",
@@ -904,7 +904,7 @@ impl LocalControlDispatcher {
         let query = match ListQuery::parse(
             &request.body,
             "subscriptions",
-            &["id", "state", "source_type", "enabled"],
+            &["state", "source_type", "enabled"],
             &[
                 "id",
                 "state",
@@ -983,7 +983,7 @@ impl LocalControlDispatcher {
         let query = match ListQuery::parse(
             &request.body,
             "sessions",
-            &["session_id", "egress_id", "state", "admission_generation"],
+            &["egress_id", "state", "admission_generation"],
             &[
                 "session_id",
                 "egress_id",
@@ -1082,13 +1082,7 @@ impl LocalControlDispatcher {
         let query = match ListQuery::parse(
             &request.body,
             "connections",
-            &[
-                "connection_id",
-                "listener_id",
-                "protocol",
-                "session_id",
-                "state",
-            ],
+            &["listener_id", "protocol", "session_id", "state"],
             &[
                 "connection_id",
                 "session_id",
@@ -1372,7 +1366,7 @@ impl LocalControlDispatcher {
                     "state": if snapshot.resource_limits.is_empty() {"running"} else {"degraded"},
                     "resource_limits": snapshot.resource_limits,
                 },
-                "ingress": {"state": "running"},
+                "ingress": {"state": "running", "uptime_seconds": self.service.uptime_seconds()},
                 "system_proxy": self.system_proxy_value(),
                 "egress": {
                     "configured": measured.then_some(snapshot.egress_runtime.len()),
@@ -1455,13 +1449,7 @@ impl LocalControlDispatcher {
         let query = match ListQuery::parse(
             &request.body,
             "metrics.paths",
-            &[
-                "path_id",
-                "session_id",
-                "egress_id",
-                "transit_proxy_id",
-                "state",
-            ],
+            &["session_id", "egress_id", "state"],
             &[
                 "path_id",
                 "session_id",
@@ -1561,7 +1549,7 @@ impl LocalControlDispatcher {
         let query = match ListQuery::parse(
             &request.body,
             "metrics.streams",
-            &["stream_id", "session_id", "egress_id", "state"],
+            &["session_id", "egress_id", "state"],
             &[
                 "stream_id",
                 "session_id",
@@ -2092,6 +2080,14 @@ impl Default for LocalControlDispatcher {
 
 #[async_trait::async_trait]
 impl ManagementDispatcher for LocalControlDispatcher {
+    fn observed_generation_reader(&self) -> Arc<dyn Fn() -> GenerationExpectation + Send + Sync> {
+        let observations = self.service.observation_handle();
+        Arc::new(move || GenerationExpectation {
+            scope: "observation".into(),
+            value: observations.generation(),
+        })
+    }
+
     async fn dispatch(&mut self, request: RequestEnvelope) -> ResponseEnvelope {
         self.dispatch_guarded(request, ManagementSource::Local)
             .await
@@ -3331,6 +3327,30 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn list_queries_reject_unregistered_identity_filters() {
+        let mut service = dispatcher(SystemProxyPlatform::Linux);
+        for (operation, capability, field) in [
+            ("nodes.list", "nodes:read", "id"),
+            ("subscriptions.list", "status:read", "id"),
+            ("sessions.list", "status:read", "session_id"),
+            ("connections.list", "metrics:read", "connection_id"),
+            ("metrics.paths", "metrics:read", "transit_proxy_id"),
+            ("metrics.streams", "metrics:read", "stream_id"),
+        ] {
+            let response = service.dispatch(request(
+                operation,
+                &[capability],
+                json!({"filter":{(field):"opaque"}}),
+            ));
+            assert_eq!(
+                response.error.unwrap().code,
+                ErrorCode::ValidationFailed,
+                "{operation}"
+            );
+        }
     }
 
     #[test]

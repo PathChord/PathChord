@@ -209,6 +209,9 @@ class Harness:
              "spec": {"defaultRoute": "local", "local": {"servers": [f"{address}:{PROTECTED_PORT}" if family == 4 else f"[{address}]:{PROTECTED_PORT}"]}}},
             {"apiVersion": "pathchord.io/v1", "kind": "FallbackPolicy", "metadata": {"name": "fallback"}, "spec": {"action": "direct"}},
         ]
+        resources.append({"apiVersion": "pathchord.io/v1", "kind": "IngressService",
+                          "metadata": {"name": "smoke"},
+                          "spec": {"dataDir": "data", "credentialsDir": "secrets"}})
         config = work / "config.yaml"
         config.write_text("\n---\n".join(json.dumps(value) for value in resources) + "\n")
         return work
@@ -217,8 +220,7 @@ class Harness:
         self.service_log = open(work / f"ingress-{time.time_ns()}.log", "w")
         socket_path = work / "ctl.sock"
         socket_path.unlink(missing_ok=True)
-        self.service = spawn(self.ingress, "--config", work / "config.yaml", "--data-dir", work / "data",
-                             "--credentials-dir", work / "secrets", "--socket", socket_path,
+        self.service = spawn(self.ingress, "-c", work / "config.yaml", "--socket", socket_path,
                              ns=self.proxy_ns, stdout=self.service_log, stderr=subprocess.STDOUT, env=env)
         self.children.append(self.service)
         if failure:

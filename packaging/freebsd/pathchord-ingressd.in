@@ -20,7 +20,7 @@ load_rc_config "$name"
 command="/usr/sbin/daemon"
 procname="/usr/local/bin/pathchord-ingressd"
 pidfile="/var/run/pathchord/${name}.pid"
-command_args="-f -o ${pathchord_ingressd_data_dir}/service.log -p ${pidfile} -- ${procname} --socket /var/run/pathchord/ingress.sock --config-dir ${pathchord_ingressd_config_dir} --data-dir ${pathchord_ingressd_data_dir} --credentials-dir ${pathchord_ingressd_credentials_dir}"
+command_args="-f -o ${pathchord_ingressd_data_dir}/service.log -p ${pidfile} -- ${procname} --socket /var/run/pathchord/ingress.sock --config-dir ${pathchord_ingressd_config_dir}"
 
 start_precmd="pathchord_ingressd_precmd"
 pathchord_ingressd_precmd()

@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -382,39 +383,10 @@ impl AuthorizationControlDispatcher {
                 None,
             );
         };
-        request.body = json!({"filter": {"session_id": id}, "page_size": 2});
-        let mut response = self
-            .metric_resources(request, "session_metrics", "session_id")
-            .await;
-        if response.ok {
-            let items = response
-                .result
-                .take()
-                .and_then(|mut result| result["items"].as_array_mut().map(std::mem::take))
-                .unwrap_or_default();
-            response.result = match items.len() {
-                1 => items.into_iter().next(),
-                0 => {
-                    return failure(
-                        response.request_id,
-                        response.observed_generation,
-                        ErrorCode::NotFound,
-                        "Session was not found",
-                        None,
-                    );
-                }
-                _ => {
-                    return failure(
-                        response.request_id,
-                        response.observed_generation,
-                        ErrorCode::ValidationFailed,
-                        "Session ID is ambiguous across Ingress identities",
-                        None,
-                    );
-                }
-            };
-        }
-        response
+        let id = id.to_owned();
+        request.body = json!({"page_size":2});
+        self.metric_resources_for(request, "session_metrics", "session_id", Some(&id))
+            .await
     }
 
     async fn metric_resources(
@@ -422,6 +394,17 @@ impl AuthorizationControlDispatcher {
         request: RequestEnvelope,
         resource: &str,
         id_field: &str,
+    ) -> ResponseEnvelope {
+        self.metric_resources_for(request, resource, id_field, None)
+            .await
+    }
+
+    async fn metric_resources_for(
+        &self,
+        request: RequestEnvelope,
+        resource: &str,
+        id_field: &str,
+        detail_id: Option<&str>,
     ) -> ResponseEnvelope {
         let capability = if resource == "session_metrics" {
             "status:read"
@@ -432,7 +415,7 @@ impl AuthorizationControlDispatcher {
         {
             return response;
         }
-        let query = match MetricListQuery::parse(&request.body, id_field) {
+        let query = match ResourceListQuery::parse(&request.body, id_field) {
             Ok(query) => query,
             Err(message) => {
                 return failure(
@@ -465,6 +448,30 @@ impl AuthorizationControlDispatcher {
                 None,
             );
         };
+        if let Some(id) = detail_id {
+            let mut matching = items
+                .into_iter()
+                .filter(|item| item["session_id"].as_str() == Some(id));
+            let row = matching.next();
+            let observed = self.observed_generation();
+            return match (row, matching.next()) {
+                (Some(row), None) => ResponseEnvelope::success(request.request_id, observed, row),
+                (None, _) => failure(
+                    request.request_id,
+                    observed,
+                    ErrorCode::NotFound,
+                    "Session was not found",
+                    None,
+                ),
+                _ => failure(
+                    request.request_id,
+                    observed,
+                    ErrorCode::ValidationFailed,
+                    "Session ID is ambiguous across Ingress identities",
+                    None,
+                ),
+            };
+        }
         items.retain(|item| {
             query
                 .filters
@@ -481,7 +488,7 @@ impl AuthorizationControlDispatcher {
             .offset
             .saturating_add(query.page_size)
             .min(items.len());
-        let next = (end < items.len()).then(|| end.to_string());
+        let next = (end < items.len()).then(|| query.token(end));
         let page = items.get(query.offset..end).unwrap_or_default().to_vec();
         ResponseEnvelope::success(
             request.request_id,
@@ -540,7 +547,7 @@ impl AuthorizationControlDispatcher {
         {
             return response;
         }
-        let query = match AuthorizationListQuery::parse(&request.body) {
+        let query = match ResourceListQuery::parse(&request.body, "ingress_id") {
             Ok(query) => query,
             Err(message) => {
                 return failure(
@@ -572,7 +579,7 @@ impl AuthorizationControlDispatcher {
             .offset
             .saturating_add(query.page_size)
             .min(items.len());
-        let next = (end < items.len()).then(|| end.to_string());
+        let next = (end < items.len()).then(|| query.token(end));
         let items = items.get(query.offset..end).unwrap_or_default().to_vec();
         ResponseEnvelope::success(
             request.request_id,
@@ -943,6 +950,11 @@ impl AuthorizationControlDispatcher {
 
 #[async_trait::async_trait]
 impl ManagementDispatcher for AuthorizationControlDispatcher {
+    fn observed_generation_reader(&self) -> Arc<dyn Fn() -> GenerationExpectation + Send + Sync> {
+        let store = Arc::clone(&self.store);
+        Arc::new(move || generation(store.generation().unwrap_or(0)))
+    }
+
     async fn dispatch(&mut self, request: RequestEnvelope) -> ResponseEnvelope {
         AuthorizationControlDispatcher::dispatch(self, request).await
     }
@@ -1119,23 +1131,16 @@ fn decode_public_key(value: &str) -> Result<[u8; 32], &'static str> {
         .map_err(|_| "public_key must decode to exactly 32 bytes")
 }
 
-struct AuthorizationListQuery {
+struct ResourceListQuery {
     page_size: usize,
     offset: usize,
     filters: BTreeMap<String, Value>,
     sort: String,
     descending: bool,
+    scope: u64,
 }
 
-struct MetricListQuery {
-    page_size: usize,
-    offset: usize,
-    filters: BTreeMap<String, Value>,
-    sort: String,
-    descending: bool,
-}
-
-impl MetricListQuery {
+impl ResourceListQuery {
     fn parse(body: &Value, id_field: &str) -> Result<Self, &'static str> {
         let object = body.as_object().ok_or("list query must be an object")?;
         if object.keys().any(|key| {
@@ -1144,38 +1149,50 @@ impl MetricListQuery {
                 "page_size" | "page_token" | "filter" | "sort" | "direction"
             )
         }) {
-            return Err("unknown metric query field");
+            return Err("unknown list query field");
         }
         let page_size = match object.get("page_size") {
             None => 100,
             Some(value) => value
                 .as_u64()
-                .and_then(|value| usize::try_from(value).ok())
-                .filter(|value| (1..=1000).contains(value))
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=1000).contains(n))
                 .ok_or("invalid page_size")?,
         };
-        let offset = match object.get("page_token") {
-            None | Some(Value::Null) => 0,
-            Some(Value::String(value)) => value.parse().map_err(|_| "invalid page_token")?,
-            _ => return Err("invalid page_token"),
+        let filter_allowed = |key: &str| match id_field {
+            "session_id" => matches!(key, "egress_id" | "state" | "admission_generation"),
+            "ingress_id" => matches!(key, "ingress_id" | "egress_id" | "state"),
+            _ => matches!(key, "egress_id" | "session_id" | "state"),
         };
-        let allowed =
-            |key: &str| key == id_field || matches!(key, "session_id" | "egress_id" | "state");
-        let filters = match object.get("filter") {
+        let sort_allowed = |key: &str| key == id_field || filter_allowed(key);
+        let filters: BTreeMap<String, Value> = match object.get("filter") {
             None | Some(Value::Null) => BTreeMap::new(),
-            Some(Value::Object(filters))
-                if filters
-                    .iter()
-                    .all(|(key, value)| allowed(key) && value.is_string()) =>
+            Some(Value::Object(fields))
+                if fields.iter().all(|(key, value)| {
+                    filter_allowed(key)
+                        && if key == "admission_generation" {
+                            value.as_u64().is_some()
+                        } else {
+                            value.as_str().is_some_and(|s| s.len() <= 256)
+                        }
+                }) =>
             {
-                filters.clone().into_iter().collect()
+                fields.clone().into_iter().collect()
             }
-            _ => return Err("invalid metric filter"),
+            _ => return Err("invalid filter"),
         };
         let sort = match object.get("sort") {
             None => id_field,
             Some(Value::String(value))
-                if allowed(value)
+                if sort_allowed(value)
+                    || (id_field == "ingress_id"
+                        && matches!(
+                            value.as_str(),
+                            "public_key"
+                                | "generation"
+                                | "active_path_count"
+                                | "active_session_count"
+                        ))
                     || (id_field == "session_id"
                         && matches!(
                             value.as_str(),
@@ -1219,89 +1236,54 @@ impl MetricListQuery {
         .to_owned();
         let descending = match object.get("direction") {
             None => false,
-            Some(Value::String(value)) if value == "asc" => false,
-            Some(Value::String(value)) if value == "desc" => true,
-            _ => return Err("invalid metric direction"),
+            Some(value) if value == "asc" => false,
+            Some(value) if value == "desc" => true,
+            _ => return Err("invalid direction"),
         };
-        Ok(Self {
+        static KEY: OnceLock<RandomState> = OnceLock::new();
+        let key = KEY.get_or_init(RandomState::new);
+        let scope = key.hash_one((
+            id_field,
+            &sort,
+            descending,
+            serde_json::to_string(&filters).expect("query filters are JSON values"),
+        ));
+        let mut query = Self {
             page_size,
-            offset,
+            offset: 0,
             filters,
             sort,
             descending,
-        })
+            scope,
+        };
+        if let Some(token) = object.get("page_token").filter(|value| !value.is_null()) {
+            let token = token
+                .as_str()
+                .filter(|t| t.len() <= 128)
+                .ok_or("invalid page_token")?;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(token)
+                .map_err(|_| "invalid page_token")?;
+            let encoded = std::str::from_utf8(&bytes).map_err(|_| "invalid page_token")?;
+            let (offset, _) = encoded.split_once(':').ok_or("invalid page_token")?;
+            query.offset = offset
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or("invalid page_token")?;
+            if query.token(query.offset) != token {
+                return Err("invalid page_token for this query");
+            }
+        }
+        Ok(query)
     }
-}
 
-impl AuthorizationListQuery {
-    fn parse(body: &Value) -> Result<Self, &'static str> {
-        let object = body.as_object().ok_or("list query must be an object")?;
-        if object.keys().any(|key| {
-            !matches!(
-                key.as_str(),
-                "page_size" | "page_token" | "filter" | "sort" | "direction"
-            )
-        }) {
-            return Err("unknown authorization query field");
-        }
-        let page_size = match object.get("page_size") {
-            None => 100,
-            Some(value) => value
-                .as_u64()
-                .and_then(|value| usize::try_from(value).ok())
-                .filter(|value| (1..=1000).contains(value))
-                .ok_or("invalid page_size")?,
-        };
-        let offset = match object.get("page_token") {
-            None | Some(Value::Null) => 0,
-            Some(Value::String(value)) => value.parse().map_err(|_| "invalid page_token")?,
-            _ => return Err("invalid page_token"),
-        };
-        let filters = match object.get("filter") {
-            None | Some(Value::Null) => BTreeMap::new(),
-            Some(Value::Object(filters)) => {
-                if filters.iter().any(|(key, value)| {
-                    !matches!(key.as_str(), "ingress_id" | "egress_id" | "state")
-                        || !value.is_string()
-                }) {
-                    return Err("invalid authorization filter");
-                }
-                filters.clone().into_iter().collect()
-            }
-            _ => return Err("invalid authorization filter"),
-        };
-        let sort = match object.get("sort") {
-            None => "ingress_id",
-            Some(Value::String(value))
-                if matches!(
-                    value.as_str(),
-                    "ingress_id"
-                        | "egress_id"
-                        | "state"
-                        | "public_key"
-                        | "generation"
-                        | "active_path_count"
-                        | "active_session_count"
-                ) =>
-            {
-                value
-            }
-            _ => return Err("invalid authorization sort"),
-        }
-        .to_owned();
-        let descending = match object.get("direction") {
-            None => false,
-            Some(Value::String(value)) if value == "asc" => false,
-            Some(Value::String(value)) if value == "desc" => true,
-            _ => return Err("invalid authorization direction"),
-        };
-        Ok(Self {
-            page_size,
-            offset,
-            filters,
-            sort,
-            descending,
-        })
+    fn token(&self, offset: usize) -> String {
+        static KEY: OnceLock<RandomState> = OnceLock::new();
+        let tag = KEY
+            .get_or_init(RandomState::new)
+            .hash_one((self.scope, offset));
+        URL_SAFE_NO_PAD.encode(format!("{offset}:{tag:016x}"))
     }
 }
 
@@ -1418,6 +1400,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn opaque_cursors_bind_the_offset_to_the_resource_and_query() {
+        let body = json!({"filter":{"state":"enabled"}});
+        let query = ResourceListQuery::parse(&body, "ingress_id").unwrap();
+        let token = query.token(1);
+        let valid = json!({"filter":{"state":"enabled"}, "page_token":token});
+        assert_eq!(
+            ResourceListQuery::parse(&valid, "ingress_id")
+                .unwrap()
+                .offset,
+            1
+        );
+        for invalid in [
+            json!({"page_token":token}),
+            json!({"filter":{"state":"enabled"},"sort":"state","page_token":token}),
+            json!({"page_token":"0"}),
+        ] {
+            assert!(ResourceListQuery::parse(&invalid, "ingress_id").is_err());
+        }
+        assert!(ResourceListQuery::parse(&valid, "path_id").is_err());
+        assert!(
+            ResourceListQuery::parse(&json!({"filter":{"session_id":"1"}}), "session_id").is_err()
+        );
+    }
+
     #[tokio::test]
     async fn enrollment_mutations_are_typed_and_idempotent() {
         let dispatcher = dispatcher();
@@ -1495,7 +1502,7 @@ mod tests {
                 "authorizations.list",
                 "list-next",
                 None,
-                json!({"page_size": 1, "page_token": first["next_page_token"]}),
+                json!({"page_size": 1,"filter":{"state":"enabled"}, "page_token": first["next_page_token"]}),
             ))
             .await
             .result

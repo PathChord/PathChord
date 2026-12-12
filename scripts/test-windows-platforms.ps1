@@ -149,8 +149,15 @@ try {
             New-Item -ItemType Directory -Path $dataRoot, $credentialRoot -Force | Out-Null
             $portProbe = [System.Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
             $portProbe.Start(); $port = $portProbe.LocalEndpoint.Port; $portProbe.Stop()
-            $configPath = Join-Path $identityRoot 'ingress.yaml'
+            $configRoot = Join-Path $identityRoot 'config'
+            New-Item -ItemType Directory -Path $configRoot -Force | Out-Null
+            $configPath = Join-Path $configRoot 'ingress.yaml'
             $config = @"
+apiVersion: pathchord.io/v1
+kind: IngressService
+metadata: {name: ordinary}
+spec: {dataDir: ../data, credentialsDir: ../credentials}
+---
 apiVersion: pathchord.io/v1
 kind: Listener
 metadata: {name: native-http}
@@ -172,7 +179,7 @@ spec: {action: direct}
             # authored ingress.yaml inside that directory so this host check
             # exercises the same source precedence and watcher path as a
             # packaged Windows service.
-            $arguments = @('--socket', $pipe, '--config-dir', $identityRoot, '--data-dir', $dataRoot, '--credentials-dir', $credentialRoot)
+            $arguments = @('--socket', $pipe, '-C', $configRoot)
             # Secondary logon from the SSH service inherits a noninteractive
             # desktop which prevents even cmd.exe/whoami.exe initialization on
             # this Windows host. SCM supplies a proper service logon context

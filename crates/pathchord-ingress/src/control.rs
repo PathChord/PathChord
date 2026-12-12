@@ -631,6 +631,7 @@ pub enum RuntimeSnapshotState {
 
 #[derive(Debug, Default)]
 struct SharedObservationState {
+    stale_after_ms: Option<u64>,
     generation: u64,
     runtime: RuntimeCounts,
     last_updated_ms: Option<u64>,
@@ -669,6 +670,13 @@ pub struct IngressObservationHandle {
 }
 
 impl IngressObservationHandle {
+    pub(crate) fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+
     pub fn set_egress_runtime(
         &self,
         egress_id: String,
@@ -897,25 +905,36 @@ impl IngressObservationHandle {
             .into_iter()
             .map(|session| (session.session_id, session))
             .collect();
-        let paths: BTreeMap<_, _> = paths.into_iter().map(|path| (path.path_id, path)).collect();
-        let streams: BTreeMap<_, _> = streams
+        let mut paths: BTreeMap<_, _> =
+            paths.into_iter().map(|path| (path.path_id, path)).collect();
+        let mut streams: BTreeMap<_, _> = streams
             .into_iter()
             .map(|stream| ((stream.session_id, stream.stream_id), stream))
             .collect();
-        if egress_runtime.len() > MAX_NODE_COUNT
+        // Current rows are bounded by the resource graph and per-Session admission.
+        // Only terminal history may be shed under aggregate observation pressure.
+        let limited = egress_runtime.len() > MAX_NODE_COUNT
             || sessions.len() > MAX_CONNECTION_OBSERVATIONS
             || paths.len() > MAX_CONNECTION_OBSERVATIONS
-            || streams.len() > MAX_CONNECTION_OBSERVATIONS
-        {
-            return Err(ControlError::ResourceLimit {
-                resource: "data-plane observations",
-            });
+            || streams.len() > MAX_CONNECTION_OBSERVATIONS;
+        if paths.len() > MAX_CONNECTION_OBSERVATIONS {
+            paths.retain(|_, row| !matches!(row.state, PathState::Failed | PathState::Closed));
+        }
+        if streams.len() > MAX_CONNECTION_OBSERVATIONS {
+            streams.retain(|_, row| row.closed_at_ms.is_none());
         }
         let mut state = self
             .state
             .lock()
             .map_err(|_| ControlError::ObservationUnavailable)?;
-        let changed = state.egress_runtime != egress_runtime
+        let recovered = if limited {
+            record_observation_limit(&mut state, "data-plane observations");
+            false
+        } else {
+            state.resource_limits.remove("data-plane observations")
+        };
+        let changed = recovered
+            || state.egress_runtime != egress_runtime
             || state.sessions != sessions
             || state.paths != paths
             || state.streams != streams;
@@ -1258,14 +1277,17 @@ impl SharedObservationState {
             .into_iter()
             .chain(self.listener_updated_ms)
             .min();
-        Self::producer_freshness(participating.or(self.last_updated_ms), captured_at_ms)
+        self.producer_freshness(participating.or(self.last_updated_ms), captured_at_ms)
     }
 
-    fn producer_freshness(sample: Option<u64>, captured_at_ms: u64) -> RuntimeSnapshotState {
+    fn producer_freshness(&self, sample: Option<u64>, captured_at_ms: u64) -> RuntimeSnapshotState {
         match sample {
             None => RuntimeSnapshotState::Unavailable,
             Some(updated)
-                if captured_at_ms.saturating_sub(updated) > DEFAULT_OBSERVATION_STALE_AFTER_MS =>
+                if captured_at_ms.saturating_sub(updated)
+                    > self
+                        .stale_after_ms
+                        .unwrap_or(DEFAULT_OBSERVATION_STALE_AFTER_MS) =>
             {
                 RuntimeSnapshotState::Stale
             }
@@ -1550,6 +1572,7 @@ impl CachedCommand {
 /// Transport-neutral control service with an optional durable SQLite adapter.
 #[derive(Debug)]
 pub struct IngressControlService {
+    started: std::time::Instant,
     snapshot: IngressControlSnapshot,
     declarative_subscriptions: BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
     declarative_initialized: bool,
@@ -1706,6 +1729,7 @@ impl IngressControlService {
             },
         };
         Self {
+            started: std::time::Instant::now(),
             snapshot: IngressControlSnapshot {
                 generation: 0,
                 nodes: BTreeMap::new(),
@@ -2340,6 +2364,18 @@ impl IngressControlService {
     }
 
     #[must_use]
+    pub fn uptime_seconds(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    pub fn set_observation_stale_after(&self, seconds: std::num::NonZeroU32) {
+        self.observations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stale_after_ms = Some(u64::from(seconds.get()) * 1000);
+    }
+
+    #[must_use]
     pub fn observation_handle(&self) -> IngressObservationHandle {
         IngressObservationHandle {
             state: Arc::clone(&self.observations),
@@ -2362,14 +2398,10 @@ impl IngressControlService {
             queued_refreshes: self.refresh_queue.len(),
             runtime: observations.runtime,
             runtime_state,
-            data_plane_state: SharedObservationState::producer_freshness(
-                observations.data_plane_updated_ms,
-                captured_at_ms,
-            ),
-            listener_state: SharedObservationState::producer_freshness(
-                observations.listener_updated_ms,
-                captured_at_ms,
-            ),
+            data_plane_state: observations
+                .producer_freshness(observations.data_plane_updated_ms, captured_at_ms),
+            listener_state: observations
+                .producer_freshness(observations.listener_updated_ms, captured_at_ms),
             resource_limits: observations.resource_limits.clone(),
             active_listener_count: observations.active_listeners.len(),
             listener_states: observations.listener_states.clone(),
@@ -4081,6 +4113,42 @@ mod tests {
             Some(now_ms().saturating_sub(DEFAULT_OBSERVATION_STALE_AFTER_MS.saturating_add(1)));
         assert_eq!(
             service.observation_snapshot().runtime_state,
+            RuntimeSnapshotState::Stale
+        );
+    }
+
+    #[test]
+    fn observation_pressure_recovers_and_keeps_live_rows() {
+        let service = IngressControlService::new();
+        let handle = service.observation_handle();
+        let reports = (0..=MAX_NODE_COUNT)
+            .map(|i| {
+                (
+                    i.to_string(),
+                    EgressRuntimeObservation {
+                        report: None,
+                        age_ms: 0,
+                        fresh: false,
+                        active_udp_associations: 0,
+                        pending_session_controls: 0,
+                    },
+                )
+            })
+            .collect();
+        handle
+            .replace_data_plane_observations(reports, [], [], [])
+            .unwrap();
+        let snapshot = service.observation_snapshot();
+        assert_eq!(snapshot.egress_runtime.len(), MAX_NODE_COUNT + 1);
+        assert!(snapshot.resource_limits.contains("data-plane observations"));
+        handle
+            .replace_data_plane_observations(BTreeMap::new(), [], [], [])
+            .unwrap();
+        assert!(service.observation_snapshot().resource_limits.is_empty());
+        service.set_observation_stale_after(std::num::NonZeroU32::new(2).unwrap());
+        handle.state.lock().unwrap().data_plane_updated_ms = Some(now_ms() - 3000);
+        assert_eq!(
+            service.observation_snapshot().data_plane_state,
             RuntimeSnapshotState::Stale
         );
     }

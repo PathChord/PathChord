@@ -672,6 +672,13 @@ pub enum PolicyDecision {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ValidationError {
+    #[error("resource {owner}: {reason}")]
+    InvalidSelector {
+        kind: &'static str,
+        owner: String,
+        field: &'static str,
+        reason: String,
+    },
     #[error("Egress {egress_id} has an invalid Path-pool field {field}")]
     InvalidEgressPathPool {
         egress_id: String,
@@ -771,6 +778,22 @@ impl ValidatedPolicySnapshot {
     }
 }
 
+fn validate_selector(
+    kind: &'static str,
+    owner: &str,
+    path: &'static str,
+    selector: &Selector,
+) -> Result<(), ValidationError> {
+    config::validate_string_map(&format!("{path}.labels"), &selector.labels)
+        .and_then(|()| config::validate_tag_set(&format!("{path}.tags"), &selector.tags))
+        .map_err(|reason| ValidationError::InvalidSelector {
+            kind,
+            owner: owner.to_owned(),
+            field: path,
+            reason,
+        })
+}
+
 fn validate(config: &PolicyConfig) -> Result<(), ValidationError> {
     if config.fallback.is_none() {
         return Err(ValidationError::MissingFallback);
@@ -780,7 +803,48 @@ fn validate(config: &PolicyConfig) -> Result<(), ValidationError> {
         "egress",
         config.egresses.iter().map(|item| item.id.as_str()),
     )?;
+    for rule in &config.proxy_rules {
+        validate_selector("ProxyRule", rule.id.as_str(), "spec.require", &rule.require)?;
+        match &rule.select {
+            ProxySelection::Selector(selector) => {
+                validate_selector("ProxyRule", rule.id.as_str(), "spec.select", selector)?
+            }
+            ProxySelection::Direct if rule.require != Selector::default() => {
+                return Err(ValidationError::InvalidSelector {
+                    kind: "ProxyRule",
+                    owner: rule.id.as_str().to_owned(),
+                    field: "spec.require",
+                    reason: "spec.require cannot constrain proxy: direct".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+    for rule in &config.egress_rules {
+        if let EgressSelection::Selector(selector) = &rule.egress {
+            validate_selector(
+                "EgressRule",
+                rule.id.as_str(),
+                "spec.egressSelector",
+                selector,
+            )?;
+        }
+    }
     for egress in &config.egresses {
+        validate_selector(
+            "Egress",
+            egress.id.as_str(),
+            "spec.transit.require",
+            &egress.transit.require,
+        )?;
+        config::validate_tag_set("spec.transit.reject.tags", &egress.transit.reject_tags).map_err(
+            |reason| ValidationError::InvalidSelector {
+                kind: "Egress",
+                owner: egress.id.as_str().to_owned(),
+                field: "spec.transit.reject.tags",
+                reason,
+            },
+        )?;
         if egress.path_pool.min_usable_paths == 0 {
             return Err(ValidationError::InvalidEgressPathPool {
                 egress_id: egress.id.as_str().to_owned(),

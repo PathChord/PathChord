@@ -520,11 +520,13 @@ def run_engine(engine, node, target, binary, timeout_seconds, cafile=None, netwo
                 listener_type = "mixed" if network == "udp" else "http"
                 protocols = "tcp, udp" if network == "udp" else "tcp"
                 config = f'''apiVersion: pathchord.io/v1\nkind: Subscription\nmetadata: {{name: fixture}}\nspec:\n  source: {{type: clash, url: '{source.url()}'}}\n  refresh: {{intervalSeconds: 3600, timeoutSeconds: 2, maxAttempts: 1, backoffSeconds: 1}}\n---\napiVersion: pathchord.io/v1\nkind: ProxyRule\nmetadata: {{name: ordinary}}\nspec: {{order: 10, catchAll: true, select: any}}\n---\napiVersion: pathchord.io/v1\nkind: Listener\nmetadata: {{name: local}}\nspec: {{type: {listener_type}, bind: '127.0.0.1:{port}', protocols: [{protocols}], authentication: disabled}}\n---\napiVersion: pathchord.io/v1\nkind: DNSPolicy\nmetadata: {{name: dns}}\nspec: {{defaultRoute: local, local: {{servers: ['9.9.9.9:53']}}}}\n---\napiVersion: pathchord.io/v1\nkind: FallbackPolicy\nmetadata: {{name: fallback}}\nspec: {{action: reject}}\n'''
+                config += "---\n" + yaml.safe_dump({"apiVersion": "pathchord.io/v1", "kind": "IngressService",
+                    "metadata": {"name": "fixture"}, "spec": {"dataDir": "data", "credentialsDir": "secrets"}})
                 config_path = Path(temp) / "config.yaml"
                 config_path.write_text(config)
                 config_path.chmod(0o600)
                 control = Path(temp) / "control.sock"
-                process = process_context([binary, "--socket", str(control), "ingress", "--config", str(config_path), "--data-dir", str(Path(temp) / "data"), "--credentials-dir", str(Path(temp) / "secrets")], temp)
+                process = process_context([binary, "--socket", str(control), "-c", str(config_path)], temp)
                 cleanup.callback(terminate, process)
                 wait_ready(process, port, control, source.fetched, min(deadline, time.monotonic() + 8))
             else:
@@ -561,7 +563,7 @@ def run_node(provider, index, node, args, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--pathchord", default=os.getenv("PATHCHORD_TEST_BINARY", "target/debug/pathchord"))
+    parser.add_argument("--pathchord", default=os.getenv("PATHCHORD_TEST_BINARY", "target/debug/pathchord-ingressd"))
     parser.add_argument("--mihomo", default=os.getenv("PATHCHORD_TEST_MIHOMO", "/tmp/mihomo-1.19.34"))
     parser.add_argument("--jobs", type=int, default=int(os.getenv("PATHCHORD_TEST_JOBS", "3")))
     parser.add_argument("--timeout", type=int, default=int(os.getenv("PATHCHORD_TEST_TIMEOUT", "25")))

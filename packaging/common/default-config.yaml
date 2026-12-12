@@ -4,6 +4,14 @@
 # before enabling an Internet-facing listener.  Keep private credentials and
 # identity files outside this directory.
 apiVersion: pathchord.io/v1
+kind: IngressService
+metadata:
+  name: ingress
+spec:
+  dataDir: /var/lib/pathchord-ingress
+  credentialsDir: /var/lib/pathchord-ingress/credentials
+---
+apiVersion: pathchord.io/v1
 kind: Listener
 metadata:
   name: local-mixed

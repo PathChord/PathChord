@@ -276,8 +276,9 @@ web:
 ```
 
 The Web Gateway remains disabled when `web` is omitted. Keep its token file
-outside the configuration tree. Existing CLI options such as
-`--web-token-file` continue to override the matching nested setting.
+outside the configuration tree. Set the bearer token path in `spec.web.tokenFile`.
+Set `IngressService.spec.observationStaleAfterSeconds` to change the default
+30-second runtime observation threshold.
 
 STATUS_REPORT exposes configured/effective/current capacity, capacity
 confidence, admission state, and the current replication allowance; it does

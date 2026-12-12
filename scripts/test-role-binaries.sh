@@ -41,13 +41,17 @@ ingress_public=$(printf '%s\n' "$ingress_key_json" | jq -r '.public_key')
 sed "s/REPLACE_WITH_EGRESS_PUBLIC_KEY/$egress_public/; s/127.0.0.1:7890/127.0.0.1:27890/" \
 	"$root_dir/examples/ingress-egress.yaml" > "$tmp_dir/ingress.yaml"
 
-$egressd \
-	--egress-id exit \
-	--identity "$tmp_dir/egress.key.json" \
-	--bind 127.0.0.1:9443 \
-	--authorization-db "$tmp_dir/authorizations.db" \
-	--control-socket "$tmp_dir/egress.sock" \
-	>"$tmp_dir/egress.log" 2>&1 &
+cat > "$tmp_dir/egress.yaml" <<'YAML'
+apiVersion: pathchord.io/v1
+kind: EgressService
+metadata: {name: exit}
+spec:
+  egressId: exit
+  bind: 127.0.0.1:9443
+  authorizationDb: authorizations.db
+YAML
+"$egressd" -c "$tmp_dir/egress.yaml" --identity "$tmp_dir/egress.key.json" \
+    --control-socket "$tmp_dir/egress.sock" >"$tmp_dir/egress.log" 2>&1 &
 egress_pid=$!
 
 for _ in $(seq 1 100); do
@@ -62,18 +66,38 @@ jq -e '.ok == true' "$tmp_dir/enroll.json" >/dev/null
 
 $ctl --config-dir "$tmp_dir/ingress-config" config create -f "$tmp_dir/ingress.yaml"
 
-nc -l 18080 < "$root_dir/scripts/fixtures/http-ok-response.txt" \
-	>"$tmp_dir/target.log" 2>&1 &
-target_pid=$!
+python3 -u - >"$tmp_dir/target.log" 2>&1 <<'PYTHON' &
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
-$ingressd \
-	--socket "$tmp_dir/ingress.sock" \
-	--ingress-id entry \
-	--config-dir "$tmp_dir/ingress-config" \
-	--identity "$tmp_dir/ingress.key.json" \
-	--data-dir "$tmp_dir/ingress-data" \
-	--credentials-dir "$tmp_dir/ingress-secrets" \
-	>"$tmp_dir/ingress.log" 2>&1 &
+class Origin(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+with HTTPServer(("127.0.0.1", 18080), Origin) as server:
+    print("ready")
+    server.handle_request()
+PYTHON
+target_pid=$!
+for _ in $(seq 1 100); do
+    grep -q '^ready$' "$tmp_dir/target.log" && break
+    sleep 0.05
+done
+grep -q '^ready$' "$tmp_dir/target.log"
+
+cat > "$tmp_dir/ingress-config/service.yaml" <<'YAML'
+apiVersion: pathchord.io/v1
+kind: IngressService
+metadata: {name: entry}
+spec:
+  ingressId: entry
+  dataDir: ../ingress-data
+  credentialsDir: ../ingress-secrets
+YAML
+"$ingressd" -C "$tmp_dir/ingress-config" --identity "$tmp_dir/ingress.key.json" \
+    --socket "$tmp_dir/ingress.sock" >"$tmp_dir/ingress.log" 2>&1 &
 ingress_pid=$!
 
 for _ in $(seq 1 100); do

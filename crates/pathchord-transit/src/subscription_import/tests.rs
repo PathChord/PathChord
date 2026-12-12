@@ -1919,6 +1919,28 @@ fn auto_detects_loon_positional_credentials_in_sections_and_bare_lists() {
 }
 
 #[test]
+fn auto_detects_node_lists_with_urls_in_credentials_or_comments() {
+    for (body, format, password) in [
+        (
+            "SS = Shadowsocks, proxy.test, 8388, aes-256-gcm, https://example.test/",
+            "loon",
+            "https://example.test/",
+        ),
+        (
+            "# https://example.test/list\nNode = http, proxy.test, 80, username=user, password=pass",
+            "surge",
+            "pass",
+        ),
+    ] {
+        let nodes = imports(SubscriptionSourceType::Auto, body);
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].diagnostic.is_none());
+        assert_eq!(nodes[0].config.labels["source.format"], format);
+        assert_eq!(nodes[0].credential.field("password"), Some(password));
+    }
+}
+
+#[test]
 fn line_formats_preserve_loon_positional_credentials_and_obfs_plugin_parameters() {
     let nodes = imports(
         SubscriptionSourceType::Loon,

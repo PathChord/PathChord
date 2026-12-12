@@ -379,7 +379,9 @@ fn geodata_decode_error(database: &str, set: Option<&str>, error: &GeodataError)
             };
         }
         GeodataError::Malformed => "contains malformed or unsupported geodata",
-        GeodataError::DuplicateSet(_) => "contains duplicate geodata sets",
+        GeodataError::DuplicateSet(name) => {
+            return geodata_error(database, Some(name), "contains duplicate geodata sets");
+        }
         GeodataError::InvalidReference => "contains an invalid set reference",
         GeodataError::UnknownSet(_) => "does not contain the referenced set",
         GeodataError::UnknownAttribute { .. } => "does not contain the referenced attribute",
@@ -1387,6 +1389,12 @@ mod tests {
         assert!(matches!(
             CompiledPolicy::compile_with_source(&snapshot, Some(&dir)),
             Err(CompileError::InvalidGeodata { set: Some(_), .. })
+        ));
+        std::fs::write(dir.join("sites.dat"), field(10, &site).repeat(2)).unwrap();
+        assert!(matches!(
+            CompiledPolicy::compile_with_source(&snapshot, Some(&dir)),
+            Err(CompileError::InvalidGeodata {database, set: Some(set), ..})
+                if database == "sites" && set == "huggingface"
         ));
         std::fs::remove_dir_all(dir).unwrap();
     }

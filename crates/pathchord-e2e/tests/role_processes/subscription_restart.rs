@@ -33,14 +33,10 @@ fn start(directory: &Path, socket: &Path, identity: &Path, config: &Path) -> Pro
             .args([
                 "--socket",
                 socket.to_str().unwrap(),
-                "--ingress-id",
-                "entry",
                 "--identity",
                 identity.to_str().unwrap(),
-                "--config",
+                "-c",
                 config.to_str().unwrap(),
-                "--data-dir",
-                directory.join("data").to_str().unwrap(),
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -125,6 +121,11 @@ async fn connect(proxy_port: u16) -> Option<TcpStream> {
 fn configuration(provider: u16, proxy: u16, path: &str) -> String {
     format!(
         r#"apiVersion: pathchord.io/v1
+kind: IngressService
+metadata: {{name: local}}
+spec: {{ingressId: entry, dataDir: ../data, credentialsDir: ../credentials}}
+---
+apiVersion: pathchord.io/v1
 kind: Subscription
 metadata: {{name: provider}}
 spec:
@@ -203,7 +204,9 @@ async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_res
             let identity = directory.0.join("identity");
             assert!(Command::new(&binaries()["pathchordctl"]).args(["keygen", "--identity-file", identity.to_str().unwrap()]).stdout(Stdio::null()).status().unwrap().success());
             let socket = directory.0.join("ingress.sock");
-            let config = directory.0.join("config.yaml");
+            let config_dir = directory.0.join("conf");
+            std::fs::create_dir(&config_dir).unwrap();
+            let config = config_dir.join("config.yaml");
             let proxy_port = port();
             let config_text = configuration(provider_port, proxy_port, "old");
             std::fs::write(&config, &config_text).unwrap();

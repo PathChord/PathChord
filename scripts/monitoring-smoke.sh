@@ -10,14 +10,7 @@ target_pid=''
 start_ingress() {
 	"$root_dir/target/debug/pathchord-ingressd" \
 		--socket "$state_dir/ingress.sock" \
-		--ingress-id monitoring \
-		--config "$root_dir/monitoring/ingress.yaml" \
-		--data-dir "$state_dir/data" \
-		--credentials-dir "$state_dir/secrets" \
-		--web-bind 0.0.0.0:18090 \
-		--web-token-file "$state_dir/token" \
-		--web-origin http://localhost \
-		--web-protected-transport \
+		-C "$state_dir/config" \
 		>>"$state_dir/ingress.log" 2>&1 &
 	ingress_pid=$!
 }
@@ -34,6 +27,22 @@ trap cleanup EXIT HUP INT TERM
 
 umask 077
 mkdir -p "$state_dir/data" "$state_dir/secrets"
+mkdir "$state_dir/config"
+cp "$root_dir/monitoring/ingress.yaml" "$state_dir/config/policy.yaml"
+cat > "$state_dir/config/service.yaml" <<'YAML'
+apiVersion: pathchord.io/v1
+kind: IngressService
+metadata: {name: monitoring}
+spec:
+  ingressId: monitoring
+  dataDir: ../data
+  credentialsDir: ../secrets
+  web:
+    bind: 0.0.0.0:18090
+    tokenFile: ../token
+    allowedOrigins: ["http://localhost"]
+    protectedTransport: true
+YAML
 head -c 32 /dev/urandom | base64 | tr -d '\n' > "$state_dir/token"
 cp "$state_dir/token" "$state_dir/prometheus.token"
 chmod 0644 "$state_dir/prometheus.token"

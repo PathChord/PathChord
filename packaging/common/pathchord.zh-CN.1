@@ -45,6 +45,9 @@ pathchordctl \- PathChord 本地管理客户端
 .SH 配置来源
 优先级依次是显式命令行来源、PATHCHORD_CONFIG 或 PATHCHORD_CONFIG_DIR、角色默认目录。
 目录内资源组成一张图，重复身份会报错。私有凭据和状态应放在扫描目录之外。
+IngressService.spec.dataDir 和 IngressService.spec.credentialsDir 指定 Ingress 状态与私有凭据目录。
+EgressService.spec 配置 Egress 身份名称、授权数据库、监听地址和容量。
+Egress 守护进程使用 --control-socket 覆盖控制端点。
 .SH 示例
 .EX
 pathchordctl get status

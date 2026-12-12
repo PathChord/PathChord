@@ -1878,7 +1878,7 @@ struct PathHealth {
     receiver: ControlReceiver,
     last_heartbeat_received: Instant,
     last_heartbeat_sent: Instant,
-    last_status_received: Instant,
+    admitted_at: Instant,
     last_status_sent: Instant,
     rtt_ms: u64,
     jitter_ms: u64,
@@ -1922,7 +1922,7 @@ impl PathHealth {
             receiver: ControlReceiver::new(MAX_PENDING_CONTROL_MESSAGES)?,
             last_heartbeat_received: now,
             last_heartbeat_sent: now,
-            last_status_received: now,
+            admitted_at: now,
             // Publish one authenticated status report on the first health
             // tick so production Ingress can require fresh admission state
             // without delaying the initial Session indefinitely.
@@ -2030,7 +2030,6 @@ struct SessionActor {
     trust_failure: bool,
     target_path_count: u64,
     egress_aggregate_capacity_bps: u64,
-    latest_egress_status: Option<(StatusReport, Instant)>,
     commands: Option<mpsc::Receiver<IngressCommand>>,
     stream_events: mpsc::Receiver<StreamEvent>,
     stream_event_tx: mpsc::Sender<StreamEvent>,
@@ -2190,7 +2189,6 @@ impl SessionActor {
             trust_failure: false,
             target_path_count: 1,
             egress_aggregate_capacity_bps: 0,
-            latest_egress_status: None,
             commands,
             stream_events,
             stream_event_tx,
@@ -2413,9 +2411,6 @@ impl SessionActor {
                     if self.handle_path_health().await? {
                         return Err(SessionRuntimeError::PathClosed);
                     }
-                    self.multipath.advance_status_age(
-                        MIN_RETRANSMISSION_TIMEOUT.as_millis() as u64,
-                    );
                 }
             }
             for _ in 0..STREAM_EVENT_QUEUE_CAPACITY {
@@ -3365,6 +3360,10 @@ impl SessionActor {
         let mut expired_drains = Vec::new();
         let mut status_paths = Vec::new();
 
+        let report_age = self
+            .multipath
+            .status_observation()
+            .map(|(_, age)| Duration::from_millis(age));
         for (path_id, health) in &mut self.path_health {
             if health
                 .drain_deadline
@@ -3374,7 +3373,7 @@ impl SessionActor {
                 continue;
             }
             let heartbeat_age = now.duration_since(health.last_heartbeat_received);
-            let status_age = now.duration_since(health.last_status_received);
+            let status_age = report_age.unwrap_or_else(|| now.duration_since(health.admitted_at));
             if heartbeat_age >= PATH_FAILED_AFTER {
                 failed.push((*path_id, PathTerminationReason::HeartbeatTimeout, None));
                 continue;
@@ -4142,18 +4141,8 @@ impl SessionActor {
                 {
                     return Err(SessionRuntimeError::EgressHardFailure);
                 }
-                if disposition == StatusReportDisposition::Accepted
-                    && let Some(health) = self.path_health.get_mut(&path_id)
-                {
-                    health.last_status_received = Instant::now();
+                if disposition == StatusReportDisposition::Accepted {
                     self.egress_aggregate_capacity_bps = capacity_bps;
-                    if self
-                        .latest_egress_status
-                        .as_ref()
-                        .is_none_or(|(previous, _)| report.report_seqno > previous.report_seqno)
-                    {
-                        self.latest_egress_status = Some((report, Instant::now()));
-                    }
                 }
             }
             message @ (Message::UdpOpen(_)
@@ -4510,7 +4499,7 @@ impl SessionActor {
         if let Some(snapshot) = self.stream_observations.get_mut(&stream_id) {
             snapshot.state = StreamState::Open;
         }
-        let receive = StreamReceiveBuffer::new(self.buffer_limit)?;
+        let receive = StreamReceiveBuffer::new(self.limits.max_stream_reordering())?;
         let (commands, command_rx) = mpsc::channel(STREAM_COMMAND_QUEUE_CAPACITY);
         let events = self.stream_event_tx.clone();
         let budget = Arc::clone(&self.send_budget);
@@ -4541,8 +4530,8 @@ impl SessionActor {
                 acknowledged: Vec::new(),
                 pending: VecDeque::new(),
                 retained: BTreeMap::new(),
-                remote_receive_limit: self.buffer_limit as u64,
-                local_receive_limit: self.buffer_limit as u64,
+                remote_receive_limit: self.limits.max_stream_reordering() as u64,
+                local_receive_limit: self.limits.max_stream_reordering() as u64,
                 local_fin: false,
                 remote_fin: false,
                 remote_fin_offset: None,
@@ -4955,7 +4944,7 @@ impl SessionActor {
                 bytes_acked: 0,
                 retransmissions: 0,
                 reorder_buffer_bytes: 0,
-                receive_window: self.buffer_limit as u64,
+                receive_window: self.limits.max_stream_reordering() as u64,
                 opened_at_ms: wall_clock_ms(),
                 closed_at_ms: None,
                 close_reason: None,
@@ -5503,7 +5492,7 @@ impl SessionActor {
             // buffer. Delivered events already applied to the window are the only
             // credit previously returned. Late Delivered events find no Stream.
             let received = stream.receive.next_offset() + stream.receive.buffered_bytes() as u64;
-            let credited = stream.local_receive_limit - self.buffer_limit as u64;
+            let credited = stream.local_receive_limit - self.limits.max_stream_reordering() as u64;
             let discarded = received
                 .checked_sub(credited)
                 .ok_or(SessionRuntimeError::InvalidRuntimeLimit)?;
@@ -6034,17 +6023,12 @@ impl SessionActor {
         target.local_replication_used_bps =
             self.multipath.current_replication_bytes().saturating_mul(8);
         target.egress_status =
-            self.latest_egress_status
-                .as_ref()
-                .map(|(report, received)| {
-                    let age_ms = report.sample_age_ms.saturating_add(
-                        received.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    );
-                    EgressStatusObservation {
-                        report: report.clone(),
-                        age_ms,
-                        fresh: age_ms <= report.expires_after_ms,
-                    }
+            self.multipath
+                .status_observation()
+                .map(|(report, age_ms)| EgressStatusObservation {
+                    report: report.clone(),
+                    age_ms,
+                    fresh: age_ms <= report.expires_after_ms,
                 });
         target.pending_stream_opens = self.pending_ingress.len() + self.opening_tasks.len();
         target.retained_outbound_bytes = self.retained_outbound_bytes();
@@ -9433,7 +9417,7 @@ mod tests {
                 FrameType::StatusReport
             ))
         ));
-        assert!(actor.latest_egress_status.is_none());
+        assert!(actor.multipath.status_observation().is_none());
         actor.cleanup().await;
     }
 
@@ -9465,6 +9449,32 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn each_stream_uses_its_reordering_limit_within_the_larger_session_window() {
+        let (mut actor, _peer, _, _) = v2_actor_and_carrier();
+        let id = StreamId::new(1).unwrap();
+        let (io, _target) = duplex(1024);
+        actor
+            .spawn_active_stream(
+                id,
+                Box::new(io),
+                None,
+                None,
+                FlowReplicationBudget::unlimited(0),
+            )
+            .unwrap();
+        let stream = &actor.streams[&id];
+        let limit = ProtocolLimits::HARD_MAX_STREAM_REORDERING;
+        assert_eq!(stream.local_receive_limit, limit as u64);
+        assert!(actor.local_session_limit > stream.local_receive_limit);
+        assert_eq!(
+            stream.receive.missing_ranges(1, &vec![0; limit + 1]),
+            Err(ReliabilityError::QueueFull { capacity: limit })
+        );
+        actor.discard_stream_io(id).await.unwrap();
+        actor.cleanup().await;
     }
 
     #[tokio::test]

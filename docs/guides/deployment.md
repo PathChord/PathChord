@@ -11,6 +11,15 @@ packet interception or TUN privileges. Linux transparent and TUN examples are
 provided separately and require the platform privileges and routing setup
 described below.
 
+## Migrate daemon startup arguments
+
+Before upgrading, move startup options into the selected `IngressService` or
+`EgressService`. Preserve existing state, credentials, identity and authorization
+database paths. For retained package configurations, merge the new template's
+service fields into the existing role resource. Inspect paths with
+`pathchordctl config paths`. Use command-line options for source selection,
+control endpoints and temporary identities. Egress requires one `EgressService`.
+
 ## Configuration directory and overrides
 
 With no explicit configuration option, Ingress loads
@@ -35,7 +44,7 @@ account classification and precedence are defined in the
 Split resources into `.yaml`, `.yml`, or `.json` files in the selected tree;
 subdirectories are included. All resources form one validated graph, so a
 Listener, DNSPolicy, FallbackPolicy, node, and routing rules can live in
-different files. Keep private key/credential JSON and `--data-dir` outside
+different files. Keep private key/credential JSON and `IngressService.spec.dataDir` outside
 that tree. Reloading additions, modifications, removals, and renames replaces
 the complete valid graph atomically; a failed candidate retains the old one.
 
@@ -178,16 +187,27 @@ pathchordctl keygen --identity-file egress.key.json
 
 Start Egress in its own terminal. The Unix control socket is local to Egress:
 
-```sh
-pathchord-egressd --egress-id exit --identity egress.key.json \
-  --bind 127.0.0.1:9443 --control-socket /tmp/pathchord-egress.sock
+Save this resource as `egress.yaml`. Use `spec.binds` for multiple listeners.
+
+```yaml
+# pathchord-check: egress
+apiVersion: pathchord.io/v1
+kind: EgressService
+metadata: {name: exit}
+spec:
+  bind: 127.0.0.1:9443
+  identity: egress.key.json
+  authorizationDb: authorizations.db
+  controlSocket: /tmp/pathchord-egress.sock
 ```
 
-`--bind` may be repeated when one Egress process owns several public Path
-listeners. The same list can be authored as `spec.binds` in an `EgressService`.
+```sh
+pathchord-egressd --config egress.yaml
+```
+
 Use one Ingress `Egress` resource with an ordered `spec.endpoints` list for
 different IPv4, IPv6, hostname, or port candidates; all entries use the same
-verified Egress ID and public key. For a single endpoint, set one `--bind`
+verified Egress ID and public key. For a single endpoint, set one `spec.bind`
 on Egress and use `spec.host` and `spec.port` in the Ingress `Egress` resource.
 
 On Egress, enroll the independently verified Ingress public key. The CLI
@@ -201,7 +221,7 @@ The retry uses the original idempotency key and generation precondition.
 
 ```sh
 pathchordctl --socket /tmp/pathchord-egress.sock enroll add \
-  --ingress-id entry --public-key INGRESS_PUBLIC_KEY
+  --ingress-id local-ingress --public-key INGRESS_PUBLIC_KEY
 ```
 
 On Ingress, copy [ingress-egress.yaml](../../examples/ingress-egress.yaml) to
@@ -214,7 +234,7 @@ Validate the complete file and start Ingress in its own terminal.
 ```sh
 pathchordctl --config ingress.yaml config validate
 pathchord-ingressd --socket /tmp/pathchord-ingress.sock \
-  --ingress-id entry --identity ingress.key.json \
+  --identity ingress.key.json \
   --config ingress.yaml
 ```
 
@@ -237,20 +257,20 @@ UDP support from the selected node.
 
 Generate a self-signed ML-DSA-65 certificate and its PKCS#8 private key on each role's host. Write `PATHCHORD-IDENTITY-V2` on the first line of the identity file, followed by the PEM certificate and PEM private key. Set Unix permissions to `0600` and use the same `--identity` option shown above. Use the corresponding public-key fingerprint for Ingress's Egress `publicKey` and the Ingress key enrolled on Egress. Calculate SHA-256 over the 1,952 raw public-key bytes and encode it as unpadded base64url. Switch both roles to v2 identities together. [Configuration contract](../../openspec/specs/configuration/spec.md#tls-v2-identity-and-credential-rotation)
 
-To rotate an Ingress credential, stage the new fingerprint on Egress with `pathchordctl enroll stage-key --ingress-id entry --public-key NEXT_FINGERPRINT`. Switch the Ingress identity and verify connectivity, then run `pathchordctl enroll promote-key --ingress-id entry`. Promotion withdraws the old fingerprint and terminates the Sessions it authenticated. To rotate an Egress credential, add `nextPublicKey` to the Ingress Egress resource, then restart Egress with the new identity and `--previous-identity-fingerprint OLD_FINGERPRINT`. After verifying connectivity, move the new fingerprint to `publicKey` and remove `nextPublicKey`.
+To rotate an Ingress credential, stage the new fingerprint on Egress with `pathchordctl enroll stage-key --ingress-id local-ingress --public-key NEXT_FINGERPRINT`. Switch the Ingress identity and verify connectivity, then run `pathchordctl enroll promote-key --ingress-id local-ingress`. Promotion withdraws the old fingerprint and terminates the Sessions it authenticated. To rotate an Egress credential, add `nextPublicKey` to the Ingress Egress resource, then restart Egress with the new identity and `EgressService.spec.previousIdentityFingerprint` set to the old fingerprint. Remove that field after rotation. After verifying connectivity, move the new fingerprint to `publicKey` and remove `nextPublicKey`.
 
 ## Credentials, management, and shutdown
 
 Listener and node secrets are stored in private JSON files named by opaque
-`credentialsRef` values under the selected `--credentials-dir`. A Basic or
+`credentialsRef` values under the selected `IngressService.spec.credentialsDir`. A Basic or
 SOCKS5 credential document contains `username` and `password`; it MUST NOT be
 committed. Required listener authentication refuses SOCKS4/4a.
 
 Unix socket ownership/permissions and Windows Named Pipe ACLs protect local
 management. Socket paths are local to their service machine. Windows uses
 Named Pipe names for the corresponding control endpoints. The Web Gateway is
-opt-in through `--web-bind` and shares the local dispatcher. A configured
-`--web-token-file` supplies its bearer token. Prometheus scraping uses the
+opt-in through `spec.web.bind` and shares the local dispatcher. A configured
+`spec.web.tokenFile` supplies its bearer token. Prometheus scraping uses the
 same authentication, Origin checks, and `metrics:read` capability at `/metrics`.
 Path-pool gauges report the requested and effective idle baselines, the current
 demand target, and aggregate baseline shortfall across live Sessions. See the

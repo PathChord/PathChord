@@ -107,11 +107,13 @@ async fn separate_cli_processes_enroll_and_forward_http_and_udp_through_a_transi
         let egress_socket = directory.0.join("e.sock");
         let ingress_socket = directory.0.join("i.sock");
         let egress_address = format!("127.0.0.1:{egress_port}");
-        let egress_config = directory.0.join("egress.yaml");
+        let egress_config_dir = directory.0.join("egress-conf");
+        std::fs::create_dir(&egress_config_dir).unwrap();
+        let egress_config = egress_config_dir.join("egress.yaml");
         std::fs::write(&egress_config, format!(
-            "apiVersion: pathchord.io/v1\nkind: EgressService\nmetadata: {{name: exit}}\nspec: {{bind: '{egress_address}', identity: egress.key, authorizationDb: auth.db, controlSocket: e.sock}}\n"
+            "apiVersion: pathchord.io/v1\nkind: EgressService\nmetadata: {{name: exit}}\nspec: {{bind: '{egress_address}', identity: ../egress.key, authorizationDb: ../auth.db, controlSocket: ../e.sock}}\n"
         )).unwrap();
-        let mut egress = spawn("pathchord-egressd", &["--config", egress_config.to_str().unwrap(), "--identity", egress_key.to_str().unwrap()], &directory.0);
+        let mut egress = spawn("pathchord-egressd", &["-c", egress_config.to_str().unwrap(), "--identity", egress_key.to_str().unwrap()], &directory.0);
         wait_for_socket(&egress_socket, &mut egress).await;
         assert_owner_and_mode(&egress_socket, 0o660);
         let enrolled = command_json(&["--config", egress_config.to_str().unwrap(), "enroll", "add",
@@ -210,7 +212,7 @@ spec: {{action: reject}}
         std::fs::write(config_path.join("service.yaml"),
             "apiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {name: local}\nspec: {ingressId: entry, dataDir: ../data, credentialsDir: ../credentials, controlSocket: ../i.sock}\n"
         ).unwrap();
-        let mut ingress = spawn("pathchord-ingressd", &["--config-dir", config_path.to_str().unwrap(), "--identity", ingress_key.to_str().unwrap()], &directory.0);
+        let mut ingress = spawn("pathchord-ingressd", &["-C", config_path.to_str().unwrap(), "--identity", ingress_key.to_str().unwrap()], &directory.0);
         wait_for_socket(&ingress_socket, &mut ingress).await;
         assert_owner_and_mode(&ingress_socket, 0o660);
         let deadline = Instant::now() + Duration::from_secs(12);

@@ -1,7 +1,7 @@
 //! Ingress service startup and supervision.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,30 +61,9 @@ pub struct IngressArgs {
     /// Configuration directory; overrides PATHCHORD_CONFIG_DIR and the account default.
     #[arg(short = 'C', long, conflicts_with = "config")]
     pub config_dir: Option<PathBuf>,
-    /// Canonical Ingress identity used during Session attachment.
-    #[arg(long)]
-    pub ingress_id: Option<String>,
-    /// Versioned private identity file. Required when Egress topology is configured.
+    /// Temporary local identity override for this invocation.
     #[arg(long)]
     pub identity: Option<PathBuf>,
-    /// Runtime cache and durable local data directory.
-    #[arg(long)]
-    pub data_dir: Option<PathBuf>,
-    /// Directory containing private JSON credential maps named by credentialsRef.
-    #[arg(long)]
-    pub credentials_dir: Option<PathBuf>,
-    /// Optional Web Gateway bind. Omit to keep the browser adapter disabled.
-    #[arg(long)]
-    pub web_bind: Option<SocketAddr>,
-    /// File containing the Web bearer token. Required for non-loopback binds.
-    #[arg(long)]
-    pub web_token_file: Option<PathBuf>,
-    /// Exact allowed Origin. May be repeated.
-    #[arg(long = "web-origin")]
-    pub web_origins: Vec<String>,
-    /// Assert a trusted TLS or equivalent protected transport terminates upstream.
-    #[arg(long)]
-    pub web_protected_transport: bool,
 }
 
 #[derive(Debug, Error)]
@@ -199,22 +178,14 @@ pub async fn run_ingress_service(
             &layout.socket,
         )
     });
-    let startup_path = |configured: Option<&std::path::Path>,
-                        legacy: Option<PathBuf>,
-                        default: &std::path::Path| {
-        configured
-            .map(|path| base.join(path))
-            .or(legacy)
-            .unwrap_or_else(|| default.to_owned())
-    };
-    let data_dir = startup_path(
+    let data_dir = RoleLayout::resolve_path(
+        base,
         settings.and_then(|spec| spec.data_dir.as_deref()),
-        args.data_dir,
         &layout.state,
     );
-    let credentials_dir = startup_path(
+    let credentials_dir = RoleLayout::resolve_path(
+        base,
         settings.and_then(|spec| spec.credentials_dir.as_deref()),
-        args.credentials_dir,
         &layout.credentials,
     );
     let identity_path = args.identity.or_else(|| {
@@ -236,7 +207,6 @@ pub async fn run_ingress_service(
     };
     let ingress_id = settings
         .and_then(|spec| spec.ingress_id.clone())
-        .or(args.ingress_id)
         .unwrap_or_else(|| "local-ingress".to_owned());
     let platform = SystemProxyPlatform::current();
     let data_plane = Arc::new(IngressDataPlane::new_with_compiled(
@@ -426,6 +396,11 @@ pub async fn run_ingress_service(
             .service_mut()
             .register_listener(listener_descriptor(listener.clone())?);
     }
+    if let Some(seconds) = settings.and_then(|spec| spec.observation_stale_after_seconds) {
+        dispatcher
+            .service_mut()
+            .set_observation_stale_after(seconds);
+    }
     let observation_handle = dispatcher.service().observation_handle();
     let (runtime_events, mut event_receiver) = tokio::sync::mpsc::channel(256);
     runtime.set_listener_event_sender(runtime_events);
@@ -452,19 +427,17 @@ pub async fn run_ingress_service(
     let web = settings.and_then(|spec| spec.web.as_ref());
     let token_path = web
         .and_then(|settings| settings.token_file.as_deref())
-        .map(|path| base.join(path))
-        .or(args.web_token_file);
+        .map(|path| base.join(path));
     if let Some(path) = &token_path {
         source.validate_private_path("web.tokenFile", path)?;
     }
-    let web_bind = web.and_then(|settings| settings.bind).or(args.web_bind);
-    let web_origins = web.map_or_else(
-        || args.web_origins.into_iter().collect(),
-        |settings| settings.allowed_origins.clone(),
-    );
+    let web_bind = web.and_then(|settings| settings.bind);
+    let web_origins = web.map_or_else(Default::default, |settings| {
+        settings.allowed_origins.clone()
+    });
     let web_protected = web
         .and_then(|settings| settings.protected_transport)
-        .unwrap_or(args.web_protected_transport);
+        .unwrap_or(false);
     let web_gateway = if let Some(bind) = web_bind {
         let bearer_token = token_path.as_deref().map(load_web_token).transpose()?;
         let gateway = WebGateway::bind(
@@ -531,9 +504,10 @@ pub async fn run_ingress_service(
                 }
             };
             listener_plane.log_listener_event(&event);
-            listener_observations
-                .apply_listener_event(event)
-                .map_err(|error| ServiceError::Observation(error.to_string()))?;
+            match listener_observations.apply_listener_event(event) {
+                Ok(()) | Err(pathchord_ingress::ControlError::ResourceLimit { .. }) => {}
+                Err(error) => return Err(ServiceError::Observation(error.to_string())),
+            }
         }
         Ok::<(), ServiceError>(())
     };

@@ -8,7 +8,7 @@ SetCompressor /SOLID lzma
 !endif
 !if "${APP_ROLE}" == "ingress"
   !define SERVICE_ID "PathChordIngressd"
-  !define CONFIG_TEMPLATE "..\common\default-config.yaml"
+  !define CONFIG_TEMPLATE "ingress.yaml"
 !else if "${APP_ROLE}" == "egress"
   !define SERVICE_ID "PathChordEgressd"
   !define CONFIG_TEMPLATE "egress.yaml"

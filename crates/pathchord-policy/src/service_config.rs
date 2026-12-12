@@ -11,6 +11,7 @@ use crate::Endpoint;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngressServiceSpec {
+    pub observation_stale_after_seconds: Option<std::num::NonZeroU32>,
     pub ingress_id: Option<String>,
     pub identity: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
@@ -22,6 +23,7 @@ pub struct IngressServiceSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EgressServiceSpec {
+    pub previous_identity_fingerprint: Option<String>,
     pub bind: Option<SocketAddr>,
     #[serde(default)]
     pub binds: Option<Vec<SocketAddr>>,
@@ -52,6 +54,19 @@ pub struct EgressWebSettings {
 
 impl EgressServiceSpec {
     pub fn validate(&self) -> Result<(), &'static str> {
+        use base64::Engine as _;
+        if self
+            .previous_identity_fingerprint
+            .as_ref()
+            .is_some_and(|value| {
+                value.len() != 43
+                    || !base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(value)
+                        .is_ok_and(|bytes| bytes.len() == 32)
+            })
+        {
+            return Err("previousIdentityFingerprint must be a 32-byte base64url fingerprint");
+        }
         if self.bind.is_some() && self.binds.is_some() {
             return Err("EgressService bind and binds are mutually exclusive");
         }

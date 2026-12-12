@@ -253,6 +253,17 @@ pub trait ManagementDispatcher: Send + 'static {
         self.dispatch(request).await
     }
 
+    /// Reads the generation independently of a running dispatcher request so
+    /// transport-level rejections need not wait for a request permit.
+    fn observed_generation_reader(
+        &self,
+    ) -> std::sync::Arc<dyn Fn() -> GenerationExpectation + Send + Sync> {
+        std::sync::Arc::new(|| GenerationExpectation {
+            scope: "observation".into(),
+            value: 0,
+        })
+    }
+
     async fn record_authentication_failure(&mut self, _source: &str) {}
 }
 

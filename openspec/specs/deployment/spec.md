@@ -141,7 +141,7 @@ Each service SHALL retain its private identity locally, and key generation SHALL
 
 ### Requirement: Private credentials and protected service lifecycle
 
-Listener and node secrets SHALL be private JSON documents in `--credentials-dir`, named by opaque `credentialsRef` values, and SHALL NOT be committed. Local control SHALL use Unix ownership/permissions or Windows Named Pipe ACLs. The opt-in Web Gateway SHALL share the [control service](../ingress-control-plane/spec.md) authentication and capability boundary. Services SHALL own task/connection cleanup and report restart-required startup-only changes during reload.
+Listener and node secrets SHALL be private JSON documents in `IngressService.spec.credentialsDir`, named by opaque `credentialsRef` values, and SHALL NOT be committed. Local control SHALL use Unix ownership/permissions or Windows Named Pipe ACLs. The opt-in Web Gateway SHALL share the [control service](../ingress-control-plane/spec.md) authentication and capability boundary. Services SHALL own task/connection cleanup and report restart-required startup-only changes during reload.
 
 #### Scenario: Required listener credentials meet SOCKS4
 
@@ -151,7 +151,7 @@ Listener and node secrets SHALL be private JSON documents in `--credentials-dir`
 #### Scenario: Prometheus retains management authorization
 
 - **WHEN** `/metrics` is requested through the explicitly enabled Web Gateway
-- **THEN** the request uses the same bearer authentication, Origin checks, and `metrics:read` capability as management metric queries; a configured `--web-token-file` supplies the bearer token.
+- **THEN** the request uses the same bearer authentication, Origin checks, and `metrics:read` capability as management metric queries; a configured `spec.web.tokenFile` supplies the bearer token.
 
 #### Scenario: Service shutdown
 

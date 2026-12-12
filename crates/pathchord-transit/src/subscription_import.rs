@@ -354,9 +354,18 @@ fn detect(body: &[u8]) -> Result<(&'static str, Vec<Node>), SubscriptionError> {
     if text.lines().any(|line| line.trim() == "[server_local]") {
         return lines(body, "quantumult");
     }
-    if text.contains("://")
-        || decode_base64(text)
-            .is_some_and(|decoded| decoded.windows(3).any(|bytes| bytes == b"://"))
+    if text.lines().map(str::trim).any(|line| {
+        line.split_once("://").is_some_and(|(scheme, _)| {
+            scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+                && scheme
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+        })
+    }) || decode_base64(text)
+        .is_some_and(|decoded| decoded.windows(3).any(|bytes| bytes == b"://"))
     {
         return Ok(("uri", uris(body)?));
     }

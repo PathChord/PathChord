@@ -1588,10 +1588,6 @@ impl IngressDataPlane {
                     removed_paths.insert(path_id);
                 }
             }
-            slot.path_endpoints
-                .lock()
-                .await
-                .retain(|path_id, _| !removed_paths.contains(path_id));
             if let Some(session) = session {
                 let ready = session.ready_path_ids();
                 if !removed_paths.is_empty() && ready.iter().all(|id| removed_paths.contains(id)) {
@@ -1882,15 +1878,14 @@ impl IngressDataPlane {
                         transit_paths.remove(&transit_id);
                     }
                 }
-                slot.path_endpoints.lock().await.remove(&path_id);
             }
             // A transport failure removes the Path from the Session actor
             // immediately, while the Ingress ownership index is intentionally
             // updated asynchronously. Reconcile that index before publishing
             // economics or planning a replacement; otherwise a stale Path ID
             // makes maintenance return PathClosed and skips the replacement.
-            let known_paths: BTreeSet<_> = session
-                .snapshot()
+            let observed = session.snapshot();
+            let known_paths: BTreeSet<_> = observed
                 .path_states
                 .iter()
                 .filter_map(|(path_id, state)| {
@@ -1916,7 +1911,7 @@ impl IngressDataPlane {
             slot.path_endpoints
                 .lock()
                 .await
-                .retain(|path_id, _| known_paths.contains(path_id));
+                .retain(|path_id, _| observed.path_lifecycles.contains_key(path_id));
             let snapshot = session.snapshot();
             let usable_paths = snapshot.usable_paths;
             input.ready_paths = usable_paths;
@@ -2783,16 +2778,10 @@ impl IngressDataPlane {
                 });
                 !path_ids.is_empty()
             });
-            let known_paths: BTreeSet<_> = session_snapshot
-                .ready_path_ids
-                .iter()
-                .copied()
-                .chain(draining.keys().copied())
-                .collect();
             slot.path_endpoints
                 .lock()
                 .await
-                .retain(|path_id, _| known_paths.contains(path_id));
+                .retain(|path_id, _| session_snapshot.path_lifecycles.contains_key(path_id));
             let ready_path = transit_paths.get(transit_id).and_then(|path_ids| {
                 path_ids
                     .iter()

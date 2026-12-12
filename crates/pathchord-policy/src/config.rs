@@ -2012,7 +2012,7 @@ fn valid_spec_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-'))
 }
 
-fn validate_tag_set(field: &str, values: &BTreeSet<String>) -> Result<(), String> {
+pub(crate) fn validate_tag_set(field: &str, values: &BTreeSet<String>) -> Result<(), String> {
     if values.len() > MAX_MAP_ENTRIES {
         return Err(format!("{field} has too many entries"));
     }
@@ -2022,7 +2022,10 @@ fn validate_tag_set(field: &str, values: &BTreeSet<String>) -> Result<(), String
     Ok(())
 }
 
-fn validate_string_map(field: &str, values: &BTreeMap<String, String>) -> Result<(), String> {
+pub(crate) fn validate_string_map(
+    field: &str,
+    values: &BTreeMap<String, String>,
+) -> Result<(), String> {
     if values.len() > MAX_MAP_ENTRIES {
         return Err(format!("{field} has too many entries"));
     }
@@ -3020,6 +3023,23 @@ items:
         user: true
         group: true
 "#;
+
+    #[test]
+    fn ordinary_proxy_requirements_are_bounded_and_cannot_be_discarded_by_direct() {
+        let base = include_str!("../../../examples/ingress-direct.yaml");
+        let graph = |selection: &str| {
+            let yaml = format!(
+                "{base}\n---\napiVersion: pathchord.io/v1\nkind: ProxyRule\nmetadata: {{name: bounded}}\nspec:\n  order: 1\n  {selection}\n"
+            );
+            KubeConfig::from_yaml(&yaml)?.into_validated_snapshot(Generation::new(1))
+        };
+        assert!(graph("proxy: direct\n  require: {}").is_ok());
+        assert!(graph("proxy: direct\n  require: {tags: [vpn-only]}").is_err());
+        let label = |n| format!("select: {{labels: {{region: '{}'}}}}", "a".repeat(n));
+        assert!(graph(&label(256)).is_ok());
+        assert!(graph(&label(257)).is_err());
+        assert!(graph("select: any\n  require: {tags: ['bad tag']}").is_err());
+    }
 
     #[test]
     fn rejects_invalid_source_literals_and_rule_bounds_before_normalization() {
