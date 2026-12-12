@@ -228,7 +228,7 @@ Shadowsocks Transit 时，只改变传输，端到端 TLS 和显式登记契约�
 指定新的 `authorizationDb`，更新两端身份路径和 Egress 的 `publicKey`，
 移除过时的 `nextPublicKey` 和 `previousIdentityFingerprint`，
 启动 Egress 并登记新的 Ingress 指纹后再启动 Ingress。单独保留旧文件。
-已有的 TLS v2 身份可继续使用。
+已有的 TLS v2 身份可继续使用。缺少匹配持久回执的订阅缓存需成功刷新后才能参与转发。
 
 [轮换凭据](../../openspec/specs/configuration/spec.zh-CN.md#tls-v2-身份与凭据轮换)时，
 先在未使用的路径生成新身份，再独立核验新指纹。

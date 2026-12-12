@@ -1944,6 +1944,7 @@ impl IngressControlService {
                     existing.last_error = None;
                     if source_changed {
                         existing.cache_metadata.clear();
+                        existing.cache_commit = None;
                         existing.last_refresh_at_ms = None;
                     }
                     if was_enabled && !existing.spec.enabled {

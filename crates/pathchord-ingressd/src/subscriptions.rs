@@ -187,8 +187,12 @@ impl SubscriptionWorker {
                 if known.epoch == epoch {
                     continue;
                 }
-            } else if !schedule.initialized && self.configs.contains(config) {
-                // The initial cache was loaded before the control server started.
+            } else if !schedule.initialized
+                && self.configs.contains(config)
+                && snapshot.subscriptions[&id].revision > 0
+            {
+                // Startup loaded the cache before serving commands. A fresh
+                // row could have replaced that owner before our first tick.
                 schedule
                     .sources
                     .insert(config.id.clone(), SourceSchedule::new(epoch));
@@ -204,6 +208,14 @@ impl SubscriptionWorker {
         drop(dispatcher);
 
         self.protection.subscriptions(&latest);
+        for (id, config, _) in &changed {
+            // Deletion and recreation can both happen between two ticks.
+            // A new row with no successful refresh cannot inherit even the
+            // in-memory fallback nodes of an identically configured provider.
+            if snapshot.subscriptions[id].revision == 0 {
+                self.manager.retire_source(&config.id);
+            }
+        }
         self.manager.reconcile(&latest);
         set_subscription_node_inventory(&mut self.manager, snapshot.nodes.keys());
         for config in &self.configs {
@@ -237,9 +249,7 @@ impl SubscriptionWorker {
                 // The cache reader has already installed a candidate in its
                 // private manager. Retire that candidate before the next pass
                 // even if an identical source is immediately re-created.
-                let mut remaining = latest.clone();
-                remaining.retain(|item| item.id != config.id);
-                self.manager.reconcile(&remaining);
+                self.manager.retire_source(&config.id);
                 return Ok(false);
             }
             if matches!(loaded, Ok(CacheLoadOutcome::Loaded { .. })) {
@@ -578,6 +588,44 @@ mod tests {
                 );
                 std::fs::remove_dir_all(dir).unwrap();
             });
+    }
+
+    #[tokio::test]
+    async fn recreation_between_ticks_cannot_reuse_in_memory_or_compacted_nodes() {
+        let dir = directory("recreate");
+        let mut worker = fixture(&dir).await;
+        let mut schedule = Schedule::default();
+        worker.advance(&mut schedule, None).await.unwrap();
+        let refresh = schedule.jobs.join_next().await.unwrap().unwrap();
+        worker.advance(&mut schedule, Some(refresh)).await.unwrap();
+        assert_eq!(worker.manager.snapshot().selectable_nodes().count(), 1);
+        let id = ControlSubscriptionId::new(worker.configs[0].id.as_str()).unwrap();
+        {
+            let mut dispatcher = worker.control.lock().await;
+            let service = dispatcher.service_mut();
+            let current = service.current_snapshot();
+            let spec = current.subscriptions[&id].spec.clone();
+            assert!(current.subscriptions[&id].cache_commit().is_some());
+            let deleted = service
+                .delete_subscription("test", RequestId::new(1), current.generation, &id)
+                .unwrap();
+            service
+                .add_subscription("test", RequestId::new(2), deleted.generation, spec)
+                .unwrap();
+        }
+        worker.reconcile(&mut schedule).await.unwrap();
+        assert!(
+            worker
+                .manager
+                .snapshot()
+                .nodes
+                .values()
+                .all(|node| node.state == DynamicNodeState::Draining)
+        );
+        worker.publish(&mut schedule).await.unwrap();
+        assert!(worker.dynamic_snapshot.read().await.nodes.is_empty());
+        assert!(worker.data_plane.transit_observations().await.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

@@ -157,6 +157,15 @@ Ingress SHALL fence deleted or disabled sources immediately, revalidate re-enabl
 - **WHEN** a node edit changes the control generation while an enabled subscription is prepared
 - **THEN** the worker revalidates and publishes the current source without requiring a manual refresh
 
+### Requirement: Durable subscription cache ownership
+
+Ingress SHALL restore cached nodes only with evidence that the current subscription instance owns that publication. Deletion SHALL invalidate the previous instance's receipt.
+
+#### Scenario: Recreation while the provider is offline
+
+- **WHEN** an administrator deletes and recreates a subscription with identical settings and the provider cannot refresh
+- **THEN** previously cached nodes cannot admit new traffic
+
 ## Detailed contract
 
 This document defines the local control plane used to operate Ingress and the
@@ -241,6 +250,12 @@ records durable refresh progress. Only prepared current adapters may admit flows
 Reconcile the declared inventory as a set. Removed declarations release
 capacity before additions are checked. Preserve unrelated dynamic node
 metadata. Commit each batch of inventory changes with its per-node audit records.
+
+The compacted private cache MUST retain the random publication receipt
+committed in SQLite. Check this receipt as well as the source fingerprint,
+age and adapter validity. An absent or mismatched receipt cannot authorize
+restoration. Deletion and replacement invalidate the old receipt. Restart
+with the same durable subscription preserves it.
 
 ### Resource model and queries
 

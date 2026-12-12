@@ -156,6 +156,15 @@ Ingress SHALL 立即阻止选择已删除或禁用的来源，重新验证再次
 - **WHEN** 准备已启用的订阅时节点编辑改变了控制代次
 - **THEN** worker 重新校验并发布当前来源，无需手动刷新
 
+### Requirement: Durable subscription cache ownership
+
+Ingress SHALL 仅在有证据证明当前订阅实例拥有该次发布时才恢复缓存节点。删除订阅 SHALL 使旧实例的回执失效。
+
+#### Scenario: Recreation while the provider is offline
+
+- **WHEN** 管理员删除并以相同配置重建订阅，且提供方无法刷新
+- **THEN** 旧缓存节点不能接纳新流量
+
 ## Detailed contract
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
@@ -227,6 +236,10 @@ Transit Proxy 或 Egress 数据 Path 访问。非 loopback 绑定还必须显式
 
 按集合核对声明式节点。先释放已移除声明的容量，再检查新增节点。保留其他动态节点的元数据。
 每批节点名录变更与相应的逐节点审计记录一起提交。
+
+压实后的私有缓存 MUST 保留与 SQLite 一起提交的随机发布回执。
+恢复时还需检查来源指纹、有效期和适配器有效性。回执缺失或不匹配时不得恢复。
+删除或更换来源使原回执失效，重启时同一个持久订阅保留回执。
 
 ### 资源模型和查询
 

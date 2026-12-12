@@ -24,7 +24,7 @@ fn port() -> u16 {
         .port()
 }
 
-fn start(directory: &Path, socket: &Path, identity: &Path, config: &Path) -> Process {
+fn start(directory: &Path, socket: &Path, config: &Path) -> Process {
     Process(
         Command::new(&binaries()["pathchord-ingressd"])
             .current_dir(directory)
@@ -33,8 +33,6 @@ fn start(directory: &Path, socket: &Path, identity: &Path, config: &Path) -> Pro
             .args([
                 "--socket",
                 socket.to_str().unwrap(),
-                "--identity",
-                identity.to_str().unwrap(),
                 "-c",
                 config.to_str().unwrap(),
             ])
@@ -70,6 +68,24 @@ async fn call(
     request_id: &str,
     generation: Option<u64>,
 ) -> ResponseEnvelope {
+    let body = if matches!(
+        operation,
+        "status.get" | "nodes.list" | "subscriptions.list"
+    ) {
+        json!({})
+    } else {
+        json!({"id": "provider"})
+    };
+    call_with_body(path, operation, request_id, generation, body).await
+}
+
+async fn call_with_body(
+    path: &Path,
+    operation: &str,
+    request_id: &str,
+    generation: Option<u64>,
+    body: serde_json::Value,
+) -> ResponseEnvelope {
     let mut socket = UnixStream::connect(path).await.unwrap();
     write_object(
         &mut socket,
@@ -85,11 +101,7 @@ async fn call(
                 scope: "configuration".into(),
                 value,
             }),
-            body: if matches!(operation, "status.get" | "nodes.list") {
-                json!({})
-            } else {
-                json!({"id": "provider"})
-            },
+            body,
         },
     )
     .await
@@ -170,16 +182,6 @@ async fn fast_subscription_forwards_while_another_source_still_has_no_response()
         let config = directory.0.join("conf/test.yaml");
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         let socket = directory.0.join("i.sock");
-        let identity = directory.0.join("key");
-        assert!(
-            Command::new(&binaries()["pathchordctl"])
-                .args(["keygen", "--identity-file"])
-                .arg(&identity)
-                .stdout(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
         let mut documents = configuration(fast.local_addr().unwrap().port(), proxy, "fast");
         // This source sorts first. Keep the connection open beyond the test
         // deadline, even after the other source has committed its cache.
@@ -196,7 +198,7 @@ spec:
             slow.local_addr().unwrap()
         ));
         std::fs::write(&config, documents).unwrap();
-        let mut ingress = start(&directory.0, &socket, &identity, &config);
+        let mut ingress = start(&directory.0, &socket, &config);
         wait_socket(&socket, &mut ingress).await;
         let (_blocked, _) = slow.accept().await.unwrap();
         let (mut responder, _) = fast.accept().await.unwrap();
@@ -245,26 +247,37 @@ async fn read_connect_headers(stream: &mut TcpStream) {
     }
 }
 
+async fn echo_relay(relay: TcpListener) {
+    loop {
+        let (mut stream, _) = relay.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
+                match stream.read_u8().await {
+                    Ok(byte) => header.push(byte),
+                    Err(_) => return,
+                }
+            }
+            if stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let (mut read, mut write) = stream.split();
+            let _ = tokio::io::copy(&mut read, &mut write).await;
+        });
+    }
+}
+
 #[tokio::test]
 async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_restart() {
     binaries();
     tokio::time::timeout(Duration::from_secs(55), async {
         let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_port = relay.local_addr().unwrap().port();
-        let relay_task = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = relay.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let mut header = Vec::new();
-                    while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
-                        match stream.read_u8().await { Ok(byte) => header.push(byte), Err(_) => return }
-                    }
-                    if stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() { return; }
-                    let (mut read, mut write) = stream.split();
-                    let _ = tokio::io::copy(&mut read, &mut write).await;
-                });
-            }
-        });
+        let relay_task = tokio::spawn(echo_relay(relay));
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let provider_port = provider.local_addr().unwrap().port();
         let fetches = Arc::new(AtomicUsize::new(0));
@@ -290,8 +303,6 @@ async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_res
         for operation in ["subscriptions.disable", "subscriptions.delete"] {
             let directory = Directory(std::env::temp_dir().join(format!("pathchord-subscription-{}-{}", std::process::id(), port())));
             std::fs::create_dir_all(&directory.0).unwrap();
-            let identity = directory.0.join("identity");
-            assert!(Command::new(&binaries()["pathchordctl"]).args(["keygen", "--identity-file", identity.to_str().unwrap()]).stdout(Stdio::null()).status().unwrap().success());
             let socket = directory.0.join("ingress.sock");
             let config_dir = directory.0.join("conf");
             std::fs::create_dir(&config_dir).unwrap();
@@ -300,7 +311,7 @@ async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_res
             let config_text = configuration(provider_port, proxy_port, "old");
             std::fs::write(&config, &config_text).unwrap();
             assert!(pathchord_policy::KubeConfig::from_yaml(&config_text).is_ok(), "invalid test config: {:?}", pathchord_policy::KubeConfig::from_yaml(&config_text));
-            let mut process = start(&directory.0, &socket, &identity, &config);
+            let mut process = start(&directory.0, &socket, &config);
             wait_socket(&socket, &mut process).await;
             let deadline = Instant::now() + Duration::from_secs(8);
             let mut existing = loop {
@@ -326,7 +337,7 @@ async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_res
             drop(existing);
             drop(process);
             let before_restart = fetches.load(Ordering::SeqCst);
-            let mut restarted = start(&directory.0, &socket, &identity, &config);
+            let mut restarted = start(&directory.0, &socket, &config);
             wait_socket(&socket, &mut restarted).await;
             assert!(connect(proxy_port).await.is_none(), "old cache revived after restart and {operation}");
             tokio::time::sleep(Duration::from_millis(1200)).await;
@@ -334,7 +345,7 @@ async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_res
             assert_eq!(fetches.load(Ordering::SeqCst), before_restart, "disabled or deleted source was fetched");
             drop(restarted);
             std::fs::write(&config, configuration(provider_port, proxy_port, "new")).unwrap();
-            let mut changed = start(&directory.0, &socket, &identity, &config);
+            let mut changed = start(&directory.0, &socket, &config);
             wait_socket(&socket, &mut changed).await;
             let deadline = Instant::now() + Duration::from_secs(8);
             loop {
@@ -365,4 +376,97 @@ async fn disabled_and_deleted_subscriptions_stay_unselectable_across_process_res
         provider_task.abort();
         relay_task.abort();
     }).await.expect("bounded subscription restart test");
+}
+
+async fn generation(socket: &Path) -> u64 {
+    call(socket, "status.get", "status", None)
+        .await
+        .result
+        .unwrap()["configuration_generation"]
+        .as_u64()
+        .unwrap()
+}
+
+async fn wait_for_failed_refresh(socket: &Path) {
+    loop {
+        let result = call(socket, "subscriptions.list", "list", None)
+            .await
+            .result
+            .unwrap();
+        if result["items"][0]["state"] == "failed" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn offline_restart_restores_only_the_subscription_that_committed_the_cache() {
+    binaries();
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let relay_task = tokio::spawn(echo_relay(relay));
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider_port = provider.local_addr().unwrap().port();
+        let proxy = port();
+        let directory = Directory(
+            std::env::temp_dir().join(format!("pc-cache-{}-{proxy}", std::process::id())),
+        );
+        let config = directory.0.join("conf/test.yaml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, configuration(provider_port, proxy, "nodes")).unwrap();
+        let socket = directory.0.join("i.sock");
+        let cache = directory.0.join("data/subscriptions/provider.snapshot");
+        let mut service = start(&directory.0, &socket, &config);
+        wait_socket(&socket, &mut service).await;
+        let (mut responder, _) = provider.accept().await.unwrap();
+        read_connect_headers(&mut responder).await;
+        let body = format!(
+            "proxies: [{{name: relay, type: http, server: 127.0.0.1, port: {relay_port}}}]\n"
+        );
+        responder.write_all(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ).as_bytes()).await.unwrap();
+        drop(responder);
+        while connect(proxy).await.is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        drop(service);
+        drop(provider);
+
+        let mut restarted = start(&directory.0, &socket, &config);
+        wait_socket(&socket, &mut restarted).await;
+        wait_for_failed_refresh(&socket).await;
+        assert!(connect(proxy).await.is_some(), "the current receipt must survive restart");
+        let delete = call(&socket, "subscriptions.delete", "delete", Some(generation(&socket).await)).await;
+        assert!(delete.ok, "{delete:?}");
+        while call(&socket, "nodes.list", "list", None).await.result.unwrap()["items"] != json!([]) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(cache.is_file());
+        let create = call_with_body(
+            &socket, "subscriptions.create", "create", Some(generation(&socket).await),
+            json!({
+                "id": "provider",
+                "source": {
+                    "type": "clash",
+                    "url": format!("http://127.0.0.1:{provider_port}/nodes"),
+                    "user_agent": "PathChord-Test/1"
+                },
+                "refresh": {"interval_seconds": 3600, "timeout_seconds": 2, "max_attempts": 1, "backoff_seconds": 1},
+                "cache": {"path": "provider.snapshot", "max_age_seconds": 86400}
+            }),
+        ).await;
+        assert!(create.ok, "{create:?}");
+        wait_for_failed_refresh(&socket).await;
+        assert!(connect(proxy).await.is_none(), "recreation inherited the old cache");
+        drop(restarted);
+        let mut recreated = start(&directory.0, &socket, &config);
+        wait_socket(&socket, &mut recreated).await;
+        assert!(connect(proxy).await.is_none(), "restart bypassed cache ownership");
+        assert_eq!(call(&socket, "nodes.list", "list", None).await.result.unwrap()["items"], json!([]));
+        relay_task.abort();
+    }).await.expect("bounded subscription receipt scenario");
 }

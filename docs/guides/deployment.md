@@ -277,6 +277,8 @@ services, generate fresh identities at unused paths, select a new
 remove obsolete `nextPublicKey` and `previousIdentityFingerprint` values,
 then start Egress and enroll the new Ingress fingerprint before starting
 Ingress. Keep the old files separate. Existing TLS v2 identities remain usable.
+A subscription cache without a matching durable receipt requires a successful
+refresh before its nodes can serve traffic.
 
 To [rotate credentials](../../openspec/specs/configuration/spec.md#tls-v2-identity-and-credential-rotation),
 generate the replacement at an unused path and independently verify its fingerprint.

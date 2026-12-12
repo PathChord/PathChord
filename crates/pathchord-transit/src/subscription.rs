@@ -790,6 +790,11 @@ pub enum CacheLoadOutcome {
     Disabled { diff: SnapshotDiff },
 }
 
+enum CacheOwner<'a> {
+    Standalone,
+    ControlStore(Option<&'a str>),
+}
+
 /// Private staged candidate. Dropping it discards the temporary cache file.
 pub struct PreparedSubscriptionRefresh {
     config: SubscriptionConfig,
@@ -1055,7 +1060,7 @@ impl SubscriptionManager {
         }
         if !config.enabled {
             return RefreshOutcome::Disabled {
-                diff: self.disable(&config.id),
+                diff: self.retire_source(&config.id),
             };
         }
         let fingerprint = subscription_source_fingerprint(config);
@@ -1314,17 +1319,28 @@ impl SubscriptionManager {
         RefreshOutcome::Published { attempts, diff }
     }
 
+    /// For standalone refreshes without a durable control store. Ingress
+    /// always uses `load_cache_with_commit`, including on first creation.
     pub async fn load_cache(
         &mut self,
         config: &SubscriptionConfig,
     ) -> Result<CacheLoadOutcome, SubscriptionError> {
-        self.load_cache_with_commit(config, None).await
+        self.restore_cache(config, CacheOwner::Standalone).await
     }
 
     pub async fn load_cache_with_commit(
         &mut self,
         config: &SubscriptionConfig,
         committed: Option<&str>,
+    ) -> Result<CacheLoadOutcome, SubscriptionError> {
+        self.restore_cache(config, CacheOwner::ControlStore(committed))
+            .await
+    }
+
+    async fn restore_cache(
+        &mut self,
+        config: &SubscriptionConfig,
+        owner: CacheOwner<'_>,
     ) -> Result<CacheLoadOutcome, SubscriptionError> {
         if config
             .source
@@ -1336,7 +1352,7 @@ impl SubscriptionManager {
         }
         if !config.enabled {
             return Ok(CacheLoadOutcome::Disabled {
-                diff: self.disable(&config.id),
+                diff: self.retire_source(&config.id),
             });
         }
         let source_fingerprint = subscription_source_fingerprint(config);
@@ -1345,6 +1361,10 @@ impl SubscriptionManager {
             return Ok(CacheLoadOutcome::NotConfigured);
         };
         let path = resolve_cache_path(&self.cache_root, &cache.path)?;
+        let committed = match owner {
+            CacheOwner::Standalone => None,
+            CacheOwner::ControlStore(receipt) => receipt,
+        };
         let Some(encoded) = cache_transaction::read_committed(&path, &config.id, committed).await?
         else {
             return Ok(CacheLoadOutcome::Missing);
@@ -1374,6 +1394,13 @@ impl SubscriptionManager {
         }
         let cached: CacheEnvelope =
             serde_json::from_value(envelope).map_err(|_| SubscriptionError::InvalidCache)?;
+        // Source identity alone survives deletion and recreation. Only the
+        // current row can authorize a cache, even after journal compaction.
+        if let CacheOwner::ControlStore(receipt) = owner
+            && (receipt.is_none() || receipt != cached.cache_commit.as_deref())
+        {
+            return Ok(CacheLoadOutcome::UnverifiedSource);
+        }
         match cached.source_fingerprint.as_deref() {
             None => return Ok(CacheLoadOutcome::UnverifiedSource),
             Some(fingerprint) if fingerprint != source_fingerprint => {
@@ -1562,7 +1589,9 @@ impl SubscriptionManager {
         }
     }
 
-    fn disable(&mut self, id: &SubscriptionId) -> SnapshotDiff {
+    /// Withdraw this instance before reconciling an identically configured
+    /// replacement. Draining nodes cannot supply provider fallback data.
+    pub fn retire_source(&mut self, id: &SubscriptionId) -> SnapshotDiff {
         self.current_sources.remove(id);
         self.pending_nodes.remove(id);
         let mut draining = Vec::new();
@@ -1742,8 +1771,12 @@ impl SubscriptionManager {
                 usage: node.usage.clone(),
             })
             .collect();
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|_| SubscriptionError::CacheIo)?;
+        let id = u128::from_be_bytes(id);
         let envelope = CacheEnvelope {
             version: CACHE_ENVELOPE_VERSION,
+            cache_commit: Some(format!("{id:032x}")),
             auto_line_format_version: (config.source.source_type == SubscriptionSourceType::Auto)
                 .then_some(AUTO_LINE_FORMAT_VERSION),
             published_at_unix_seconds: unix_seconds()?,
@@ -1758,6 +1791,7 @@ impl SubscriptionManager {
         let final_file = stage_atomic_write(path.clone(), encoded.clone()).await?;
         Ok(Some(cache_transaction::PreparedCache {
             path,
+            id,
             owner: config.id.clone(),
             contents: encoded,
             final_file,
@@ -1783,6 +1817,8 @@ struct PendingSubscriptionNodes {
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheEnvelope {
     version: u8,
+    #[serde(default)]
+    cache_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_line_format_version: Option<u8>,
     published_at_unix_seconds: u64,
@@ -2932,6 +2968,32 @@ proxies:
             CacheLoadOutcome::Loaded { .. }
         ));
         assert_eq!(std::fs::read(&path).unwrap(), expected);
+
+        // Compaction must preserve ownership. The same source in a new
+        // subscription row has no receipt, or a receipt for a different file.
+        let mut restored = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new([])),
+            &directory,
+            manager.available_adapters.clone(),
+        );
+        for previous in [None, Some(installed.as_str())] {
+            assert_eq!(
+                restored
+                    .load_cache_with_commit(&config, previous)
+                    .await
+                    .unwrap(),
+                CacheLoadOutcome::UnverifiedSource
+            );
+            assert!(restored.snapshot().nodes.is_empty());
+        }
+        assert!(matches!(
+            restored
+                .load_cache_with_commit(&config, Some(&receipt))
+                .await
+                .unwrap(),
+            CacheLoadOutcome::Loaded { .. }
+        ));
+        assert!(!restored.snapshot().nodes.is_empty());
 
         let next = manager.prepare_refresh(&config, 1).await.unwrap();
         assert!(matches!(

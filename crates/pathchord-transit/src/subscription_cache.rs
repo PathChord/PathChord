@@ -19,6 +19,7 @@ const ABSENT: u64 = u64::MAX;
 pub(super) struct PreparedCache {
     pub path: PathBuf,
     pub owner: SubscriptionId,
+    pub id: u128,
     pub contents: Vec<u8>,
     pub final_file: atomic_write_file::AtomicWriteFile,
 }
@@ -31,14 +32,12 @@ impl PreparedCache {
             Err(SubscriptionError::InvalidCache) => None,
             Err(error) => return Err(error),
         };
-        let mut id = [0; ID_BYTES];
-        getrandom::fill(&mut id).map_err(|_| SubscriptionError::CacheIo)?;
         let mut record = Vec::with_capacity(
             HEADER + previous.as_ref().map_or(0, Vec::len) + self.contents.len(),
         );
         record.extend_from_slice(MAGIC);
         record.extend_from_slice(&Sha256::digest(self.owner.as_str().as_bytes()));
-        record.extend_from_slice(&id);
+        record.extend_from_slice(&self.id.to_be_bytes());
         record.extend_from_slice(
             &previous
                 .as_ref()
@@ -50,7 +49,7 @@ impl PreparedCache {
         }
         record.extend_from_slice(&self.contents);
         atomic_write(&self.path, record).await?;
-        Ok(format!("{:032x}", u128::from_be_bytes(id)))
+        Ok(format!("{:032x}", self.id))
     }
 }
 
@@ -80,7 +79,8 @@ async fn read_file(path: &Path) -> Result<Option<Vec<u8>>, SubscriptionError> {
 }
 
 // Select only the candidate whose transaction ID was recorded by the owner.
-// A missing ID represents an existing database with an ordinary legacy cache.
+// Recovery can return an old compacted envelope. The subscriber still checks
+// its embedded receipt before admitting it for the current subscription.
 pub(super) async fn read_committed(
     path: &Path,
     owner: &SubscriptionId,
