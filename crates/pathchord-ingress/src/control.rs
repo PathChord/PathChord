@@ -296,6 +296,12 @@ impl TryFrom<&PolicySubscriptionConfig> for SubscriptionSpec {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventoryMode {
+    Startup,
+    Reload,
+}
+
 pub(crate) struct SubscriptionVisibility {
     pub(crate) enabled: bool,
     pub(crate) spec_changed: bool,
@@ -1828,13 +1834,13 @@ impl IngressControlService {
             .map(crate::ConfigReloadHandle::status)
     }
 
-    /// Reconcile startup and hot reload against the same declarative resources.
+    /// Reconcile the persisted inventory before starting the subscription worker.
     pub fn reconcile_policy_resources(
         &mut self,
         generation: u64,
         config: &pathchord_policy::PolicyConfig,
     ) -> Result<(), ControlError> {
-        self.reconcile_policy_visibility(generation, config)
+        self.reconcile_policy(generation, config, InventoryMode::Startup)
             .map(drop)
     }
 
@@ -1842,6 +1848,15 @@ impl IngressControlService {
         &mut self,
         generation: u64,
         config: &pathchord_policy::PolicyConfig,
+    ) -> Result<BTreeMap<String, SubscriptionVisibility>, ControlError> {
+        self.reconcile_policy(generation, config, InventoryMode::Reload)
+    }
+
+    fn reconcile_policy(
+        &mut self,
+        generation: u64,
+        config: &pathchord_policy::PolicyConfig,
+        mode: InventoryMode,
     ) -> Result<BTreeMap<String, SubscriptionVisibility>, ControlError> {
         let nodes = config
             .transit_proxies
@@ -1853,7 +1868,7 @@ impl IngressControlService {
             .iter()
             .map(SubscriptionSpec::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-        self.reconcile_resources(generation, nodes, subscriptions)
+        self.reconcile_resources(generation, nodes, subscriptions, mode)
     }
 
     pub fn reconcile_declarative_resources(
@@ -1862,7 +1877,7 @@ impl IngressControlService {
         nodes: impl IntoIterator<Item = NodeId>,
         subscriptions: impl IntoIterator<Item = SubscriptionSpec>,
     ) -> Result<(), ControlError> {
-        self.reconcile_resources(generation, nodes, subscriptions)
+        self.reconcile_resources(generation, nodes, subscriptions, InventoryMode::Startup)
             .map(drop)
     }
 
@@ -1871,6 +1886,7 @@ impl IngressControlService {
         generation: u64,
         nodes: impl IntoIterator<Item = NodeId>,
         subscriptions: impl IntoIterator<Item = SubscriptionSpec>,
+        mode: InventoryMode,
     ) -> Result<BTreeMap<String, SubscriptionVisibility>, ControlError> {
         // Validate the whole candidate before modifying any runtime or durable state.
         let mut declared = BTreeMap::new();
@@ -1977,21 +1993,25 @@ impl IngressControlService {
                 }
             }
         }
-        // A provider removed while Ingress was offline has no worker left
-        // to drain it. Release its known inventory before checking capacity.
-        let retired: Vec<_> =
-            self.snapshot
-                .nodes
-                .iter()
-                .filter(|(id, state)| {
-                    !nodes.contains(*id)
-                        && (self.declarative_nodes.contains(*id)
-                            || state.subscription_owner.as_ref().is_some_and(|owner| {
-                                !self.snapshot.subscriptions.contains_key(owner)
-                            }))
-                })
-                .map(|(id, _)| id.clone())
-                .collect();
+        // At startup there are no live flows to drain. A disabled or static
+        // provider cannot refresh its old imports, so release its slots before
+        // checking capacity. On reload the worker still owns draining nodes.
+        let retired: Vec<_> = self
+            .snapshot
+            .nodes
+            .iter()
+            .filter(|(id, state)| {
+                !nodes.contains(*id)
+                    && (self.declarative_nodes.contains(*id)
+                        || state.subscription_owner.as_ref().is_some_and(|owner| {
+                            self.snapshot.subscriptions.get(owner).is_none_or(|source| {
+                                mode == InventoryMode::Startup
+                                    && (!source.spec.enabled || source.spec.source_type == "static")
+                            })
+                        }))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in &retired {
             self.snapshot.nodes.remove(id);
         }
@@ -3752,6 +3772,56 @@ mod tests {
             .reconcile_declarative_resources(2, [], [provider("other", "other.json")])
             .unwrap();
         assert_eq!(service.snapshot().subscriptions.len(), 2);
+    }
+
+    #[test]
+    fn startup_reclaims_inactive_imports_before_capacity_but_reload_preserves_drains() {
+        for (enabled, source_type) in [(false, "clash"), (true, "static")] {
+            let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+            let mut service = IngressControlService::open(store.clone()).unwrap();
+            let owner = SubscriptionId::new("provider").unwrap();
+            let imported = NodeId::new("provider-old").unwrap();
+            let replacement = NodeId::new("new").unwrap();
+            let declared =
+                || (1..MAX_NODE_COUNT).map(|n| NodeId::new(format!("node-{n}")).unwrap());
+            let mut spec = SubscriptionSpec {
+                id: owner.clone(),
+                source_type: "clash".into(),
+                display_name: "Provider".into(),
+                enabled: true,
+                url: "https://example.invalid/subscription".into(),
+                credentials_ref: None,
+                user_agent: None,
+                refresh: SubscriptionRefreshSpec::default(),
+                cache: None,
+            };
+            service
+                .reconcile_declarative_resources(1, declared(), [spec.clone()])
+                .unwrap();
+            service
+                .add_subscription_nodes([(imported.clone(), owner.clone())])
+                .unwrap();
+            service
+                .complete_subscription_refresh(&owner, true, None)
+                .unwrap();
+            spec.enabled = enabled;
+            spec.source_type = source_type.into();
+            service
+                .reconcile_resources(2, declared(), [spec.clone()], InventoryMode::Reload)
+                .unwrap();
+            assert!(service.node_admin(&imported).is_some());
+            drop(service);
+
+            // The worker did not finish draining before shutdown.
+            let mut reopened = IngressControlService::open(store.clone()).unwrap();
+            reopened
+                .reconcile_declarative_resources(3, declared().chain([replacement.clone()]), [spec])
+                .unwrap();
+            let restored = IngressControlService::open(store).unwrap();
+            assert!(restored.node_admin(&imported).is_none());
+            assert!(restored.node_admin(&replacement).is_some());
+            assert_eq!(restored.current_snapshot().nodes.len(), MAX_NODE_COUNT);
+        }
     }
 
     #[test]
