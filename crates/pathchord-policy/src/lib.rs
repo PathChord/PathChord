@@ -310,6 +310,30 @@ pub struct SubscriptionSource {
 
 pub const DEFAULT_SUBSCRIPTION_USER_AGENT: &str = "clash.meta";
 
+/// Effective fields that bind both the live snapshot and its private cache.
+#[derive(PartialEq, Eq)]
+pub struct SubscriptionSourceIdentity<'a> {
+    pub source_type: SubscriptionSourceType,
+    pub url: &'a str,
+    pub credentials_ref: Option<&'a str>,
+    pub user_agent: &'a str,
+}
+
+impl SubscriptionSource {
+    #[must_use]
+    pub fn identity(&self) -> SubscriptionSourceIdentity<'_> {
+        SubscriptionSourceIdentity {
+            source_type: self.source_type,
+            url: &self.url,
+            credentials_ref: self.credentials_ref.as_deref(),
+            user_agent: self
+                .user_agent
+                .as_deref()
+                .unwrap_or(DEFAULT_SUBSCRIPTION_USER_AGENT),
+        }
+    }
+}
+
 /// Imported nodes expose their owner as observation metadata. The namespace
 /// must also leave enough room for every generated node name.
 #[must_use]

@@ -1935,11 +1935,13 @@ fn subscription_source_fingerprint(config: &SubscriptionConfig) -> String {
     use std::fmt::Write as _;
     let mut digest = Sha256::new();
     digest.update(b"PathChord/subscription-source/v2\0");
-    for value in [
-        Some(config.source.source_type.as_str()),
-        Some(config.source.url.as_str()),
-        config.source.credentials_ref.as_deref(),
-    ] {
+    let pathchord_policy::SubscriptionSourceIdentity {
+        source_type,
+        url,
+        credentials_ref,
+        user_agent,
+    } = config.source.identity();
+    for value in [Some(source_type.as_str()), Some(url), credentials_ref] {
         match value {
             Some(value) => {
                 digest.update([1]);
@@ -1952,11 +1954,6 @@ fn subscription_source_fingerprint(config: &SubscriptionConfig) -> String {
     // The older cache format had no default User-Agent. Even the default now
     // changes the representation requested from a provider, so old hashes
     // must not be accepted for this source.
-    let user_agent = config
-        .source
-        .user_agent
-        .as_deref()
-        .unwrap_or(DEFAULT_SUBSCRIPTION_USER_AGENT);
     digest.update(b"\0PathChord/subscription-user-agent/v1\0");
     digest.update((user_agent.len() as u64).to_be_bytes());
     digest.update(user_agent.as_bytes());

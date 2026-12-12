@@ -293,18 +293,23 @@ pub(crate) struct SubscriptionVisibility {
 }
 
 impl SubscriptionSpec {
+    fn runtime_source(&self) -> Result<SubscriptionSource, ControlError> {
+        let source_type = SubscriptionSourceType::from_name(&self.source_type).ok_or(
+            ControlError::InvalidSubscription {
+                field: "source.type",
+            },
+        )?;
+        Ok(SubscriptionSource {
+            source_type,
+            url: self.url.clone(),
+            credentials_ref: self.credentials_ref.clone(),
+            user_agent: self.user_agent.clone(),
+        })
+    }
+
     fn same_source(&self, other: &Self) -> bool {
-        self.source_type == other.source_type
-            && self.url == other.url
-            && self.credentials_ref == other.credentials_ref
-            && self
-                .user_agent
-                .as_deref()
-                .unwrap_or(pathchord_policy::DEFAULT_SUBSCRIPTION_USER_AGENT)
-                == other
-                    .user_agent
-                    .as_deref()
-                    .unwrap_or(pathchord_policy::DEFAULT_SUBSCRIPTION_USER_AGENT)
+        matches!((self.runtime_source(), other.runtime_source()),
+            (Ok(left), Ok(right)) if left.identity() == right.identity())
     }
 
     fn cache_key(&self, root: &Path) -> Option<PathBuf> {
@@ -398,20 +403,10 @@ impl SubscriptionSpec {
 
     pub fn runtime_config(&self) -> Result<PolicySubscriptionConfig, ControlError> {
         self.validate()?;
-        let source_type = SubscriptionSourceType::from_name(&self.source_type).ok_or(
-            ControlError::InvalidSubscription {
-                field: "source.type",
-            },
-        )?;
         Ok(PolicySubscriptionConfig {
             id: pathchord_policy::SubscriptionId::new(self.id.as_str()),
             enabled: self.enabled,
-            source: SubscriptionSource {
-                source_type,
-                url: self.url.clone(),
-                credentials_ref: self.credentials_ref.clone(),
-                user_agent: self.user_agent.clone(),
-            },
+            source: self.runtime_source()?,
             refresh: PolicySubscriptionRefresh {
                 interval_seconds: self.refresh.interval_seconds,
                 timeout_seconds: self.refresh.timeout_seconds,
@@ -4166,6 +4161,13 @@ mod tests {
         assert_eq!(runtime.source.credentials_ref, spec.credentials_ref);
         assert_eq!(runtime.refresh.interval_seconds, 900);
         assert_eq!(runtime.cache.expect("cache").path, "provider-a.snapshot");
+
+        let mut alias = spec.clone();
+        alias.source_type = "mihomo".into();
+        alias.user_agent = Some("clash.meta".into());
+        assert!(spec.same_source(&alias));
+        alias.user_agent = Some("custom".into());
+        assert!(!spec.same_source(&alias));
 
         let mut invalid = spec;
         invalid.refresh.interval_seconds = 59;
