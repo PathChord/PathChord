@@ -53,6 +53,53 @@ fn success(output: &Output) {
 }
 
 #[test]
+fn rejects_subscription_cache_aliases_before_validation_or_edit_commit() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("config");
+    std::fs::create_dir(&config).unwrap();
+    let original = format!(
+        "apiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {{name: ingress}}\nspec: {{dataDir: '../state'}}\n---\n{}",
+        include_str!("../../../examples/ingress-subscriptions.yaml")
+    );
+    let base = config.join("base.yaml");
+    std::fs::write(&base, &original).unwrap();
+    let candidate = |name: &str| {
+        let path = fixture.0.join("state/subscriptions").join(name);
+        format!(
+            "apiVersion: pathchord.io/v1\nkind: Subscription\nmetadata: {{name: second}}\nspec:\n  source: {{type: auto, url: 'https://provider.example/other'}}\n  cache: {{path: '{}'}}\n",
+            path.display()
+        )
+    };
+    let validate = ["-C", "config", "config", "validate", "-o", "json"];
+    success(&fixture.run(&validate));
+    let alias = candidate("provider.json");
+    let extra = config.join("extra.yaml");
+    std::fs::write(&extra, &alias).unwrap();
+    let result = fixture.run(&validate);
+    assert!(!result.status.success());
+    let diagnostic: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(diagnostic["valid"], false);
+    assert!(
+        diagnostic["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cache path")
+    );
+    std::fs::remove_file(extra).unwrap();
+
+    let input = fixture.0.join("second.yaml");
+    let create = ["-C", "config", "config", "create", "-f", "second.yaml"];
+    std::fs::write(&input, alias).unwrap();
+    assert!(!fixture.run(&create).status.success());
+    assert!(!config.join("managed.yaml").exists());
+    assert_eq!(std::fs::read_to_string(base).unwrap(), original);
+    assert!(!fixture.0.join("state").exists());
+    std::fs::write(input, candidate("distinct.json")).unwrap();
+    success(&fixture.run(&create));
+    success(&fixture.run(&validate));
+}
+
+#[test]
 fn selects_explicit_and_environment_sources_without_merging_conflicts() {
     let fixture = Fixture::new();
     let service = fixture.0.join("egress.yaml");

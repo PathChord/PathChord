@@ -175,17 +175,7 @@ pub async fn run_ingress_service(
             &layout.socket,
         )
     });
-    let (default_data, default_credentials) = layout.ingress_storage_defaults(base);
-    let data_dir = RoleLayout::resolve_path(
-        base,
-        settings.and_then(|spec| spec.data_dir.as_deref()),
-        default_data,
-    );
-    let credentials_dir = RoleLayout::resolve_path(
-        base,
-        settings.and_then(|spec| spec.credentials_dir.as_deref()),
-        default_credentials,
-    );
+    let (data_dir, credentials_dir) = layout.ingress_storage_paths(base, settings);
     let identity_path = args.identity.or_else(|| {
         settings
             .and_then(|spec| spec.identity.as_ref())

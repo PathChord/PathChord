@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -313,31 +313,10 @@ impl SubscriptionSpec {
     }
 
     fn cache_key(&self, root: &Path) -> Option<PathBuf> {
-        let path = root.join(pathchord_policy::subscription_cache_key(
+        Some(pathchord_config::resolved_subscription_cache_key(
+            root,
             &self.cache.as_ref()?.path,
-        ));
-        // Atomic publication can create a missing subtree. Resolve existing
-        // directory aliases first, then normalize the missing suffix without
-        // creating or rewriting anything in the cache.
-        for ancestor in path.ancestors() {
-            if let Ok(mut resolved) = std::fs::canonicalize(ancestor) {
-                for component in path
-                    .strip_prefix(ancestor)
-                    .expect("path ancestor")
-                    .components()
-                {
-                    match component {
-                        Component::ParentDir => {
-                            resolved.pop();
-                        }
-                        Component::CurDir => {}
-                        other => resolved.push(other),
-                    }
-                }
-                return Some(resolved);
-            }
-        }
-        Some(path)
+        ))
     }
 
     pub(crate) fn validate(&self) -> Result<(), ControlError> {

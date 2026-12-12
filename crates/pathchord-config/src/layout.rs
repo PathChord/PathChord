@@ -91,6 +91,28 @@ impl RoleLayout {
         (&self.state, &self.credentials)
     }
 
+    /// Resolve paths against the selected configuration base for both the
+    /// daemon and offline validation, including installed package defaults.
+    pub fn ingress_storage_paths(
+        &self,
+        base: &Path,
+        settings: Option<&pathchord_policy::IngressServiceSpec>,
+    ) -> (PathBuf, PathBuf) {
+        let (data, credentials) = self.ingress_storage_defaults(base);
+        (
+            Self::resolve_path(
+                base,
+                settings.and_then(|spec| spec.data_dir.as_deref()),
+                data,
+            ),
+            Self::resolve_path(
+                base,
+                settings.and_then(|spec| spec.credentials_dir.as_deref()),
+                credentials,
+            ),
+        )
+    }
+
     pub fn current(role: Role) -> Result<Self, crate::ConfigurationError> {
         #[cfg(windows)]
         if let Some(root) = absolute_env("ProgramData").map(|path| path.join("PathChord"))

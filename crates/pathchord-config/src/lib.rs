@@ -50,6 +50,34 @@ pub enum ConfigurationError {
     Symlink,
 }
 
+/// Compare cache declarations using the same root as the subscription manager.
+/// This is a comparison key only. Publication still uses the configured path.
+pub fn resolved_subscription_cache_key(root: &Path, configured: &str) -> PathBuf {
+    let path = root.join(pathchord_policy::subscription_cache_key(configured));
+    // Atomic publication can create a missing subtree. Resolve existing
+    // directory aliases first, then normalize the missing suffix without
+    // creating or rewriting anything in the cache.
+    for ancestor in path.ancestors() {
+        if let Ok(mut resolved) = std::fs::canonicalize(ancestor) {
+            for component in path
+                .strip_prefix(ancestor)
+                .expect("path ancestor")
+                .components()
+            {
+                match component {
+                    Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    Component::CurDir => {}
+                    other => resolved.push(other),
+                }
+            }
+            return resolved;
+        }
+    }
+    path
+}
+
 pub async fn load_configuration_documents(
     path: impl Into<PathBuf>,
 ) -> Result<Vec<String>, ConfigurationError> {

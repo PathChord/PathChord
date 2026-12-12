@@ -302,6 +302,27 @@ fn validate(
                     ],
                 )?;
             }
+            let layout = RoleLayout::current(role)?;
+            let (data_dir, _) =
+                layout.ingress_storage_paths(base, policy.config().ingress_service.as_ref());
+            let cache_root = data_dir.join("subscriptions");
+            let mut owners = std::collections::BTreeSet::new();
+            for subscription in &policy.config().subscriptions {
+                if let Some(cache) = &subscription.cache
+                    && !owners.insert(pathchord_config::resolved_subscription_cache_key(
+                        &cache_root,
+                        &cache.path,
+                    ))
+                {
+                    return Err(pathchord_policy::ConfigError::from(
+                        pathchord_policy::ValidationError::InvalidSubscription {
+                            subscription_id: subscription.id.as_str().to_owned(),
+                            reason: "cache path already belongs to another subscription",
+                        },
+                    )
+                    .into());
+                }
+            }
             CompiledPolicy::compile_with_source(&policy, Some(base))?;
             Ok(Some(policy.config().clone()))
         }
