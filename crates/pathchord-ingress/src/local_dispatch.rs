@@ -988,6 +988,7 @@ impl LocalControlDispatcher {
                     "enabled": subscription.spec.enabled,
                     "revision": subscription.revision,
                     "state": subscription_state_name(subscription),
+                    "freshness": format!("{:?}", observations.runtime_state).to_ascii_lowercase(),
                     "last_refresh_at": subscription.last_refresh_at_ms,
                     "next_refresh_at": observations.subscription_runtime.get(&subscription.spec.id).and_then(|value| value.next_refresh_at_ms),
                     "imported_node_count": observations.subscription_runtime.get(&subscription.spec.id).map(|value| value.imported_node_count),
@@ -4154,6 +4155,7 @@ mod tests {
             .result
             .unwrap();
         assert_eq!(detail, result["items"][0]);
+        assert_eq!(detail["freshness"], "fresh");
         let serialized = result.to_string();
         assert!(!serialized.contains("token-in-path"));
         assert!(!serialized.contains("secret-query"));

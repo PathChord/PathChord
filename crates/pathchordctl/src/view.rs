@@ -134,7 +134,7 @@ pub(super) fn table(kind: &str, items: &[Value], format: Output, no_headers: boo
         "paths" => (
             "path_id",
             &["egress_id", "transit_proxy_id", "state", "rtt_ms"],
-            &["freshness", "heartbeat_age_ms"],
+            &["freshness", "jitter_ms", "loss_ppm"],
         ),
         "streams" => (
             "stream_id",
@@ -265,6 +265,15 @@ pub(crate) fn format_table(lines: Vec<Vec<String>>, no_headers: bool) -> String 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn wide_paths_show_observed_quality_with_units() {
+        let item = json!({"session_id":"s", "path_id":"p", "rtt_ms":31, "jitter_ms":7, "loss_ppm":120, "freshness":"fresh"});
+        let text = table("paths", &[item], Output::Wide, false);
+        for field in ["RTT MS", "JITTER MS", "LOSS PPM", "31", "7", "120", "fresh"] {
+            assert!(text.contains(field), "{text}");
+        }
+    }
 
     #[test]
     fn absent_and_redacted_evidence_does_not_look_like_zero() {
