@@ -615,7 +615,7 @@ async fn peer_reset_before_data_reclaims_only_unacknowledged_session_credit() {
                 FlowReplicationBudget::unlimited(0),
             )
             .unwrap();
-        let permit = actor.send_budget.reserve_stream(8).await.unwrap();
+        let permit = actor.send_budget.for_stream().reserve(8).await.unwrap();
         actor
             .queue_stream_data(id, vec![1; 8], permit)
             .await
@@ -675,7 +675,7 @@ async fn a_local_reset_refunds_on_confirmation_and_recharges_each_late_ack_once(
             FlowReplicationBudget::unlimited(0),
         )
         .unwrap();
-    let permit = actor.send_budget.reserve_stream(8).await.unwrap();
+    let permit = actor.send_budget.for_stream().reserve(8).await.unwrap();
     actor
         .queue_stream_data(id, vec![1; 8], permit)
         .await
@@ -1294,7 +1294,7 @@ async fn quality_pause_preserves_pending_bytes_and_fin_order() {
     let mut actor = writer_test_actor(path);
     let id = StreamId::new(1).unwrap();
     let _app = spawn_delivery_stream(&mut actor, id, 64);
-    let permit = actor.send_budget.reserve_stream(3).await.unwrap();
+    let permit = actor.send_budget.for_stream().reserve(3).await.unwrap();
     actor
         .queue_stream_data(id, b"tcp".to_vec(), permit)
         .await
@@ -1397,7 +1397,7 @@ async fn blocked_stream_write_keeps_reading_the_opposite_direction() {
             Box::new(io),
             rx,
             tx,
-            SendBudget::new(64),
+            SendBudget::new(64).for_stream(),
             64,
             egress_target,
         ));
@@ -1451,7 +1451,7 @@ async fn short_reads_use_exact_storage_and_wait_for_chunk_credit() {
         StreamId::new(1).unwrap(),
         read,
         tx,
-        budget.clone(),
+        budget.for_stream(),
         MAX_DATA_CHUNK,
     ));
     app.write_all(b"a").await.unwrap();
@@ -1473,4 +1473,68 @@ async fn short_reads_use_exact_storage_and_wait_for_chunk_credit() {
     task.await.unwrap().unwrap();
     drop(held);
     assert_eq!(budget.bytes.available_permits(), 65536);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_stream_leaves_chunk_and_byte_credit_for_another_stream() {
+    for read_size in [1, 1024] {
+        let (path, mut peer) = pair_with_capabilities(CAPABILITY_TCP_STREAM).await;
+        let mut actor = writer_test_actor(path);
+        let stalled = StreamId::new(1).unwrap();
+        let live = StreamId::new(2).unwrap();
+        let mut first = spawn_delivery_stream(&mut actor, stalled, read_size);
+        let mut second = spawn_delivery_stream(&mut actor, live, 64);
+        actor
+            .streams
+            .get_mut(&stalled)
+            .unwrap()
+            .remote_receive_limit = 0;
+        let slots = actor.send_budget.stream_chunks.available_permits();
+        let limit = (slots / 2).min(actor.buffer_limit / 2 / read_size);
+        let payload = vec![1; read_size];
+        for _ in 0..limit {
+            first.write_all(&payload).await.unwrap();
+            let event = actor.stream_events.recv().await.unwrap();
+            actor.handle_stream_event(event).await.unwrap();
+        }
+        first.write_all(&payload).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), actor.stream_events.recv())
+                .await
+                .is_err()
+        );
+        second.write_all(b"live").await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), actor.stream_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        actor.handle_stream_event(event).await.unwrap();
+        actor.flush_business().await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(1), peer.records.receive_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::StreamData(data) = Message::decode(
+            frame.header().frame_type(),
+            frame.payload(),
+            ProtocolLimits::default(),
+        )
+        .unwrap() else {
+            panic!("expected DATA")
+        };
+        assert_eq!(data.stream_id, live);
+        assert_eq!(data.data, b"live");
+        assert_eq!(actor.streams[&stalled].pending.len(), limit);
+        actor.discard_stream_io(stalled, None).await.unwrap();
+        assert_eq!(
+            actor.send_budget.stream_chunks.available_permits(),
+            slots - 1
+        );
+        assert_eq!(
+            actor.send_budget.bytes.available_permits(),
+            actor.buffer_limit - 4
+        );
+        actor.cleanup().await;
+    }
 }

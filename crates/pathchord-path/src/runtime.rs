@@ -1408,31 +1408,61 @@ struct FactoryCompletion {
 struct SendBudget {
     bytes: Arc<Semaphore>,
     stream_chunks: Arc<Semaphore>,
+    byte_limit: usize,
+}
+
+struct StreamSendBudget {
+    session: SendBudget,
+    bytes: Arc<Semaphore>,
+    chunks: Arc<Semaphore>,
 }
 
 struct StreamReservation {
+    _stream_bytes: OwnedSemaphorePermit,
+    _stream_chunk: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
     _chunk: OwnedSemaphorePermit,
 }
 
 impl SendBudget {
+    // At the maximum Session budget this permits four full batches
+    // of 16 KiB chunks, while bounding even a run of one-byte reads.
+    const MAX_CHUNKS: usize = 4 * ProtocolLimits::HARD_MAX_SESSION_BUFFERING / MAX_DATA_CHUNK;
+
     fn new(bytes: usize) -> Self {
-        // At the maximum Session budget this permits four full batches
-        // of 16 KiB chunks, while bounding even a run of one-byte reads.
-        const MAX_CHUNKS: usize = 4 * ProtocolLimits::HARD_MAX_SESSION_BUFFERING / MAX_DATA_CHUNK;
         Self {
             bytes: Arc::new(Semaphore::new(bytes)),
-            stream_chunks: Arc::new(Semaphore::new(bytes.min(MAX_CHUNKS))),
+            stream_chunks: Arc::new(Semaphore::new(bytes.min(Self::MAX_CHUNKS))),
+            byte_limit: bytes,
         }
     }
 
-    async fn reserve_stream(
-        &self,
-        bytes: usize,
-    ) -> Result<StreamReservation, tokio::sync::AcquireError> {
+    // A single stalled reader must leave room for another Stream, even
+    // when it produces only short reads or its peer grants no credit.
+    fn for_stream(&self) -> StreamSendBudget {
+        StreamSendBudget {
+            session: self.clone(),
+            bytes: Arc::new(Semaphore::new(self.byte_limit.div_ceil(2))),
+            chunks: Arc::new(Semaphore::new(
+                self.byte_limit.min(Self::MAX_CHUNKS).div_ceil(2),
+            )),
+        }
+    }
+}
+
+impl StreamSendBudget {
+    async fn reserve(&self, bytes: usize) -> Result<StreamReservation, tokio::sync::AcquireError> {
         Ok(StreamReservation {
-            _chunk: self.stream_chunks.clone().acquire_owned().await?,
-            _bytes: self.bytes.clone().acquire_many_owned(bytes as u32).await?,
+            // Wait for local credit before holding any shared resources.
+            _stream_chunk: self.chunks.clone().acquire_owned().await?,
+            _stream_bytes: self.bytes.clone().acquire_many_owned(bytes as u32).await?,
+            _chunk: self.session.stream_chunks.clone().acquire_owned().await?,
+            _bytes: self
+                .session
+                .bytes
+                .clone()
+                .acquire_many_owned(bytes as u32)
+                .await?,
         })
     }
 }
@@ -4231,7 +4261,7 @@ impl SessionActor {
         let receive = StreamReceiveBuffer::new(self.limits.max_stream_reordering())?;
         let (commands, command_rx) = mpsc::channel(STREAM_COMMAND_QUEUE_CAPACITY);
         let events = self.stream_event_tx.clone();
-        let budget = self.send_budget.clone();
+        let budget = self.send_budget.for_stream();
         let chunk_size = self.chunk_size;
         let task = tokio::spawn(run_stream_io(
             stream_id,
@@ -6038,7 +6068,7 @@ async fn run_stream_io(
     io: BoxedSessionStream,
     mut commands: mpsc::Receiver<StreamIoCommand>,
     events: mpsc::Sender<StreamEvent>,
-    send_budget: SendBudget,
+    send_budget: StreamSendBudget,
     chunk_size: usize,
     egress_target: bool,
 ) {
@@ -6127,9 +6157,10 @@ async fn stream_read_loop(
     stream_id: StreamId,
     mut read: ReadHalf<BoxedSessionStream>,
     events: mpsc::Sender<StreamEvent>,
-    send_budget: SendBudget,
+    send_budget: StreamSendBudget,
     chunk_size: usize,
 ) -> Result<(), ()> {
+    let chunk_size = chunk_size.min(send_budget.session.byte_limit.div_ceil(2));
     loop {
         let mut data = vec![0_u8; chunk_size];
         let read_count = match read.read(&mut data).await {
@@ -6152,7 +6183,7 @@ async fn stream_read_loop(
         }
         data.truncate(read_count);
         data.shrink_to_fit();
-        let Ok(used) = send_budget.reserve_stream(read_count).await else {
+        let Ok(used) = send_budget.reserve(read_count).await else {
             return Err(());
         };
         if events
@@ -6359,7 +6390,7 @@ mod tests {
                 FlowReplicationBudget::unlimited(8 * 1024 * 1024),
             )
             .unwrap();
-        let permit = actor.send_budget.reserve_stream(5).await.unwrap();
+        let permit = actor.send_budget.for_stream().reserve(5).await.unwrap();
         actor
             .queue_stream_data(stream_id, b"hello".to_vec(), permit)
             .await
@@ -6461,7 +6492,7 @@ mod tests {
             traffic_class: Some("interactive".into()),
         };
         actor.streams.get_mut(&stream_id).unwrap().demand_key = Some(demand_key.clone());
-        let permit = actor.send_budget.reserve_stream(5).await.unwrap();
+        let permit = actor.send_budget.for_stream().reserve(5).await.unwrap();
         actor
             .queue_stream_data(stream_id, b"hello".to_vec(), permit)
             .await
@@ -7602,7 +7633,7 @@ mod tests {
                 FlowReplicationBudget::unlimited(0),
             )
             .unwrap();
-        let permit = actor.send_budget.reserve_stream(3).await.unwrap();
+        let permit = actor.send_budget.for_stream().reserve(3).await.unwrap();
         actor
             .queue_stream_data(id, b"tcp".to_vec(), permit)
             .await
@@ -9507,7 +9538,7 @@ mod tests {
                     .unwrap();
                 let count = if index == 1 { 192 } else { 64 };
                 for _ in 0..count {
-                    let permit = actor.send_budget.reserve_stream(128).await.unwrap();
+                    let permit = actor.send_budget.for_stream().reserve(128).await.unwrap();
                     actor
                         .queue_stream_data(stream_id, vec![index as u8; 128], permit)
                         .await
