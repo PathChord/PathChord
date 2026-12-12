@@ -1384,3 +1384,52 @@ async fn sparse_single_range_acks_span_multiple_wire_limits() {
     }
     actor.cleanup().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn blocked_stream_write_keeps_reading_the_opposite_direction() {
+    for egress_target in [true, false] {
+        let (io, mut app) = duplex(1);
+        let (commands, rx) = mpsc::channel(2);
+        let (tx, mut events) = mpsc::channel(4);
+        let id = StreamId::new(1).unwrap();
+        let task = tokio::spawn(run_stream_io(
+            id,
+            Box::new(io),
+            rx,
+            tx,
+            Arc::new(Semaphore::new(64)),
+            64,
+            egress_target,
+        ));
+        commands
+            .send(StreamIoCommand::Data {
+                bytes: vec![1, 2, 3],
+                permits: vec![],
+            })
+            .await
+            .unwrap();
+        // Reading one byte proves the worker entered write_all. The third
+        // byte cannot fit until the application resumes draining its input.
+        assert_eq!(app.read_u8().await.unwrap(), 1);
+        app.write_all(b"x").await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(event, StreamEvent::Data { data, .. } if data == b"x"));
+        app.shutdown().await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(StreamEvent::LocalFin { .. })
+        ));
+        commands.send(StreamIoCommand::Fin).await.unwrap();
+        let mut remaining = Vec::new();
+        app.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, [2, 3]);
+        assert!(matches!(
+            events.recv().await,
+            Some(StreamEvent::Delivered { bytes: 3, .. })
+        ));
+        task.await.unwrap();
+    }
+}

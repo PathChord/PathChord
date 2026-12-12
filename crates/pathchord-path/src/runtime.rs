@@ -6007,76 +6007,65 @@ async fn run_stream_io(
     egress_target: bool,
 ) {
     let (read, mut write) = split(io);
-    let mut read_future = Box::pin(stream_read_loop(
-        stream_id,
-        read,
-        events.clone(),
-        send_budget,
-        chunk_size,
-    ));
-    let mut local_done = false;
-    let mut remote_done = false;
-    loop {
-        tokio::select! {
-            () = &mut read_future, if !local_done => {
-                local_done = true;
-                if remote_done {
-                    break;
-                }
-            }
-            command = commands.recv() => {
-                match command {
-                    Some(StreamIoCommand::Data { bytes, permits }) => {
-                        let result = if egress_target {
-                            write_with_idle_timeout(&mut write, &bytes).await
-                        } else {
-                            write.write_all(&bytes).await
-                        };
-                        if let Err(error) = result {
-                            drop(permits);
-                            let _ = events.send(StreamEvent::IoFailed {
+    // A blocked write must not suspend reads from the same duplex socket.
+    // Keep both halves in this task so a reset aborts them together. Normal
+    // EOF or FIN completes just one half and leaves the other running.
+    let reader = stream_read_loop(stream_id, read, events.clone(), send_budget, chunk_size);
+    let writer = async {
+        while let Some(command) = commands.recv().await {
+            let (operation, result) = match command {
+                StreamIoCommand::Data { bytes, permits } => {
+                    let result = if egress_target {
+                        write_with_idle_timeout(&mut write, &bytes).await
+                    } else {
+                        write.write_all(&bytes).await
+                    };
+                    drop(permits);
+                    if result.is_ok() {
+                        events
+                            .send(StreamEvent::Delivered {
                                 stream_id,
-                                operation: "write",
-                                kind: error.kind(),
-                                reason: error.to_string(),
-                            }).await;
-                            break;
-                        }
-                        let length = bytes.len();
-                        drop(permits);
-                        if events.send(StreamEvent::Delivered {
-                            stream_id,
-                            bytes: length,
-                        }).await.is_err() {
-                            break;
-                        }
+                                bytes: bytes.len(),
+                            })
+                            .await
+                            .map_err(|_| ())?;
+                        continue;
                     }
-                    Some(StreamIoCommand::Fin) => {
-                        let shutdown_result = if egress_target {
-                            tokio::time::timeout(TARGET_WRITE_TIMEOUT, write.shutdown()).await
-                                .unwrap_or_else(|_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "target shutdown timed out")))
-                        } else {
-                            write.shutdown().await
-                        };
-                        if let Err(error) = shutdown_result {
-                            let _ = events.send(StreamEvent::IoFailed {
-                                stream_id,
-                                operation: "shutdown",
-                                kind: error.kind(),
-                                reason: error.to_string(),
-                            }).await;
-                            break;
-                        }
-                        remote_done = true;
-                        if local_done {
-                            break;
-                        }
-                    }
-                    Some(StreamIoCommand::Reset) | None => break,
+                    ("write", result)
                 }
+                StreamIoCommand::Fin => {
+                    let result = if egress_target {
+                        tokio::time::timeout(TARGET_WRITE_TIMEOUT, write.shutdown())
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "target shutdown timed out",
+                                ))
+                            })
+                    } else {
+                        write.shutdown().await
+                    };
+                    ("shutdown", result)
+                }
+                StreamIoCommand::Reset => return Err(()),
+            };
+            if let Err(error) = result {
+                let _ = events
+                    .send(StreamEvent::IoFailed {
+                        stream_id,
+                        operation,
+                        kind: error.kind(),
+                        reason: error.to_string(),
+                    })
+                    .await;
+                return Err(());
             }
+            return Ok(());
         }
-    }
+        Err(())
+    };
+    let _ = tokio::try_join!(reader, writer);
     let _ = events.send(StreamEvent::Finished { stream_id }).await;
 }
 
@@ -6104,7 +6093,7 @@ async fn stream_read_loop(
     events: mpsc::Sender<StreamEvent>,
     send_budget: Arc<Semaphore>,
     chunk_size: usize,
-) {
+) -> Result<(), ()> {
     loop {
         let mut data = vec![0_u8; chunk_size];
         let read_count = match read.read(&mut data).await {
@@ -6118,19 +6107,19 @@ async fn stream_read_loop(
                         reason: error.to_string(),
                     })
                     .await;
-                return;
+                return Err(());
             }
         };
         if read_count == 0 {
             let _ = events.send(StreamEvent::LocalFin { stream_id }).await;
-            return;
+            return Ok(());
         }
         data.truncate(read_count);
         let Ok(used) = Arc::clone(&send_budget)
             .acquire_many_owned(read_count as u32)
             .await
         else {
-            return;
+            return Err(());
         };
         if events
             .send(StreamEvent::Data {
@@ -6141,7 +6130,7 @@ async fn stream_read_loop(
             .await
             .is_err()
         {
-            return;
+            return Err(());
         }
     }
 }
