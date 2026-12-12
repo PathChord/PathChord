@@ -8,9 +8,70 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## TLS-only Paths and reliable Session delivery
+
+The [Session delivery and Path selection change](changes/harden-session-delivery-and-path-selection/)
+removes the Noise wire profile and its crate. Both daemons use TLS 1.3 and
+frame version 2. The CLI generates tagged ML-DSA-65 identities and reports
+the public-key fingerprint. The configuration API remains `pathchord.io/v1`.
+The [deployment guide](../docs/guides/deployment.md) covers replacement of
+test identities, pins and enrollment. Each daemon rejected an old identity,
+untagged PEM, mismatched key and certificate, and duplicate PEM material in
+Linux process checks. No rejected identity file was replaced.
+
+The Session owner reserves space for confirmation and local delivery before
+advancing receive offsets. Bounded waiting leaves the actor free to consume
+receipts. Session control ACKs confirm only the contiguous applied prefix.
+Terminal credit and cancellation include queued operations. A two-Path
+regression repeated at 4,095 and 4,096 outstanding controls delivered `AB`
+exactly once with both Paths still live. Further tests cover a stalled local
+writer, conflicting overlaps on a different Path from the receipt, duplicate
+copies competing for credit, deferred cancellation, resets and close.
+
+Ingress matches cache receipts to the current subscription row even after
+compaction. Recreating a deleted source offline cannot restore its old nodes.
+Static inventory mutations commit with per-node audits. Static and imported
+adapter preparation includes construction in the deadline. Local listeners
+own the socket abort operation, including after an HTTP upgrade.
+
+The scheduler tracks weighted service separately by direction. A new Path
+starts at the current scheduling point. Refill, planned drain and copy
+selection prefer distinct eligible Transit relationships. Ingress reports
+`active_transit_count` separately from the number of usable Paths. The count
+is unknown during incomplete attribution. Shared underlying connections and
+physical failure domains cannot be inferred from these IDs.
+
+With equal capacity and weights, two Paths on A and one on B initially
+received 134, 133 and 133 out of 400 dispatches. Sharing each relationship's
+weight changed the allocation to 100, 100 and 200. When a sibling was
+excluded, drained or failed, the two remaining usable Paths split 200 each.
+The deterministic link model and loopback measurements are recorded in the
+[scheduling comparison](changes/harden-session-delivery-and-path-selection/research/2026-12-12-scheduling.md).
+
+On Linux, the role binaries passed HTTP forwarding and SOCKS5 UDP echo.
+The local reliability fixture replaced all three original Paths under a
+live TCP Stream with one bootstrap and 17 distinct join tickets, rotated
+credentials, then ran 12 cycles over 300 seconds. After the relationship
+weight correction the rebuilt daemons repeated both rotations and another
+three cycles over 45 seconds. The cycles exercised
+authorization withdrawal, endpoint restart, Path churn, node drain, reload,
+DNS failure and provider fetch and parse failures. The fixture verified
+resource limits and cleanup after the injected interruptions.
+
+The final locked Linux workspace run passed 1,281 tests across 55 targets
+with 115 ignored by default. The delayed UDP listener fixture encountered
+`AddrInUse` on an earlier run, then passed five isolated runs and the full
+rerun. A separate sing-box 1.14.7 and Gecko relay run passed all 70 selected
+tests serially. The REALITY connection case that initially failed in
+parallel also passed three isolated repeats. Formatting, strict Clippy,
+the workspace binary build, role dependency isolation, all 11 configuration
+examples and the bilingual documentation checks passed. These results
+cover local Linux only. The native-platform and deployed runs recorded
+below predate this change.
+
 ## Stream lifetime and subscription publication
 
-The locked Linux workspace suite passed 1,282 tests across 55 targets with
+Before v1 retirement, the locked Linux suite passed 1,282 tests across 55 targets with
 114 ignored by default. A separate sing-box 1.14.7 and Gecko relay run passed
 70 selected cases. Formatting, strict workspace Clippy, the binary build,
 role isolation and all 11 documented configuration examples passed. The
@@ -251,10 +312,8 @@ with the updated Egress completed while Paths were replaced. See the change's
 research record for dataset hashes. These bounded tests are not prolonged
 throughput or native-platform evidence.
 
-The v1 Session and resource contract is implemented through the
-wire, lifecycle, scheduling, Egress-resource, TLS, and local-control slices.
-The implementation uses the finalized v1 registry without PathRebind or
-TrafficClass wire extensions; Session attachment negotiates a mandatory
+The v2 Session uses the TLS wire registry without PathRebind or
+TrafficClass wire extensions. Session attachment negotiates a mandatory
 replication cap, ACKs are checked against emitted intervals, and a validated
 future ACK closes the whole Session before fresh-Session recovery. Lifecycle
 events are owned by the Session/Path owner, Transit relationships can carry
@@ -428,7 +487,7 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
   Long subscription names preserve independent generated-node ownership, while
   older cache IDs remain readable and drain on the next successful refresh.
 
-- The 13-crate Rust workspace pins Rust 1.100.1 for development and CI. Its
+- The 12-crate Rust workspace pins Rust 1.100.1 for development and CI. Its
   minimum Rust version is 1.100.0. The workspace builds on Linux and supports
   Windows GNU and FreeBSD x86_64 cross-checks.
   Core frame/message codecs, state machines, bounded reliability buffers,
@@ -440,12 +499,9 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
   the Windows result covers both roles, virtual service SIDs, private ACLs,
   Named Pipe control, opposite-role rejection, upgrade, rollback, uninstall and
   explicit replacement in the QEMU guest.
-- Noise IK uses Clatter zeroizing key and cipher containers with an Orion
-  SHA-256/HMAC adapter. Static, ephemeral, chaining, and traffic-key owners
-  have explicit cleanup paths. Frozen vectors preserve the previous wire bytes.
-- Async role-separated Path admission performs Noise IK, `PATH_HELLO`,
-  `SESSION_ATTACH`, authorization lookup, capability negotiation, and
-  `PATH_READY` over a real byte stream. Egress bounds the complete admission
+- Async role-separated Path admission performs TLS bootstrap or a single-use
+  resumed join, `PATH_HELLO`, `SESSION_ATTACH`, authorization lookup and
+  capability negotiation over a reliable byte stream. Egress bounds the complete admission
   exchange to ten seconds by default, with an explicit positive runtime override
   capped at sixty seconds. Timeout and authorization cleanup release its permit.
   Egress returns the intersection of the peers' `TCP_STREAM` and `UDP_SESSION`
@@ -456,10 +512,10 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
   Egress Session Path pool, DATA/ACK/WINDOW/FIN/RST, bounded reordering and buffers,
   Path drain/close, bounded timer retransmission, cross-Path re-framing, and
   supervised shutdown. Session control messages use a separate ordered,
-  acknowledged and retransmitted envelope. Duplicate or stale authenticated
-  records are dropped without failing the Path, and UDP close drains accepted
-  queued datagrams within a deadline. The Session control envelope changes the
-  v1 wire exchange: Ingress and Egress must run matching revisions.
+  acknowledged and retransmitted envelope. Session control sequences and
+  Stream offsets suppress duplicates across Paths. TLS record authentication
+  failure closes the affected Path. UDP close drains accepted queued datagrams
+  within a deadline.
   Authenticated malformed payloads fail only their owning Path, Egress target
   I/O errors retain `TARGET_FAILURE`, received drain deadlines close expired
   Paths, and Stream open RequestIDs use operating-system random 128-bit values
@@ -467,7 +523,7 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
   Existing TCP and UDP traffic, retransmissions, and required controls can use
   live Paths even when status is stale or denies new admission; new opens still
   require an admissible Path. Strict initial admission waits at most three
-  seconds for the first status, then rejects if it is unavailable. Local Noise
+  seconds for the first status, then rejects if it is unavailable. Local
   Session tests cover both existing protocols, denied opens, lost-data
   retransmission, and admission recovery; a separate drain-deadline regression
   keeps a second Path alive across health ticks.
@@ -531,7 +587,7 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
   Streams or target connections are active. Once both are idle, the expired
   estimate is discarded and capacity returns to unknown, allowing a new Path
   to start collecting evidence. A deterministic local regression ages a real
-  Egress's sample after a Noise Session and echo, then verifies a second Session
+  Egress's sample after a TLS Session and echo, then verifies a second Session
   and echo; separate tests cover active-work staleness and idle rate decay.
 - Ingress and Egress use role-specific service artifacts and roots. Ingress
   consumes the complete policy resource graph from its Ingress source;
@@ -670,7 +726,7 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
   established streams can drain for up to five seconds. Local tests exercise
   cache revalidation with a changed backend, overlapping refreshes, credential
   replacement, timeout and cancellation, registration conflicts, and source
-  fencing. Local HTTP CONNECT and Noise/Egress exchanges cover failed-refresh
+  fencing. Local HTTP CONNECT and TLS/Egress exchanges cover failed-refresh
   recovery and replacement Path retirement. Preparation validates the adapter
   locally; it does not establish that a provider node is reachable.
 - Subscription usage is collected from `Subscription-Userinfo`; an explicit
@@ -869,7 +925,7 @@ Windows ARM64, the three Linux musl targets and FreeBSD x86_64. The
 verification-only run skipped package publication.
 [Release matrix run](https://github.com/PathChord/PathChord/actions/runs/47726104487)
 
-A local Linux debug-build smoke comparison returned 32 MiB over a single
+Before v1 retirement, a Linux debug-build smoke comparison returned 32 MiB over a single
 echo Stream per profile. For v1 the sample recorded 0.59 MiB/s and 2,307.84
 combined role CPU seconds per returned GiB. For v2 it recorded 0.84 MiB/s
 and 690.24 CPU seconds per returned GiB. The synchronous echo fixture and
@@ -1187,7 +1243,7 @@ cargo build --locked --bin pathchord-ingressd --bin pathchord-egressd --bin path
 git diff --check
 ```
 
-The full workspace test run covers protocol, policy, Noise, Path, Transit,
+The full workspace test run covers protocol, policy, TLS, Path, Transit,
 Ingress, Egress, CLI, real loopback Egress/Ingress TCP and UDP paths, platform
 fakes, route rollback, TUN packet flows, Web REST/SSE, persistence, reload,
 subscription normalization, and fault/retransmission cases. The dependency
