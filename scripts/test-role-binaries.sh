@@ -23,6 +23,7 @@ cleanup() {
 	[ -z "$target_pid" ] || kill "$target_pid" 2>/dev/null || true
 	[ -z "$ingress_pid" ] || kill "$ingress_pid" 2>/dev/null || true
 	[ -z "$egress_pid" ] || kill "$egress_pid" 2>/dev/null || true
+	wait "$udp_target_pid" 2>/dev/null || true
 	wait "$target_pid" 2>/dev/null || true
 	wait "$ingress_pid" 2>/dev/null || true
 	wait "$egress_pid" 2>/dev/null || true
@@ -132,12 +133,14 @@ fi
 
 rustc "$root_dir/scripts/fixtures/socks5-udp-smoke.rs" -O -o "$tmp_dir/socks5-udp-smoke"
 rustc "$root_dir/scripts/fixtures/udp-echo.rs" -O -o "$tmp_dir/udp-echo"
-"$tmp_dir/udp-echo" >"$tmp_dir/udp-target.log" 2>&1 &
+"$tmp_dir/udp-echo" >"$tmp_dir/udp-port" &
 udp_target_pid=$!
-if "$tmp_dir/socks5-udp-smoke" 27890 18081; then
-	kill "$udp_target_pid" 2>/dev/null || true
-	echo "role binary TCP smoke passed; UDP datagram was submitted through SOCKS5"
-else
-	kill "$udp_target_pid" 2>/dev/null || true
-	echo "role binary TCP smoke passed; UDP client submission was unavailable" >&2
-fi
+for _ in $(seq 1 100); do
+	[ -s "$tmp_dir/udp-port" ] && break
+	sleep 0.05
+done
+[ -s "$tmp_dir/udp-port" ]
+"$tmp_dir/socks5-udp-smoke" 27890 "$(cat "$tmp_dir/udp-port")"
+wait "$udp_target_pid"
+udp_target_pid=''
+echo "role binary HTTP and SOCKS5 UDP echo smoke passed"

@@ -61,6 +61,9 @@ jobs:
       - name: Check role artifact isolation
         run: scripts/check-role-artifacts.sh target/debug
 
+      - name: Verify HTTP forwarding and SOCKS5 UDP echo
+        run: scripts/test-role-binaries.sh
+
       - name: Validate documented configurations
         run: python3 scripts/check-doc-examples.py
 

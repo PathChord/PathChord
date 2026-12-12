@@ -16,8 +16,9 @@ fn main() {
     let payload = b"udp-role-smoke";
     let mut control = TcpStream::connect(("127.0.0.1", proxy_port)).expect("SOCKS5 control");
     control
-        .write_all(&[5, 1, 0])
-        .expect("SOCKS5 greeting");
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("SOCKS5 timeout");
+    control.write_all(&[5, 1, 0]).expect("SOCKS5 greeting");
     assert_eq!(read_exact(&mut control, 2), [5, 0]);
     control
         .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
@@ -36,7 +37,7 @@ fn main() {
     datagram.extend_from_slice(payload);
     udp.send_to(&datagram, relay).expect("UDP relay send");
     let mut response = [0_u8; 2048];
-    let (length, _) = udp.recv_from(&mut response).expect("UDP relay response");
-    assert!(length >= 10);
-    assert_eq!(&response[length - payload.len()..length], payload);
+    let (length, peer) = udp.recv_from(&mut response).expect("UDP relay response");
+    assert_eq!(peer, relay);
+    assert_eq!(&response[..length], datagram.as_slice());
 }
