@@ -3448,15 +3448,25 @@ mod tests {
 
     #[tokio::test]
     async fn node_attaches_a_second_path_to_the_existing_session() {
-        exercise_path_loss(8).await;
+        exercise_path_loss(8, ShutdownOrder::IngressFirst).await;
     }
 
     #[tokio::test]
     async fn lost_bootstrap_path_frees_a_slot_for_its_replacement() {
-        exercise_path_loss(7).await;
+        exercise_path_loss(7, ShutdownOrder::IngressFirst).await;
     }
 
-    async fn exercise_path_loss(lost_path: u128) {
+    #[tokio::test]
+    async fn egress_shutdown_stops_live_session_after_bootstrap_loss() {
+        exercise_path_loss(7, ShutdownOrder::EgressFirst).await;
+    }
+
+    enum ShutdownOrder {
+        IngressFirst,
+        EgressFirst,
+    }
+
+    async fn exercise_path_loss(lost_path: u128, order: ShutdownOrder) {
         let ingress_key = test_identity();
         let egress_key = Arc::new(test_identity());
         let database = database_path();
@@ -3559,10 +3569,32 @@ mod tests {
                 .unwrap();
             assert_eq!(first.snapshot().ready_paths, 2);
         }
-        stream.shutdown().await.unwrap();
-        first.shutdown().await.expect("first Session shutdown");
-        shutdown.send(()).expect("node shutdown");
-        let snapshot = runner.await.expect("node task").expect("node runtime");
+        let snapshot = match order {
+            ShutdownOrder::IngressFirst => {
+                stream.shutdown().await.unwrap();
+                first.shutdown().await.expect("first Session shutdown");
+                shutdown.send(()).expect("node shutdown");
+                runner.await.expect("node task").expect("node runtime")
+            }
+            ShutdownOrder::EgressFirst => {
+                shutdown.send(()).expect("node shutdown");
+                let snapshot = runner.await.expect("node task").expect("node runtime");
+                // Keep Ingress and its application alive. The Egress alone
+                // must close every target and the remaining Path transports.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    connector.join().await;
+                    while !first.snapshot().closed {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("Session detached from Egress shutdown");
+                assert_eq!(node.snapshot().unwrap().active_target_connections, 0);
+                drop(stream);
+                drop(first);
+                snapshot
+            }
+        };
         assert_eq!(snapshot.duplicate_sessions, 0);
         assert_eq!(snapshot.admitted_paths, if lost_path == 7 { 3 } else { 2 });
         connector.join().await;

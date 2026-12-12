@@ -1162,7 +1162,8 @@ impl EgressSessionHandle {
     }
 
     pub async fn wait(mut self) -> Result<SessionSnapshot, SessionRuntimeError> {
-        let task = self.task.take().ok_or(SessionRuntimeError::PathClosed)?;
+        // Cancelling the owner must still abort the Session in Drop.
+        let task = self.task.as_mut().ok_or(SessionRuntimeError::PathClosed)?;
         task.await
             .map_err(|error| SessionRuntimeError::Task(error.to_string()))?
     }
