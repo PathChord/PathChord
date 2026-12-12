@@ -1287,3 +1287,57 @@ async fn held_duplicate_cannot_reset_another_stream_with_advertised_credit() {
     assert_eq!(actor.session_received_total, 2);
     actor.cleanup().await;
 }
+
+#[tokio::test]
+async fn quality_pause_preserves_pending_bytes_and_fin_order() {
+    let (path, mut peer) = pair_with_capabilities(CAPABILITY_TCP_STREAM).await;
+    let mut actor = writer_test_actor(path);
+    let id = StreamId::new(1).unwrap();
+    let _app = spawn_delivery_stream(&mut actor, id, 64);
+    let permit = actor.send_budget.clone().try_acquire_many_owned(3).unwrap();
+    actor
+        .queue_stream_data(id, b"tcp".to_vec(), permit)
+        .await
+        .unwrap();
+    actor.streams.get_mut(&id).unwrap().local_fin = true;
+    actor
+        .multipath
+        .update_observation(
+            actor.path_id,
+            MultipathPathObservation {
+                congestion_window_bytes: Some(0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    actor.flush_business().await.unwrap();
+    assert!(actor.writer_backpressured);
+    assert_eq!(actor.streams[&id].pending.len(), 1);
+    assert!(actor.streams[&id].fin_sequence.is_none());
+    assert_eq!(actor.session_sent_total, 0);
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle_command(IngressCommand::PathObservation {
+            path_id: actor.path_id,
+            observation: Default::default(),
+            reply,
+        })
+        .await
+        .unwrap();
+    result.await.unwrap().unwrap();
+    actor.flush_business().await.unwrap();
+    let frame = peer.records.receive_frame().await.unwrap().unwrap();
+    let Message::StreamData(data) = Message::decode(
+        frame.header().frame_type(),
+        frame.payload(),
+        ProtocolLimits::default(),
+    )
+    .unwrap() else {
+        panic!("expected DATA before FIN")
+    };
+    assert_eq!(data.offset, 0);
+    assert_eq!(data.data, b"tcp");
+    assert_eq!(actor.session_sent_total, 3);
+    assert!(actor.streams[&id].fin_sequence.is_none());
+    actor.cleanup().await;
+}

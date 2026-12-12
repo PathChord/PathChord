@@ -2336,6 +2336,7 @@ impl SessionActor {
                     .multipath
                     .update_observation(path_id, observation)
                     .map_err(Into::into);
+                self.writer_backpressured = false;
                 let _ = reply.send(result);
                 Ok(false)
             }
@@ -4346,8 +4347,8 @@ impl SessionActor {
 
     async fn flush_stream(&mut self, stream_id: StreamId) -> Result<(), SessionRuntimeError> {
         let direction = self.outbound_direction();
-        let next = {
-            let Some(stream) = self.streams.get_mut(&stream_id) else {
+        let (offset, length, eligible) = {
+            let Some(stream) = self.streams.get(&stream_id) else {
                 return Ok(());
             };
             let Some(front) = stream.pending.front() else {
@@ -4370,42 +4371,39 @@ impl SessionActor {
                 }
                 return Ok(());
             }
-            stream.pending.pop_front()
+            (
+                front.offset,
+                front.data.len(),
+                stream.eligible_paths.clone(),
+            )
         };
-        let Some(chunk) = next else {
-            return Ok(());
-        };
-        let length = chunk.data.len();
-        let data = StreamData {
-            stream_id,
-            offset: chunk.offset,
-            flags: 0,
-            data: chunk.data.clone(),
-        };
-        let eligible = self
-            .streams
-            .get(&stream_id)
-            .and_then(|stream| stream.eligible_paths.clone());
         let selection = self.schedule_business_path(direction, length, eligible.as_ref());
-        if matches!(selection, Err(SessionRuntimeError::WireBudgetExhausted)) {
-            self.streams
-                .get_mut(&stream_id)
-                .expect("pending Stream")
-                .pending
-                .push_front(chunk);
+        if matches!(
+            selection,
+            Err(SessionRuntimeError::WireBudgetExhausted
+                | SessionRuntimeError::Multipath(MultipathError::NoSchedulablePath))
+        ) {
+            // Quality can temporarily exclude every ready Path. Keep ownership
+            // and the original offset until a writer accepts the frame.
             self.writer_backpressured = true;
             return Ok(());
         }
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics.history.log(DiagnosticLevel::Trace, "path_selection", || serde_json::json!({
                 "session_id":self.session_id.to_string(),"stream_id":stream_id.to_string(),
-                "offset":chunk.offset,"bytes":length,"ready_paths":self.multipath.ready_path_count(),
+                "offset":offset,"bytes":length,"ready_paths":self.multipath.ready_path_count(),
                 "eligible_paths":eligible.as_ref().map(BTreeMap::len),
                 "path_id":selection.as_ref().ok().map(|selected| selected.path_id.to_string()),
                 "score":selection.as_ref().ok().map(|selected| selected.score.to_string()),
             }));
         }
         let path_id = selection?.path_id;
+        let data = StreamData {
+            stream_id,
+            offset,
+            flags: 0,
+            data: self.streams[&stream_id].pending[0].data.clone(),
+        };
         let traffic_class = self
             .streams
             .get(&stream_id)
@@ -4428,14 +4426,12 @@ impl SessionActor {
             .await;
         if matches!(&send_result, Err(SessionRuntimeError::WireBudgetExhausted)) {
             self.writer_backpressured = true;
-            self.multipath.forget_retained(stream_id, chunk.offset);
-            if let Some(stream) = self.streams.get_mut(&stream_id) {
-                stream.pending.push_front(chunk);
-            }
+            self.multipath.forget_retained(stream_id, offset);
             return Ok(());
         }
         self.session_sent_total += length as u64;
         if let Some(stream) = self.streams.get_mut(&stream_id) {
+            let chunk = stream.pending.pop_front().expect("selected Stream data");
             stream.charged_bytes += length as u64;
             stream.retained.insert(
                 chunk.offset,
