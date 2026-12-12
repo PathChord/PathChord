@@ -192,6 +192,15 @@ A receiver SHALL preserve every accepted TCP byte until local delivery or explic
 - **WHEN** the sender of a Stream ACK has no free control slot
 - **THEN** the receiver applies bounded backpressure or retains the delivery and resumes exactly once after capacity returns
 
+### Requirement: Scheduling across Transit relationships
+
+The scheduler SHALL account for service at the score in effect at dispatch. New Paths have no claim on prior traffic.
+
+#### Scenario: A Path joins a busy Session
+
+- **WHEN** a new Path joins a Session after a large transfer
+- **THEN** two equally weighted, equally capable writable Paths share subsequent service fairly from the current scheduling point
+
 ## Detailed contract
 
 The [wire profile](../wire-profile/spec.md) defines framing, admission and interoperability for TLS 1.3 over reliable ordered carriers.
@@ -377,6 +386,9 @@ take priority, while optional business and control copies consume only
 residual allowance. Egress does not receive or interpret TrafficPolicy,
 TrafficClass, rule, or demand identity. Per-flow queues remain bounded and
 fairly serviced without a public business-class configuration.
+
+Senders account for service by direction at the score used for dispatch.
+New Paths have no claim on historical traffic.
 
 ### 8. Versioning
 

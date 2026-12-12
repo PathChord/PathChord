@@ -118,6 +118,9 @@ Stream 结束后，发送历史仅保留到足以校验迟到 ACK 的控制窗�
 
 ## 8. 动态调度
 
+发送方在调度时按方向记录加权服务量。新就绪的 Path 从当前调度进度开始，
+评分调整只影响后续分配。
+
 Egress 上报全局资源事实：配置的 wire 容量上限、测得的有效容量、当前
 wire 速率、容量状态（`unknown`、`provisional`、`measured` 或 `stale`）、
 活跃目标连接数、`admission_allowed` 和稳定的准入原因。`recommendedPathCount`

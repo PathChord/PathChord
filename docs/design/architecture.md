@@ -145,6 +145,10 @@ from orderly half-close.
 
 ## 8. Dynamic scheduling
 
+Each sender tracks weighted service per direction at dispatch time. A newly
+ready Path starts at the current scheduling position. Changes in score affect
+future service.
+
 Egress reports global resource facts: configured wire hard capacity, measured
 effective capacity, current wire rate, capacity state (`unknown`, `provisional`,
 `measured`, or `stale`), active target connections, `admission_allowed`, and a

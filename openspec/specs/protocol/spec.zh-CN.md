@@ -192,6 +192,15 @@ Egress SHALL 等待 Ingress 确认 Stream 打开后再发送下行业务字节�
 - **WHEN** Stream ACK 发送方没有空闲控制槽位
 - **THEN** 接收端采用有界背压或保留待交付数据，并在容量恢复后恰好交付一次
 
+### Requirement: Scheduling across Transit relationships
+
+调度器 SHALL 按发送时的评分计入本次服务量。新 Path 不补偿历史流量。
+
+#### Scenario: A Path joins a busy Session
+
+- **WHEN** 一条新 Path 加入已传输大量数据的 Session
+- **THEN** 两条同等条件且可写的 Path 从当前进度开始公平分配后续数据
+
 ## Detailed contract
 
 [线协议](../wire-profile/spec.zh-CN.md)定义可靠有序载体上 TLS 1.3 的成帧、准入与互操作规则。
@@ -344,6 +353,8 @@ Ingress 负责 Path 的创建和准入。Path 状态对 Stream 和 UDP Session �
 每 Path 调度使用有效容量加权：配置的 Proxy 到 Egress 关系权重建立基线，随后每条 Path 报告的有效容量、拥塞窗口、RTT、抖动和丢包率会调整其当前份额。通过一个 Transit Proxy 的多条 Path 共享关系权重，而各自观测到的容量决定如何分配该关系的份额。
 
 重传复制受协商的 Session 硬上限和每个发送方在所有 flow、Path 之间共享的 outbound allowance 限制。上下行分别受已接受的标量上限约束，不存在同步的双向合并桶。必要控制和普通重传优先，可选业务和控制副本只能使用剩余 allowance。Egress 不接收或解释 TrafficPolicy、TrafficClass、规则或 demand 身份；每 flow 队列仍有界并公平服务，不再提供公开业务类别配置。
+
+发送方按方向记录每条 Path 在发送当时评分下获得的服务量，新增 Path 不补偿历史流量。
 
 ### 8. 版本控制
 

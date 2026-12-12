@@ -1,6 +1,6 @@
 //! Transport-neutral multipath scheduling and cross-Path retransmission plans.
 
-use std::cmp::Ordering;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
@@ -183,12 +183,39 @@ pub enum MultipathError {
     Lifecycle(#[from] StateTransitionError),
 }
 
+#[derive(Default)]
+struct PathService {
+    // Time accumulated while eligible, measured in fixed-point virtual time.
+    lag: u128,
+    unit_cost: u128,
+}
+
 struct ManagedPath {
     observation: MultipathPathObservation,
-
-    upstream_scheduled_bytes: u64,
-    downstream_scheduled_bytes: u64,
+    upstream_service: PathService,
+    downstream_service: PathService,
     economics: PathEconomicStatus,
+}
+
+impl ManagedPath {
+    fn service(&mut self, direction: ScheduleDirection) -> &mut PathService {
+        match direction {
+            ScheduleDirection::Upstream => &mut self.upstream_service,
+            ScheduleDirection::Downstream => &mut self.downstream_service,
+        }
+    }
+}
+
+impl SchedulePurpose {
+    fn allows(self, state: Option<PathState>) -> bool {
+        match self {
+            Self::Admission => state.is_some_and(PathState::can_admit_business),
+            Self::Existing => matches!(
+                state,
+                Some(PathState::Active | PathState::Degraded | PathState::Draining)
+            ),
+        }
+    }
 }
 
 struct RetainedRange {
@@ -436,8 +463,8 @@ impl MultipathSession {
             path_id,
             ManagedPath {
                 observation,
-                upstream_scheduled_bytes: 0,
-                downstream_scheduled_bytes: 0,
+                upstream_service: PathService::default(),
+                downstream_service: PathService::default(),
                 economics: PathEconomicStatus::default(),
             },
         );
@@ -1116,9 +1143,7 @@ impl MultipathSession {
         eligible: Option<&BTreeMap<PathId, u32>>,
         purpose: SchedulePurpose,
     ) -> Result<PathSchedule, MultipathError> {
-        self.schedule_matching(direction, bytes, eligible, purpose, |id| {
-            Some(id) != excluded
-        })
+        self.schedule_matching(direction, bytes, eligible, purpose, excluded, |_| true)
     }
 
     pub(crate) fn schedule_existing_writable(
@@ -1133,6 +1158,7 @@ impl MultipathSession {
             bytes,
             eligible,
             SchedulePurpose::Existing,
+            None,
             writable,
         )
     }
@@ -1143,75 +1169,101 @@ impl MultipathSession {
         bytes: usize,
         eligible: Option<&BTreeMap<PathId, u32>>,
         purpose: SchedulePurpose,
+        excluded: Option<PathId>,
         mut accepts: impl FnMut(PathId) -> bool,
     ) -> Result<PathSchedule, MultipathError> {
         if self.lifecycle.session_state() == SessionState::Closed {
             return Err(MultipathError::SessionClosed);
         }
-        let mut candidates: Vec<_> = self
-            .paths
-            .iter()
-            .filter(|(path_id, path)| {
-                eligible.is_none_or(|eligible| eligible.contains_key(path_id))
-                    && match purpose {
-                        SchedulePurpose::Admission => {
-                            self.path_is_schedulable_by_id(**path_id, path)
-                        }
-                        SchedulePurpose::Existing => self.path_can_carry_existing(**path_id, path),
-                    }
-                    && quality_exclusion(&path.observation).is_none()
-                    && accepts(**path_id)
-            })
-            .map(|(path_id, path)| {
-                // An eligible map owns the relationship weight for this flow.
-                // Otherwise use the Path's default weight. Applying both would
-                // square the same relationship preference.
-                let weight = eligible
-                    .and_then(|eligible| eligible.get(path_id))
-                    .copied()
-                    .unwrap_or(u32::from(path.observation.weight_basis_points))
-                    .max(1);
-                let score = path_score(&path.observation, &path.economics, weight, direction);
-                let scheduled = match direction {
-                    ScheduleDirection::Upstream => path.upstream_scheduled_bytes,
-                    ScheduleDirection::Downstream => path.downstream_scheduled_bytes,
-                };
-                (*path_id, score, u128::from(scheduled) + 1)
-            })
-            .collect();
-        candidates.sort_by(
-            |(left_id, left_score, left_scheduled), (right_id, right_score, right_scheduled)| {
-                self.is_draining(*left_id)
-                    .cmp(&self.is_draining(*right_id))
-                    .then_with(|| {
-                        compare_ratios(*left_scheduled, *left_score, *right_scheduled, *right_score)
-                    })
-                    .then_with(|| left_id.cmp(right_id))
-            },
-        );
-        let Some((path_id, score, _)) = candidates.first().copied() else {
+        // Compare virtual finish times relative to the last dispatch. A new
+        // Path starts at the current clock, even when another Path has a very
+        // low score. Changing a score affects only the next frame.
+        let mut best = None;
+        if !self.status_allows(purpose) {
+            return Err(MultipathError::NoSchedulablePath);
+        }
+        for (&id, path) in &mut self.paths {
+            let state = self.lifecycle.path_state(id);
+            if Some(id) == excluded
+                || eligible.is_some_and(|set| !set.contains_key(&id))
+                || !purpose.allows(state)
+                || !path.economics.hard_available
+                || quality_exclusion(&path.observation).is_some()
+                || !accepts(id)
+            {
+                if bytes != 0 {
+                    *path.service(direction) = PathService::default();
+                }
+                continue;
+            }
+            // The eligible map, if present, already owns relationship weight.
+            let weight = eligible
+                .and_then(|set| set.get(&id))
+                .copied()
+                .unwrap_or(u32::from(path.observation.weight_basis_points))
+                .max(1);
+            let score = path_score(&path.observation, &path.economics, weight, direction);
+            let unit_cost = service_cost(1, score);
+            let cost = unit_cost.saturating_mul(bytes.max(1) as u128);
+            let service = path.service(direction);
+            if bytes != 0 && unit_cost != service.unit_cost {
+                // A large score increase must not turn old lag into a burst.
+                service.lag = service.lag.min(cost);
+                service.unit_cost = unit_cost;
+            }
+            let draining = state == Some(PathState::Draining);
+            let finish = cost.saturating_sub(service.lag);
+            let candidate = (draining, finish, Reverse(score), id);
+            if best.is_none_or(|previous| candidate < previous) {
+                best = Some(candidate);
+            }
+        }
+        let Some((_, elapsed, Reverse(score), path_id)) = best else {
             return Err(MultipathError::NoSchedulablePath);
         };
-        let path = self
-            .paths
-            .get_mut(&path_id)
-            .expect("scheduled Path came from the same map");
-        let scheduled = match direction {
-            ScheduleDirection::Upstream => &mut path.upstream_scheduled_bytes,
-            ScheduleDirection::Downstream => &mut path.downstream_scheduled_bytes,
-        };
-        *scheduled = scheduled.saturating_add(bytes as u64);
+        if bytes != 0 {
+            // Advance by the winning finish time. A short frame need not
+            // consume all accumulated service, even with mixed frame sizes.
+            for (&id, path) in &mut self.paths {
+                let service = path.service(direction);
+                if id == path_id {
+                    service.lag = service
+                        .lag
+                        .saturating_sub(service.unit_cost.saturating_mul(bytes as u128));
+                } else if service.unit_cost != 0 {
+                    service.lag = service.lag.saturating_add(elapsed);
+                }
+            }
+        }
         Ok(PathSchedule { path_id, score })
     }
 
     fn path_is_schedulable_by_id(&self, path_id: PathId, path: &ManagedPath) -> bool {
-        if !self
-            .lifecycle
-            .path_state(path_id)
-            .is_some_and(PathState::can_admit_business)
-            || !self.path_can_carry_existing(path_id, path)
-        {
+        path.economics.hard_available
+            && SchedulePurpose::Admission.allows(self.lifecycle.path_state(path_id))
+            && self.status_allows(SchedulePurpose::Admission)
+    }
+
+    fn path_can_carry_existing(&self, path_id: PathId, path: &ManagedPath) -> bool {
+        path.economics.hard_available
+            && SchedulePurpose::Existing.allows(self.lifecycle.path_state(path_id))
+            && self.status_allows(SchedulePurpose::Existing)
+    }
+
+    fn status_allows(&self, purpose: SchedulePurpose) -> bool {
+        if self.status.latest().is_some_and(|status| {
+            !status.connected
+                || !matches!(
+                    status.service_state,
+                    EgressServiceState::Up
+                        | EgressServiceState::Degraded
+                        | EgressServiceState::Draining
+                )
+        }) {
             return false;
+        }
+        if matches!(purpose, SchedulePurpose::Existing) {
+            return true;
         }
         let Some((status, age_ms)) = self.status_observation() else {
             return !self.config.require_fresh_status_report;
@@ -1219,30 +1271,6 @@ impl MultipathSession {
         status.admission_allowed
             && status.service_state != EgressServiceState::Draining
             && age_ms <= status.expires_after_ms
-    }
-
-    fn path_can_carry_existing(&self, path_id: PathId, path: &ManagedPath) -> bool {
-        if !self.lifecycle.path_state(path_id).is_some_and(|state| {
-            matches!(
-                state,
-                PathState::Active | PathState::Degraded | PathState::Draining
-            )
-        }) {
-            return false;
-        }
-        if !path.economics.hard_available {
-            return false;
-        }
-        let Some(status) = self.status.latest() else {
-            return true;
-        };
-        status.connected
-            && matches!(
-                status.service_state,
-                EgressServiceState::Up
-                    | EgressServiceState::Degraded
-                    | EgressServiceState::Draining
-            )
     }
 }
 
@@ -1330,33 +1358,11 @@ fn quality_exclusion(observation: &MultipathPathObservation) -> Option<PathQuali
     None
 }
 
-/// Compare positive fractions exactly without overflow or quantizing busy
-/// high-capacity Paths to the same score.
-fn compare_ratios(mut a: u128, mut b: u128, mut c: u128, mut d: u128) -> Ordering {
-    let mut reverse = false;
-    loop {
-        let (left, right) = (a / b, c / d);
-        if left != right {
-            return if reverse {
-                right.cmp(&left)
-            } else {
-                left.cmp(&right)
-            };
-        }
-        let (left_remainder, right_remainder) = (a % b, c % d);
-        if left_remainder == 0 || right_remainder == 0 {
-            let order = match (left_remainder == 0, right_remainder == 0) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => unreachable!(),
-            };
-            return if reverse { order.reverse() } else { order };
-        }
-        (a, b) = (b, left_remainder);
-        (c, d) = (d, right_remainder);
-        reverse = !reverse;
-    }
+/// Fixed-point time per byte. Reserve 16 bits for the frame, eight for
+/// the 256-Path pool and one for adding lag at the minimum score.
+fn service_cost(width: usize, score: u128) -> u128 {
+    const SCALE: u128 = 1 << 103;
+    SCALE.div_ceil(score).saturating_mul(width as u128)
 }
 
 #[cfg(test)]
@@ -2246,14 +2252,164 @@ mod tests {
     }
 
     #[test]
-    fn fraction_comparison_stays_exact_at_large_values() {
-        assert_eq!(
-            compare_ratios(u128::MAX - 1, u128::MAX, u128::MAX - 2, u128::MAX),
-            Ordering::Greater
-        );
-        assert_eq!(compare_ratios(2, 4, 1, 2), Ordering::Equal);
-        assert_eq!(compare_ratios(1, 3, 1, 2), Ordering::Less);
-        assert_eq!(compare_ratios(11, 10, 12, 10), Ordering::Less);
+    fn arriving_and_recovered_paths_do_not_catch_up_on_historical_bytes() {
+        for direction in [ScheduleDirection::Upstream, ScheduleDirection::Downstream] {
+            for ratio in [1, 2, 4] {
+                let mut session =
+                    MultipathSession::new(SessionId::new(1), MultipathConfig::default()).unwrap();
+                let a = PathId::new(1);
+                let b = PathId::new(2);
+                let fast = observation(100_000_000, 18, 0);
+                session.add_path(a, fast.clone()).unwrap();
+                for _ in 0..65_536 {
+                    session.schedule(direction, 16_384).unwrap();
+                }
+                session
+                    .add_path(b, observation(100_000_000 / ratio, 18, 0))
+                    .unwrap();
+                for _ in 0..2 {
+                    let b_frames = (0..100)
+                        .filter(|_| {
+                            session
+                                .schedule_existing_writable(direction, 16_384, None, |_| true)
+                                .unwrap()
+                                .path_id
+                                == b
+                        })
+                        .count();
+                    assert!(
+                        b_frames.abs_diff(100 / (ratio as usize + 1)) <= 1,
+                        "ratio={ratio} b={b_frames}"
+                    );
+                    for _ in 0..4_096 {
+                        session
+                            .schedule_existing_writable(direction, 16_384, None, |id| id == a)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_path_cannot_pin_the_clock_when_a_fast_path_joins() {
+        let mut session =
+            MultipathSession::new(SessionId::new(1), MultipathConfig::default()).unwrap();
+        let fast = observation(1_000_000_000, 18, 0);
+        let newcomer = PathId::new(3);
+        session.add_path(PathId::new(1), fast.clone()).unwrap();
+        session
+            .add_path(PathId::new(2), observation(1, 18, 0))
+            .unwrap();
+        for _ in 0..10_000 {
+            session.schedule(ScheduleDirection::Upstream, 4096).unwrap();
+        }
+        session.add_path(newcomer, fast).unwrap();
+        let count = (0..100)
+            .filter(|_| {
+                session
+                    .schedule(ScheduleDirection::Upstream, 4096)
+                    .unwrap()
+                    .path_id
+                    == newcomer
+            })
+            .count();
+        assert_eq!(count, 50);
+    }
+
+    #[test]
+    fn new_scores_apply_to_future_service_only() {
+        let mut session =
+            MultipathSession::new(SessionId::new(1), MultipathConfig::default()).unwrap();
+        let a = PathId::new(1);
+        let b = PathId::new(2);
+        for id in [a, b] {
+            session
+                .add_path(id, observation(100_000_000, 18, 0))
+                .unwrap();
+        }
+        for _ in 0..10_000 {
+            session.schedule(ScheduleDirection::Upstream, 4096).unwrap();
+        }
+        for (weight, expected) in [(2_500, 20), (10_000, 50)] {
+            let mut next = observation(100_000_000, 18, 0);
+            next.weight_basis_points = weight;
+            session.update_observation(a, next).unwrap();
+            let count = (0..100)
+                .filter(|_| {
+                    session
+                        .schedule(ScheduleDirection::Upstream, 4096)
+                        .unwrap()
+                        .path_id
+                        == a
+                })
+                .count();
+            assert!(
+                count.abs_diff(expected) <= 1,
+                "weight={weight} frames={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn short_frames_follow_rtt_reordering_and_recovery() {
+        let mut session =
+            MultipathSession::new(SessionId::new(1), MultipathConfig::default()).unwrap();
+        let fast = PathId::new(2);
+        let stable = PathId::new(1);
+        session
+            .add_path(stable, observation(1_000_000, 38, 0))
+            .unwrap();
+        session
+            .add_path(fast, observation(1_000_000, 8, 0))
+            .unwrap();
+        let direction = ScheduleDirection::Downstream;
+        assert_eq!(session.schedule(direction, 32).unwrap().path_id, fast);
+        // RTT + jitter + 1 are 10, 40, 80 ms. Reordering halves the remaining score.
+        for (rtt, reorder, expected) in [
+            (8, None, 96),
+            (78, None, 40),
+            (78, Some(5_000), 24),
+            (38, None, 60),
+        ] {
+            let mut updated = observation(1_000_000, rtt, 0);
+            updated.reordering_basis_points = reorder;
+            session.update_observation(fast, updated).unwrap();
+            let frames = (0..120)
+                .filter(|_| session.schedule(direction, 32).unwrap().path_id == fast)
+                .count();
+            assert!(
+                frames.abs_diff(expected) <= 1,
+                "rtt={rtt} reorder={reorder:?} frames={frames}"
+            );
+        }
+    }
+
+    #[test]
+    fn alternating_large_and_small_frames_share_bytes_fairly() {
+        let mut session =
+            MultipathSession::new(SessionId::new(1), MultipathConfig::default()).unwrap();
+        for id in [1, 2] {
+            session
+                .add_path(PathId::new(id), observation(1_000_000, 8, 0))
+                .unwrap();
+        }
+        let mut total = [0_usize; 2];
+        for bytes in [16_384, 32].into_iter().cycle().take(1000) {
+            let selected = session
+                .schedule(ScheduleDirection::Upstream, bytes)
+                .unwrap();
+            total[usize::from(selected.path_id == PathId::new(2))] += bytes;
+        }
+        assert!(total[0].abs_diff(total[1]) <= 16_384, "{total:?}");
+    }
+
+    #[test]
+    fn large_scores_still_charge_nonzero_service() {
+        assert_ne!(service_cost(1, u128::MAX), 0);
+        let high = u128::from(u64::MAX) * u128::from(u32::MAX);
+        assert!(service_cost(1, high / 4) > service_cost(1, high));
+        assert!(service_cost(65_535, 1).checked_mul(2).is_some());
     }
 
     #[test]
