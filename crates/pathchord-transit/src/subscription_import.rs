@@ -73,18 +73,29 @@ fn sanitize_endpoint(protocol: &mut String, host: &mut String, port: &mut u16) -
     invalid
 }
 
-pub(super) fn sanitize_cached_endpoint(config: &mut TransitProxyConfig) -> Option<NodeDiagnostic> {
-    sanitize_endpoint(
+pub(super) fn sanitize_cached_metadata(config: &mut TransitProxyConfig) -> Option<NodeDiagnostic> {
+    let mut invalid = BTreeSet::new();
+    if sanitize_endpoint(
         &mut config.protocol,
         &mut config.endpoint.host,
         &mut config.endpoint.port,
-    )
-    .then(|| {
-        diagnostic(
-            NodeUnavailableReason::InvalidNode,
-            BTreeSet::from(["endpoint".into()]),
-        )
-    })
+    ) {
+        invalid.insert("endpoint".into());
+    }
+    // Do not prepare an adapter whose identity or labels cannot be
+    // represented by the control plane. Keep valid siblings available.
+    if !pathchord_policy::valid_node_labels(&config.labels)
+        || (config.labels.contains_key("source.provider")
+            && !config.labels.contains_key("source.name"))
+    {
+        config.labels.clear();
+        invalid.insert("labels".into());
+    }
+    if !valid_tags(&config.tags) {
+        config.tags.clear();
+        invalid.insert("tags".into());
+    }
+    (!invalid.is_empty()).then(|| diagnostic(NodeUnavailableReason::InvalidNode, invalid))
 }
 
 impl Node {
@@ -126,7 +137,7 @@ impl Node {
             self.name = format!("node-{}", index + 1);
             self.invalid.insert("name".to_owned());
         }
-        if validate_tags(index, &self.tags).is_err() {
+        if !valid_tags(&self.tags) {
             self.tags.clear();
             self.invalid.insert("tags".to_owned());
         }

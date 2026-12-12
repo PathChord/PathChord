@@ -421,6 +421,12 @@ pub struct TransitProxyConfig {
     pub options: TransitOptions,
 }
 
+/// Cached and live node metadata must fit the same limits as YAML labels.
+#[must_use]
+pub fn valid_node_labels(labels: &BTreeMap<String, String>) -> bool {
+    config::validate_string_map("metadata.labels", labels).is_ok()
+}
+
 /// Runtime-owned observations are deliberately separate from imported config.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TransitProxyRuntime {

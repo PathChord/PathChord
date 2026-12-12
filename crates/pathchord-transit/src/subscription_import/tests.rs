@@ -2055,6 +2055,71 @@ proxies:
 }
 
 #[tokio::test]
+async fn malformed_cached_labels_cannot_admit_a_node_with_a_valid_receipt() {
+    let directory = temp_directory("cache-labels");
+    let mut config = config(SubscriptionSourceType::Clash);
+    config.cache = Some(pathchord_policy::SubscriptionCache {
+        path: "nodes.json".into(),
+        max_age_seconds: 3600,
+    });
+    let body = b"proxies:
+  - {name: good, type: http, server: localhost, port: 8080}
+  - {name: bad, type: http, server: localhost, port: 8081}";
+    let available = BTreeSet::from(["http".to_owned()]);
+    let mut writer = SubscriptionManager::new(
+        Arc::new(ScriptedFetcher::new([Ok(body.to_vec())])),
+        &directory,
+        available.clone(),
+    );
+    assert!(matches!(
+        writer.refresh(&config).await,
+        RefreshOutcome::Published { .. }
+    ));
+    let path = directory.join("nodes.json");
+    let mut envelope: CacheEnvelope =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let receipt = envelope.cache_commit.clone().unwrap();
+    let bad = envelope
+        .nodes
+        .iter_mut()
+        .find(|node| node.config.endpoint.port == 8081)
+        .unwrap();
+    let id = bad.config.id.clone();
+    bad.config
+        .labels
+        .insert("source.name".into(), "x".repeat(257));
+    std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    let mut restored =
+        SubscriptionManager::new(Arc::new(ScriptedFetcher::new([])), &directory, available);
+    assert!(matches!(
+        restored
+            .load_cache_with_commit(&config, Some(&receipt))
+            .await
+            .unwrap(),
+        CacheLoadOutcome::Loaded { .. }
+    ));
+    prepare_imported_nodes(&mut restored).await;
+    let snapshot = restored.snapshot();
+    assert_eq!(
+        snapshot
+            .selectable_nodes()
+            .map(|node| node.config.endpoint.port)
+            .collect::<Vec<_>>(),
+        [8080]
+    );
+    assert!(snapshot.validated_adapter(&id).is_none());
+    assert!(snapshot.validated_admission(&id).is_none());
+    let node = &snapshot.nodes[&id];
+    assert_eq!(
+        node.state,
+        DynamicNodeState::Unavailable(NodeUnavailableReason::InvalidNode)
+    );
+    assert!(node.config.labels.is_empty());
+    assert_eq!(node.diagnostic.as_ref().unwrap().fields, ["labels"]);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn cache_reloads_do_not_revive_nodes_with_invalid_or_unknown_parameters() {
     use pathchord_policy::SubscriptionCache;
     let directory = temp_directory("diagnostic-cache");

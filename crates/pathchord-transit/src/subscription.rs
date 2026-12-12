@@ -1456,7 +1456,7 @@ impl SubscriptionManager {
             .nodes
             .into_iter()
             .map(|mut node| {
-                let diagnostic = import::sanitize_cached_endpoint(&mut node.config)
+                let diagnostic = import::sanitize_cached_metadata(&mut node.config)
                     .or(node.diagnostic)
                     .or_else(|| {
                         import::option_diagnostic(&node.config.protocol, &node.config.options)
@@ -2003,19 +2003,11 @@ fn validate_display_name(index: usize, name: &str) -> Result<(), SubscriptionErr
     }
 }
 
-fn validate_tags(index: usize, tags: &BTreeSet<String>) -> Result<(), SubscriptionError> {
-    if tags.len() > 256
-        || tags
+fn valid_tags(tags: &BTreeSet<String>) -> bool {
+    tags.len() <= 256
+        && tags
             .iter()
-            .any(|tag| tag.is_empty() || tag.len() > 64 || tag.chars().any(char::is_control))
-    {
-        Err(SubscriptionError::InvalidNode {
-            index,
-            reason: "node tags are invalid".into(),
-        })
-    } else {
-        Ok(())
-    }
+            .all(|tag| !tag.is_empty() && tag.len() <= 64 && !tag.chars().any(char::is_control))
 }
 
 fn unique_node_id(

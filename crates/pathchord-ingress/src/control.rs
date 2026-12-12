@@ -810,14 +810,7 @@ impl IngressObservationHandle {
             || endpoint.as_ref().is_some_and(|value| {
                 value.len() > MAX_ENDPOINT_BYTES || value.chars().any(char::is_control)
             })
-            || labels.len() > 256
-            || labels.iter().any(|(key, value)| {
-                key.is_empty()
-                    || key.len() > 64
-                    || value.len() > 256
-                    || key.chars().any(char::is_control)
-                    || value.chars().any(char::is_control)
-            })
+            || !pathchord_policy::valid_node_labels(&labels)
         {
             return Err(ControlError::FieldTooLarge {
                 field: "node metadata",
