@@ -18,15 +18,15 @@ use pathchord_ingress::UnsupportedPlatformProxyAdapter;
 use pathchord_ingress::WindowsSystemProxyAdapter;
 use pathchord_ingress::{
     ConfigHotReloader, ConfigReloadHandle, DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS, DnsAdapters,
-    DnsRuntime, DynamicTransitRegistration, EndpointStateObservation, IngressControlService,
-    IngressControlStore, IngressDataPlane, IngressDataPlaneConfig, IngressPlatformConfig,
-    IngressPlatformFactories, IngressPlatformRuntime, ListenerCredentialError,
-    ListenerCredentialVerifier, ListenerCredentialVerifierFactory, ListenerDescriptor,
-    ListenerKind, LocalControlDispatcher, LocalControlServer, LocalDnsAdapter, MAX_NODE_COUNT,
-    NodeHealthState, NodeId, NodeObservation, PathObservation, PlatformProxyAdapter,
-    RejectListenerCredentials, SessionObservation, StaticListenerCredentialVerifier,
-    StreamObservation, SubscriptionId as ControlSubscriptionId, SystemProxyPlatform, TcpFlowOpener,
-    TransitProbeState, UdpFlowOpener, WebGateway, WebGatewayConfig, adapter_capabilities,
+    DnsRuntime, EndpointStateObservation, IngressControlService, IngressControlStore,
+    IngressDataPlane, IngressDataPlaneConfig, IngressPlatformConfig, IngressPlatformFactories,
+    IngressPlatformRuntime, ListenerCredentialError, ListenerCredentialVerifier,
+    ListenerCredentialVerifierFactory, ListenerDescriptor, ListenerKind, LocalControlDispatcher,
+    LocalControlServer, LocalDnsAdapter, MAX_NODE_COUNT, NodeHealthState, NodeId, NodeObservation,
+    PathObservation, PlatformProxyAdapter, RejectListenerCredentials, SessionObservation,
+    StaticListenerCredentialVerifier, StreamObservation, SubscriptionId as ControlSubscriptionId,
+    SystemProxyPlatform, TcpFlowOpener, TransitProbeState, UdpFlowOpener, WebGateway,
+    WebGatewayConfig, adapter_capabilities,
 };
 use pathchord_ingress::{RuntimeError, WebBearerToken};
 #[cfg(test)]
@@ -1343,67 +1343,9 @@ async fn publish_dynamic_nodes(
     ids: BTreeSet<pathchord_policy::TransitProxyId>,
     control: &IngressControlService,
 ) -> BTreeMap<pathchord_policy::TransitProxyId, pathchord_transit::NodeDiagnostic> {
-    let mut diagnostics = BTreeMap::new();
-    for id in ids {
-        let snapshot = manager.snapshot();
-        let Some(node) = snapshot.nodes.get(&id) else {
-            continue;
-        };
-        let admin = NodeId::new(id.as_str())
-            .ok()
-            .and_then(|id| control.node_admin(&id))
-            .cloned()
-            .unwrap_or_default();
-        let mut status = TransitProxyRuntimeStatus {
-            state: match node.state {
-                DynamicNodeState::Active => RuntimeNodeState::Ready,
-                DynamicNodeState::Pending => RuntimeNodeState::Down,
-                DynamicNodeState::Draining => RuntimeNodeState::Draining,
-                DynamicNodeState::Unavailable(_) => RuntimeNodeState::Down,
-            },
-            capabilities: BTreeSet::new(),
-            labels: admin.labels,
-            tags: admin.tags,
-            selection_score: 1,
-            quota_remaining: node
-                .usage
-                .as_ref()
-                .and_then(|usage| usage.remaining_bytes()),
-            traffic_multiplier_basis_points: node
-                .usage
-                .as_ref()
-                .and_then(|usage| usage.traffic_multiplier_basis_points),
-        };
-        if let Some(admission) = snapshot.validated_admission(&node.config.id) {
-            let adapter = admission.adapter();
-            status.capabilities = adapter_capabilities(adapter.as_ref(), &node.config);
-            let outcome = data_plane
-                .register_verified_dynamic_transit_adapter(node.config.clone(), admission, status)
-                .await;
-            if outcome == DynamicTransitRegistration::Registered {
-                continue;
-            }
-            manager.reject_admitted_adapter(&id);
-            diagnostics.insert(
-                id,
-                pathchord_transit::NodeDiagnostic {
-                    code: pathchord_transit::NodeUnavailableReason::AdapterUnavailable,
-                    fields: Vec::new(),
-                    message: "node adapter could not be installed".into(),
-                },
-            );
-            continue;
-        }
-        status.state = match node.state {
-            DynamicNodeState::Draining => RuntimeNodeState::Draining,
-            _ => RuntimeNodeState::Down,
-        };
-        status.capabilities.clear();
-        data_plane
-            .publish_dynamic_transit_status(node.config.clone(), status)
-            .await;
-    }
-    diagnostics
+    data_plane
+        .publish_subscription_nodes(manager, ids, &BTreeSet::new(), control)
+        .await
 }
 
 type NodeSourceIdentity = (

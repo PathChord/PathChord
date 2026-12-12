@@ -1220,6 +1220,7 @@ impl IngressDataPlane {
         adapter: Arc<dyn TransitAdapter>,
         status: TransitProxyRuntimeStatus,
     ) -> DynamicTransitRegistration {
+        let _configuration = self.configuration_gate.write().await;
         self.register_dynamic_transit_inner(config, adapter, status, None)
             .await
     }
@@ -1230,9 +1231,7 @@ impl IngressDataPlane {
         admission: ValidatedTransitAdapter,
         status: TransitProxyRuntimeStatus,
     ) -> DynamicTransitRegistration {
-        if !admission.matches_config(&config) {
-            return DynamicTransitRegistration::StaleAdmission;
-        }
+        let _configuration = self.configuration_gate.write().await;
         let adapter = admission.adapter();
         self.register_dynamic_transit_inner(config, adapter, status, Some(admission))
             .await
@@ -1245,7 +1244,6 @@ impl IngressDataPlane {
         mut status: TransitProxyRuntimeStatus,
         admission: Option<ValidatedTransitAdapter>,
     ) -> DynamicTransitRegistration {
-        let _configuration = self.configuration_gate.write().await;
         if self.transit_configs.read().await.contains_key(&config.id) {
             return DynamicTransitRegistration::StaticConflict;
         }
@@ -1338,9 +1336,17 @@ impl IngressDataPlane {
     pub async fn publish_dynamic_transit_status(
         &self,
         config: TransitProxyConfig,
-        mut status: TransitProxyRuntimeStatus,
+        status: TransitProxyRuntimeStatus,
     ) {
         let _configuration = self.configuration_gate.write().await;
+        self.publish_dynamic_status_inner(config, status).await;
+    }
+
+    async fn publish_dynamic_status_inner(
+        &self,
+        config: TransitProxyConfig,
+        mut status: TransitProxyRuntimeStatus,
+    ) {
         if self.transit_configs.read().await.contains_key(&config.id) {
             return;
         }
@@ -1439,6 +1445,10 @@ impl IngressDataPlane {
     /// dispatcher lock. Existing draining nodes are republished by the worker.
     pub async fn allow_subscription_after_refresh(&self, subscription: &str) -> bool {
         let _configuration = self.configuration_gate.write().await;
+        self.release_subscription_inner(subscription).await
+    }
+
+    async fn release_subscription_inner(&self, subscription: &str) -> bool {
         let was_blocked = self
             .blocked_subscriptions
             .write()
@@ -3764,6 +3774,9 @@ fn flow_error(error: DataPlaneError) -> FlowBridgeError {
 #[cfg(test)]
 #[path = "data_plane_reload_tests.rs"]
 mod reload_tests;
+
+#[path = "data_plane_publication.rs"]
+mod publication;
 
 #[cfg(test)]
 #[path = "data_plane_subscription_tests.rs"]
