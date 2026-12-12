@@ -30,6 +30,10 @@ copies competing for credit, deferred cancellation, resets and close.
 
 Ingress matches cache receipts to the current subscription row even after
 compaction. Recreating a deleted source offline cannot restore its old nodes.
+The [cache isolation change](changes/archive/2026-12-12-isolate-subscription-cache-files/)
+rejects duplicate paths across declarations and management overrides.
+Local tests verified that a rejected update preserves the control generation
+and an absolute alias cannot replace another active source's snapshot.
 Static inventory mutations commit with per-node audits. Static and imported
 adapter preparation includes construction in the deadline. Local listeners
 own the socket abort operation, including after an HTTP upgrade.

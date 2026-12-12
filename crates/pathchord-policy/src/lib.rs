@@ -995,8 +995,17 @@ fn validate(config: &PolicyConfig) -> Result<(), ValidationError> {
             validate_port("listener", listener.id.as_str(), bind.port)?;
         }
     }
+    let mut cache_paths = BTreeSet::new();
     for subscription in &config.subscriptions {
         validate_subscription(subscription)?;
+        if let Some(cache) = &subscription.cache
+            && !cache_paths.insert(subscription_cache_key(&cache.path))
+        {
+            return Err(ValidationError::InvalidSubscription {
+                subscription_id: subscription.id.as_str().to_owned(),
+                reason: "cache path already belongs to another subscription",
+            });
+        }
     }
     if let Some(dns_policy) = &config.dns_policy {
         validate_dns_policy(dns_policy)?;
@@ -1249,6 +1258,14 @@ fn validate_egress_reference(
         });
     }
     Ok(())
+}
+
+/// Compare cache names consistently for declarations and control mutations.
+/// A leading `./` is significant to Path equality but not to the filesystem.
+#[must_use]
+pub fn subscription_cache_key(path: &str) -> &std::path::Path {
+    let path = std::path::Path::new(path);
+    path.strip_prefix(".").unwrap_or(path)
 }
 
 fn validate_subscription(subscription: &SubscriptionConfig) -> Result<(), ValidationError> {
@@ -1560,6 +1577,33 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn rejects_duplicate_subscription_cache_paths() {
+        let mut config = base_config();
+        for (id, path) in [("a", "cache/file"), ("b", "./cache//file")] {
+            config.subscriptions.push(SubscriptionConfig {
+                id: SubscriptionId::new(id),
+                enabled: true,
+                source: SubscriptionSource {
+                    source_type: SubscriptionSourceType::Clash,
+                    url: "https://example.invalid/subscription".into(),
+                    credentials_ref: None,
+                    user_agent: None,
+                },
+                refresh: SubscriptionRefresh::default(),
+                cache: Some(SubscriptionCache {
+                    path: path.into(),
+                    max_age_seconds: 3600,
+                }),
+            });
+        }
+        assert!(
+            matches!(validate(&config), Err(ValidationError::InvalidSubscription { subscription_id, .. }) if subscription_id == "b")
+        );
+        config.subscriptions[1].cache.as_mut().unwrap().path = "cache/other".into();
+        validate(&config).unwrap();
     }
 
     #[test]

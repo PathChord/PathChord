@@ -25,13 +25,30 @@ pub(super) struct PreparedCache {
 }
 
 impl PreparedCache {
-    pub async fn install(&self, prior_commit: Option<&str>) -> Result<String, SubscriptionError> {
+    pub async fn install(
+        &self,
+        prior_commit: Option<&str>,
+        active: impl Fn(&SubscriptionId) -> bool,
+    ) -> Result<String, SubscriptionError> {
         let previous = match read_committed(&self.path, &self.owner, prior_commit).await {
             Ok(previous) => previous,
             // A corrupt or oversized cache cannot supply a last-good snapshot.
             Err(SubscriptionError::InvalidCache) => None,
             Err(error) => return Err(error),
         };
+        // An absolute path can still alias a relative name after resolution.
+        // Protect a live owner's compacted file just as we protect its journal.
+        #[derive(serde::Deserialize)]
+        struct CacheOwner {
+            subscription_id: SubscriptionId,
+        }
+        if let Some(contents) = &previous
+            && let Ok(owner) = serde_json::from_slice::<CacheOwner>(contents)
+            && owner.subscription_id != self.owner
+            && active(&owner.subscription_id)
+        {
+            return Err(SubscriptionError::InvalidCachePath);
+        }
         let mut record = Vec::with_capacity(
             HEADER + previous.as_ref().map_or(0, Vec::len) + self.contents.len(),
         );

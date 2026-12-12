@@ -221,6 +221,20 @@ Egress 必须先选择显式命令行资源来源，其次选择 `PATHCHORD_CONF
 - **WHEN** 一个声明式 Subscription 通过管理接口被禁用，并在重启后重新加载未改变的声明
 - **THEN** 管理接口设定的禁用状态继续生效
 
+### Requirement: Exclusive subscription cache files
+
+每个 Subscription 必须（SHALL）独占其配置的缓存文件。
+
+#### Scenario: Two subscriptions select equivalent cache paths
+
+- **WHEN** 去掉多余的分隔符和 `.` 路径分量后，生效的声明和管理覆盖项中存在重复的缓存路径
+- **THEN** 校验拒绝候选配置并保留先前的配置
+
+#### Scenario: Refresh discovers a cache alias
+
+- **WHEN** 刷新时发现选定的文件属于另一个活跃的 Subscription
+- **THEN** 刷新失败并保留另一个 Subscription 的缓存
+
 ### Requirement: Validated adapter options
 
 Transit Proxy 配置必须（SHALL）保留类型化连接选项，并验证所选适配器支持这些选项。支持 TLS 的适配器必须默认加载系统根证书，接受有序本地 PEM/DER truststore 来源列表，并在任一配置来源无效时原子拒绝候选；未知 YAML 选项字段必须拒绝。
@@ -699,7 +713,13 @@ spec:
 `enabled` 默认 true；intervalSeconds 默认 3600 且范围 `60..=604800`；timeoutSeconds 默认 30 且范围
 `1..=300`；maxAttempts 默认 3 且范围 `1..=10`；backoffSeconds 默认 5 且范围 `1..=3600`；
 maxAgeSeconds 默认 86400 且范围 `60..=2592000`。`source.userAgent` 可选，默认 `clash.meta`，
-必须是非空白且不超过 1024 字节的可打印 ASCII 值。URL 不得包含凭据。刷新先验证文档与每个节点再发布；
+必须是非空白且不超过 1024 字节的可打印 ASCII 值。URL 不得包含凭据。
+除非管理员显式提供绝对路径，否则 `cache.path` 相对于服务数据目录解析。缓存以受限权限原子写入。
+每个订阅 MUST 独占其配置的缓存文件。校验会拒绝声明和控制面覆盖项之间重复的缓存路径，
+包括仅有多余分隔符或 `.` 路径分量差异的路径。如果刷新时发现不同路径指向同一个缓存文件，
+刷新 MUST 失败并保留其他活跃订阅的缓存。
+
+刷新先验证文档与每个节点再发布；
 无效或不支持节点保持可见且不可选，有效节点仍可发布；文档格式错误或获取失败保留上一快照。刷新失败
 保留上一成功快照，记录类型化错误并使用有界指数退避。删除或禁用订阅会阻止后续刷新，仅由该来源导入
 的节点进入排空并排除新选择。成功刷新发布一个动态代次，失败不发布代次。

@@ -254,6 +254,20 @@ Management enable, disable, deletion, and explicit re-creation of declared Subsc
 - **WHEN** a declared Subscription was disabled through management and its unchanged declaration is reloaded after restart
 - **THEN** the disabled management state remains effective
 
+### Requirement: Exclusive subscription cache files
+
+Each Subscription SHALL have exclusive use of its configured cache file.
+
+#### Scenario: Two subscriptions select equivalent cache paths
+
+- **WHEN** the effective declarations and management overrides contain duplicate cache paths after removing redundant separators and dot components
+- **THEN** validation rejects the candidate and preserves the prior configuration
+
+#### Scenario: Refresh discovers a cache alias
+
+- **WHEN** refresh finds that the selected file belongs to another active Subscription
+- **THEN** refresh fails without replacing the other Subscription's cache
+
 ### Requirement: Validated adapter options
 
 Transit Proxy configuration SHALL preserve typed connection options and validate their selected adapter support. TLS-capable adapters SHALL load system roots by default, accept an ordered local PEM/DER truststore source list, and fail the candidate atomically when any configured truststore source is invalid; unknown YAML option fields SHALL be rejected.
@@ -794,6 +808,11 @@ must be a nonblank printable ASCII value of at most 1024 bytes. URLs MUST NOT
 contain credentials. `cache.path` is relative to
 the service data directory unless an administrator explicitly supplies an
 absolute path. The cache is written atomically with restrictive permissions.
+Each subscription MUST have exclusive use of its configured cache file.
+Validation rejects duplicate cache paths across declarations and control
+overrides, including paths differing only by redundant separators or `.`
+components. If a file alias is detected during refresh, the refresh MUST
+fail without overwriting another active subscription's cache.
 
 Refresh validates the document and each node before publication. Invalid or
 unsupported nodes remain visible and unselectable alongside valid nodes; a

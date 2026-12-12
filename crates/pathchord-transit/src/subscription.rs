@@ -1277,7 +1277,12 @@ impl SubscriptionManager {
             };
         }
         let cache_commit = if let Some(cache) = &staged_cache {
-            match cache.install(previous_cache_commit.as_deref()).await {
+            match cache
+                .install(previous_cache_commit.as_deref(), |id| {
+                    self.current_sources.contains_key(id)
+                })
+                .await
+            {
                 Ok(receipt) => Some(receipt),
                 Err(error) => {
                     return RefreshOutcome::Retained {
@@ -2899,6 +2904,44 @@ proxies:
     }
 
     #[tokio::test]
+    async fn subscription_cache_path_alias_cannot_replace_another_active_cache() {
+        let directory = temp_directory("cache-alias");
+        let first = config(
+            SubscriptionSourceType::Clash,
+            Some(SubscriptionCache {
+                path: "provider.snapshot".into(),
+                max_age_seconds: 3600,
+            }),
+        );
+        let path = directory.join("provider.snapshot");
+        let mut other = first.clone();
+        other.id = SubscriptionId::new("provider-b");
+        other.cache.as_mut().unwrap().path = path.to_str().unwrap().into();
+        let mut manager = SubscriptionManager::new(
+            Arc::new(ScriptedFetcher::new(std::iter::repeat_n(
+                Ok(CLASH.as_bytes().to_vec()),
+                2,
+            ))),
+            &directory,
+            BTreeSet::new(),
+        );
+        assert!(matches!(
+            manager.refresh(&first).await,
+            RefreshOutcome::Published { .. }
+        ));
+        let original = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            manager.refresh(&other).await,
+            RefreshOutcome::Retained {
+                error: SubscriptionError::InvalidCachePath,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn cache_recovery_selects_the_durable_revision_after_interruption() {
         let directory = temp_directory("recover-cache-commit");
         let config = config(
@@ -2922,7 +2965,7 @@ proxies:
 
         // First-ever candidate installed on disk, owner never committed.
         let first = prepare().await.unwrap().staged_cache.unwrap();
-        first.install(None).await.unwrap();
+        first.install(None, |_| false).await.unwrap();
         drop(first);
         let other = SubscriptionId::new("other");
         assert!(matches!(
@@ -2944,7 +2987,7 @@ proxies:
         prior["published_at_unix_seconds"] = serde_json::json!(1);
         let prior = serde_json::to_vec(&prior).unwrap();
         atomic_write(&path, prior.clone()).await.unwrap();
-        let installed = legacy.install(None).await.unwrap();
+        let installed = legacy.install(None, |_| false).await.unwrap();
         drop(legacy);
         assert_eq!(
             cache_transaction::read_committed(&path, &config.id, None)
@@ -2957,7 +3000,7 @@ proxies:
         // SQLite committed, process exited before the final file replacement.
         let current = prepare().await.unwrap().staged_cache.unwrap();
         let expected = current.contents.clone();
-        let receipt = current.install(None).await.unwrap();
+        let receipt = current.install(None, |_| false).await.unwrap();
         assert_ne!(installed, receipt);
         drop(current);
         assert!(matches!(

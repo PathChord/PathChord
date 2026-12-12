@@ -1440,6 +1440,7 @@ mod tests {
                 )
                 .unwrap();
                 spec.credentials_ref = Some(format!("{namespace}-secret"));
+                spec.cache.as_mut().unwrap().path = format!("{namespace}.snapshot");
                 spec
             })
             .collect();
@@ -1567,6 +1568,7 @@ mod tests {
         assert_eq!(format!("{deleted:?}"), legacy_debug);
         let mut active = subscription();
         active.id = SubscriptionId::new("active-provider").unwrap();
+        active.cache.as_mut().unwrap().path = "active.snapshot".into();
         {
             let store = Arc::new(IngressControlStore::open(&path).unwrap());
             let mut service = IngressControlService::open(store).unwrap();
@@ -1667,6 +1669,7 @@ mod tests {
             .unwrap();
         let mut manual = subscription();
         manual.id = SubscriptionId::new("manual").unwrap();
+        manual.cache.as_mut().unwrap().path = "manual.snapshot".into();
         service
             .add_subscription("admin", RequestId::new(1), 1, manual.clone())
             .unwrap();

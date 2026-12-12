@@ -248,6 +248,22 @@ impl fmt::Debug for SubscriptionSpec {
     }
 }
 
+fn validate_cache_paths<'a>(
+    specs: impl IntoIterator<Item = &'a SubscriptionSpec>,
+) -> Result<(), ControlError> {
+    let mut paths = BTreeSet::new();
+    for spec in specs {
+        if let Some(cache) = &spec.cache
+            && !paths.insert(pathchord_policy::subscription_cache_key(&cache.path))
+        {
+            return Err(ControlError::InvalidSubscription {
+                field: "cache.path",
+            });
+        }
+    }
+    Ok(())
+}
+
 impl TryFrom<&PolicySubscriptionConfig> for SubscriptionSpec {
     type Error = ControlError;
 
@@ -1979,6 +1995,16 @@ impl IngressControlService {
                 }
             }
         }
+        // Runtime overrides and API-only sources share the same cache root.
+        if let Err(error) = validate_cache_paths(
+            self.snapshot
+                .subscriptions
+                .values()
+                .map(|state| &state.spec),
+        ) {
+            self.restore_checkpoint(checkpoint);
+            return Err(error);
+        }
         self.snapshot.generation = self
             .snapshot
             .generation
@@ -2857,6 +2883,13 @@ impl IngressControlService {
                 resource: "subscriptions",
             });
         }
+        validate_cache_paths(
+            self.snapshot
+                .subscriptions
+                .values()
+                .map(|state| &state.spec)
+                .chain(std::iter::once(&spec)),
+        )?;
         let checkpoint = self.durable_checkpoint();
         let id = spec.id.clone();
         if let Some(baseline) = self.declarative_subscriptions.get_mut(&id) {
@@ -3627,6 +3660,52 @@ mod tests {
             .set_node_metadata(id, None, Some("socks5".into()), None, None, BTreeMap::new())
             .unwrap();
         assert_eq!(service.observation_snapshot().generation, generation);
+    }
+
+    #[test]
+    fn subscription_cache_paths_are_exclusive_across_control_and_declarations() {
+        let mut service = IngressControlService::new();
+        let provider = |name: &str, path: &str| SubscriptionSpec {
+            id: SubscriptionId::new(name).unwrap(),
+            source_type: "clash".into(),
+            display_name: name.into(),
+            enabled: true,
+            url: "https://example.invalid/subscription".into(),
+            credentials_ref: None,
+            user_agent: None,
+            refresh: SubscriptionRefreshSpec::default(),
+            cache: Some(SubscriptionCacheSpec {
+                path: path.into(),
+                max_age_seconds: 3600,
+            }),
+        };
+        service
+            .add_subscription(
+                "operator",
+                RequestId::new(1),
+                0,
+                provider("api", "nodes.json"),
+            )
+            .unwrap();
+        let duplicate = provider("other", "./nodes.json");
+        assert!(matches!(
+            service.add_subscription("operator", RequestId::new(2), 1, duplicate.clone()),
+            Err(ControlError::InvalidSubscription {
+                field: "cache.path"
+            })
+        ));
+        assert!(matches!(
+            service.reconcile_declarative_resources(2, [], [duplicate]),
+            Err(ControlError::InvalidSubscription {
+                field: "cache.path"
+            })
+        ));
+        assert_eq!(service.snapshot().generation, 1);
+        assert_eq!(service.snapshot().subscriptions.len(), 1);
+        service
+            .reconcile_declarative_resources(2, [], [provider("other", "other.json")])
+            .unwrap();
+        assert_eq!(service.snapshot().subscriptions.len(), 2);
     }
 
     #[test]
