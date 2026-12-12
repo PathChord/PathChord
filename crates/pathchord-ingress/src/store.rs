@@ -1232,6 +1232,7 @@ mod tests {
         service
             .reconcile_declarative_resources(1, [old.clone()], [])
             .unwrap();
+        assert_eq!(store.audit_count().unwrap(), 1);
         service.add_nodes(dynamic.clone()).unwrap();
         let mut service = IngressControlService::open(store.clone()).unwrap();
         service
@@ -1251,6 +1252,7 @@ mod tests {
                 .reconcile_declarative_resources(2, [new.clone()], [])
                 .is_err()
         );
+        assert_eq!(store.audit_count().unwrap(), MAX_NODE_COUNT as u64);
         assert!(
             service
                 .observation_snapshot()
@@ -1260,6 +1262,22 @@ mod tests {
         service
             .reconcile_declarative_resources(2, [new.clone()], [])
             .unwrap();
+        service
+            .reconcile_declarative_resources(2, [new.clone()], [])
+            .unwrap();
+        let records = store.connection.lock().unwrap()
+            .prepare("SELECT operation, resource_id FROM control_audit WHERE generation = 2 ORDER BY audit_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            records,
+            [
+                ("node.remove".into(), "old".into()),
+                ("node.add".into(), "new".into())
+            ]
+        );
         assert!(
             !service
                 .observation_snapshot()

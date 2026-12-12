@@ -1977,7 +1977,11 @@ impl IngressControlService {
             .saturating_add(u64::from(changed))
             .max(generation);
         self.declarative_initialized = true;
-        if let Err(error) = self.persist_changes(Some(&checkpoint), None) {
+        let added = self
+            .declarative_nodes
+            .difference(&checkpoint.declarative_nodes);
+        let audits = self.inventory_audits(&retired, added);
+        if let Err(error) = self.persist_batch(Some(&checkpoint), &audits) {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
@@ -2710,6 +2714,27 @@ impl IngressControlService {
         self.add_nodes([node_id])
     }
 
+    fn inventory_audits<'a>(
+        &self,
+        removed: &[NodeId],
+        added: impl IntoIterator<Item = &'a NodeId>,
+    ) -> Vec<AuditRecord> {
+        let audit = |operation, id: &NodeId| {
+            AuditRecord::new(
+                "runtime",
+                None,
+                operation,
+                id.0.clone(),
+                self.snapshot.generation,
+            )
+        };
+        removed
+            .iter()
+            .map(|id| audit("node.remove", id))
+            .chain(added.into_iter().map(|id| audit("node.add", id)))
+            .collect()
+    }
+
     /// One inventory checkpoint and SQLite transaction per publication. Keep
     /// per-node audit rows and skip unchanged IDs before cloning the checkpoint.
     pub fn add_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>) -> Result<(), ControlError> {
@@ -2724,15 +2749,8 @@ impl IngressControlService {
             return Err(ControlError::ResourceLimit { resource: "nodes" });
         }
         let checkpoint = self.durable_checkpoint();
-        let mut audits = Vec::with_capacity(added.len());
+        let audits = self.inventory_audits(&[], &added);
         for id in added {
-            audits.push(AuditRecord::new(
-                "runtime",
-                None,
-                "node.add",
-                id.0.clone(),
-                self.snapshot.generation,
-            ));
             self.snapshot.nodes.insert(id, NodeAdminState::default());
         }
         if let Err(error) = self.persist_batch(Some(&checkpoint), &audits) {
@@ -2761,16 +2779,9 @@ impl IngressControlService {
         }
         let checkpoint = self.durable_checkpoint();
         self.snapshot.generation = self.snapshot.generation.saturating_add(1);
-        let mut audits = Vec::with_capacity(removed.len());
+        let audits = self.inventory_audits(&removed, []);
         for id in &removed {
             self.snapshot.nodes.remove(id);
-            audits.push(AuditRecord::new(
-                "runtime",
-                None,
-                "node.remove",
-                id.0.clone(),
-                self.snapshot.generation,
-            ));
         }
         if let Err(error) = self.persist_batch(Some(&checkpoint), &audits) {
             self.restore_checkpoint(checkpoint);
