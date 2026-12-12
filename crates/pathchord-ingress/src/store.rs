@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS node_admin (
     labels_json TEXT NOT NULL,
     tags_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS declarative_nodes (
+    node_id TEXT PRIMARY KEY REFERENCES node_admin(node_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS subscriptions (
     subscription_id TEXT PRIMARY KEY,
     source_type TEXT NOT NULL,
@@ -287,6 +290,7 @@ pub struct IngressControlStore {
 
 pub(crate) struct DurableControlState {
     pub(crate) snapshot: IngressControlSnapshot,
+    pub(crate) declarative_nodes: BTreeSet<NodeId>,
     pub(crate) declarative_subscriptions: BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
     pub(crate) declarative_initialized: bool,
     pub(crate) events: VecDeque<ControlEvent>,
@@ -313,6 +317,7 @@ pub(crate) struct AuditRecord {
 pub(crate) struct StoreCommit<'a> {
     pub(crate) before: Option<&'a DurableCheckpoint>,
     pub(crate) snapshot: &'a IngressControlSnapshot,
+    pub(crate) declarative_nodes: &'a BTreeSet<NodeId>,
     pub(crate) declarative_subscriptions:
         &'a BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
     pub(crate) declarative_initialized: bool,
@@ -489,6 +494,16 @@ impl IngressControlStore {
                 NodeId::new(id).map_err(|_| IngressControlStoreError::InvalidState)?,
                 NodeAdminState { labels, tags },
             );
+        }
+
+        let mut declarative_nodes = BTreeSet::new();
+        let mut statement = connection.prepare("SELECT node_id FROM declarative_nodes")?;
+        for row in statement.query_map([], |row| row.get::<_, String>(0))? {
+            let id = NodeId::new(row?).map_err(|_| IngressControlStoreError::InvalidState)?;
+            if !nodes.contains_key(&id) {
+                return Err(IngressControlStoreError::InvalidState);
+            }
+            declarative_nodes.insert(id);
         }
 
         let mut subscriptions = BTreeMap::new();
@@ -746,6 +761,7 @@ impl IngressControlStore {
                 nodes,
                 subscriptions,
             },
+            declarative_nodes,
             declarative_subscriptions,
             declarative_initialized: declarative_initialized == 1,
             events,
@@ -830,6 +846,7 @@ impl StoreCommit<'_> {
         let StoreCommit {
             before,
             snapshot,
+            declarative_nodes,
             declarative_subscriptions,
             declarative_initialized,
             events,
@@ -860,6 +877,18 @@ impl StoreCommit<'_> {
                 declarative_subscriptions,
                 refresh_queue,
             )?;
+            for id in before.declarative_nodes.difference(declarative_nodes) {
+                transaction.execute(
+                    "DELETE FROM declarative_nodes WHERE node_id = ?1",
+                    [id.as_str()],
+                )?;
+            }
+            for id in declarative_nodes.difference(&before.declarative_nodes) {
+                transaction.execute(
+                    "INSERT INTO declarative_nodes(node_id) VALUES (?1)",
+                    [id.as_str()],
+                )?;
+            }
         }
 
         let now = now_ms();
@@ -1190,6 +1219,59 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_DATABASE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn replacing_static_nodes_at_capacity_frees_only_owned_slots_after_reopen() {
+        let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+        let old = NodeId::new("old").unwrap();
+        let new = NodeId::new("new").unwrap();
+        let dynamic: Vec<_> = (1..MAX_NODE_COUNT)
+            .map(|n| NodeId::new(format!("dynamic-{n}")).unwrap())
+            .collect();
+        let mut service = IngressControlService::open(store.clone()).unwrap();
+        service
+            .reconcile_declarative_resources(1, [old.clone()], [])
+            .unwrap();
+        service.add_nodes(dynamic.clone()).unwrap();
+        let mut service = IngressControlService::open(store.clone()).unwrap();
+        service
+            .observation_handle()
+            .set_node_metadata(
+                old.clone(),
+                None,
+                Some("http".into()),
+                None,
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap();
+        store.fail_next_commit();
+        assert!(
+            service
+                .reconcile_declarative_resources(2, [new.clone()], [])
+                .is_err()
+        );
+        assert!(
+            service
+                .observation_snapshot()
+                .node_metadata
+                .contains_key(&old)
+        );
+        service
+            .reconcile_declarative_resources(2, [new.clone()], [])
+            .unwrap();
+        assert!(
+            !service
+                .observation_snapshot()
+                .node_metadata
+                .contains_key(&old)
+        );
+        let restored = IngressControlService::open(store).unwrap().snapshot();
+        assert_eq!(restored.nodes.len(), MAX_NODE_COUNT);
+        assert!(restored.nodes.contains_key(&new));
+        assert!(!restored.nodes.contains_key(&old));
+        assert!(dynamic.iter().all(|id| restored.nodes.contains_key(id)));
+    }
 
     #[test]
     fn node_batches_write_one_checkpoint_and_retain_individual_audits() {

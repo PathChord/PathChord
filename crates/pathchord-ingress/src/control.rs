@@ -1574,6 +1574,7 @@ impl CachedCommand {
 pub struct IngressControlService {
     started: std::time::Instant,
     snapshot: IngressControlSnapshot,
+    declarative_nodes: BTreeSet<NodeId>,
     declarative_subscriptions: BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
     declarative_initialized: bool,
     observations: Arc<Mutex<SharedObservationState>>,
@@ -1593,6 +1594,7 @@ pub struct IngressControlService {
 #[derive(Clone)]
 pub(crate) struct DurableCheckpoint {
     pub(crate) snapshot: IngressControlSnapshot,
+    pub(crate) declarative_nodes: BTreeSet<NodeId>,
     pub(crate) declarative_subscriptions: BTreeMap<SubscriptionId, DeclarativeSubscriptionBaseline>,
     declarative_initialized: bool,
     events: VecDeque<ControlEvent>,
@@ -1735,6 +1737,7 @@ impl IngressControlService {
                 nodes: BTreeMap::new(),
                 subscriptions: BTreeMap::new(),
             },
+            declarative_nodes: BTreeSet::new(),
             declarative_subscriptions: BTreeMap::new(),
             declarative_initialized: false,
             observations: Arc::new(Mutex::new(SharedObservationState::default())),
@@ -1765,6 +1768,7 @@ impl IngressControlService {
             .map_err(|_| ControlError::PersistenceUnavailable)?;
         let mut service = Self::with_platform_proxy(platform_proxy);
         service.snapshot = durable.snapshot;
+        service.declarative_nodes = durable.declarative_nodes;
         service.declarative_subscriptions = durable.declarative_subscriptions;
         service.declarative_initialized = durable.declarative_initialized;
         service.events = durable.events;
@@ -1851,8 +1855,16 @@ impl IngressControlService {
                 resource: "subscriptions",
             });
         }
+        let nodes = nodes.into_iter().collect::<BTreeSet<_>>();
         let checkpoint = self.durable_checkpoint();
-        let mut changed = false;
+        // Only remove nodes that were known declarations. This also preserves
+        // dynamic node preferences in databases predating ownership tracking.
+        let retired: Vec<_> = self.declarative_nodes.difference(&nodes).cloned().collect();
+        for id in &retired {
+            self.snapshot.nodes.remove(id);
+        }
+        let mut changed = !retired.is_empty();
+        self.declarative_nodes.clone_from(&nodes);
         for node in nodes {
             if !self.snapshot.nodes.contains_key(&node)
                 && self.snapshot.nodes.len() >= MAX_NODE_COUNT
@@ -1964,6 +1976,7 @@ impl IngressControlService {
             self.restore_checkpoint(checkpoint);
             return Err(error);
         }
+        self.forget_node_observations(&retired);
         let previous = &checkpoint.snapshot.subscriptions;
         let current = &self.snapshot.subscriptions;
         let mut visibility = BTreeMap::new();
@@ -2721,7 +2734,9 @@ impl IngressControlService {
     ) -> Result<(), ControlError> {
         let removed: Vec<_> = ids
             .into_iter()
-            .filter(|id| self.snapshot.nodes.contains_key(id))
+            .filter(|id| {
+                self.snapshot.nodes.contains_key(id) && !self.declarative_nodes.contains(id)
+            })
             .collect();
         if removed.is_empty() {
             return Ok(());
@@ -3156,6 +3171,7 @@ impl IngressControlService {
     fn durable_checkpoint(&self) -> DurableCheckpoint {
         DurableCheckpoint {
             snapshot: self.snapshot.clone(),
+            declarative_nodes: self.declarative_nodes.clone(),
             declarative_subscriptions: self.declarative_subscriptions.clone(),
             declarative_initialized: self.declarative_initialized,
             events: self.events.clone(),
@@ -3168,6 +3184,7 @@ impl IngressControlService {
 
     fn restore_checkpoint(&mut self, checkpoint: DurableCheckpoint) {
         self.snapshot = checkpoint.snapshot;
+        self.declarative_nodes = checkpoint.declarative_nodes;
         self.declarative_subscriptions = checkpoint.declarative_subscriptions;
         self.declarative_initialized = checkpoint.declarative_initialized;
         self.events = checkpoint.events;
@@ -3205,6 +3222,7 @@ impl IngressControlService {
             .commit(StoreCommit {
                 before,
                 snapshot: &self.snapshot,
+                declarative_nodes: &self.declarative_nodes,
                 declarative_subscriptions: &self.declarative_subscriptions,
                 declarative_initialized: self.declarative_initialized,
                 events: &self.events,
