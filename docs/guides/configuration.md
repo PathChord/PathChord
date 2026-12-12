@@ -340,6 +340,12 @@ symlink sources reject the node instead of downgrading its transport.
 
 ## Check subscription eligibility
 
+Run `pathchordctl config validate --role ingress` with the service account
+and configuration source before restarting. It checks declared cache paths
+even when files do not yet exist. Use `pathchordctl config paths --role ingress`
+to check the effective data directory for a valid configuration. The running
+service also checks subscriptions stored through management.
+
 If `subscriptions.list` reports `cache_metadata.cache_diagnostic` as
 `cache_path_conflict` after an upgrade, the affected subscriptions can
 refresh online but cannot use the shared file. Resolve relative paths under

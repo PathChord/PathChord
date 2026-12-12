@@ -34,6 +34,18 @@ The [cache isolation change](changes/archive/2026-12-12-isolate-subscription-cac
 rejects duplicate paths across declarations and management overrides.
 Local tests verified that a rejected update preserves the control generation
 and an absolute alias cannot replace another active source's snapshot.
+The [CLI cache validation change](changes/archive/2026-12-12-align-subscription-cache-validation/) uses the same storage layout as Ingress.
+In local Linux process checks, both rejected a relative path and its absolute
+equivalent before file creation. Both accepted a distinct cache path.
+A conflicting CLI edit left the resource tree unchanged. Repeated schedule
+changes during a cache hit or miss preserved the live subscription. Tests
+also confirmed that reserved labels and invalid display names prevent cache
+admission while valid siblings remain selectable.
+
+Egress counts attached Paths once per Session during authorization cleanup.
+Local tests covered a pending duplicate Join, TCP and UDP target counts,
+and distinct disable and revoke reasons with their authorization generations.
+
 Static inventory mutations commit with per-node audits. Static and imported
 adapter preparation includes construction in the deadline. Local listeners
 own the socket abort operation, including after an HTTP upgrade.

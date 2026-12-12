@@ -230,6 +230,11 @@ Egress 必须先选择显式命令行资源来源，其次选择 `PATHCHORD_CONF
 - **WHEN** 去掉多余的分隔符和 `.` 路径分量后，声明或管理变更新增重复的缓存路径
 - **THEN** 校验拒绝候选配置并保留先前的配置
 
+#### Scenario: CLI and Ingress resolve the same cache file
+
+- **WHEN** 两份声明分别使用相对缓存路径及其在 Ingress 实际 `dataDir/subscriptions` 下对应的绝对路径，即使缓存文件尚不存在
+- **THEN** CLI 校验、配置编辑、Ingress 启动和热重载均拒绝冲突声明，并保留已有配置
+
 #### Scenario: Refresh discovers a cache alias
 
 - **WHEN** 刷新时发现选定的文件属于另一个活跃的 Subscription

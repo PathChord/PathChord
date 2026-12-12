@@ -275,6 +275,11 @@ endpoint 拓扑属于启动配置，变化后需要重启。
 
 ## 检查订阅节点资格
 
+重启前，使用服务运行账号和同一配置来源执行 `pathchordctl config validate --role ingress`。
+即使文件尚不存在，该命令也会检查声明中的缓存路径。配置有效时，可以用
+`pathchordctl config paths --role ingress` 查看实际数据目录。服务运行时还会检查
+通过管理接口持久化的订阅。
+
 如果升级后 `subscriptions.list` 返回的 `cache_metadata.cache_diagnostic` 为
 `cache_path_conflict`，受影响的订阅可在线刷新，但不能使用该共享文件。
 先以 `dataDir` 下的 `subscriptions` 子目录为基准解析相对路径，再与绝对路径比较。为声明式订阅
