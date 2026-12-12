@@ -141,7 +141,7 @@ impl SubscriptionWorker {
         {
             return Ok(());
         }
-        set_subscription_node_inventory(&mut self.manager, current.nodes.keys());
+        set_subscription_node_inventory(&mut self.manager, current, &id);
         let result = commit_subscription_refresh(
             &mut self.manager,
             refresh.candidate,
@@ -217,7 +217,6 @@ impl SubscriptionWorker {
             }
         }
         self.manager.reconcile(&latest);
-        set_subscription_node_inventory(&mut self.manager, snapshot.nodes.keys());
         for config in &self.configs {
             if !latest.iter().any(|item| item.id == config.id) {
                 schedule.sources.remove(&config.id);
@@ -236,6 +235,7 @@ impl SubscriptionWorker {
                 config.enabled && config.source.source_type == SubscriptionSourceType::Static;
             // Invalidate in-flight work even if two edits restored the same spec.
             schedule.sources.remove(&config.id);
+            set_subscription_node_inventory(&mut self.manager, &snapshot, &id);
             let receipt = snapshot.subscriptions[&id].cache_commit();
             let loaded = self.manager.load_cache_with_commit(config, receipt).await;
             let mut dispatcher = self.control.lock().await;
@@ -372,6 +372,20 @@ impl SubscriptionWorker {
         {
             // Pending admissions and release intents survive this pass.
             return Ok(());
+        }
+        if schedule.synced_generation.map(|(control, _, _)| control) != Some(current.generation)
+            || schedule.sources.values().any(|source| source.release)
+        {
+            schedule.removed.extend(stale_subscription_nodes(
+                current,
+                self.manager.snapshot(),
+                |owner| {
+                    schedule
+                        .sources
+                        .get(&SubscriptionId::new(owner.as_str()))
+                        .is_some_and(|source| source.release)
+                },
+            ));
         }
         schedule.removed.retain(|id| {
             !self
@@ -625,6 +639,83 @@ mod tests {
         worker.publish(&mut schedule).await.unwrap();
         assert!(worker.dynamic_snapshot.read().await.nodes.is_empty());
         assert!(worker.data_plane.transit_observations().await.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn uncached_subscription_replaces_its_own_inventory_at_capacity_after_restart() {
+        let dir = directory("inventory");
+        let mut worker = fixture(&dir).await;
+        let config = &mut worker.configs[0];
+        config.cache = None;
+        let owner = ControlSubscriptionId::new(config.id.as_str()).unwrap();
+        let old = NodeId::new("provider-old").unwrap();
+        let store = Arc::new(IngressControlStore::open(dir.join("control.sqlite")).unwrap());
+        let mut service = IngressControlService::open(store.clone()).unwrap();
+        service
+            .reconcile_declarative_resources(
+                1,
+                [],
+                [pathchord_ingress::SubscriptionSpec::try_from(&*config).unwrap()],
+            )
+            .unwrap();
+        service
+            .add_nodes((1..MAX_NODE_COUNT).map(|n| NodeId::new(format!("other-{n}")).unwrap()))
+            .unwrap();
+        service
+            .add_subscription_nodes([(old.clone(), owner.clone())])
+            .unwrap();
+        service
+            .complete_subscription_refresh(&owner, true, None)
+            .unwrap();
+        drop(service);
+        let mut service = IngressControlService::open(store.clone()).unwrap();
+        let policy = PolicyConfig {
+            subscriptions: worker.configs.clone(),
+            ..Default::default()
+        };
+        service.reconcile_policy_resources(1, &policy).unwrap();
+        worker.control = Arc::new(tokio::sync::Mutex::new(
+            LocalControlDispatcher::with_service(SystemProxyPlatform::current(), service),
+        ));
+        let mut schedule = Schedule::default();
+        worker.advance(&mut schedule, None).await.unwrap();
+        assert!(
+            worker
+                .control
+                .lock()
+                .await
+                .service()
+                .node_admin(&old)
+                .is_some()
+        );
+        let refresh = schedule.jobs.join_next().await.unwrap().unwrap();
+        worker.advance(&mut schedule, Some(refresh)).await.unwrap();
+        let current = worker.manager.snapshot().nodes.keys().next().unwrap();
+        let current = NodeId::new(current.as_str()).unwrap();
+        let mut reopened = IngressControlService::open(store).unwrap();
+        assert_eq!(reopened.current_snapshot().nodes.len(), MAX_NODE_COUNT);
+        assert!(reopened.node_admin(&old).is_none());
+        assert_eq!(
+            reopened
+                .node_admin(&current)
+                .unwrap()
+                .subscription_owner
+                .as_ref(),
+            Some(&owner)
+        );
+
+        // Deleting the declaration offline must free the slot before the
+        // replacement static declaration is checked.
+        let replacement = NodeId::new("declared").unwrap();
+        reopened
+            .reconcile_declarative_resources(2, [replacement.clone()], [])
+            .unwrap();
+        assert!(reopened.node_admin(&current).is_none());
+        assert!(reopened.node_admin(&replacement).is_some());
+        assert_eq!(reopened.current_snapshot().nodes.len(), MAX_NODE_COUNT);
+        drop(reopened);
+        drop(worker);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

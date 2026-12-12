@@ -30,7 +30,8 @@ CREATE TABLE IF NOT EXISTS control_metadata (
 CREATE TABLE IF NOT EXISTS node_admin (
     node_id TEXT PRIMARY KEY,
     labels_json TEXT NOT NULL,
-    tags_json TEXT NOT NULL
+    tags_json TEXT NOT NULL,
+    subscription_owner TEXT
 );
 CREATE TABLE IF NOT EXISTS declarative_nodes (
     node_id TEXT PRIMARY KEY REFERENCES node_admin(node_id) ON DELETE CASCADE
@@ -440,6 +441,17 @@ impl IngressControlStore {
 
     fn from_connection(connection: Connection) -> Result<Self, IngressControlStoreError> {
         connection.execute_batch(SCHEMA)?;
+        // Rows predating ownership tracking may hold unrelated administrator
+        // preferences. A current publication can adopt them by exact node ID.
+        let has_owner: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('node_admin') WHERE name = 'subscription_owner')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_owner {
+            connection
+                .execute_batch("ALTER TABLE node_admin ADD COLUMN subscription_owner TEXT")?;
+        }
         migrate_control_metadata_schema(&connection)?;
         migrate_subscription_schema(&connection)?;
         migrate_event_schema(&connection)?;
@@ -471,17 +483,22 @@ impl IngressControlStore {
         }
         let mut nodes = BTreeMap::new();
         let mut statement = connection.prepare(
-            "SELECT node_id, labels_json, tags_json FROM node_admin ORDER BY node_id LIMIT ?1",
+            "SELECT node_id, labels_json, tags_json, subscription_owner FROM node_admin ORDER BY node_id LIMIT ?1",
         )?;
         let rows = statement.query_map([i64::try_from(MAX_NODE_COUNT + 1).unwrap()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?;
         for row in rows {
-            let (id, labels, tags) = row?;
+            let (id, labels, tags, owner) = row?;
+            let subscription_owner = owner
+                .map(SubscriptionId::new)
+                .transpose()
+                .map_err(|_| IngressControlStoreError::InvalidState)?;
             if nodes.len() >= MAX_NODE_COUNT {
                 return Err(IngressControlStoreError::InvalidState);
             }
@@ -492,7 +509,11 @@ impl IngressControlStore {
             }
             nodes.insert(
                 NodeId::new(id).map_err(|_| IngressControlStoreError::InvalidState)?,
-                NodeAdminState { labels, tags },
+                NodeAdminState {
+                    labels,
+                    tags,
+                    subscription_owner,
+                },
             );
         }
 
@@ -971,11 +992,12 @@ fn write_inventory_changes(
             continue;
         }
         transaction.execute(
-                "INSERT INTO node_admin(node_id, labels_json, tags_json) VALUES (?1, ?2, ?3) ON CONFLICT(node_id) DO UPDATE SET labels_json=excluded.labels_json, tags_json=excluded.tags_json",
+                "INSERT INTO node_admin(node_id, labels_json, tags_json, subscription_owner) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(node_id) DO UPDATE SET labels_json=excluded.labels_json, tags_json=excluded.tags_json, subscription_owner=excluded.subscription_owner",
                 params![
                     id.as_str(),
                     serde_json::to_string(&state.labels)?,
                     serde_json::to_string(&state.tags)?,
+                    state.subscription_owner.as_ref().map(SubscriptionId::as_str),
                 ],
             )?;
     }
@@ -1219,6 +1241,49 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_DATABASE: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn legacy_node_preferences_keep_unknown_ownership_until_published() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE node_admin (node_id TEXT PRIMARY KEY, labels_json TEXT NOT NULL, tags_json TEXT NOT NULL);
+            INSERT INTO node_admin VALUES ('provider-a-chosen', '{}', '["keep"]'), ('provider-a-other', '{}', '["unrelated"]');
+        "#).unwrap();
+        let store = Arc::new(IngressControlStore::from_connection(db).unwrap());
+        let mut service = IngressControlService::open(store.clone()).unwrap();
+        let provider = subscription();
+        let chosen = NodeId::new("provider-a-chosen").unwrap();
+        let other = NodeId::new("provider-a-other").unwrap();
+        service
+            .reconcile_declarative_resources(1, [], [provider.clone()])
+            .unwrap();
+        let publication = [(chosen.clone(), provider.id.clone())];
+        store.fail_next_commit();
+        assert!(service.add_subscription_nodes(publication.clone()).is_err());
+        assert!(
+            service
+                .node_admin(&chosen)
+                .unwrap()
+                .subscription_owner
+                .is_none()
+        );
+        service.add_subscription_nodes(publication).unwrap();
+        let mut reopened = IngressControlService::open(store.clone()).unwrap();
+        let state = reopened.node_admin(&chosen).unwrap();
+        assert_eq!(state.subscription_owner, Some(provider.id));
+        assert!(state.tags.contains("keep"));
+        let before = store.audit_count().unwrap();
+        reopened.reconcile_declarative_resources(2, [], []).unwrap();
+        assert!(reopened.node_admin(&chosen).is_none());
+        assert!(
+            reopened
+                .node_admin(&other)
+                .unwrap()
+                .tags
+                .contains("unrelated")
+        );
+        assert_eq!(store.audit_count().unwrap(), before + 1);
+    }
 
     #[test]
     fn replacing_static_nodes_at_capacity_frees_only_owned_slots_after_reopen() {

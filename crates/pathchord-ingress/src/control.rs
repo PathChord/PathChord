@@ -179,6 +179,9 @@ impl NodeAdminPatch {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NodeAdminState {
+    /// Set only when a subscription publication owns the inventory slot.
+    /// Legacy and independently registered nodes have no inferred owner.
+    pub subscription_owner: Option<SubscriptionId>,
     pub labels: BTreeMap<String, String>,
     pub tags: BTreeSet<String>,
 }
@@ -1885,28 +1888,7 @@ impl IngressControlService {
         }
         let nodes = nodes.into_iter().collect::<BTreeSet<_>>();
         let checkpoint = self.durable_checkpoint();
-        // Only remove nodes that were known declarations. This also preserves
-        // dynamic node preferences in databases predating ownership tracking.
-        let retired: Vec<_> = self.declarative_nodes.difference(&nodes).cloned().collect();
-        for id in &retired {
-            self.snapshot.nodes.remove(id);
-        }
-        let mut changed = !retired.is_empty();
-        self.declarative_nodes.clone_from(&nodes);
-        for node in nodes {
-            if !self.snapshot.nodes.contains_key(&node)
-                && self.snapshot.nodes.len() >= MAX_NODE_COUNT
-            {
-                self.restore_checkpoint(checkpoint);
-                return Err(ControlError::ResourceLimit { resource: "nodes" });
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                self.snapshot.nodes.entry(node)
-            {
-                entry.insert(NodeAdminState::default());
-                changed = true;
-            }
-        }
+        let mut changed = false;
         // Remove only resources known to have originated in the declaration.
         let removed: Vec<_> = self
             .declarative_subscriptions
@@ -1994,6 +1976,37 @@ impl IngressControlService {
                     changed = true;
                 }
             }
+        }
+        // A provider removed while Ingress was offline has no worker left
+        // to drain it. Release its known inventory before checking capacity.
+        let retired: Vec<_> =
+            self.snapshot
+                .nodes
+                .iter()
+                .filter(|(id, state)| {
+                    !nodes.contains(*id)
+                        && (self.declarative_nodes.contains(*id)
+                            || state.subscription_owner.as_ref().is_some_and(|owner| {
+                                !self.snapshot.subscriptions.contains_key(owner)
+                            }))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+        for id in &retired {
+            self.snapshot.nodes.remove(id);
+        }
+        changed |= !retired.is_empty() || self.declarative_nodes != nodes;
+        self.declarative_nodes = nodes;
+        for node in &self.declarative_nodes {
+            self.snapshot
+                .nodes
+                .entry(node.clone())
+                .or_default()
+                .subscription_owner = None;
+        }
+        if self.snapshot.nodes.len() > MAX_NODE_COUNT {
+            self.restore_checkpoint(checkpoint);
+            return Err(ControlError::ResourceLimit { resource: "nodes" });
         }
         // Runtime overrides and API-only sources share the same cache root.
         if let Err(error) = validate_cache_paths(
@@ -2772,20 +2785,53 @@ impl IngressControlService {
     /// One inventory checkpoint and SQLite transaction per publication. Keep
     /// per-node audit rows and skip unchanged IDs before cloning the checkpoint.
     pub fn add_nodes(&mut self, ids: impl IntoIterator<Item = NodeId>) -> Result<(), ControlError> {
-        let added = ids
-            .into_iter()
-            .filter(|id| !self.snapshot.nodes.contains_key(id))
-            .collect::<BTreeSet<_>>();
-        if added.is_empty() {
+        self.register_nodes(ids.into_iter().map(|id| (id, None)))
+    }
+
+    pub fn add_subscription_nodes(
+        &mut self,
+        nodes: impl IntoIterator<Item = (NodeId, SubscriptionId)>,
+    ) -> Result<(), ControlError> {
+        self.register_nodes(nodes.into_iter().map(|(id, owner)| (id, Some(owner))))
+    }
+
+    fn register_nodes(
+        &mut self,
+        nodes: impl IntoIterator<Item = (NodeId, Option<SubscriptionId>)>,
+    ) -> Result<(), ControlError> {
+        let updates =
+            nodes
+                .into_iter()
+                .filter(|(id, owner)| {
+                    !self.declarative_nodes.contains(id)
+                        && self.snapshot.nodes.get(id).is_none_or(|state| {
+                            owner.is_some() && state.subscription_owner != *owner
+                        })
+                })
+                .collect::<BTreeMap<_, _>>();
+        if updates.is_empty() {
             return Ok(());
         }
-        if self.snapshot.nodes.len().saturating_add(added.len()) > MAX_NODE_COUNT {
+        let added = updates
+            .keys()
+            .filter(|id| !self.snapshot.nodes.contains_key(*id));
+        if self
+            .snapshot
+            .nodes
+            .len()
+            .saturating_add(added.clone().count())
+            > MAX_NODE_COUNT
+        {
             return Err(ControlError::ResourceLimit { resource: "nodes" });
         }
         let checkpoint = self.durable_checkpoint();
-        let audits = self.inventory_audits(&[], &added);
-        for id in added {
-            self.snapshot.nodes.insert(id, NodeAdminState::default());
+        let audits = self.inventory_audits(&[], added);
+        for (id, owner) in updates {
+            self.snapshot
+                .nodes
+                .entry(id)
+                .or_default()
+                .subscription_owner = owner;
         }
         if let Err(error) = self.persist_batch(Some(&checkpoint), &audits) {
             self.restore_checkpoint(checkpoint);

@@ -304,14 +304,28 @@ pub async fn run_ingress_service(
         adapter_registry.available_protocols(),
     );
     subscription_manager.reconcile(&effective_subscriptions);
-    set_subscription_node_inventory(&mut subscription_manager, control_snapshot.nodes.keys());
     for subscription in &effective_subscriptions {
         let id = ControlSubscriptionId::new(subscription.id.as_str())?;
+        set_subscription_node_inventory(
+            &mut subscription_manager,
+            control_service.current_snapshot(),
+            &id,
+        );
         let receipt = control_snapshot.subscriptions[&id].cache_commit();
         let loaded = subscription_manager
             .load_cache_with_commit(subscription, receipt)
             .await;
-        if let Some(code) = cache_rejection(&loaded) {
+        if matches!(
+            loaded,
+            Ok(pathchord_transit::CacheLoadOutcome::Loaded { .. })
+        ) {
+            let stale = stale_subscription_nodes(
+                control_service.current_snapshot(),
+                subscription_manager.snapshot(),
+                |owner| owner == &id,
+            );
+            control_service.remove_nodes(stale)?;
+        } else if let Some(code) = cache_rejection(&loaded) {
             control_service.set_subscription_cache_metadata(
                 &id,
                 BTreeMap::from([("cache_diagnostic".to_owned(), code.to_owned())]),
@@ -382,6 +396,7 @@ pub async fn run_ingress_service(
         platform_factories,
     )
     .await?;
+    let startup_generation = control_service.current_snapshot().generation;
     let mut dispatcher = LocalControlDispatcher::with_service(platform, control_service);
     dispatcher.set_subscription_data_plane(Arc::clone(&data_plane));
     dispatcher.set_protected_endpoints(protected_endpoints.clone());
@@ -418,7 +433,7 @@ pub async fn run_ingress_service(
         subscription_manager.snapshot(),
         &initial_adapter_diagnostics,
         &effective_subscriptions,
-        control_snapshot.generation,
+        startup_generation,
     )
     .await?;
     let web = settings.and_then(|spec| spec.web.as_ref());
@@ -848,16 +863,47 @@ async fn cancellable_ingress_work<T>(
     tokio::select! { result = work => Some(result), () = cancelled => None }
 }
 
-fn set_subscription_node_inventory<'a>(
+fn set_subscription_node_inventory(
     manager: &mut SubscriptionManager,
-    nodes: impl Iterator<Item = &'a NodeId>,
+    control: &pathchord_ingress::IngressControlSnapshot,
+    source: &ControlSubscriptionId,
 ) {
+    // The manager itself counts live and draining nodes. Reserve the other
+    // sources' slots, but let this one replace its own unrestored inventory.
     manager.set_node_inventory(
         MAX_NODE_COUNT,
-        nodes
-            .map(|id| pathchord_policy::TransitProxyId::new(id.as_str()))
+        control
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.subscription_owner.as_ref() != Some(source))
+            .map(|(id, _)| pathchord_policy::TransitProxyId::new(id.as_str()))
             .collect(),
     );
+}
+
+fn stale_subscription_nodes(
+    control: &pathchord_ingress::IngressControlSnapshot,
+    dynamic: &DynamicTransitSnapshot,
+    refreshed: impl Fn(&ControlSubscriptionId) -> bool,
+) -> Vec<NodeId> {
+    control
+        .nodes
+        .iter()
+        .filter_map(|(id, node)| {
+            let owner = node.subscription_owner.as_ref()?;
+            // Failed or missing cache reads are not an authoritative empty
+            // snapshot. Keep preferences until refresh succeeds or the source ends.
+            let retired = !control
+                .subscriptions
+                .get(owner)
+                .is_some_and(|state| state.spec.enabled);
+            ((retired || refreshed(owner))
+                && !dynamic
+                    .nodes
+                    .contains_key(&pathchord_policy::TransitProxyId::new(id.as_str())))
+            .then(|| id.clone())
+        })
+        .collect()
 }
 
 fn cache_rejection(
@@ -1262,12 +1308,13 @@ fn sync_control_nodes_locked(
         if node.state == DynamicNodeState::Draining && !control_snapshot.nodes.contains_key(&id) {
             continue;
         }
-        live.push((id, node));
+        live.push((id, source, node));
     }
-    dispatcher
-        .service_mut()
-        .add_nodes(live.iter().map(|(id, _)| id.clone()))?;
-    for (id, node) in live {
+    dispatcher.service_mut().add_subscription_nodes(
+        live.iter()
+            .map(|(id, owner, _)| (id.clone(), owner.clone())),
+    )?;
+    for (id, _, node) in live {
         let same_source =
             previous_sources.get(&id) == Some(&configured_node_identity(&node.config));
         let mut observation = previous
