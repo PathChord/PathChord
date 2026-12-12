@@ -60,6 +60,11 @@ pathchordctl config apply -f desired.yaml --dry-run
 pathchordctl config apply -f desired.yaml
 ```
 
+`config get -o name` prints `KIND/NAME` for one namespace. Reuse each selector
+with the same `-n NAMESPACE`. Combining `-A` with `-o name` fails because the
+same name can occur in multiple namespaces. Use `-A -o json` to retain namespace
+and source for each result.
+
 Use `-f -` to read standard input. Diff exits 0 for no changes, 1 for changes
 and 2 for an error. Apply replaces each named managed document in full.
 Omitted fields are removed and unrelated documents stay in place. Use

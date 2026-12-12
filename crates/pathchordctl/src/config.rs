@@ -154,7 +154,7 @@ struct Query {
     /// Namespace to inspect (defaults to default).
     #[arg(short = 'n', long)]
     namespace: Option<String>,
-    /// List every namespace.
+    /// List every namespace. Use -o json for scripts or select one namespace for -o name.
     #[arg(short = 'A', long, conflicts_with_all = ["namespace", "name"])]
     all_namespaces: bool,
 }
@@ -232,6 +232,14 @@ pub(super) async fn run(
         return Ok(false);
     }
     let role = args.role.map_or(Role::Ingress, Role::from);
+    if let ConfigCommand::Get(query) = &args.command
+        && query.all_namespaces
+        && matches!(output, Output::Name)
+    {
+        return Err(
+            "-o name omits namespaces. Select one with -n NAMESPACE or use -A -o json".into(),
+        );
+    }
     let layout = RoleLayout::current(role)?;
     let selection = SelectedSource::resolve(&layout, file, directory)?;
     if let ConfigCommand::Get(query) = &args.command {

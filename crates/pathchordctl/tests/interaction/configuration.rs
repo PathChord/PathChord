@@ -62,6 +62,14 @@ fn selects_authored_kinds_by_exact_name_alias_and_namespace() {
             .ends_with("other.yaml")
     );
     assert!(!rows.to_string().contains("secret-value"));
+    let ambiguous = config(&f, &["get", "subscription", "-A", "-o", "name"]);
+    assert!(!ambiguous.status.success() && ambiguous.stdout.is_empty());
+    let message = String::from_utf8(ambiguous.stderr).unwrap();
+    assert!(message.contains("-n NAMESPACE") && message.contains("-A -o json"));
+    assert_eq!(
+        config(&f, &["get", "subscription", "-n", "other", "-o", "name"]).stdout,
+        b"Subscription/provider\n"
+    );
     let named = config(
         &f,
         &[

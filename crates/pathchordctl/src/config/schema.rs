@@ -110,10 +110,24 @@ fn describe(schema: &Value, required: bool, field: &str) -> Value {
     // Defaults and constraints applied after deserialization.
     match field {
         "Subscription.spec.source.userAgent" => result["default"] = json!("clash.meta"),
+        "Listener.spec.authentication" => result["default"] = json!("disabled"),
         "Egress.spec" => {
             result["constraint"] = json!("Use either host and port together, or endpoints.")
         }
-        "EgressService.spec" => result["constraint"] = json!("Use bind or binds, never both."),
+        "EgressService.spec" => {
+            result["constraint"] =
+                json!("Use at most one of bind or binds. Omitting both selects 0.0.0.0:7443.")
+        }
+        "EgressService.spec.egressId" => result["default"] = json!("metadata.name"),
+        "EgressService.spec.identity"
+        | "EgressService.spec.controlSocket"
+        | "EgressService.spec.authorizationDb" => result["default"] = json!("Egress role layout"),
+        "EgressService.spec.maxWireBandwidthBps" => result["default"] = json!(1_000_000_000),
+        "EgressService.spec.maxInboundTargetConnections" => result["default"] = json!(4096),
+        "EgressService.spec.trafficMultiplierBasisPoints" => result["default"] = json!(10_000),
+        "EgressService.spec.remoteDnsOnly" | "EgressService.spec.web.protectedTransport" => {
+            result["default"] = json!(false)
+        }
         "Egress.spec.pathPool.targetUsablePaths" => result["default"] = json!("minUsablePaths + 1"),
         _ => {}
     }
@@ -179,6 +193,13 @@ mod tests {
         assert!(explain("trafficpolicy.spec.classes", Role::Ingress).is_err());
         assert!(explain("EgressService", Role::Ingress).is_err());
         assert!(explain("egressservices.spec.web.bind", Role::Egress).is_ok());
+        let egress = explain("egressservice.spec", Role::Egress).unwrap();
+        assert_eq!(egress["fields"]["egressId"]["default"], "metadata.name");
+        assert_eq!(egress["fields"]["remoteDnsOnly"]["default"], false);
+        assert_eq!(
+            explain("listener.spec.authentication", Role::Ingress).unwrap()["default"],
+            "disabled"
+        );
         assert!(explain("dnspolicies.spec.defaultRoute", Role::Ingress).is_ok());
     }
 

@@ -54,6 +54,10 @@ pathchordctl config apply -f desired.yaml --dry-run
 pathchordctl config apply -f desired.yaml
 ```
 
+`config get -o name` 输出单个命名空间内的 `KIND/NAME`，复用时请指定相同的
+`-n NAMESPACE`。不同命名空间可能有同名资源，因此不能同时使用 `-A` 和
+`-o name`。用 `-A -o json` 保留每条结果的命名空间和来源。
+
 用 `-f -` 读取标准输入。diff 无变化时退出码为 0，有变化为 1，出错为 2。
 apply 整体替换指定的受管文档，删除省略的字段，保留无关文档。局部更新请用
 `config patch`。手写资源须先显式迁移。来源过期时需要重新预览。
