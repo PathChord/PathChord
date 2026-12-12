@@ -132,7 +132,7 @@ pub enum SubscriptionError {
     StaleCandidate,
     #[error("subscription control commit failed")]
     ControlCommit,
-    #[error("subscription or derived node identity exceeds the control identifier limit")]
+    #[error("subscription or derived node identity cannot be represented by the control plane")]
     NodeIdentityLimit,
     #[error("subscription node identity conflicts with another source")]
     NodeIdentityConflict,
@@ -1163,7 +1163,7 @@ impl SubscriptionManager {
                 error: SubscriptionError::StaticSource,
             });
         }
-        if !config.id.identity().is_representable() {
+        if !pathchord_policy::valid_subscription_id(config.id.as_str()) {
             return Err(RefreshOutcome::Retained {
                 generation: self.snapshot.generation,
                 attempts: 0,
@@ -1658,7 +1658,7 @@ impl SubscriptionManager {
     ) -> Result<(), SubscriptionError> {
         // Imported IDs must be safe to register before any cache or
         // control transaction commits, including legacy snapshots.
-        if !subscription_id.identity().is_representable()
+        if !pathchord_policy::valid_subscription_id(subscription_id.as_str())
             || nodes.iter().any(|node| {
                 node.config.id.as_str().is_empty()
                     || node.config.id.as_str().len()
@@ -2476,33 +2476,39 @@ proxies:
                 max_age_seconds: 3600,
             }),
         );
-        source.id = SubscriptionId::in_namespace(&"n".repeat(240), "p");
-        let protocols = BTreeSet::from(["http".into()]);
-        let body = b"proxies: [{name: abcdefghijkl, type: http, server: localhost, port: 8080}]";
-        let nodes = normalize(&source, body, &protocols).unwrap();
-        assert!(nodes[0].config.id.as_str().len() > 255);
-        let mut manager =
-            SubscriptionManager::new(Arc::new(ScriptedFetcher::new([])), &directory, protocols);
-        // Simulate a previous version that committed an oversized derived ID.
-        let cache = manager
-            .prepare_cache(&source, &nodes)
-            .await
-            .unwrap()
-            .unwrap();
-        cache.final_file.commit().unwrap();
-        assert_eq!(
-            manager.load_cache(&source).await,
-            Err(SubscriptionError::NodeIdentityLimit)
-        );
-        assert!(matches!(
-            manager.refresh(&source).await,
-            RefreshOutcome::Retained {
-                attempts: 0,
-                error: SubscriptionError::NodeIdentityLimit,
-                ..
-            }
-        ));
-        assert!(manager.snapshot().nodes.is_empty());
+        for (id, oversized_node) in [
+            (SubscriptionId::in_namespace(&"n".repeat(240), "p"), true),
+            (SubscriptionId::new("p\nx"), false),
+        ] {
+            source.id = id;
+            let protocols = BTreeSet::from(["http".into()]);
+            let body =
+                b"proxies: [{name: abcdefghijkl, type: http, server: localhost, port: 8080}]";
+            let nodes = normalize(&source, body, &protocols).unwrap();
+            assert_eq!(nodes[0].config.id.as_str().len() > 255, oversized_node);
+            let mut manager =
+                SubscriptionManager::new(Arc::new(ScriptedFetcher::new([])), &directory, protocols);
+            // Simulate a previous version that committed an invalid owner or derived ID.
+            let cache = manager
+                .prepare_cache(&source, &nodes)
+                .await
+                .unwrap()
+                .unwrap();
+            cache.final_file.commit().unwrap();
+            assert_eq!(
+                manager.load_cache(&source).await,
+                Err(SubscriptionError::NodeIdentityLimit)
+            );
+            assert!(matches!(
+                manager.refresh(&source).await,
+                RefreshOutcome::Retained {
+                    attempts: 0,
+                    error: SubscriptionError::NodeIdentityLimit,
+                    ..
+                }
+            ));
+            assert!(manager.snapshot().nodes.is_empty());
+        }
         std::fs::remove_dir_all(directory).unwrap();
     }
 

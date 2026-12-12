@@ -310,6 +310,16 @@ pub struct SubscriptionSource {
 
 pub const DEFAULT_SUBSCRIPTION_USER_AGENT: &str = "clash.meta";
 
+/// Imported nodes expose their owner as observation metadata. The namespace
+/// must also leave enough room for every generated node name.
+#[must_use]
+pub fn valid_subscription_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= ResourceIdentity::MAX_INTERNAL_ID_BYTES
+        && !id.chars().any(char::is_control)
+        && ResourceIdentity::from_id(id).is_representable()
+}
+
 /// Keep configured User-Agent values bounded and valid as HTTP header values.
 #[must_use]
 pub fn valid_subscription_user_agent(value: &str) -> bool {
@@ -1275,6 +1285,12 @@ pub fn subscription_cache_key(path: &str) -> &std::path::Path {
 }
 
 fn validate_subscription(subscription: &SubscriptionConfig) -> Result<(), ValidationError> {
+    if !valid_subscription_id(subscription.id.as_str()) {
+        return Err(ValidationError::InvalidSubscription {
+            subscription_id: subscription.id.as_str().to_owned(),
+            reason: "subscription ID cannot be represented in node metadata",
+        });
+    }
     let parsed = url::Url::parse(&subscription.source.url).map_err(|_| {
         ValidationError::InvalidSubscription {
             subscription_id: subscription.id.as_str().to_owned(),

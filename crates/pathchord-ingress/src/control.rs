@@ -3019,7 +3019,7 @@ impl IngressControlService {
     ) -> Result<MutationReceipt, ControlError> {
         // Reserve space for imported node names just as YAML validation
         // does. Keep legacy IDs readable for listing, repair and deletion.
-        if !pathchord_policy::ResourceIdentity::from_id(spec.id.as_str()).is_representable() {
+        if !pathchord_policy::valid_subscription_id(spec.id.as_str()) {
             return Err(ControlError::InvalidIdentifier {
                 kind: "subscription",
             });
@@ -3844,9 +3844,12 @@ mod tests {
         };
         // Previously stored rows must still pass startup validation.
         assert!(spec(240).runtime_config().is_ok());
-        for size in [240, 187] {
+        let mut malformed = spec(1);
+        malformed.id = SubscriptionId::new("p\nx").unwrap();
+        assert!(malformed.runtime_config().is_ok());
+        for invalid in [spec(240), spec(187), malformed] {
             assert!(matches!(
-                service.add_subscription("operator", RequestId::new(1), 0, spec(size)),
+                service.add_subscription("operator", RequestId::new(1), 0, invalid),
                 Err(ControlError::InvalidIdentifier {
                     kind: "subscription"
                 })
