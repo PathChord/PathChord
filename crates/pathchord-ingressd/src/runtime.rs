@@ -221,8 +221,7 @@ pub async fn run_ingress_service(
     .with_source_dir(source_dir);
     let adapter_registry = Arc::new(adapter_registry);
     for proxy in &policy_config.transit_proxies {
-        let adapter = adapter_registry.build(proxy).await?;
-        adapter.prepare().await?;
+        let adapter = adapter_registry.prepare_static(proxy).await?;
         let capabilities = adapter_capabilities(adapter.as_ref(), proxy);
         data_plane
             .register_transit_adapter(

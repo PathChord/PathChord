@@ -808,12 +808,7 @@ impl IngressDataPlane {
             {
                 Arc::clone(&previous_adapters[id])
             } else {
-                let adapter = registry.build(config).await?;
-                timeout(self.path_connect_timeout, adapter.prepare())
-                    .await
-                    .map_err(|_| {
-                        TransitError::Connection("Transit adapter preparation timed out".to_owned())
-                    })??;
+                let adapter = registry.prepare_static(config).await?;
                 if previous.contains_key(id) {
                     outcome.changed.push(id.clone());
                 } else {

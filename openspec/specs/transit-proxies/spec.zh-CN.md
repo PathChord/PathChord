@@ -381,6 +381,15 @@ Transit SHALL 在准备导入节点时保留来源特有的传输选择、能力
 - **WHEN** 移除一个 provider，而另一 provider 仍有同名的长名称节点
 - **THEN** 保留的节点继续使用自己的身份，绝不继承被移除 provider 的管理员元数据
 
+### Requirement: Uniform adapter preparation deadline
+
+静态和导入的 Transit 适配器 SHALL 在同一有界时限内完成构造与就绪。
+
+#### Scenario: Static preparation exceeds its budget
+
+- **WHEN** 静态适配器未能在准备时限内完成构造
+- **THEN** 候选配置失败，原有可用配置不被替换
+
 ## Detailed contract
 
 本文档定义节点连接语义、订阅规范化、provider 展开及用量元数据。

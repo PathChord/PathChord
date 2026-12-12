@@ -1234,6 +1234,51 @@ async fn failed_static_adapter_build_keeps_generation_policy_and_all_old_adapter
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn static_credential_timeout_preserves_the_previous_generation_and_adapter() {
+    struct StalledCredentials;
+
+    #[async_trait]
+    impl TransitCredentialProvider for StalledCredentials {
+        async fn resolve(
+            &self,
+            _: &str,
+        ) -> Result<
+            Option<pathchord_transit::TransitCredential>,
+            pathchord_transit::TransitCredentialError,
+        > {
+            std::future::pending().await
+        }
+    }
+
+    let original = proxy("node", "127.0.0.1:1080".parse().unwrap());
+    let plane = plane(policy(1, vec![original.clone()]));
+    let registry = AdapterRegistry::native(Arc::new(StalledCredentials), Duration::from_secs(1));
+    let adapter = registry.build(&original).await.unwrap();
+    plane
+        .register_transit_adapter(original.id.clone(), Arc::clone(&adapter), ready_tcp_udp())
+        .await
+        .unwrap();
+    let mut changed = original.clone();
+    changed.credentials_ref = Some("delayed".into());
+    let next = policy(2, vec![changed]);
+    let result = timeout(
+        Duration::from_secs(2),
+        plane.apply_static_snapshot(&next, &registry),
+    )
+    .await
+    .expect("credential resolution must fit inside the preparation budget");
+    assert!(
+        matches!(result, Err(DataPlaneError::Transit(TransitError::Connection(reason))) if reason.contains("timed out"))
+    );
+    assert_eq!(plane.policy_generation(), 1);
+    assert_eq!(plane.transit_configs.read().await[&original.id], original);
+    assert!(Arc::ptr_eq(
+        &plane.transit_adapters.read().await[&original.id],
+        &adapter
+    ));
+}
+
 #[tokio::test]
 async fn static_reconciliation_reuses_unchanged_adapters_and_preserves_dynamic_nodes() {
     let endpoint = "127.0.0.1:12345".parse().unwrap();

@@ -390,6 +390,15 @@ Only local policy SHALL authorize direct routing. A downloaded or cached direct 
 - **WHEN** one provider is removed while another has a node with the same long display name
 - **THEN** the surviving node retains its own identity and never inherits the removed provider’s administrator metadata
 
+### Requirement: Uniform adapter preparation deadline
+
+Static and imported Transit adapter preparation SHALL include construction and readiness in the same bounded deadline.
+
+#### Scenario: Static preparation exceeds its budget
+
+- **WHEN** a static adapter cannot finish construction within its preparation deadline
+- **THEN** the candidate fails without replacing a working configuration
+
 ## Detailed contract
 
 This document defines node connection semantics, subscription normalization,

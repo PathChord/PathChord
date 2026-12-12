@@ -2748,7 +2748,7 @@ proxies:
         let pending = tokio::spawn(async move {
             let adapter = crate::adapter_registry::prepare_adapter(
                 Arc::new(tokio::sync::Semaphore::new(1)),
-                Duration::from_secs(2),
+                tokio::time::Instant::now() + Duration::from_secs(2),
                 move || Ok(adapter),
             )
             .await

@@ -6,6 +6,7 @@ use std::time::Duration;
 use pathchord_policy::TransitProxyConfig;
 use rustls::{ClientConfig, RootCertStore};
 use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
 
 use crate::{
     DirectTransitAdapter, DynamicNodeState, DynamicTransitNode, HttpConnectTransitAdapter,
@@ -126,7 +127,33 @@ where
         &self,
         config: &TransitProxyConfig,
     ) -> Result<Arc<dyn TransitAdapter>, TransitError> {
-        let credential = match config.credentials_ref.as_deref() {
+        let credential = self.resolve_credential(config).await?;
+        self.build_with_credential(config, &credential)
+    }
+
+    /// Authored nodes use one deadline from credential lookup to readiness.
+    /// They compete for the same bounded construction slots as imported nodes.
+    pub async fn prepare_static(
+        &self,
+        config: &TransitProxyConfig,
+    ) -> Result<Arc<dyn TransitAdapter>, TransitError> {
+        let deadline = Instant::now() + self.connect_timeout;
+        let credential = timeout_at(deadline, self.resolve_credential(config))
+            .await
+            .map_err(|_| preparation_timeout())??;
+        let registry = self.clone();
+        let config = config.clone();
+        prepare_adapter(Arc::clone(&self.build_slots), deadline, move || {
+            registry.build_with_credential(&config, &credential)
+        })
+        .await
+    }
+
+    async fn resolve_credential(
+        &self,
+        config: &TransitProxyConfig,
+    ) -> Result<TransitCredential, TransitError> {
+        match config.credentials_ref.as_deref() {
             Some(reference) if !reference.is_empty() => self
                 .credentials
                 .resolve(reference)
@@ -134,15 +161,12 @@ where
                 .map_err(|_| TransitError::CredentialProvider)?
                 .ok_or_else(|| TransitError::CredentialUnavailable {
                     reference: reference.to_owned(),
-                })?,
-            Some(_) => {
-                return Err(TransitError::Unsupported(
-                    "Transit credentialsRef is empty".to_owned(),
-                ));
-            }
-            None => TransitCredential::default(),
-        };
-        self.build_with_credential(config, &credential)
+                }),
+            Some(_) => Err(TransitError::Unsupported(
+                "Transit credentialsRef is empty".to_owned(),
+            )),
+            None => Ok(TransitCredential::default()),
+        }
     }
 
     pub fn build_with_credential(
@@ -402,21 +426,23 @@ where
         let node = node.clone();
         prepare_adapter(
             Arc::clone(&self.build_slots),
-            self.connect_timeout,
+            Instant::now() + self.connect_timeout,
             move || crate::tls::BATCH_ROOTS.sync_scope(roots, || registry.build_dynamic(&node)),
         )
         .await
     }
 }
 
+fn preparation_timeout() -> TransitError {
+    TransitError::Connection("Transit adapter preparation timed out".into())
+}
+
 pub(crate) async fn prepare_adapter(
     slots: Arc<Semaphore>,
-    duration: Duration,
+    deadline: Instant,
     build: impl FnOnce() -> Result<Arc<dyn TransitAdapter>, TransitError> + Send + 'static,
 ) -> Result<Arc<dyn TransitAdapter>, TransitError> {
-    let timed_out = || TransitError::Connection("Transit adapter preparation timed out".into());
-    let deadline = tokio::time::Instant::now() + duration;
-    tokio::time::timeout_at(deadline, async move {
+    timeout_at(deadline, async move {
         let permit = slots
             .acquire_owned()
             .await
@@ -425,21 +451,21 @@ pub(crate) async fn prepare_adapter(
             // A timed-out blocking call may keep running. Charge its slot
             // until the constructor returns, even if its caller was dropped.
             let _permit = permit;
-            if tokio::time::Instant::now() >= deadline {
-                return Err(timed_out());
+            if Instant::now() >= deadline {
+                return Err(preparation_timeout());
             }
             build()
         })
         .await
         .map_err(|_| TransitError::Connection("Transit adapter construction failed".into()))??;
         adapter.prepare().await?;
-        if tokio::time::Instant::now() >= deadline {
-            return Err(timed_out());
+        if Instant::now() >= deadline {
+            return Err(preparation_timeout());
         }
         Ok(adapter)
     })
     .await
-    .map_err(|_| timed_out())?
+    .map_err(|_| preparation_timeout())?
 }
 
 fn nonempty_credential(credential: &TransitCredential) -> Option<&TransitCredential> {
@@ -540,16 +566,50 @@ mod tests {
     use std::sync::Mutex;
 
     #[tokio::test(start_paused = true)]
+    async fn static_preparation_spends_one_deadline_on_credentials_and_build_slots() {
+        struct SlowCredentials(Duration);
+        #[async_trait]
+        impl TransitCredentialProvider for SlowCredentials {
+            async fn resolve(
+                &self,
+                _: &str,
+            ) -> Result<Option<TransitCredential>, crate::TransitCredentialError> {
+                tokio::time::sleep(self.0).await;
+                Ok(Some(TransitCredential::default()))
+            }
+        }
+        let budget = Duration::from_secs(2);
+        for delay in [Duration::from_secs(1), Duration::from_secs(3)] {
+            let registry = AdapterRegistry::native(Arc::new(SlowCredentials(delay)), budget);
+            let _occupied = registry
+                .build_slots
+                .acquire_many(PREPARATION_CONCURRENCY as u32)
+                .await
+                .unwrap();
+            let started = Instant::now();
+            assert!(matches!(
+                registry.prepare_static(&config("socks5")).await,
+                Err(TransitError::Connection(reason)) if reason.contains("timed out")
+            ));
+            assert!(started.elapsed() <= budget + Duration::from_millis(1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn construction_timeout_keeps_its_slot_until_the_blocking_worker_finishes() {
         let slots = Arc::new(Semaphore::new(1));
         let duration = Duration::from_secs(1);
         let (started, waiting) = tokio::sync::oneshot::channel();
         let (release, blocker) = std::sync::mpsc::channel();
-        let task = tokio::spawn(prepare_adapter(Arc::clone(&slots), duration, move || {
-            started.send(()).unwrap();
-            blocker.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(Arc::new(DirectTransitAdapter::new("late", duration)))
-        }));
+        let task = tokio::spawn(prepare_adapter(
+            Arc::clone(&slots),
+            Instant::now() + duration,
+            move || {
+                started.send(()).unwrap();
+                blocker.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(Arc::new(DirectTransitAdapter::new("late", duration)))
+            },
+        ));
         waiting.await.unwrap();
         tokio::time::advance(duration).await;
         assert!(matches!(
@@ -557,9 +617,11 @@ mod tests {
             Err(TransitError::Connection(_))
         ));
         assert_eq!(slots.available_permits(), 0);
-        let queued = tokio::spawn(prepare_adapter(Arc::clone(&slots), duration, move || {
-            Ok(Arc::new(DirectTransitAdapter::new("queued", duration)))
-        }));
+        let queued = tokio::spawn(prepare_adapter(
+            Arc::clone(&slots),
+            Instant::now() + duration,
+            move || Ok(Arc::new(DirectTransitAdapter::new("queued", duration))),
+        ));
         tokio::task::yield_now().await;
         tokio::time::advance(duration).await;
         assert!(matches!(
@@ -607,7 +669,7 @@ mod tests {
         assert!(
             prepare_adapter(
                 Arc::new(Semaphore::new(1)),
-                Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(1),
                 move || Ok(Arc::new(adapter))
             )
             .await
@@ -623,7 +685,7 @@ mod tests {
         let task = tokio::spawn(async move {
             prepare_adapter(
                 Arc::new(Semaphore::new(1)),
-                Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(2),
                 move || Ok(adapter),
             )
             .await
