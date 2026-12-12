@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-12.
+Status snapshot: 2026-12-13.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -27,6 +27,23 @@ regression repeated at 4,095 and 4,096 outstanding controls delivered `AB`
 exactly once with both Paths still live. Further tests cover a stalled local
 writer, conflicting overlaps on a different Path from the receipt, duplicate
 copies competing for credit, deferred cancellation, resets and close.
+
+The [Stream recovery change](changes/bound-stream-recovery/) bounds stalls
+by the time since the contiguous ACK prefix advanced. Timer retries back
+off with jitter and use a short-lived floor based on data ACK latency.
+A queued covering ACK can suppress a retry while ordered application still
+owns credit. Paused-time tests cover delayed, duplicate and sparse ACKs,
+expiry of the delay estimate and isolation of a stalled Stream. The Linux
+workspace run passed 1,371 tests with 115 ignored, using two test threads
+and a private mount over the running service's control socket directory.
+
+In a deployed Linux Ingress and Alpine Egress comparison targeting ten
+subscription-backed Paths, all four final downloads of the same 1,920,045,114
+byte object matched its SHA-256 without a Stream reset or client retry.
+The earlier four downloads recorded three resets. Mean observed throughput
+changed from 17.10 to 19.06 MB/s and mean Egress data retransmissions per
+download from 35,619.5 to 135.5. These sequential runs used live Transit
+nodes and do not isolate the effect of changing network conditions.
 
 Ingress matches cache receipts to the current subscription row even after
 compaction. Recreating a deleted source offline cannot restore its old nodes.

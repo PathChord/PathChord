@@ -29,6 +29,9 @@ mod control_pressure;
 mod failure_diagnostics;
 use failure_diagnostics::ResetOrigin;
 mod path_io;
+mod queued_ack;
+mod recovery;
+use recovery::{AckDelay, data_retry_delay};
 #[cfg(test)]
 mod test_path;
 #[cfg(test)]
@@ -79,7 +82,8 @@ const STREAM_FLAG_FIN: u64 = 1;
 const STREAM_FLAG_RST: u64 = 2;
 const MIN_RETRANSMISSION_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_RETRANSMISSION_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_RETRANSMISSION_ATTEMPTS: u32 = 3;
+const STREAM_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_HEARTBEAT_RETRIES: u32 = 3;
 const MAX_PENDING_CONTROL_MESSAGES: usize = 32;
 const MAX_SESSION_CONTROL_MESSAGES: usize = 4096;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
@@ -1612,6 +1616,8 @@ struct ActiveStream {
     acknowledged: Vec<AckRange>,
     pending: VecDeque<OutboundChunk>,
     retained: BTreeMap<u64, RetainedChunk>,
+    ack_progress_at: Instant,
+    ack_delay: AckDelay,
     reader_limit: watch::Sender<u64>,
     remote_receive_limit: u64,
     local_receive_limit: u64,
@@ -2969,12 +2975,28 @@ impl SessionActor {
             .take(3)
             .map(|(_, control)| control.message.message())
             .collect::<Vec<_>>();
+        // A Join can carry one opportunistic copy on a fresh transport.
+        // Back off from the minimum delay because the joining Path has no
+        // RTT sample. This copy never changes the original Path's retry timer.
+        let hints = self.queued_ack_ranges();
         let data = self.streams.iter().find_map(|(stream_id, stream)| {
             let emitted = stream.emitted.lock().ok()?;
             stream.retained.iter().find_map(|(offset, retained)| {
                 if retained.data.is_empty()
-                    || retained.attempts >= MAX_RETRANSMISSION_ATTEMPTS
-                    || retained.last_sent_at.elapsed() < MIN_RETRANSMISSION_TIMEOUT
+                    || stream.ack_progress_at.elapsed() >= STREAM_ACK_TIMEOUT
+                    || retained.last_sent_at.elapsed()
+                        < data_retry_delay(
+                            MIN_RETRANSMISSION_TIMEOUT.as_millis() as u64,
+                            retained.attempts,
+                            *offset,
+                        )
+                    || hints.get(stream_id).is_some_and(|ranges| {
+                        queued_ack::covers(
+                            ranges,
+                            *offset,
+                            *offset + retained.data.len() as u64 - 1,
+                        )
+                    })
                     || !Self::ack_range_is_emitted(
                         &emitted,
                         AckRange {
@@ -3003,6 +3025,15 @@ impl SessionActor {
         let mut exhausted = Vec::new();
         let multiple_paths = self.path_io.len() > 1;
         for (stream_id, stream) in &mut self.streams {
+            // The deadline belongs to the oldest unresolved gap. Neither
+            // local queue pressure nor speculative ACK hints can renew it.
+            if let Some((&offset, _)) = stream.retained.first_key_value()
+                && now.duration_since(stream.ack_progress_at) >= STREAM_ACK_TIMEOUT
+            {
+                exhausted.push((*stream_id, offset));
+                continue;
+            }
+            let floor_ms = stream.ack_delay.floor_ms(now);
             for (offset, retained) in &mut stream.retained {
                 if let Some(seq) = retained.queued_seq
                     && let Some(io) = self.path_io.get(&retained.last_path)
@@ -3021,35 +3052,49 @@ impl SessionActor {
                     MIN_RETRANSMISSION_TIMEOUT.as_millis() as u64,
                     MAX_RETRANSMISSION_TIMEOUT.as_millis() as u64,
                 )?;
-                if now.duration_since(retained.last_sent_at) >= Duration::from_millis(timeout_ms) {
-                    if retained.attempts >= MAX_RETRANSMISSION_ATTEMPTS {
-                        // Retained chunks are ordered by offset within each Stream.
-                        if exhausted.last().is_none_or(|(id, _, _)| id != stream_id) {
-                            exhausted.push((*stream_id, *offset, timeout_ms));
-                        }
-                    } else {
-                        due.push((
-                            *stream_id,
-                            *offset,
-                            retained.last_path,
-                            stream.eligible_paths.clone(),
-                        ));
-                    }
+                if now.duration_since(retained.last_sent_at)
+                    >= data_retry_delay(timeout_ms.max(floor_ms), retained.attempts, *offset)
+                {
+                    due.push((
+                        *stream_id,
+                        *offset,
+                        retained.last_path,
+                        stream.eligible_paths.clone(),
+                    ));
                 }
             }
         }
-        exhausted.sort_unstable_by_key(|(id, _, _)| *id);
-        for (stream_id, offset, timeout_ms) in exhausted {
-            self.log_exhausted_range(stream_id, offset, timeout_ms, now);
+        exhausted.sort_unstable();
+        for (stream_id, offset) in exhausted {
+            self.log_exhausted_range(
+                stream_id,
+                offset,
+                STREAM_ACK_TIMEOUT.as_millis() as u64,
+                now,
+            );
             self.reset_stream(
                 stream_id,
                 true,
-                b"retransmission retry limit exceeded".to_vec(),
+                b"Stream acknowledgment progress timeout".to_vec(),
             )
             .await?;
         }
+        let hints = if due.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.queued_ack_ranges()
+        };
         for (stream_id, offset, last_path, eligible) in due {
-            if !self.streams.contains_key(&stream_id) {
+            let Some(chunk) = self
+                .streams
+                .get(&stream_id)
+                .and_then(|stream| stream.retained.get(&offset))
+            else {
+                continue;
+            };
+            if hints.get(&stream_id).is_some_and(|ranges| {
+                queued_ack::covers(ranges, offset, offset + chunk.data.len() as u64 - 1)
+            }) {
                 continue;
             }
             let excluded = (self.multipath.ready_path_count() > 1).then_some(last_path);
@@ -3240,7 +3285,7 @@ impl SessionActor {
                 && !health
                     .sender
                     .pending()
-                    .any(|(_, probe)| probe.attempts < MAX_RETRANSMISSION_ATTEMPTS)
+                    .any(|(_, probe)| probe.attempts < MAX_HEARTBEAT_RETRIES)
             {
                 let sequence = health.sender.enqueue(PendingHeartbeat {
                     first_sent_at: now,
@@ -3260,7 +3305,7 @@ impl SessionActor {
                 if now.duration_since(pending.last_sent_at) < CONTROL_RETRANSMISSION_TIMEOUT {
                     continue;
                 }
-                if pending.attempts >= MAX_RETRANSMISSION_ATTEMPTS {
+                if pending.attempts >= MAX_HEARTBEAT_RETRIES {
                     continue;
                 }
                 pending.attempts += 1;
@@ -4429,6 +4474,8 @@ impl SessionActor {
                 acknowledged: Vec::new(),
                 pending: VecDeque::new(),
                 retained: BTreeMap::new(),
+                ack_progress_at: Instant::now(),
+                ack_delay: AckDelay::default(),
                 remote_receive_limit,
                 reader_limit,
                 local_receive_limit: self.limits.max_stream_reordering() as u64,
@@ -4652,6 +4699,9 @@ impl SessionActor {
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             let chunk = stream.pending.pop_front().expect("selected Stream data");
             stream.charged_bytes += length as u64;
+            if stream.retained.is_empty() {
+                stream.ack_progress_at = Instant::now();
+            }
             stream.retained.insert(
                 chunk.offset,
                 RetainedChunk {
@@ -5195,7 +5245,12 @@ impl SessionActor {
                 .retired
                 .apply_late_ack(&ack, &mut self.session_sent_total);
         };
+        let now = Instant::now();
+        let previous = stream.ack_prefix();
         let acked = merge_acks(&mut stream.acknowledged, &ack.ranges);
+        if stream.ack_prefix() > previous {
+            stream.ack_progress_at = now;
+        }
         stream.update_reader_limit(self.limits);
         // Both retention stores must retire a chunk even when its ACK was
         // split across several frames.
@@ -5205,6 +5260,11 @@ impl SessionActor {
                 r.start <= *offset && r.end >= *offset + chunk.data.len() as u64 - 1
             });
             if complete {
+                if chunk.attempts == 0 {
+                    stream
+                        .ack_delay
+                        .observe(now, now.duration_since(chunk.last_sent_at));
+                }
                 self.multipath.forget_retained(ack.stream_id, *offset);
             }
             !complete
@@ -6401,6 +6461,8 @@ async fn stream_read_loop(
 #[cfg(test)]
 #[path = "runtime_alignment_tests.rs"]
 mod alignment_tests;
+#[cfg(test)]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7851,7 +7913,7 @@ mod tests {
             .acquire_many_owned(actor.buffer_limit as u32)
             .await
             .unwrap();
-        for _ in 0..=MAX_RETRANSMISSION_ATTEMPTS {
+        for _ in 0..4 {
             tokio::time::advance(MAX_RETRANSMISSION_TIMEOUT).await;
             actor.handle_retransmission_timeouts().await.unwrap();
             assert_eq!(actor.streams[&id].retained[&0].attempts, 0);

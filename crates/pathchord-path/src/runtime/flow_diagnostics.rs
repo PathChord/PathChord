@@ -66,6 +66,7 @@ impl SessionActor {
                 serde_json::json!({
                     "session_id":self.session_id.to_string(), "stream_id":id.to_string(),
                     "sent_bytes":stream.next_send_offset, "delivered_bytes":stream.receive.next_offset(),
+                    "ack_delay_floor_ms":stream.ack_delay.floor_ms(now),
                     "ack_prefix":ack_prefix, "ack_ranges":stream.acknowledged.len(),
                     "window_limit":stream.remote_receive_limit, "dispatch_limit":dispatch_limit,
                     "reorder_bytes":buffered, "peak_reorder_bytes":peak,

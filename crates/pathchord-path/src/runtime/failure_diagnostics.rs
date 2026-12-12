@@ -2,7 +2,7 @@
 //! can contain private data and must never be formatted into diagnostic logs.
 
 use super::{DiagnosticLevel, ErrorClass, PathId, SessionActor, SessionRuntimeError, StreamId};
-use super::{FrameType, Instant, Message, ProtocolLimits, SessionControl, SessionControlEntry};
+use super::{Instant, ProtocolLimits, SessionControl, SessionControlEntry, queued_ack};
 use crate::TlsRecordStreamError;
 use std::io::ErrorKind;
 
@@ -42,6 +42,7 @@ fn reset_reason(reason: &[u8]) -> &'static str {
     match reason {
         b"no eligible Path remains for this Stream" => "no_eligible_path",
         b"retransmission retry limit exceeded" => "retransmission_limit",
+        b"Stream acknowledgment progress timeout" => "stream_ack_timeout",
         b"peer reset Stream" => "reset_flag",
         b"unknown Stream" => "unknown_stream",
         b"data exceeds the final Stream offset" => "data_past_fin",
@@ -67,8 +68,8 @@ pub(super) enum ResetOrigin {
     },
 }
 
-// Only decode queued ACKs on the terminal failure path. Matching a whole
-// chunk in a single ACK proves receipt, while no match is inconclusive.
+// Preserve the sequence of one covering ACK for diagnosis. Adjacent
+// partial ACKs may also cover the chunk without a single matching control.
 fn acknowledges(
     control: &SessionControl,
     limits: ProtocolLimits,
@@ -76,10 +77,9 @@ fn acknowledges(
     start: u64,
     end: u64,
 ) -> bool {
-    control.frame_type == FrameType::StreamAck
-        && matches!(Message::decode(control.frame_type, &control.payload, limits),
-            Ok(Message::StreamAck(ack)) if ack.stream_id == id &&
-            ack.ranges.iter().any(|r| r.start <= start && r.end >= end))
+    queued_ack::decode(control, limits).is_some_and(|ack| {
+        ack.stream_id == id && ack.ranges.iter().any(|r| r.start <= start && r.end >= end)
+    })
 }
 
 impl SessionActor {
@@ -93,7 +93,10 @@ impl SessionActor {
         let Some(diag) = &self.diagnostics else {
             return;
         };
-        let Some(chunk) = self.streams.get(&id).and_then(|s| s.retained.get(&offset)) else {
+        let Some(stream) = self.streams.get(&id) else {
+            return;
+        };
+        let Some(chunk) = stream.retained.get(&offset) else {
             return;
         };
         diag.history.log(DiagnosticLevel::Warn, "retransmission_exhausted", || {
@@ -106,7 +109,9 @@ impl SessionActor {
                 "session_id":self.session_id.to_string(),"stream_id":id.to_string(),
                 "path_id":chunk.last_path.to_string(),"offset":offset,"end_inclusive":end,
                 "attempts":chunk.attempts,"timeout_ms":timeout_ms,
-                "elapsed_ms":now.saturating_duration_since(chunk.last_sent_at).as_millis() as u64,
+                "elapsed_ms":now.saturating_duration_since(stream.ack_progress_at).as_millis() as u64,
+                "last_attempt_elapsed_ms":now.saturating_duration_since(chunk.last_sent_at).as_millis() as u64,
+                "ack_prefix":stream.ack_prefix(),
                 "next_control":self.next_session_control,"queued_controls":self.queued_session_controls.len(),
                 "queued_covering_ack":queued_ack,
             })
@@ -170,6 +175,7 @@ impl SessionActor {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{FrameType, Message};
     use super::*;
     #[test]
     fn queued_ack_must_cover_the_entire_chunk_on_the_same_stream() {
@@ -200,6 +206,10 @@ mod tests {
     }
     #[test]
     fn reset_labels_never_include_peer_text() {
+        assert_eq!(
+            reset_reason(b"Stream acknowledgment progress timeout"),
+            "stream_ack_timeout"
+        );
         assert_eq!(
             reset_reason(b"retransmission retry limit exceeded"),
             "retransmission_limit"
