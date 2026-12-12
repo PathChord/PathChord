@@ -25,6 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
+mod control_pressure;
 mod path_io;
 #[cfg(test)]
 mod test_path;
@@ -62,6 +63,9 @@ const MAX_DEMAND_KEYS: usize = crate::multipath::MAX_DEMAND_KEYS;
 const COMMAND_QUEUE_CAPACITY: usize = 64;
 const FRAME_QUEUE_CAPACITY: usize = 64;
 const RESERVED_PATH_CONTROL_SLOTS: usize = 4;
+// Required Session control retries must leave room for Path-local health
+// and cumulative receipts, even with a single-thread runtime.
+const RESERVED_PATH_HEALTH_SLOTS: usize = 2;
 const MAX_READER_EVENTS_PER_TURN: usize = 16;
 const STREAM_EVENT_QUEUE_CAPACITY: usize = 256;
 const STREAM_COMMAND_QUEUE_CAPACITY: usize = 64;
@@ -1639,6 +1643,7 @@ struct SessionActor {
     control_acked: u64,
     control_retransmissions: u64,
     session_control_sender: ControlSender<PendingSessionControl>,
+    pressure: control_pressure::ControlPressure,
     next_session_control: u64,
     queued_session_controls: BTreeMap<u64, (BTreeSet<PathId>, SessionControlEntry)>,
     active_control_eligible: Option<Option<BTreeMap<PathId, u32>>>,
@@ -1793,6 +1798,7 @@ impl SessionActor {
             control_acked: 0,
             control_retransmissions: 0,
             session_control_sender: ControlSender::new(MAX_SESSION_CONTROL_MESSAGES)?,
+            pressure: control_pressure::ControlPressure::default(),
             next_session_control: 0,
             queued_session_controls: BTreeMap::new(),
             active_control_eligible: None,
@@ -2040,6 +2046,9 @@ impl SessionActor {
                 }
                 _ = retransmission_tick.tick() => {
                     self.writer_backpressured = false;
+                    if self.handle_path_health().await? {
+                        return Err(SessionRuntimeError::PathClosed);
+                    }
                     if let Err(error) = self.retry_session_controls().await {
                         self.handle_runtime_error(error, None).await?;
                     }
@@ -2047,9 +2056,6 @@ impl SessionActor {
                         self.handle_runtime_error(error, None).await?;
                     }
                     self.udp.reap_abandoned();
-                    if self.handle_path_health().await? {
-                        return Err(SessionRuntimeError::PathClosed);
-                    }
                 }
             }
             for _ in 0..STREAM_EVENT_QUEUE_CAPACITY {
@@ -2147,6 +2153,14 @@ impl SessionActor {
             }
             IngressCommand::OpenUdp { reply, .. } if self.is_closing() => {
                 let _ = reply.send(Err(OpenUdpError::SessionClosed));
+                Ok(false)
+            }
+            IngressCommand::OpenTcp { reply, .. } if !self.has_control_slot() => {
+                let _ = reply.send(Err(OpenStreamError::ResourceLimit));
+                Ok(false)
+            }
+            IngressCommand::OpenUdp { reply, .. } if !self.has_control_slot() => {
+                let _ = reply.send(Err(OpenUdpError::ResourceLimit));
                 Ok(false)
             }
             IngressCommand::SendUdp { reply, .. } if self.is_closing() => {
@@ -3433,17 +3447,11 @@ impl SessionActor {
                     .await
             }
             Message::SessionControlAck(ack) => {
-                if ack.highest_contiguous >= self.session_control_sender.next_sequence()
-                    || ack
-                        .ranges
-                        .iter()
-                        .any(|range| range.end >= self.session_control_sender.next_sequence())
-                {
+                if ack.highest_contiguous >= self.session_control_sender.next_sequence() {
                     return Err(SessionRuntimeError::InvalidRuntimeLimit);
                 }
                 for (sequence, control) in self.session_control_sender.pending() {
-                    if (sequence <= ack.highest_contiguous
-                        || ack.ranges.iter().any(|range| range.contains(sequence)))
+                    if sequence <= ack.highest_contiguous
                         && !*control
                             .emitted
                             .lock()
@@ -3453,20 +3461,20 @@ impl SessionActor {
                     }
                 }
                 self.retired.confirm_controls(
-                    &ack,
+                    ack.highest_contiguous,
                     self.next_session_control,
                     &mut self.session_sent_total,
                 )?;
                 let acknowledged = self
                     .session_control_sender
-                    .acknowledge(ack.highest_contiguous, &ack.ranges);
+                    .acknowledge(ack.highest_contiguous, &[]);
                 self.control_acked = self.control_acked.saturating_add(acknowledged as u64);
-                Ok(self.local_close_sequence.is_some_and(|sequence| {
-                    !self
-                        .session_control_sender
-                        .pending()
-                        .any(|(pending, _)| pending == sequence)
-                }))
+                if acknowledged != 0 {
+                    self.resume_after_receipt().await?;
+                }
+                Ok(self
+                    .local_close_sequence
+                    .is_some_and(|sequence| sequence <= ack.highest_contiguous))
             }
             other if other.frame_type().is_session_control() => {
                 Err(SessionRuntimeError::UnexpectedFrame(other.frame_type()))
@@ -3487,6 +3495,14 @@ impl SessionActor {
         if !control.eligible_paths.is_empty() && !flow_open {
             return Err(SessionRuntimeError::InvalidRuntimeLimit);
         }
+        if flow_open
+            && control.sequence >= self.next_session_control
+            && !self.pressure.accepts_open()
+        {
+            // Leave this sequence unapplied. The peer retries it after the
+            // current reply backlog drains. Receipts and heartbeat still run.
+            return Ok(false);
+        }
         self.queue_session_control(path_id, SessionControlEntry::Control(control))
             .await
     }
@@ -3506,6 +3522,7 @@ impl SessionActor {
                     );
                     if matches!(self.role, ActorRole::Egress { .. })
                         && flow_open
+                        && self.pressure.accepts_open()
                         && !control.eligible_paths.is_empty()
                     {
                         let inner = Message::decode(
@@ -3554,6 +3571,17 @@ impl SessionActor {
             .queued_session_controls
             .remove(&self.next_session_control)
         {
+            // Out-of-order opens may have arrived before admission paused.
+            // Leave the prefix unchanged until a retry can be applied. Other
+            // ordered controls still advance when no earlier open blocks them.
+            if !self.pressure.accepts_open()
+                && matches!(&entry, SessionControlEntry::Control(control)
+                    if matches!(control.frame_type, FrameType::StreamOpen | FrameType::UdpOpen))
+            {
+                self.queued_session_controls
+                    .insert(self.next_session_control, (paths, entry));
+                break;
+            }
             let path = *paths.first().expect("a received control has a Path");
             let close = match entry {
                 SessionControlEntry::Cancel(cancel) => {
@@ -3643,7 +3671,9 @@ impl SessionActor {
         &mut self,
         control: &SessionControl,
     ) -> Result<(), SessionRuntimeError> {
-        if !matches!(self.role, ActorRole::Egress { .. }) {
+        if !matches!(self.role, ActorRole::Egress { .. })
+            || control.frame_type != FrameType::StreamOpen
+        {
             return Ok(());
         }
         let message = Message::decode(control.frame_type, &control.payload, self.receive_limits)?;
@@ -3672,6 +3702,9 @@ impl SessionActor {
         path_id: PathId,
         control: &SessionControl,
     ) -> Result<(), SessionRuntimeError> {
+        if control.frame_type != FrameType::StreamOpen {
+            return Ok(());
+        }
         let message = Message::decode(control.frame_type, &control.payload, self.receive_limits)?;
         let request = match &message {
             Message::StreamOpen(open) => Some((open, None)),
@@ -4256,6 +4289,7 @@ impl SessionActor {
                     .checked_add(bytes as u64)
                     .filter(|limit| *limit <= MAX_VARINT)
                     .ok_or(SessionRuntimeError::InvalidRuntimeLimit)?;
+                self.resume_held_data().await?;
                 self.send_window(stream_id).await?;
             }
             StreamEvent::Finished { stream_id } => {
@@ -4459,33 +4493,6 @@ impl SessionActor {
         Ok(())
     }
 
-    /// Replace inaccessible controls with an opaque, sequenced cancellation.
-    /// No target, credentials, or business bytes cross another flow's Path.
-    fn cancel_pending_flow_controls(
-        &mut self,
-        flow: SessionControlFlow,
-    ) -> Result<bool, SessionRuntimeError> {
-        let mut replaced = false;
-        for (sequence, pending) in self.session_control_sender.pending_mut() {
-            match &pending.message {
-                SessionControlEntry::Control(control)
-                    if session_control_flow(control, self.limits)? == Some(flow) =>
-                {
-                    pending.message =
-                        SessionControlEntry::Cancel(SessionControlCancel { sequence, flow });
-                    pending.eligible_paths = None;
-                    pending.last_sent_at = Instant::now()
-                        .checked_sub(MIN_RETRANSMISSION_TIMEOUT)
-                        .unwrap_or_else(Instant::now);
-                    replaced = true;
-                }
-                SessionControlEntry::Cancel(cancel) if cancel.flow == flow => replaced = true,
-                _ => {}
-            }
-        }
-        Ok(replaced)
-    }
-
     async fn cancel_flow_local(
         &mut self,
         flow: SessionControlFlow,
@@ -4550,15 +4557,6 @@ impl SessionActor {
         }
         self.udp.collect_unroutable(unavailable, &mut flows);
         for flow in flows {
-            let replaced = self.cancel_pending_flow_controls(flow)?;
-            // A sender retains every Session control until its ACK, and an ACK
-            // means the peer has applied it. Therefore a flow with no pending
-            // opening control is already known remotely; creating a fresh
-            // cancel sequence here would introduce a strict-sequence hole if
-            // the old operation had only been observed through a stale view.
-            // Clean the local flow and let its normal RST/close control (if
-            // any) carry the peer-side cleanup.
-            let _ = replaced;
             self.cancel_flow_local(flow).await?;
         }
         Ok(())
@@ -4679,7 +4677,7 @@ impl SessionActor {
             })
             .collect();
         for id in finished {
-            let sequence = self.session_control_sender.next_sequence();
+            let sequence = self.next_outgoing_control();
             self.send_stream_message(
                 id,
                 Message::StreamFin(StreamFin {
@@ -4706,9 +4704,8 @@ impl SessionActor {
         for id in complete {
             self.observe_closed(id, "finished", StreamState::Closed);
             if let Some(stream) = self.streams.remove(&id) {
-                let wait_for = stream
-                    .fin_sequence
-                    .filter(|&seq| self.session_control_sender.get_pending(seq).is_some());
+                self.released_session_credit |= self.pressure.retire(id);
+                let wait_for = stream.fin_sequence.filter(|&seq| self.control_pending(seq));
                 self.retired.retire(
                     id,
                     stream.emitted,
@@ -4749,6 +4746,12 @@ impl SessionActor {
                 )
                 .await?;
             }
+            return Ok(());
+        }
+        // Only consume receive offsets when the ACK can be retained in the
+        // active control window. No other task allocates a sequence here.
+        if self.receiver_blocked(data.stream_id) {
+            self.hold_data(path_id, data);
             return Ok(());
         }
         let Some(stream) = self.streams.get_mut(&data.stream_id) else {
@@ -4840,6 +4843,10 @@ impl SessionActor {
         } else {
             match Arc::clone(&self.inbound_budget).try_acquire_many_owned(new_bytes as u32) {
                 Ok(permit) => Some(permit),
+                // Held frames have a byte reservation but may overlap
+                // previously received data. Do not reset an unrelated Stream
+                // within its advertised credit. Keep this range unacknowledged.
+                Err(_) if self.pressure.has_held_data() => return Ok(()),
                 Err(_) => {
                     self.reset_stream(
                         data.stream_id,
@@ -4884,6 +4891,15 @@ impl SessionActor {
         self.session_received_total += new_bytes as u64;
         self.bytes_received += new_bytes as u64;
         self.record_demand(demand_key, new_bytes as u64);
+        // Transfer ownership before any fallible control write. ACK still
+        // precedes a writer-stall RST so the peer can reconcile credit.
+        let stalled = !delivered.is_empty()
+            && commands
+                .try_send(StreamIoCommand::Data {
+                    bytes: delivered,
+                    permits,
+                })
+                .is_err();
         self.send_stream_message(
             data.stream_id,
             Message::StreamAck(StreamAck {
@@ -4895,15 +4911,7 @@ impl SessionActor {
             }),
         )
         .await?;
-        if delivered.is_empty() {
-            drop(permits);
-        } else if commands
-            .try_send(StreamIoCommand::Data {
-                bytes: delivered,
-                permits,
-            })
-            .is_err()
-        {
+        if stalled {
             self.reset_stream(
                 data.stream_id,
                 true,
@@ -5110,7 +5118,7 @@ impl SessionActor {
             "reset"
         };
         self.observe_closed(stream_id, close_reason, StreamState::Reset);
-        let sequence = self.session_control_sender.next_sequence();
+        let sequence = self.next_outgoing_control();
         if notify_peer {
             self.send_stream_message(
                 stream_id,
@@ -5125,10 +5133,7 @@ impl SessionActor {
         if let Some(pending) = self.pending_ingress.remove(&stream_id) {
             let _ = pending.reply.send(Err(OpenStreamError::SessionClosed));
         }
-        let wait_for = self
-            .session_control_sender
-            .get_pending(sequence)
-            .map(|_| sequence);
+        let wait_for = self.control_pending(sequence).then_some(sequence);
         self.discard_stream_io(stream_id, wait_for).await?;
         self.remove_egress_request_for_stream(stream_id);
         Ok(())
@@ -5140,6 +5145,7 @@ impl SessionActor {
         wait_for: Option<u64>,
     ) -> Result<(), SessionRuntimeError> {
         self.multipath.discard_stream(stream_id);
+        self.released_session_credit |= self.pressure.retire(stream_id);
         if let Some(stream) = self.streams.remove(&stream_id) {
             if let Some(reset) = &stream.ingress_reset {
                 reset.store(true, AtomicOrdering::Release);
@@ -5181,6 +5187,10 @@ impl SessionActor {
         let Some(stream) = self.streams.get(&stream_id) else {
             return Ok(());
         };
+        if !self.has_control_slot() {
+            self.pressure.wait_for_window(stream_id);
+            return Ok(());
+        }
         self.send_stream_message(
             stream_id,
             Message::StreamWindow(StreamWindow {
@@ -5291,7 +5301,7 @@ impl SessionActor {
             return Ok(());
         }
         let closing = matches!(message, Message::SessionClose(_));
-        let sequence = self.session_control_sender.next_sequence();
+        let sequence = self.next_outgoing_control();
         let control = SessionControl {
             sequence,
             depends_on: sequence.checked_sub(1),
@@ -5304,29 +5314,10 @@ impl SessionActor {
         };
         // Check the outer bound before consuming a sequence number.
         Message::SessionControl(control.clone()).encode(self.limits)?;
-        let actual = self.session_control_sender.enqueue(PendingSessionControl {
-            emitted: Arc::default(),
-            retry_round: 0,
-            message: SessionControlEntry::Control(control.clone()),
-            eligible_paths: None,
-            last_sent_at: Instant::now(),
-        })?;
-        debug_assert_eq!(actual, sequence);
+        self.queue_outgoing_control(SessionControlEntry::Control(control))
+            .await?;
         if closing {
             self.local_close_sequence = Some(sequence);
-        }
-        if let Err(error) = self
-            .send_control_copies(Message::SessionControl(control), None, 0)
-            .await
-        {
-            if !matches!(
-                error,
-                SessionRuntimeError::PathClosed
-                    | SessionRuntimeError::Multipath(MultipathError::NoSchedulablePath)
-            ) {
-                return Err(error);
-            }
-            self.cancel_unroutable_flows().await?;
         }
         Ok(())
     }
@@ -5455,6 +5446,13 @@ impl SessionActor {
             _ => None,
         };
         let business_charge = data_bytes.map(|size| size.max(1));
+        if matches!(
+            &message,
+            Message::SessionControl(_) | Message::SessionControlCancel(_)
+        ) && sender.capacity() <= RESERVED_PATH_HEALTH_SLOTS
+        {
+            return Err(SessionRuntimeError::WireBudgetExhausted);
+        }
         // Even an empty datagram uses a business slot and one byte of credit.
         if let Some(bytes) = business_charge
             && (sender.capacity() <= RESERVED_PATH_CONTROL_SLOTS

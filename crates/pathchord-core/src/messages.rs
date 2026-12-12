@@ -450,7 +450,9 @@ impl Message {
                 Self::SessionControl(SessionControl::decode(&mut reader, limits)?)
             }
             FrameType::SessionControlAck => {
-                Self::SessionControlAck(ControlAck::decode(&mut reader)?)
+                let ack = ControlAck::decode(&mut reader)?;
+                ack.validate_session_prefix()?;
+                Self::SessionControlAck(ack)
             }
             FrameType::SessionControlCancel => {
                 Self::SessionControlCancel(SessionControlCancel::decode(&mut reader)?)
@@ -506,7 +508,10 @@ impl Message {
     ) -> Result<(), MessageCodecError> {
         match self {
             Self::SessionControl(value) => value.encode(output, limits),
-            Self::SessionControlAck(value) => value.encode(output),
+            Self::SessionControlAck(value) => {
+                value.validate_session_prefix()?;
+                value.encode(output)
+            }
             Self::SessionControlCancel(value) => value.encode(output),
             Self::PathReadyCapabilities(value) => value.encode(output, limits),
             Self::PathHello(value) => value.encode(output),
@@ -973,6 +978,19 @@ macro_rules! impl_simple_codec {
             fn decode($reader: &mut Reader<'_>) -> Result<Self, MessageCodecError> $decode
         }
     };
+}
+
+impl ControlAck {
+    // Retirement and credit release depend on confirmation of ordered
+    // application. Only Path-local heartbeat ACKs can carry selective ranges.
+    fn validate_session_prefix(&self) -> Result<(), MessageCodecError> {
+        if !self.ranges.is_empty() {
+            return Err(MessageCodecError::InvalidField {
+                field: "session_ack_ranges",
+            });
+        }
+        Ok(())
+    }
 }
 
 impl PathHello {
@@ -2150,6 +2168,23 @@ mod tests {
         ] {
             assert!(bad.validate().is_err());
         }
+    }
+
+    #[test]
+    fn selective_acknowledgements_are_path_local() {
+        let limits = ProtocolLimits::default();
+        let ack = ControlAck {
+            highest_contiguous: 3,
+            ranges: vec![AckRange { start: 5, end: 6 }],
+        };
+        let heartbeat = Message::ControlAck(ack.clone());
+        let encoded = heartbeat.encode(limits).unwrap();
+        assert_eq!(
+            Message::decode(FrameType::ControlAck, &encoded, limits).unwrap(),
+            heartbeat
+        );
+        assert!(Message::SessionControlAck(ack).encode(limits).is_err());
+        assert!(Message::decode(FrameType::SessionControlAck, &encoded, limits).is_err());
     }
 
     #[test]

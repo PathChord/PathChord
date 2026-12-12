@@ -183,6 +183,15 @@ Egress SHALL 等待 Ingress 确认 Stream 打开后再发送下行业务字节�
 - **WHEN** 大量 TCP Stream 结束时仍有活动 Stream 或 UDP Association
 - **THEN** 已结束的 Stream 累计数量本身不会阻止新的 TCP 或 UDP 准入
 
+### Requirement: Reliable delivery under control pressure
+
+接收端 SHALL 保留已接收的每个 TCP 字节，直至交付本地或显式报告 Stream 失败，控制窗口满时也不例外。
+
+#### Scenario: A control receipt is delayed
+
+- **WHEN** Stream ACK 发送方没有空闲控制槽位
+- **THEN** 接收端采用有界背压或保留待交付数据，并在容量恢复后恰好交付一次
+
 ## Detailed contract
 
 [线协议](../wire-profile/spec.zh-CN.md)定义可靠有序载体上 TLS 1.3 的成帧、准入与互操作规则。
@@ -283,7 +292,7 @@ SESSION_CLOSE
 
 控制流量拥有预留容量。一个 Session 至少需要一条活跃 Path；最后一条 Path 丢失时，Session 终止。状态报告和心跳使用各自的 Path 本地序列。Session 控制消息使用 Session 范围的控制序列号抑制重复，并 MAY 携带依赖序列号。控制和数据交换使用可用且符合策略的 Path。
 
-当剩余 Session allowance 允许时，Session 控制消息可以在当前多条可用且符合条件的 Path 上复制；必要控制和普通重传优先于可选副本。接收方对每个 `control_seqno` 最多应用一次。`SESSION_CONTROL_ACK` 报告已应用的最高连续序列号以及 OPTIONAL 的选择性范围。发送方保留未确认的 Session 控制消息，并持续重传，直至消息得到确认或 Session transport 关闭。`CONTROL_ACK` 用于确认 Path 本地心跳。
+当剩余 Session allowance 允许时，Session 控制消息可以在当前多条可用且符合条件的 Path 上复制；必要控制和普通重传优先于可选副本。接收方对每个 `control_seqno` 最多应用一次。`SESSION_CONTROL_ACK` 报告已应用的最高连续序列号，不携带选择性范围。发送方保留未确认的 Session 控制消息，并持续重传，直至消息得到确认或 Session transport 关闭。`CONTROL_ACK` 用于确认 Path 本地心跳。
 
 所有存活业务 flow 共享 Egress Session Path 池。`SESSION_CONTROL_CANCEL` 仍是本地取消或超时的通用 flow 清理操作，只使用不透明 flow ID 推进或替换控制序号，不携带目标或业务 payload。它不恢复私有 flow Path 子集，也不将已准入 flow 迁移到另一个 Egress。
 
@@ -301,6 +310,10 @@ REQUIRED 的语义：
 - 对未确认数据进行跨 Path 重传；重传 MAY 使用任何当前符合要求的 Path，并且在可选复制耗尽后仍可用；
 - 有界重排缓冲区；
 - 使用背压，而不是静默丢弃 TCP 字节。
+
+出站控制窗口耗尽时，接收方 MUST NOT 关闭健康的 Path 或阻塞 `SESSION_CONTROL_ACK` 的处理。
+在推进接收偏移量前，接收方 MUST 确保已接收的字节有界保存，直至交付本地或显式报告 Stream 失败。
+无法保存的字节 MUST 保持未确认状态并允许重传。容量恢复后，暂存数据和重传数据都按偏移量排序并去重。
 
 连接请求携带唯一的 RequestID。在另一条 Path 上重试请求时，Egress MUST 保证幂等，以免不确定的响应创建第二条目标连接。`STREAM_OPEN` 在可用时携带原始主机名，也 MAY 携带已解析的候选地址；Egress 应用其配置的 DNS 策略。如果 Session 已消失且结果不确定，则使本地连接失败，并让应用程序重试。
 
@@ -408,7 +421,7 @@ STATUS_REPORT    Egress capacity and health report
 HEARTBEAT        liveness and control sequence exchange
 CONTROL_ACK      applied Path heartbeat sequence and selective ranges
 SESSION_CONTROL  Session-scoped control operation and sequence
-SESSION_CONTROL_ACK  applied Session control sequence and selective ranges
+SESSION_CONTROL_ACK  highest contiguous applied Session control sequence
 SESSION_CONTROL_CANCEL  opaque cancellation of a flow's control sequence
 TICKET_REFILL    replenishment request on a surviving Path
 ```

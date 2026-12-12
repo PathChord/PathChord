@@ -252,9 +252,9 @@ Ingress SHALL 以 v2 帧类型 16 发送空载荷的 TICKET_REFILL。Egress SHAL
 - **WHEN** 对端在请求和发送记录过期后再次使用原有 StreamID
 - **THEN** Egress 拒绝打开操作，不再创建第二条目标连接
 
-### Requirement: Exclusive TLS wire version
+### Requirement: Exclusive TLS wire version and applied control prefix
 
-对端 SHALL 仅使用 TLS 1.3 和版本 2 的帧。
+对端 SHALL 仅使用 TLS 1.3 和版本 2 的帧。SESSION_CONTROL_ACK SHALL 仅确认已应用的连续前缀，选择性范围数必须为零。
 
 #### Scenario: A peer sends an unsupported frame version
 
@@ -529,9 +529,11 @@ UDP_OPEN_OK、UDP_OPEN_ERR 或 UDP_CLOSE。
 控制序号和 payload。PATH_HELLO、附加和就绪帧、PATH_DRAIN、PATH_CLOSE、STATUS_REPORT、
 HEARTBEAT、CONTROL_ACK 和 TICKET_REFILL 仍属于 Path 本地消息，不进行此封装。
 
-SESSION_CONTROL_ACK 使用与 CONTROL_ACK 相同的 payload 编码，但其范围属于认证
-发送方对端方向的 Session 控制序号空间。`highest_contiguous` 确认直到该值的所有序号；
-选择性范围为可选项。接收方至少应用序号 0 后才发送 ACK。ACK 沿收到副本的 Path 发送。
+SESSION_CONTROL_ACK 对对端的 Session 控制序号空间使用 CONTROL_ACK 布局。
+`highest_contiguous` 确认已经应用的连续前缀。范围数量 MUST 为零，非零值属于格式错误。
+接收方至少应用序号 0 后才发送 ACK。ACK 沿收到副本的 Path 发送。
+ACK MUST NOT 覆盖尚未发出的操作，包括在本地队列中等待控制槽位的操作。
+重复或较旧的有效前缀 MUST NOT 导致重复释放额度。
 关闭 Session 时，接收方保留足够时间，以确认重传的 SESSION_CLOSE；发起方收到该 ACK
 或失去 Session transport 后关闭。
 
@@ -627,7 +629,8 @@ offset 加 data 长度 MUST NOT 超过 62 位 Stream 偏移空间。FIN MUST 排
 
 `STREAM_DATA`、`STREAM_FIN`、`STREAM_RST` 和 `STREAM_WINDOW` 的方向由 Path
 经过认证的发送端方向决定，不在载荷中重复编码。`STREAM_ACK` 由 stream_id、
-range_count 和针对从对端接收字节的按序闭区间偏移范围组成；因此其方向是
+range_count 和针对从对端接收字节的按序闭区间偏移范围组成。范围数量 MUST 在 1 到
+`max_ack_ranges` 之间，范围不得重叠。ACK 方向是
 经过认证的发送端方向的反方向。实现 MUST 从经过认证的端点角色推导方向，不能
 接受第二个可能冲突的 direction 字段。
 STREAM_WINDOW 由 stream_id、绝对 stream_receive_limit 和绝对

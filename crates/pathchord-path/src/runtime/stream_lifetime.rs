@@ -9,7 +9,7 @@ use std::sync::{
 };
 use std::task::{Context, Poll};
 
-use pathchord_core::{AckRange, ControlAck, ProtocolLimits, StreamAck, StreamId};
+use pathchord_core::{AckRange, ProtocolLimits, StreamAck, StreamId};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 
 use super::{MAX_SESSION_CONTROL_MESSAGES, SessionRuntimeError};
@@ -175,21 +175,15 @@ impl RetiredStreams {
 
     pub(super) fn confirm_controls(
         &mut self,
-        ack: &ControlAck,
+        highest_contiguous: u64,
         next_incoming: u64,
         session_sent: &mut u64,
     ) -> Result<(), SessionRuntimeError> {
         while let Some((&seq, &id)) = self.waiting.first_key_value()
-            && seq <= ack.highest_contiguous
+            && seq <= highest_contiguous
         {
             self.waiting.remove(&seq);
             self.confirm(id, next_incoming, session_sent)?;
-        }
-        for range in &ack.ranges {
-            while let Some((&seq, &id)) = self.waiting.range(range.start..=range.end).next() {
-                self.waiting.remove(&seq);
-                self.confirm(id, next_incoming, session_sent)?;
-            }
         }
         Ok(())
     }

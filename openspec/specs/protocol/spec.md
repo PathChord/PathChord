@@ -183,6 +183,15 @@ Egress SHALL gate downstream business bytes on confirmation of the Stream open b
 - **WHEN** many TCP Streams finish while one Stream or UDP Association remains active
 - **THEN** the cumulative number of finished Streams alone does not deny new TCP or UDP admission
 
+### Requirement: Reliable delivery under control pressure
+
+A receiver SHALL preserve every accepted TCP byte until local delivery or explicit Stream failure, including when its control window fills.
+
+#### Scenario: A control receipt is delayed
+
+- **WHEN** the sender of a Stream ACK has no free control slot
+- **THEN** the receiver applies bounded backpressure or retains the delivery and resumes exactly once after capacity returns
+
 ## Detailed contract
 
 The [wire profile](../wire-profile/spec.md) defines framing, admission and interoperability for TLS 1.3 over reliable ordered carriers.
@@ -295,7 +304,7 @@ with a result use their specific success and error frames, such as
 
 Control traffic has reserved capacity. A Session requires at least one active Path; loss of the last Path terminates the Session. Status reports and heartbeats use their own Path-local sequence. Session control messages use a Session-wide control sequence for duplicate suppression and MAY carry a dependency sequence number. Control and data exchanges use available, policy-compliant Paths.
 
-Session control messages are replicated across multiple currently available, eligible Paths when the residual Session allowance permits; required control and ordinary retransmissions take priority over optional copies. The receiver applies each `control_seqno` at most once. `SESSION_CONTROL_ACK` reports the highest contiguous applied sequence and OPTIONAL selective ranges. The sender retains unacknowledged Session control messages and retransmits them until acknowledged or until the Session transport closes. `CONTROL_ACK` acknowledges Path-local heartbeats.
+Session control messages are replicated across multiple currently available, eligible Paths when the residual Session allowance permits; required control and ordinary retransmissions take priority over optional copies. The receiver applies each `control_seqno` at most once. `SESSION_CONTROL_ACK` reports the highest contiguous applied sequence without selective ranges. The sender retains unacknowledged Session control messages and retransmits them until acknowledged or until the Session transport closes. `CONTROL_ACK` acknowledges Path-local heartbeats.
 
 All live business flows share the Egress Session Path pool. `SESSION_CONTROL_CANCEL`
 remains a general flow teardown operation for local cancellation or timeout;
@@ -317,6 +326,13 @@ REQUIRED semantics:
 - cross-Path retransmission for unacknowledged data; retransmission MAY use any currently compliant Path and remains eligible when optional replication is exhausted;
 - bounded reordering buffers;
 - backpressure instead of silently dropping TCP bytes.
+
+Exhaustion of the outbound control window MUST NOT close a healthy Path or
+block processing of `SESSION_CONTROL_ACK`. Before advancing the receive offset,
+the receiver MUST secure bounded storage for the accepted bytes through local
+delivery or explicit Stream failure. Bytes that cannot be retained MUST remain
+unacknowledged and eligible for retransmission. Once capacity returns, held
+data and retries follow the same offset ordering and duplicate suppression.
 
 A connect request carries a unique RequestID. Retrying the request on another Path MUST be idempotent at Egress so an uncertain response cannot create a second target connection. `STREAM_OPEN` carries the original hostname when available and MAY also carry resolved address candidates; Egress applies its configured DNS policy. If the Session is gone and the result is uncertain, fail the local connection and let the application retry.
 
@@ -450,7 +466,7 @@ STATUS_REPORT    Egress capacity and health report
 HEARTBEAT        liveness and control sequence exchange
 CONTROL_ACK      applied Path heartbeat sequence and selective ranges
 SESSION_CONTROL  Session-scoped control operation and sequence
-SESSION_CONTROL_ACK  applied Session control sequence and selective ranges
+SESSION_CONTROL_ACK  highest contiguous applied Session control sequence
 SESSION_CONTROL_CANCEL  opaque cancellation of a flow's control sequence
 TICKET_REFILL    replenishment request on a surviving Path
 ```

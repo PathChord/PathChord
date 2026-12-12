@@ -549,6 +549,11 @@ impl SessionActor {
                     worker.send(datagram, &self.udp_target_queue_budget);
                     return Ok(());
                 }
+                // Repeated late datagrams must not consume the slots reserved
+                // for terminal controls of still-active Associations.
+                if !self.pressure.accepts_open() {
+                    return Ok(());
+                }
                 let association_id = datagram.association_id;
                 self.send_udp_message(
                     association_id,

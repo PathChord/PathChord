@@ -134,6 +134,10 @@ resource is closed, the SessionID is retired, and recovery uses a fresh SessionI
 with bounded backoff and circuit breaking.
 
 Ordered control frames and business data may travel over different Paths.
+Control acknowledgements cover only the contiguous sequence of applied
+operations. When this window fills, the Session continues to process receipts
+and keeps undelivered TCP bytes within bounded storage or leaves them
+unacknowledged for retry.
 The first Ingress Stream window confirms that Ingress can receive a target
 greeting. Emission history outlives a finished Stream only for the control
 window needed to validate late ACKs. Application resets remain distinct

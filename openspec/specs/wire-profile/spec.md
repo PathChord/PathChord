@@ -252,9 +252,9 @@ The sender SHALL allocate strictly increasing StreamIDs for distinct new TCP ope
 - **WHEN** a peer presents a previously used StreamID after its request and emission records expire
 - **THEN** Egress rejects the open without creating a second target connection
 
-### Requirement: Exclusive TLS wire version
+### Requirement: Exclusive TLS wire version and applied control prefix
 
-Peers SHALL use TLS 1.3 and frame version 2 exclusively.
+Peers SHALL use TLS 1.3 and frame version 2 exclusively. SESSION_CONTROL_ACK SHALL acknowledge the applied contiguous prefix only and carry zero selective ranges.
 
 #### Scenario: A peer sends an unsupported frame version
 
@@ -558,11 +558,13 @@ sequence and payload. PATH_HELLO, attachment and readiness frames, PATH_DRAIN,
 PATH_CLOSE, STATUS_REPORT, HEARTBEAT, CONTROL_ACK and TICKET_REFILL remain
 Path-local and are never wrapped.
 
-SESSION_CONTROL_ACK has the same payload encoding as CONTROL_ACK, but ranges
-refer to the authenticated sender's peer direction and Session control sequence
-space. `highest_contiguous` acknowledges all sequences through that value;
-selective ranges are optional. A receiver does not send an ACK before it has
+SESSION_CONTROL_ACK uses the CONTROL_ACK layout for the peer's Session control
+space. `highest_contiguous` confirms the applied prefix. The range count MUST
+be zero. A nonzero count is malformed. A receiver sends no ACK until it has
 applied at least sequence 0. ACKs are sent on a Path on which a copy arrived.
+An ACK MUST NOT cover an operation that has yet to be emitted, including a
+locally queued operation waiting for a control slot. A repeated or older
+valid prefix MUST NOT release credit twice.
 Closing a Session retains the receiver long enough to acknowledge a retried
 SESSION_CLOSE, and the initiating endpoint closes after receiving its ACK or
 losing the Session transport.
@@ -670,7 +672,8 @@ connection.
 The direction of STREAM_DATA, STREAM_FIN, STREAM_RST, and STREAM_WINDOW is the
 authenticated sender direction of the Path and is not duplicated in the
 payload. STREAM_ACK is stream_id, range_count, and ordered inclusive offset
-ranges for bytes received from the peer; its direction is therefore the
+ranges for bytes received from the peer. The range count MUST be between 1
+and `max_ack_ranges`, with no overlapping ranges. The ACK direction is the
 opposite of the authenticated sender direction. Implementations MUST derive
 direction from the authenticated endpoint role and MUST NOT accept a second,
 conflicting direction field.

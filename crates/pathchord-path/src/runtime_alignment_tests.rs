@@ -867,3 +867,423 @@ async fn duplicate_data_after_fin_preserves_the_other_half() {
     assert_eq!(actor.session_received_total, 2);
     actor.cleanup().await;
 }
+
+fn spawn_delivery_stream(actor: &mut SessionActor, id: StreamId, capacity: usize) -> DuplexStream {
+    let (io, app) = duplex(capacity);
+    actor
+        .spawn_active_stream(
+            id,
+            Box::new(io),
+            None,
+            None,
+            FlowReplicationBudget::unlimited(0),
+        )
+        .unwrap();
+    app
+}
+
+async fn fill_control_window(
+    actor: &mut SessionActor,
+    peer: &mut TlsRecordStream<DuplexStream>,
+    stream_id: StreamId,
+    count: usize,
+) {
+    for sequence in 0..count {
+        actor.send_window(stream_id).await.unwrap();
+        let control = receive_session_operation(peer).await;
+        assert_eq!(control.sequence, sequence as u64);
+        assert_eq!(control.frame_type, FrameType::StreamWindow);
+    }
+    assert_eq!(actor.session_control_sender.pending_len(), count);
+}
+
+async fn apply_receipt(actor: &mut SessionActor, path_id: PathId, highest_contiguous: u64) -> bool {
+    let receipt = Message::SessionControlAck(ControlAck {
+        highest_contiguous,
+        ranges: Vec::new(),
+    });
+    let frame = PathFrame::new(
+        receipt.frame_type(),
+        FrameFlags::empty(),
+        actor.session_id,
+        path_id,
+        highest_contiguous + 2,
+        receipt.encode(actor.limits).unwrap(),
+        actor.limits,
+    )
+    .unwrap();
+    actor.handle_frame(path_id, frame).await.unwrap()
+}
+
+#[tokio::test]
+async fn full_or_last_control_slot_keeps_both_paths_and_delivers_once_before_fin() {
+    for count in [
+        MAX_SESSION_CONTROL_MESSAGES,
+        MAX_SESSION_CONTROL_MESSAGES - 1,
+    ] {
+        let (mut actor, peer, mut admission, _) = v2_actor_and_carrier();
+        let first = actor.path_id;
+        let second = PathId::new(77);
+        let mut peer = TlsRecordStream::new(peer, admission.limits);
+        admission.path_id = second;
+        let (_other_peer, carrier) = duplex(64 * 1024);
+        actor
+            .add_erased_path(
+                ErasedAdmittedPath::from_tls(Box::new(carrier), admission, None, Vec::new()),
+                MultipathPathObservation::default(),
+            )
+            .unwrap();
+        let id = StreamId::new(1).unwrap();
+        let mut app = spawn_delivery_stream(&mut actor, id, 16);
+        fill_control_window(&mut actor, &mut peer, id, count).await;
+        let byte = StreamData {
+            stream_id: id,
+            offset: 0,
+            flags: 0,
+            data: vec![b'A'],
+        };
+        actor.handle_stream_data(first, byte.clone()).await.unwrap();
+        if count == MAX_SESSION_CONTROL_MESSAGES {
+            assert_eq!(actor.streams[&id].receive.next_offset(), 0);
+        } else {
+            let delivered = actor.stream_events.recv().await.unwrap();
+            actor.handle_stream_event(delivered).await.unwrap();
+            assert_eq!(actor.streams[&id].receive.next_offset(), 1);
+        }
+        assert_eq!(
+            actor.session_control_sender.pending_len(),
+            MAX_SESSION_CONTROL_MESSAGES
+        );
+        assert!(!apply_receipt(&mut actor, second, count as u64 - 1).await);
+        assert_eq!(actor.streams[&id].receive.next_offset(), 1);
+        actor.handle_stream_data(second, byte).await.unwrap();
+        actor
+            .handle_stream_data(
+                second,
+                StreamData {
+                    stream_id: id,
+                    offset: 1,
+                    flags: STREAM_FLAG_FIN,
+                    data: vec![b'B'],
+                },
+            )
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), app.read_to_end(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, b"AB");
+        assert_eq!(actor.session_received_total, 2);
+        assert_eq!(actor.multipath.ready_path_count(), 2);
+        assert_eq!(actor.inbound_budget.available_permits(), actor.buffer_limit);
+        actor.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn held_data_errors_remain_attributed_to_the_sending_path() {
+    let (mut actor, peer, mut admission, _) = v2_actor_and_carrier();
+    let mut peer = TlsRecordStream::new(peer, admission.limits);
+    let id = StreamId::new(1).unwrap();
+    let mut app = spawn_delivery_stream(&mut actor, id, 16);
+    let window = MAX_SESSION_CONTROL_MESSAGES;
+    fill_control_window(&mut actor, &mut peer, id, window).await;
+    let first = actor.path_id;
+    let second = PathId::new(77);
+    admission.path_id = second;
+    let (_other_peer, carrier) = duplex(64 * 1024);
+    actor
+        .add_erased_path(
+            ErasedAdmittedPath::from_tls(Box::new(carrier), admission, None, Vec::new()),
+            MultipathPathObservation::default(),
+        )
+        .unwrap();
+    for (path, offset, byte) in [(first, 1, b'B'), (second, 1, b'X'), (first, 0, b'A')] {
+        actor
+            .handle_stream_data(
+                path,
+                StreamData {
+                    stream_id: id,
+                    offset,
+                    flags: 0,
+                    data: vec![byte],
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert!(!apply_receipt(&mut actor, first, window as u64 - 1).await);
+    assert_eq!(actor.multipath.ready_path_ids(), vec![first]);
+    let mut received = [0; 2];
+    tokio::time::timeout(Duration::from_secs(2), app.read_exact(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&received, b"AB");
+    actor.cleanup().await;
+}
+
+#[tokio::test]
+async fn held_data_cannot_consume_another_streams_receive_credit() {
+    let (mut actor, _peer, admission, _) = v2_actor_and_carrier();
+    let busy = StreamId::new(1).unwrap();
+    let ready = StreamId::new(2).unwrap();
+    let mut busy_app = spawn_delivery_stream(&mut actor, busy, 16);
+    let mut ready_app = spawn_delivery_stream(&mut actor, ready, 16);
+    actor.inbound_budget = Arc::new(Semaphore::new(2));
+    actor.local_session_limit = 2;
+    let commands = actor.streams[&busy].commands.clone();
+    let stalled = commands
+        .reserve_many(STREAM_COMMAND_QUEUE_CAPACITY)
+        .await
+        .unwrap();
+    let frame = |stream_id| StreamData {
+        stream_id,
+        offset: 0,
+        flags: 0,
+        data: vec![1],
+    };
+    // A retry on the busy Stream cannot revoke credit advertised to its peer.
+    for id in [busy, busy, ready] {
+        actor
+            .handle_stream_data(admission.path_id, frame(id))
+            .await
+            .unwrap();
+    }
+    assert!(actor.streams.contains_key(&ready));
+    assert_eq!(actor.session_received_total, 1);
+    drop(stalled);
+    actor.resume_held_data().await.unwrap();
+    assert_eq!(actor.session_received_total, 2);
+    for app in [&mut busy_app, &mut ready_app] {
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), app.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(actor.inbound_budget.available_permits(), 2);
+    actor.cleanup().await;
+}
+
+#[tokio::test]
+async fn cancellation_replaces_deferred_controls_without_leaving_a_sequence_gap() {
+    let (mut actor, peer, admission, _) = v2_actor_and_carrier();
+    let mut peer = TlsRecordStream::new(peer, admission.limits);
+    let id = StreamId::new(1).unwrap();
+    let _app = spawn_delivery_stream(&mut actor, id, 16);
+    let window = MAX_SESSION_CONTROL_MESSAGES;
+    fill_control_window(&mut actor, &mut peer, id, window).await;
+    let flow = SessionControlFlow::Stream(id);
+    actor.reset_stream(id, true, Vec::new()).await.unwrap();
+    actor.cancel_flow_local(flow).await.unwrap();
+    actor.cancel_flow_local(flow).await.unwrap();
+    assert!(!apply_receipt(&mut actor, admission.path_id, window as u64 - 1).await);
+    let frame = tokio::time::timeout(Duration::from_secs(2), peer.receive_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        Message::decode(frame.header().frame_type(), frame.payload(), actor.limits).unwrap(),
+        Message::SessionControlCancel(SessionControlCancel {
+            sequence: window as u64,
+            flow,
+        })
+    );
+    assert!(!apply_receipt(&mut actor, admission.path_id, window as u64).await);
+    assert_eq!(actor.session_control_sender.pending_len(), 0);
+    actor.cleanup().await;
+}
+
+#[tokio::test]
+async fn reset_waits_for_its_own_receipt_when_control_window_is_full() {
+    let (mut actor, peer, admission, _) = v2_actor_and_carrier();
+    let mut peer = TlsRecordStream::new(peer, admission.limits);
+    let id = StreamId::new(1).unwrap();
+    let _app = spawn_delivery_stream(&mut actor, id, 16);
+    let window = MAX_SESSION_CONTROL_MESSAGES;
+    fill_control_window(&mut actor, &mut peer, id, window).await;
+    actor
+        .handle_stream_data(
+            admission.path_id,
+            StreamData {
+                stream_id: id,
+                offset: 0,
+                flags: 0,
+                data: vec![1],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        actor.inbound_budget.available_permits(),
+        actor.buffer_limit - 1
+    );
+    actor.session_sent_total = 5;
+    actor.streams.get_mut(&id).unwrap().charged_bytes = 5;
+    actor.reset_stream(id, true, Vec::new()).await.unwrap();
+    assert_eq!(actor.inbound_budget.available_permits(), actor.buffer_limit);
+    assert!(!apply_receipt(&mut actor, admission.path_id, window as u64 - 1).await);
+    assert_eq!(actor.session_sent_total, 5);
+    let terminal = receive_session_operation(&mut peer).await;
+    assert_eq!(terminal.frame_type, FrameType::StreamRst);
+    assert_eq!(terminal.sequence, window as u64);
+    assert!(!apply_receipt(&mut actor, admission.path_id, terminal.sequence).await);
+    assert_eq!(actor.session_sent_total, 0);
+    actor.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_full_batch_of_held_data_reserves_fin_and_resumes_on_local_progress() {
+    let (mut actor, peer, admission, _) = v2_actor_and_carrier();
+    let mut peer = TlsRecordStream::new(peer, admission.limits);
+    let id = StreamId::new(1).unwrap();
+    let mut app = spawn_delivery_stream(&mut actor, id, 256);
+    let window = MAX_SESSION_CONTROL_MESSAGES;
+    fill_control_window(&mut actor, &mut peer, id, window).await;
+    let frame = |offset: usize, flags| StreamData {
+        stream_id: id,
+        offset: offset as u64,
+        flags,
+        data: vec![offset as u8],
+    };
+    for offset in 0..FRAME_QUEUE_CAPACITY {
+        actor
+            .handle_stream_data(admission.path_id, frame(offset, 0))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        actor.inbound_budget.available_permits(),
+        actor.buffer_limit - FRAME_QUEUE_CAPACITY
+    );
+    // A receipt and another DATA may arrive in the same reader batch,
+    // without the local writer getting a scheduling turn.
+    assert!(!apply_receipt(&mut actor, admission.path_id, window as u64 - 1).await);
+    actor
+        .handle_stream_data(
+            admission.path_id,
+            frame(FRAME_QUEUE_CAPACITY, STREAM_FLAG_FIN),
+        )
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2),async{
+        loop {
+            tokio::select! {
+                result = app.read_buf(&mut received) => if result.unwrap()==0 {break;},
+                event = actor.stream_events.recv() => actor.handle_stream_event(event.unwrap()).await.unwrap(),
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(
+        received,
+        (0..=FRAME_QUEUE_CAPACITY as u8).collect::<Vec<_>>()
+    );
+    assert!(actor.streams[&id].remote_fin);
+    assert_eq!(actor.inbound_budget.available_permits(), actor.buffer_limit);
+    actor.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_deferred_session_close_needs_its_own_cumulative_receipt() {
+    let (mut actor, peer, admission, _) = v2_actor_and_carrier();
+    let mut peer = TlsRecordStream::new(peer, admission.limits);
+    let id = StreamId::new(1).unwrap();
+    let _app = spawn_delivery_stream(&mut actor, id, 16);
+    let window = MAX_SESSION_CONTROL_MESSAGES;
+    fill_control_window(&mut actor, &mut peer, id, window).await;
+    for _ in 0..100 {
+        actor.send_window(id).await.unwrap();
+    }
+    actor.discard_stream_io(id, None).await.unwrap();
+    assert!(actor.released_session_credit);
+    assert!(
+        !actor
+            .handle_command(IngressCommand::Shutdown)
+            .await
+            .unwrap()
+    );
+    assert_eq!(actor.local_close_sequence, Some(window as u64));
+    assert!(!apply_receipt(&mut actor, admission.path_id, 0).await);
+    let terminal = receive_session_operation(&mut peer).await;
+    assert_eq!(terminal.frame_type, FrameType::SessionClose);
+    assert!(!apply_receipt(&mut actor, admission.path_id, window as u64 - 1).await);
+    assert!(apply_receipt(&mut actor, admission.path_id, terminal.sequence).await);
+    actor.cleanup().await;
+}
+
+#[tokio::test]
+async fn session_retries_leave_writer_slots_for_heartbeat_and_receipts() {
+    let (mut actor, _peer, admission, _) = v2_actor_and_carrier();
+    let path_id = admission.path_id;
+    let sender = actor.path_io[&path_id].sender.clone();
+    let _busy = sender
+        .reserve_many(COMMAND_QUEUE_CAPACITY - RESERVED_PATH_HEALTH_SLOTS)
+        .await
+        .unwrap();
+    let retry = Message::SessionControl(SessionControl {
+        sequence: 0,
+        depends_on: None,
+        frame_type: FrameType::StreamFin,
+        eligible_paths: Vec::new(),
+        payload: vec![1, 1],
+    });
+    assert!(matches!(
+        actor.send_raw_message_on(path_id, retry).await,
+        Err(SessionRuntimeError::WireBudgetExhausted)
+    ));
+    actor
+        .send_raw_message_on(path_id, Message::Heartbeat(Heartbeat { control_seq: 1 }))
+        .await
+        .unwrap();
+    actor
+        .send_raw_message_on(
+            path_id,
+            Message::SessionControlAck(ControlAck {
+                highest_contiguous: 0,
+                ranges: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+    actor.cleanup().await;
+}
+
+#[tokio::test]
+async fn held_duplicate_cannot_reset_another_stream_with_advertised_credit() {
+    let (mut actor, _peer, admission, _) = v2_actor_and_carrier();
+    let first = StreamId::new(1).unwrap();
+    let second = StreamId::new(2).unwrap();
+    actor.inbound_budget = Arc::new(Semaphore::new(1));
+    actor.local_session_limit = 1;
+    let mut app_a = spawn_delivery_stream(&mut actor, first, 8);
+    let mut app_b = spawn_delivery_stream(&mut actor, second, 8);
+    let frame = |stream_id| StreamData {
+        stream_id,
+        offset: 0,
+        flags: 0,
+        data: vec![42],
+    };
+    let path = admission.path_id;
+    actor.handle_stream_data(path, frame(first)).await.unwrap();
+    assert_eq!(app_a.read_u8().await.unwrap(), 42);
+    let delivered = actor.stream_events.recv().await.unwrap();
+    actor.handle_stream_event(delivered).await.unwrap();
+    assert_eq!(actor.local_session_limit, 2);
+    // The held duplicate consumes the physical permit without using credit.
+    actor.hold_data(path, frame(first));
+    assert_eq!(actor.inbound_budget.available_permits(), 0);
+    actor.handle_stream_data(path, frame(second)).await.unwrap();
+    assert_eq!(actor.streams[&second].receive.next_offset(), 0);
+    actor.resume_held_data().await.unwrap();
+    actor.handle_stream_data(path, frame(second)).await.unwrap();
+    assert_eq!(app_b.read_u8().await.unwrap(), 42);
+    assert_eq!(actor.session_received_total, 2);
+    actor.cleanup().await;
+}
