@@ -668,6 +668,7 @@ async fn http_connect_through_egress(namespace: &str, egress_bind: &str, target_
         data_plane.policy_generation()
     );
     assert_eq!(session_snapshot.minimum_usable_paths, 3);
+    assert_eq!(session_snapshot.active_transit_count, Some(1));
     assert_eq!(
         session_snapshot.requested_target_usable_paths,
         u64::from(target_paths)

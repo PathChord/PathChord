@@ -194,12 +194,17 @@ A receiver SHALL preserve every accepted TCP byte until local delivery or explic
 
 ### Requirement: Scheduling across Transit relationships
 
-The scheduler SHALL account for service at the score in effect at dispatch. New Paths have no claim on prior traffic.
+The scheduler SHALL account for service at the score in effect at dispatch. New Paths have no claim on prior traffic. During refill, planned drain and replication, Ingress SHALL prefer distinct known Transit relationships within eligibility, capacity and replication limits.
 
 #### Scenario: A Path joins a busy Session
 
 - **WHEN** a new Path joins a Session after a large transfer
 - **THEN** two equally weighted, equally capable writable Paths share subsequent service fairly from the current scheduling point
+
+#### Scenario: A replica has a choice of Transit
+
+- **WHEN** the primary uses Transit A and both A and B offer eligible non-draining Paths for an extra copy
+- **THEN** Ingress prefers B and can still use another eligible Path on A if only A remains available
 
 ## Detailed contract
 
@@ -388,7 +393,16 @@ TrafficClass, rule, or demand identity. Per-flow queues remain bounded and
 fairly serviced without a public business-class configuration.
 
 Senders account for service by direction at the score used for dispatch.
-New Paths have no claim on historical traffic.
+New Paths have no claim on historical traffic. Refill prefers eligible Transit
+relationships carrying fewer Paths, counting attempts already reserved in the
+batch and rotating among ties. Ingress divides a relationship's weight
+among its usable Paths and recomputes shares on membership or eligibility
+changes. Planned drains prefer duplicate carriers while preserving the
+minimum and required capacity. An extra copy prefers another known Transit
+when available. The primary attempt can still rotate when the optional
+copy budget is zero. Unknown Transit ownership conveys no independence.
+Independently authenticated Paths may share a transport connection.
+Admission continues to count usable Paths.
 
 ### 8. Versioning
 

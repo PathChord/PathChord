@@ -147,7 +147,10 @@ from orderly half-close.
 
 Each sender tracks weighted service per direction at dispatch time. A newly
 ready Path starts at the current scheduling position. Changes in score affect
-future service.
+future service. Refill favors Transit relationships carrying fewer Paths,
+including pending reservations in the same batch. Multiple Paths can share
+one QUIC connection. The distinct Transit count describes diversity without
+guaranteeing independent physical links or changing the admission minimum.
 
 Egress reports global resource facts: configured wire hard capacity, measured
 effective capacity, current wire rate, capacity state (`unknown`, `provisional`,

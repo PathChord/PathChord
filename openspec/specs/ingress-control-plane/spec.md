@@ -288,7 +288,7 @@ listeners:      id, kind, platform, bind, allowed_sources, authentication,
 sessions:       session_id, egress_id, state, ready_path_count, usable_path_count,
                 minimum_usable_paths, requested_target_usable_paths,
                 effective_target_usable_paths, target_path_count,
-                target_shortfall, target_shortfall_reason,
+                active_transit_count, target_shortfall, target_shortfall_reason,
                 admission_generation, close_reason, created_at, last_change_at
 connections:    connection_id, session_id, stream_id, listener_id, protocol,
                 target_kind, state, bytes_sent, bytes_received, close_reason
@@ -313,6 +313,7 @@ observation snapshot:
 | `target_path_count` | current demand-derived physical Path target, not a historical peak |
 | `ready_path_count` | authenticated ready Path count under lifecycle semantics |
 | `usable_path_count` | eligible authenticated non-draining `ACTIVE` or `DEGRADED` Paths |
+| `active_transit_count` | distinct Transit Proxy IDs on active or degraded non-draining Paths, null if attribution is incomplete |
 | `target_shortfall` | nonnegative difference between requested baseline and usable count |
 | `target_shortfall_reason` | null at zero shortfall, otherwise the registered dominant reason |
 

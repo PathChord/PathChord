@@ -2165,6 +2165,7 @@ fn session_value(
         "target_shortfall": session.target_shortfall,
         "target_shortfall_reason": session.target_shortfall_reason,
         "eligible_transit_count": session.eligible_transit_count,
+        "active_transit_count": session.active_transit_count,
         "endpoint_count": session.endpoint_count,
         "endpoint_states": session.endpoint_states.iter().map(|state| json!({
             "state": state.state,
@@ -3017,7 +3018,8 @@ mod tests {
                     target_shortfall: 0,
                     target_shortfall_reason: None,
                     usable_paths: 1,
-                    eligible_transit_count: 0,
+                    eligible_transit_count: 2,
+                    active_transit_count: Some(1),
                     traffic_policy_id: None,
                     traffic_policy_generation: None,
                     demand_upstream_bps: None,
@@ -3567,7 +3569,8 @@ mod tests {
                     target_shortfall: 0,
                     target_shortfall_reason: None,
                     usable_paths: 1,
-                    eligible_transit_count: 0,
+                    eligible_transit_count: 2,
+                    active_transit_count: Some(1),
                     traffic_policy_id: None,
                     traffic_policy_generation: None,
                     demand_upstream_bps: None,
@@ -3588,10 +3591,10 @@ mod tests {
             json!({"sort":"target_shortfall"}),
         ));
         assert!(sorted.ok);
-        assert_eq!(
-            sorted.result.unwrap()["items"][0]["generation"],
-            sorted.observed_generation.value
-        );
+        let row = &sorted.result.unwrap()["items"][0];
+        assert_eq!(row["active_transit_count"], 1);
+        assert_eq!(row["eligible_transit_count"], 2);
+        assert_eq!(row["generation"], sorted.observed_generation.value);
         let first = dispatcher.dispatch(request("events.subscribe", &["metrics:read"], json!({})));
         let event = first.result.unwrap()["items"]
             .as_array()
@@ -3602,6 +3605,8 @@ mod tests {
             .clone();
         assert_eq!(event["generation"]["scope"], "observation");
         assert_eq!(event["payload"]["egress_id"], "egress-a");
+        assert_eq!(event["payload"]["active_transit_count"], 1);
+        assert_eq!(event["payload"]["eligible_transit_count"], 2);
         assert_eq!(event["payload"]["requested_target_usable_paths"], 1);
         assert_eq!(event["payload"]["effective_target_usable_paths"], 1);
         assert_eq!(event["payload"]["target_path_count"], 1);

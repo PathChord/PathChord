@@ -564,24 +564,31 @@ def check_tls_rotation(binary, directory, config, ingress_id, echo):
                                "--identity", directory / "ingress.key", "-c", config_path],
                       directory, "rotation.sock")
 
-    def changed(previous):
-        sessions, paths = identities(ingress.management)
-        if len(paths) >= 2 and paths != previous and len(sessions) == 1:
-            return sessions, paths
+    def ready_pair(retired):
+        paths = {item["path_id"]: item["transit_proxy_id"]
+                 for item in ingress.management.items("metrics.paths")
+                 if item["state"] in ("active", "degraded")}
+        if retired.intersection(paths) or set(paths.values()) != {"first", "second"}:
+            return None
+        sessions = [item for item in ingress.management.items("sessions.list")
+                    if item["state"] not in ("closed", "failed")]
+        if len(sessions) == 1 and sessions[0]["active_transit_count"] == 2:
+            return sessions[0]["session_id"], paths
         return None
 
     try:
         ingress.start()
-        sessions, paths = wait_for(
-            lambda: changed(set()) if first.accepted and second.accepted else None,
-            "tls_two_distinct_relays_ready")
-        original = paths
+        session, paths = wait_for(lambda: ready_pair(set()), "tls_two_distinct_relays_ready")
+        original = set(paths)
         with tunnel(("127.0.0.1", listener_port), echo.address) as stream:
             exchange(stream)
-            for relay in (first, second) * 5:
+            for name, relay in (("first", first), ("second", second)) * 5:
+                # Two surviving Paths can still share the same relay. Wait
+                # for actual replacement before cutting the other relay.
+                retired = {path for path, owner in paths.items() if owner == name}
                 relay.cut()
-                observed, paths = wait_for(lambda: changed(paths), "tls_replacement_ready")
-                check(observed == sessions, "tls_overlapping_paths_preserve_session")
+                observed, paths = wait_for(lambda: ready_pair(retired), "tls_replacement_ready")
+                check(observed == session, "tls_overlapping_paths_preserve_session")
                 exchange(stream)
             check(original.isdisjoint(paths), "tls_all_original_paths_replaced")
         hellos = first.client_hellos + second.client_hellos

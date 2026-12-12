@@ -194,12 +194,17 @@ Egress SHALL 等待 Ingress 确认 Stream 打开后再发送下行业务字节�
 
 ### Requirement: Scheduling across Transit relationships
 
-调度器 SHALL 按发送时的评分计入本次服务量。新 Path 不补偿历史流量。
+调度器 SHALL 按发送时的评分计入本次服务量。新 Path 不补偿历史流量。补充 Path、计划排空和分配冗余副本时，Ingress SHALL 在满足资格、容量和复制预算的前提下优先保留不同的已知 Transit 关系。
 
 #### Scenario: A Path joins a busy Session
 
 - **WHEN** 一条新 Path 加入已传输大量数据的 Session
 - **THEN** 两条同等条件且可写的 Path 从当前进度开始公平分配后续数据
+
+#### Scenario: A replica has a choice of Transit
+
+- **WHEN** 主副本经由 Transit A，且 A 和 B 都有合规的非排空 Path 可发送额外副本
+- **THEN** Ingress 优先选择 B，只有 A 可用时仍允许选择 A 的另一条合规 Path
 
 ## Detailed contract
 
@@ -355,6 +360,12 @@ Ingress 负责 Path 的创建和准入。Path 状态对 Stream 和 UDP Session �
 重传复制受协商的 Session 硬上限和每个发送方在所有 flow、Path 之间共享的 outbound allowance 限制。上下行分别受已接受的标量上限约束，不存在同步的双向合并桶。必要控制和普通重传优先，可选业务和控制副本只能使用剩余 allowance。Egress 不接收或解释 TrafficPolicy、TrafficClass、规则或 demand 身份；每 flow 队列仍有界并公平服务，不再提供公开业务类别配置。
 
 发送方按方向记录每条 Path 在发送当时评分下获得的服务量，新增 Path 不补偿历史流量。
+补充 Path 时优先选择承载 Path 较少的合规 Transit，计入同一批次已预留的尝试，同等条件下轮转。
+Ingress 在同一关系的可用 Path 之间分摊权重，成员或资格变化时重新分配。
+计划排空在保留最低数量和所需容量的前提下，优先移除同一中转上的多余 Path。
+发送额外副本时优先选用其他已知可用 Transit。可选副本预算为零时，主发送尝试仍可轮转。
+不能从未知的 Transit 归属推断链路独立性。
+独立认证的 Path 可共享同一传输连接。Transit 数量不替代准入所需的 Path 数。
 
 ### 8. 版本控制
 

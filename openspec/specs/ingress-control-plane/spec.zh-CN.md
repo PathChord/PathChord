@@ -268,7 +268,7 @@ listeners:      id、kind、platform、bind、allowed_sources、authentication�
 sessions:       session_id、egress_id、state、ready_path_count、usable_path_count、
                 minimum_usable_paths、requested_target_usable_paths、
                 effective_target_usable_paths、target_path_count、
-                target_shortfall、target_shortfall_reason、
+                active_transit_count、target_shortfall、target_shortfall_reason、
                 admission_generation、close_reason、created_at、last_change_at
 connections:    connection_id、session_id、stream_id、listener_id、protocol、
                 target_kind、state、bytes_sent、bytes_received、close_reason
@@ -292,6 +292,7 @@ Session Path 池规划字段只读，并来自同一份有界观测快照：
 | `target_path_count` | 当前由 demand 得出的物理 Path target，不是历史峰值 |
 | `ready_path_count` | 按生命周期语义认证完成的 ready Path 数 |
 | `usable_path_count` | 合格、认证完成且非排空的 `ACTIVE` 或 `DEGRADED` Path 数 |
+| `active_transit_count` | 活跃或降级的非排空 Path 使用的不同 Transit Proxy ID 数量，归属不完整时为 null |
 | `target_shortfall` | 请求基线与 usable 数量之差的非负值 |
 | `target_shortfall_reason` | shortfall 为零时为 null，否则为注册的主导原因 |
 

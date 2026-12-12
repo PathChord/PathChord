@@ -143,6 +143,7 @@ pub struct DataPlaneSessionSnapshot {
     pub target_shortfall: u64,
     pub target_shortfall_reason: Option<PathTargetShortfallReason>,
     pub eligible_transit_count: usize,
+    pub active_transit_count: Option<usize>,
     pub traffic_policy_id: Option<String>,
     pub replication_cap_bps: Option<u64>,
 }
@@ -237,7 +238,8 @@ struct SessionSlot {
     autoscaler: Mutex<PathAutoscaler>,
     eligible_transits: Mutex<BTreeMap<TransitProxyId, u32>>,
     path_target: Mutex<PathTargetState>,
-    baseline_retry: Mutex<BaselineRetryState>,
+    baseline_retry: Mutex<PathRetryState>,
+    diversity_retry: Mutex<PathRetryState>,
     session_attempts: std::sync::atomic::AtomicU64,
     replication_budget_bytes: Mutex<Option<u64>>,
     session_policy: Mutex<Option<MultipathConfig>>,
@@ -259,9 +261,34 @@ struct PathTargetState {
 }
 
 #[derive(Debug)]
-struct BaselineRetryState {
+struct PathRetryState {
     failures: u32,
     next_attempt: Instant,
+}
+
+impl PathRetryState {
+    fn new(now: Instant) -> Self {
+        Self {
+            failures: 0,
+            next_attempt: now,
+        }
+    }
+
+    fn finish(&mut self, succeeded: bool) {
+        let now = Instant::now();
+        if succeeded {
+            self.failures = 0;
+            self.next_attempt = now;
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let shift = self.failures.saturating_sub(1).min(31);
+        let multiplier = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.next_attempt = now
+            + BASELINE_RETRY_BASE
+                .saturating_mul(multiplier)
+                .min(BASELINE_RETRY_MAX);
+    }
 }
 
 impl SessionSlot {
@@ -302,10 +329,8 @@ impl SessionSlot {
                 current: effective,
             }),
             session_attempts: std::sync::atomic::AtomicU64::default(),
-            baseline_retry: Mutex::new(BaselineRetryState {
-                failures: 0,
-                next_attempt: now,
-            }),
+            baseline_retry: Mutex::new(PathRetryState::new(now)),
+            diversity_retry: Mutex::new(PathRetryState::new(now)),
             replication_budget_bytes: Mutex::new(None),
             session_policy: Mutex::new(None),
             endpoint_cursor: AtomicUsize::new(0),
@@ -333,26 +358,12 @@ impl SessionSlot {
     }
 
     async fn finish_baseline_attempt(&self, succeeded: bool) {
-        let now = Instant::now();
-        let mut retry = self.baseline_retry.lock().await;
-        if succeeded {
-            retry.failures = 0;
-            retry.next_attempt = now;
-            return;
-        }
-        retry.failures = retry.failures.saturating_add(1);
-        let shift = retry.failures.saturating_sub(1).min(31);
-        let multiplier = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
-        retry.next_attempt = now
-            + BASELINE_RETRY_BASE
-                .saturating_mul(multiplier)
-                .min(BASELINE_RETRY_MAX);
+        self.baseline_retry.lock().await.finish(succeeded);
     }
 
     async fn reset_baseline_retry(&self) {
-        let mut retry = self.baseline_retry.lock().await;
-        retry.failures = 0;
-        retry.next_attempt = Instant::now();
+        self.baseline_retry.lock().await.finish(true);
+        self.diversity_retry.lock().await.finish(true);
     }
 
     fn endpoint_candidates(&self) -> Vec<(usize, pathchord_policy::Endpoint)> {
@@ -1967,13 +1978,22 @@ impl IngressDataPlane {
         let below_overhead = input
             .incremental_capacity_bps
             .is_some_and(|capacity| capacity < input.scheduling_overhead_bps);
-        if deficit > 0 && input.hard_available && input.admission_allowed && !below_overhead {
+        let can_add = input.hard_available && input.admission_allowed && !below_overhead;
+        if deficit > 0 && can_add {
             let added = self.refill_session_paths(slot, effective).await;
             return Ok(if added == 0 {
                 AutoscaleDecision::Hold
             } else {
                 AutoscaleDecision::Add { count: added }
             });
+        }
+        // Losing one relationship can leave the full target on a single
+        // survivor. Repair that loss without waiting for a numeric deficit.
+        if can_add && target >= 2 && input.ready_paths == target {
+            let added = self.refill_session_paths(slot, target).await;
+            if added > 0 {
+                return Ok(AutoscaleDecision::Add { count: added });
+            }
         }
         {
             let mut last = slot.last_autoscale_decision.lock().await;
@@ -2021,11 +2041,7 @@ impl IngressDataPlane {
                         .filter(|id| !draining_paths.contains_key(id))
                         .collect();
                     let mut candidates = Vec::new();
-                    for (id, transit_id) in transit_paths
-                        .iter()
-                        .rev()
-                        .flat_map(|(transit, ids)| ids.iter().map(move |id| (*id, transit.clone())))
-                    {
+                    for (id, transit_id) in drain_order(&transit_paths, &remaining, minimum) {
                         if candidates.len() == count || remaining.len() <= minimum {
                             break;
                         }
@@ -2485,7 +2501,20 @@ impl IngressDataPlane {
                     .egress_status
                     .as_ref()
                     .is_some_and(|status| status.fresh && !status.report.admission_allowed);
-                let no_eligible_transit = slot.eligible_transits.lock().await.is_empty();
+                let eligible_transit_count = slot.eligible_transits.lock().await.len();
+                let path_transit = slot
+                    .transit_paths
+                    .lock()
+                    .await
+                    .iter()
+                    .flat_map(|(transit, paths)| {
+                        paths
+                            .iter()
+                            .map(move |path| (*path, transit.as_str().to_owned()))
+                    })
+                    .collect();
+                let active_transit_count =
+                    active_transit_count(&session_snapshot.path_states, &path_transit);
                 let connect_failed = slot.baseline_retry.lock().await.failures > 0;
                 snapshots.push(DataPlaneSessionSnapshot {
                     admission_generation: admitted.generation,
@@ -2505,10 +2534,11 @@ impl IngressDataPlane {
                         effective,
                         usable_paths,
                         admission_blocked,
-                        no_eligible_transit,
+                        eligible_transit_count == 0,
                         connect_failed,
                     ),
-                    eligible_transit_count: slot.eligible_transits.lock().await.len(),
+                    eligible_transit_count,
+                    active_transit_count,
                     traffic_policy_id: slot
                         .egress
                         .traffic_policy
@@ -2516,17 +2546,7 @@ impl IngressDataPlane {
                         .map(|id| id.as_str().to_owned()),
                     replication_cap_bps: (*slot.replication_budget_bytes.lock().await)
                         .map(|bytes| bytes.saturating_mul(8)),
-                    path_transit: slot
-                        .transit_paths
-                        .lock()
-                        .await
-                        .iter()
-                        .flat_map(|(transit, paths)| {
-                            paths
-                                .iter()
-                                .map(move |path| (*path, transit.as_str().to_owned()))
-                        })
-                        .collect(),
+                    path_transit,
                     path_endpoint: slot.path_endpoints.lock().await.clone(),
                     endpoint_states: slot.endpoint_states_snapshot().await,
                 });
@@ -2888,18 +2908,46 @@ impl IngressDataPlane {
             return 0;
         }
         let deficit = target.saturating_sub(snapshot.usable_paths);
-        let slots = DEFAULT_MAX_SESSION_PATHS.saturating_sub(live_path_count(&snapshot));
-        let count = refill_attempts(deficit, slots);
-        if count == 0 {
+        let live = live_path_count(&snapshot);
+        let slots = DEFAULT_MAX_SESSION_PATHS.saturating_sub(live);
+        let restore_diversity = deficit == 0;
+        if slots == 0 {
             return 0;
         }
-
-        let eligible = self
+        if restore_diversity
+            && (target < 2
+                || live != target
+                || snapshot.egress_status.is_none()
+                || slot.transit_paths.lock().await.len() >= target
+                || Instant::now() < slot.diversity_retry.lock().await.next_attempt)
+        {
+            return 0;
+        }
+        let mut eligible: BTreeMap<_, _> = self
             .eligible_transits_for_egress(&slot.egress)
             .await
             .into_iter()
             .collect();
+        if restore_diversity {
+            let runtime = self.runtime.read().await;
+            eligible.retain(|id, _| {
+                runtime
+                    .transit_proxy(id)
+                    .is_some_and(|node| node.state == RuntimeNodeState::Ready)
+            });
+        }
         let current = slot.transit_paths.lock().await;
+        let count = if restore_diversity {
+            // At most one spare above the target. Never sacrifice a working
+            // Path before a new relationship has authenticated.
+            eligible.retain(|id, _| !current.contains_key(id));
+            if eligible.is_empty() {
+                return 0;
+            }
+            1
+        } else {
+            refill_attempts(deficit, slots)
+        };
         let start = slot.warmup_cursor.fetch_add(1, Ordering::Relaxed);
         let candidates = plan_transit_candidates(&eligible, &current, count, start);
         drop(current);
@@ -2927,7 +2975,12 @@ impl IngressDataPlane {
                 added += 1;
             }
         }
-        slot.finish_baseline_attempt(added > 0).await;
+        if restore_diversity {
+            // A failed optional join must never delay minimum-Path recovery.
+            slot.diversity_retry.lock().await.finish(added > 0);
+        } else {
+            slot.finish_baseline_attempt(added > 0).await;
+        }
         added
     }
 
@@ -3559,6 +3612,27 @@ fn refill_attempts(deficit: usize, slots: usize) -> usize {
     }
 }
 
+// Drain duplicate carriers first. Limit the number of singleton removals
+// even if the independent capacity check rejects an earlier candidate.
+fn drain_order(
+    paths: &BTreeMap<TransitProxyId, BTreeSet<PathId>>,
+    ready: &BTreeSet<PathId>,
+    minimum: usize,
+) -> Vec<(PathId, TransitProxyId)> {
+    let mut duplicates = Vec::new();
+    let mut singletons = Vec::new();
+    for (transit, ids) in paths.iter().rev() {
+        let mut active = ids.intersection(ready);
+        if let Some(id) = active.next() {
+            singletons.push((*id, transit.clone()));
+            duplicates.extend(active.map(|id| (*id, transit.clone())));
+        }
+    }
+    singletons.truncate(singletons.len().saturating_sub(minimum));
+    duplicates.extend(singletons);
+    duplicates
+}
+
 fn remaining_capacity_suffices(
     capacities: impl Iterator<Item = (u64, u64)>,
     demand: AutoscaleInput,
@@ -3629,21 +3703,47 @@ fn baseline_shortfall_reason(
     }
 }
 
+// A newly admitted Path can be observed before the owning Transit has
+// been published. Report unknown until all active Paths are attributed.
+fn active_transit_count(
+    states: &BTreeMap<PathId, pathchord_core::PathState>,
+    transit: &BTreeMap<PathId, String>,
+) -> Option<usize> {
+    let mut active = BTreeSet::new();
+    for (id, state) in states {
+        if state.can_admit_business() {
+            active.insert(transit.get(id)?);
+        }
+    }
+    Some(active.len())
+}
+
 fn plan_transit_candidates(
     eligible: &BTreeMap<TransitProxyId, u32>,
     current: &BTreeMap<TransitProxyId, BTreeSet<PathId>>,
     count: usize,
     start: usize,
 ) -> Vec<TransitProxyId> {
-    let mut ordered: Vec<_> = eligible.keys().cloned().collect();
-    ordered.sort_by_key(|id| current.get(id).map_or(0, BTreeSet::len));
-    if ordered.is_empty() {
-        return Vec::new();
+    // Paths on the same Transit can share an underlying carrier. Rotate only
+    // among equally occupied relationships, counting this batch's planned
+    // dials as well. Relationship weights still govern traffic scheduling.
+    let mut by_count = BTreeMap::<usize, Vec<_>>::new();
+    for id in eligible.keys() {
+        let active = current.get(id).map_or(0, BTreeSet::len);
+        by_count.entry(active).or_default().push(id);
     }
-    let offset = start % ordered.len();
-    (0..count)
-        .map(|index| ordered[(offset + index) % ordered.len()].clone())
-        .collect()
+    let mut planned = Vec::with_capacity(count);
+    while planned.len() < count
+        && let Some((active, mut tied)) = by_count.pop_first()
+    {
+        let offset = start % tied.len();
+        tied.rotate_left(offset);
+        planned.extend(tied.iter().take(count - planned.len()).copied().cloned());
+        if planned.len() < count {
+            by_count.entry(active + 1).or_default().extend(tied);
+        }
+    }
+    planned
 }
 
 fn retryable_pre_admission_udp_error(error: &OpenUdpError) -> bool {
@@ -4087,6 +4187,69 @@ mod tests {
     }
 
     #[test]
+    fn active_relationships_exclude_drained_paths_and_count_shared_transits_once() {
+        use pathchord_core::PathState;
+        let mut states = BTreeMap::from([
+            (PathId::new(1), PathState::Active),
+            (PathId::new(2), PathState::Degraded),
+            (PathId::new(3), PathState::Draining),
+            (PathId::new(4), PathState::Closed),
+        ]);
+        let ownership = BTreeMap::from([
+            (PathId::new(1), "shared".into()),
+            (PathId::new(2), "shared".into()),
+            (PathId::new(3), "other".into()),
+        ]);
+        assert_eq!(active_transit_count(&states, &ownership), Some(1));
+        states.insert(PathId::new(3), PathState::Active);
+        assert_eq!(active_transit_count(&states, &ownership), Some(2));
+        states.insert(PathId::new(5), PathState::Active);
+        assert_eq!(active_transit_count(&states, &ownership), None);
+        states.clear();
+        assert_eq!(active_transit_count(&states, &ownership), Some(0));
+    }
+
+    #[test]
+    fn scale_in_prefers_duplicate_carriers_and_keeps_distinct_relationships() {
+        let first = TransitProxyId::new("a");
+        let second = TransitProxyId::new("b");
+        let paths = BTreeMap::from([
+            (
+                first.clone(),
+                BTreeSet::from([PathId::new(1), PathId::new(2)]),
+            ),
+            (
+                second.clone(),
+                BTreeSet::from([PathId::new(3), PathId::new(4)]),
+            ),
+        ]);
+        let ready = BTreeSet::from([PathId::new(1), PathId::new(2), PathId::new(3)]);
+        // Path 4 is already draining, so 3 is the only independent survivor.
+        let candidates = drain_order(&paths, &ready, 2);
+        assert_eq!(candidates, [(PathId::new(2), first)]);
+        assert_eq!(drain_order(&paths, &ready, 1).len(), 2);
+        assert_eq!(drain_order(&paths, &ready, 0).len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_relationship_retry_is_bounded_and_independent_of_path_recovery() {
+        let slot = SessionSlot::new(test_egress("edge"));
+        for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+            let now = Instant::now();
+            let mut retry = slot.diversity_retry.lock().await;
+            retry.finish(false);
+            assert_eq!(retry.next_attempt - now, Duration::from_secs(seconds));
+            drop(retry);
+            assert!(slot.baseline_attempt_due().await);
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+        }
+        slot.reset_baseline_retry().await;
+        let retry = slot.diversity_retry.lock().await;
+        assert_eq!(retry.failures, 0);
+        assert_eq!(retry.next_attempt, Instant::now());
+    }
+
+    #[test]
     fn replacement_candidates_prefer_a_different_transit_and_rotate_after_failure() {
         let a = TransitProxyId::new("a");
         let b = TransitProxyId::new("b");
@@ -4095,8 +4258,39 @@ mod tests {
         let current = BTreeMap::from([(a.clone(), BTreeSet::from([PathId::new(1)]))]);
         let first = plan_transit_candidates(&eligible, &current, 1, 0);
         let next = plan_transit_candidates(&eligible, &current, 1, 1);
-        assert_eq!(first, vec![b]);
-        assert_eq!(next, vec![c]);
+        assert_eq!(first, vec![b.clone()]);
+        assert_eq!(next, vec![c.clone()]);
+        for cursor in [2, 3, 4, 5, usize::MAX] {
+            let plan = plan_transit_candidates(&eligible, &current, 2, cursor);
+            assert_eq!(
+                plan.iter().collect::<BTreeSet<_>>(),
+                BTreeSet::from([&b, &c])
+            );
+        }
+    }
+
+    #[test]
+    fn refill_accounts_for_planned_paths_before_reusing_a_busy_relationship() {
+        let busy = TransitProxyId::new("busy");
+        let idle = TransitProxyId::new("idle");
+        let current = BTreeMap::from([(
+            busy.clone(),
+            BTreeSet::from([PathId::new(1), PathId::new(2)]),
+        )]);
+        let eligible = BTreeMap::from([(busy.clone(), 100), (idle.clone(), 100)]);
+        for cursor in 0..4 {
+            let plan = plan_transit_candidates(&eligible, &current, 4, cursor);
+            assert_eq!(plan[..2], [idle.clone(), idle.clone()]);
+            assert!(plan[2..].contains(&busy));
+            assert!(plan[2..].contains(&idle));
+        }
+        // A single relationship can still carry every requested Path.
+        let single = BTreeMap::from([(busy.clone(), 100)]);
+        assert_eq!(
+            plan_transit_candidates(&single, &current, 3, 1),
+            vec![busy; 3]
+        );
+        assert!(plan_transit_candidates(&BTreeMap::new(), &current, 3, 1).is_empty());
     }
 
     #[test]

@@ -190,6 +190,15 @@ Session observations SHALL identify the owning Egress, common minimum, requested
 - **WHEN** an authorized client reads `/metrics`
 - **THEN** the four registered Path-planning gauges sum the same live Session snapshot without new labels, report zero for an empty live set, and do not include retired Session history or represent lifetime counters
 
+### Requirement: Active Transit diversity
+
+Ingress SHALL expose active_transit_count as the distinct Transit Proxy count for non-draining active or degraded Paths, or null during incomplete attribution. It SHALL keep the Path-count admission minimum independent of this observation.
+
+#### Scenario: Several Paths share one Transit
+
+- **WHEN** two active Paths use the same Transit Proxy
+- **THEN** the Session reports one active Transit without implying physical independence
+
 ## Detailed contract
 
 Ingress observability is the structured query and event surface for the local
@@ -325,7 +334,7 @@ close_reason, reconnect_attempts
 minimum_usable_paths, target_path_count, usable_path_count
 requested_target_usable_paths, effective_target_usable_paths
 target_shortfall, target_shortfall_reason
-eligible_transit_count, traffic_policy_id, traffic_policy_generation
+eligible_transit_count, active_transit_count, traffic_policy_id, traffic_policy_generation
 demand_upstream_bps, demand_downstream_bps
 replication_cap_bps, replication_upstream_used_bps, replication_downstream_used_bps
 ```
@@ -355,6 +364,7 @@ never include raw transport errors.
 | `target_path_count` | current demand-derived physical target, bounded by the hard ceiling and recomputed instead of retaining a past peak |
 | `ready_path_count` | authenticated ready Paths under lifecycle semantics |
 | `usable_path_count` | eligible authenticated non-draining `ACTIVE` or `DEGRADED` Paths |
+| `active_transit_count` | distinct Transit Proxy IDs on active or degraded non-draining Paths, null if attribution is incomplete |
 | `target_shortfall` | `max(requested_target_usable_paths - usable_path_count, 0)` without unsigned underflow |
 | `target_shortfall_reason` | null at zero shortfall; otherwise the dominant reason below |
 

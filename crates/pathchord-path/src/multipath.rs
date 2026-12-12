@@ -1,7 +1,8 @@
 //! Transport-neutral multipath scheduling and cross-Path retransmission plans.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use pathchord_core::{
@@ -191,6 +192,8 @@ struct PathService {
 }
 
 struct ManagedPath {
+    transit_id: Option<Arc<str>>,
+    transit_width: usize,
     observation: MultipathPathObservation,
     upstream_service: PathService,
     downstream_service: PathService,
@@ -198,6 +201,10 @@ struct ManagedPath {
 }
 
 impl ManagedPath {
+    fn distinct_from(&self, primary: Option<&str>) -> bool {
+        matches!((primary, self.transit_id.as_deref()), (Some(a), Some(b)) if a != b)
+    }
+
     fn service(&mut self, direction: ScheduleDirection) -> &mut PathService {
         match direction {
             ScheduleDirection::Upstream => &mut self.upstream_service,
@@ -445,6 +452,15 @@ impl MultipathSession {
         path_id: PathId,
         observation: MultipathPathObservation,
     ) -> Result<(), MultipathError> {
+        self.add_path_via(path_id, observation, None)
+    }
+
+    pub(crate) fn add_path_via(
+        &mut self,
+        path_id: PathId,
+        observation: MultipathPathObservation,
+        transit_id: Option<&str>,
+    ) -> Result<(), MultipathError> {
         if matches!(
             self.lifecycle.session_state(),
             SessionState::Draining | SessionState::Closed
@@ -462,14 +478,69 @@ impl MultipathSession {
         self.paths.insert(
             path_id,
             ManagedPath {
+                transit_id: transit_id.map(Arc::from),
+                transit_width: 1,
                 observation,
                 upstream_service: PathService::default(),
                 downstream_service: PathService::default(),
                 economics: PathEconomicStatus::default(),
             },
         );
+        self.refresh_transit_width(self.paths[&path_id].transit_id.clone());
         self.lifecycle.transition_session(SessionState::Active)?;
         Ok(())
+    }
+
+    // Membership changes infrequently compared with frame dispatch. Keep
+    // the divisor on each Path so selection needs no per-frame grouping.
+    fn refresh_transit_width(&mut self, transit: Option<Arc<str>>) {
+        let Some(id) = transit else { return };
+        let width = self
+            .paths
+            .iter()
+            .filter(|(path_id, path)| {
+                path.transit_id.as_ref() == Some(&id)
+                    && self
+                        .lifecycle
+                        .path_state(**path_id)
+                        .is_some_and(PathState::can_admit_business)
+                    && quality_exclusion(&path.observation).is_none()
+            })
+            .count()
+            .max(1);
+        for path in self.paths.values_mut() {
+            if path.transit_id.as_ref() == Some(&id) {
+                path.transit_width = width;
+            }
+        }
+    }
+
+    // Preserve the rotating first attempt even with zero replication budget.
+    // Spend any remaining allowance on one Path per known Transit first.
+    pub(crate) fn control_copy_order(&self, paths: &mut Vec<PathId>, retry_round: usize) {
+        if paths.len() < 2 {
+            return;
+        }
+        let start = retry_round % paths.len();
+        paths.rotate_left(start);
+        if paths.len() == 2 || self.paths[&paths[0]].transit_id.is_none() {
+            return;
+        }
+        let mut seen = BTreeSet::new();
+        let mut rest = Vec::new();
+        paths.retain(|id| {
+            if self.paths[id]
+                .transit_id
+                .as_deref()
+                .is_some_and(|t| seen.insert(t))
+            {
+                true
+            } else {
+                rest.push(*id);
+                false
+            }
+        });
+        paths.extend(rest);
     }
 
     pub fn drain_path(&mut self, path_id: PathId) -> Result<(), MultipathError> {
@@ -483,6 +554,7 @@ impl MultipathSession {
         if matches!(state, PathState::Active | PathState::Degraded) {
             self.lifecycle
                 .transition_path(path_id, PathState::Draining)?;
+            self.refresh_transit_width(self.paths[&path_id].transit_id.clone());
         }
         if self.ready_path_count() == 0 {
             self.lifecycle.transition_session(SessionState::Draining)?;
@@ -495,7 +567,8 @@ impl MultipathSession {
             return Err(MultipathError::UnknownPath(path_id));
         }
         self.lifecycle.unregister_path(path_id)?;
-        self.paths.remove(&path_id);
+        let removed = self.paths.remove(&path_id).expect("checked Path");
+        self.refresh_transit_width(removed.transit_id);
         let remaining_ready_paths = self.lifecycle.ready_path_count();
         let session_closed = remaining_ready_paths == 0;
         let retransmissions = if session_closed {
@@ -635,6 +708,7 @@ impl MultipathSession {
                 self.lifecycle.transition_path(path_id, target)?;
             }
         };
+        self.refresh_transit_width(self.paths[&path_id].transit_id.clone());
         Ok(())
     }
 
@@ -644,10 +718,17 @@ impl MultipathSession {
         observation: MultipathPathObservation,
     ) -> Result<(), MultipathError> {
         validate_observation(&observation)?;
-        self.paths
+        let path = self
+            .paths
             .get_mut(&path_id)
-            .ok_or(MultipathError::UnknownPath(path_id))?
-            .observation = observation;
+            .ok_or(MultipathError::UnknownPath(path_id))?;
+        let changed = quality_exclusion(&path.observation).is_some()
+            != quality_exclusion(&observation).is_some();
+        path.observation = observation;
+        if changed {
+            let transit = path.transit_id.clone();
+            self.refresh_transit_width(transit);
+        }
         Ok(())
     }
 
@@ -1182,6 +1263,9 @@ impl MultipathSession {
         if !self.status_allows(purpose) {
             return Err(MultipathError::NoSchedulablePath);
         }
+        let avoid_transit = excluded
+            .and_then(|id| self.paths.get(&id))
+            .and_then(|path| path.transit_id.clone());
         for (&id, path) in &mut self.paths {
             let state = self.lifecycle.path_state(id);
             if Some(id) == excluded
@@ -1203,7 +1287,10 @@ impl MultipathSession {
                 .unwrap_or(u32::from(path.observation.weight_basis_points))
                 .max(1);
             let score = path_score(&path.observation, &path.economics, weight, direction);
-            let unit_cost = service_cost(1, score);
+            let distinct = path.distinct_from(avoid_transit.as_deref());
+            // Divide the relationship weight across usable siblings by
+            // multiplying virtual cost. Even a weight of one can be shared.
+            let unit_cost = service_cost(path.transit_width, score);
             let cost = unit_cost.saturating_mul(bytes.max(1) as u128);
             let service = path.service(direction);
             if bytes != 0 && unit_cost != service.unit_cost {
@@ -1213,18 +1300,23 @@ impl MultipathSession {
             }
             let draining = state == Some(PathState::Draining);
             let finish = cost.saturating_sub(service.lag);
-            let candidate = (draining, finish, Reverse(score), id);
+            let candidate = (draining, !distinct, finish, Reverse(score), id);
             if best.is_none_or(|previous| candidate < previous) {
                 best = Some(candidate);
             }
         }
-        let Some((_, elapsed, Reverse(score), path_id)) = best else {
+        let Some((_, fallback, elapsed, Reverse(score), path_id)) = best else {
             return Err(MultipathError::NoSchedulablePath);
         };
         if bytes != 0 {
             // Advance by the winning finish time. A short frame need not
             // consume all accumulated service, even with mixed frame sizes.
             for (&id, path) in &mut self.paths {
+                // A preference for an independent copy can select a much
+                // slower Path. Do not grant its full cost to skipped carriers.
+                if !fallback && !path.distinct_from(avoid_transit.as_deref()) {
+                    continue;
+                }
                 let service = path.service(direction);
                 if id == path_id {
                     service.lag = service
@@ -1505,6 +1597,93 @@ mod tests {
                 None
             ),
             Err(MultipathError::ReplicationBudgetExhausted)
+        );
+    }
+
+    #[test]
+    fn a_relationship_shares_one_weight_across_usable_paths() {
+        let mut session =
+            MultipathSession::new(SessionId::new(1), MultipathConfig::default()).unwrap();
+        let [first, sibling, other] = [1, 2, 3].map(PathId::new);
+        let link = observation(10_000, 10, 0);
+        for (id, via) in [(first, "a"), (sibling, "a"), (other, "b")] {
+            session.add_path_via(id, link.clone(), Some(via)).unwrap();
+        }
+        let counts = |session: &mut MultipathSession| {
+            let mut counts = [0_usize; 3];
+            for _ in 0..400 {
+                let choice = session.schedule(ScheduleDirection::Upstream, 8192).unwrap();
+                let i = [first, sibling, other]
+                    .iter()
+                    .position(|id| *id == choice.path_id)
+                    .unwrap();
+                counts[i] += 1;
+            }
+            counts
+        };
+        assert_eq!(counts(&mut session), [100, 100, 200]);
+        let mut blocked = link.clone();
+        blocked.congestion_window_bytes = Some(0);
+        session.update_observation(sibling, blocked).unwrap();
+        assert_eq!(counts(&mut session), [200, 0, 200]);
+        session.update_observation(sibling, link.clone()).unwrap();
+        assert_eq!(counts(&mut session), [100, 100, 200]);
+        session.drain_path(sibling).unwrap();
+        assert_eq!(counts(&mut session), [200, 0, 200]);
+        session.remove_path(sibling).unwrap();
+        session.add_path_via(sibling, link, Some("a")).unwrap();
+        session.mark_path_failed(first).unwrap();
+        assert_eq!(counts(&mut session), [0, 200, 200]);
+    }
+
+    #[test]
+    fn copy_selection_prefers_distinct_transits_without_bypassing_eligibility() {
+        let mut session =
+            MultipathSession::new(SessionId::new(1), MultipathConfig::default()).unwrap();
+        let [primary, shared, other] = [1, 2, 3].map(PathId::new);
+        for (id, transit) in [(primary, "a"), (shared, "a"), (other, "b")] {
+            session
+                .add_path_via(id, observation(1_000, 10, 0), Some(transit))
+                .unwrap();
+        }
+        let mut paths = session.ready_path_ids();
+        session.control_copy_order(&mut paths, 0);
+        assert_eq!(paths, [primary, other, shared]);
+        let mut retry = session.ready_path_ids();
+        session.control_copy_order(&mut retry, 1);
+        assert_eq!(retry, [shared, other, primary]);
+
+        session
+            .retain_stream_data(
+                StreamData {
+                    stream_id: stream_id(),
+                    offset: 0,
+                    flags: 0,
+                    data: vec![1],
+                },
+                "default",
+                primary,
+            )
+            .unwrap();
+        let replica = |session: &mut MultipathSession, eligible: Option<&BTreeMap<PathId, u32>>| {
+            session
+                .replicate_range(
+                    stream_id(),
+                    0,
+                    Some(primary),
+                    ScheduleDirection::Upstream,
+                    eligible,
+                )
+                .map(|plan| plan.path_id)
+        };
+        assert_eq!(replica(&mut session, None), Ok(other));
+        let restricted = BTreeMap::from([(primary, 1), (shared, 1)]);
+        assert_eq!(replica(&mut session, Some(&restricted)), Ok(shared));
+        session.drain_path(other).unwrap();
+        assert_eq!(replica(&mut session, None), Ok(shared));
+        assert_eq!(
+            replica(&mut session, Some(&BTreeMap::from([(primary, 1)]))),
+            Err(MultipathError::NoSchedulablePath)
         );
     }
 

@@ -193,6 +193,15 @@ SSE 事件 SHALL 使用规范类型化事件注册表、进程内顺序、有界
 - **WHEN** 为不需要目标主机名或进程元数据的角色序列化观测
 - **THEN** 这些详情在序列化前脱敏，而不是仅由前端代码隐藏。
 
+### Requirement: Active Transit diversity
+
+Ingress SHALL 通过 active_transit_count 报告承载非排空、活跃或降级 Path 的不同 Transit Proxy 数量，归属信息不完整时返回 null。按 Path 数量计算的准入最小值 SHALL 独立于该观测。
+
+#### Scenario: Several Paths share one Transit
+
+- **WHEN** 两条活跃 Path 使用同一 Transit Proxy
+- **THEN** Session 报告一个活跃 Transit，不推断物理独立性
+
 ## Detailed contract
 
 Ingress 可观测性是本地控制平面的结构化查询和事件接口。日志只是补充；运维人员需要的
@@ -318,7 +327,7 @@ close_reason, reconnect_attempts
 minimum_usable_paths, target_path_count, usable_path_count
 requested_target_usable_paths, effective_target_usable_paths
 target_shortfall, target_shortfall_reason
-eligible_transit_count, traffic_policy_id, traffic_policy_generation
+eligible_transit_count, active_transit_count, traffic_policy_id, traffic_policy_generation
 demand_upstream_bps, demand_downstream_bps
 replication_cap_bps, replication_upstream_used_bps, replication_downstream_used_bps
 ```
@@ -333,6 +342,7 @@ replication_cap_bps, replication_upstream_used_bps, replication_downstream_used_
 | `target_path_count` | 当前 demand 得出的物理 Path target，受硬上限约束且重新计算，不保留历史峰值 |
 | `ready_path_count` | 按生命周期语义认证完成的 ready Path 数 |
 | `usable_path_count` | 合格、认证完成且非排空的 `ACTIVE` 或 `DEGRADED` Path 数 |
+| `active_transit_count` | 活跃或降级的非排空 Path 使用的不同 Transit Proxy ID 数量，归属不完整时为 null |
 | `target_shortfall` | 不发生无符号下溢地计算 `max(requested_target_usable_paths - usable_path_count, 0)` |
 | `target_shortfall_reason` | shortfall 为零时为 null，否则为下表中的主导原因 |
 

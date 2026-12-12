@@ -572,6 +572,7 @@ pub async fn run_ingress_service(
                                 .map(|reason| reason.as_str().to_owned()),
                             usable_paths: entry.session.usable_paths,
                             eligible_transit_count: entry.eligible_transit_count,
+                            active_transit_count: entry.active_transit_count,
                             traffic_policy_id: entry.traffic_policy_id.clone(),
                             traffic_policy_generation: entry.traffic_policy_id.as_ref().map(|_| entry.admission_generation),
                             demand_upstream_bps: demand.map(|(up, _)| up),

@@ -1782,7 +1782,14 @@ impl SessionActor {
                 ..MultipathConfig::default()
             },
         )?;
-        multipath.add_path(path_id, MultipathPathObservation::default())?;
+        multipath.add_path_via(
+            path_id,
+            MultipathPathObservation::default(),
+            diagnostics
+                .as_ref()
+                .and_then(|context| context.attribution.as_ref())
+                .and_then(|node| node.transit_proxy_id.as_deref()),
+        )?;
         let (udp_event_tx, udp_events) = mpsc::channel(STREAM_EVENT_QUEUE_CAPACITY);
         let now = Instant::now();
         let path_health = HashMap::from([(
@@ -2488,7 +2495,13 @@ impl SessionActor {
         )
         .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
         self.paths_changed = true;
-        self.multipath.add_path(path.path_id, observation.clone())?;
+        self.multipath.add_path_via(
+            path.path_id,
+            observation.clone(),
+            path.attribution
+                .as_ref()
+                .and_then(|node| node.transit_proxy_id.as_deref()),
+        )?;
         let path_id = path.path_id;
         let io = PathIo::start(
             path_id,
@@ -5343,10 +5356,7 @@ impl SessionActor {
         if paths.is_empty() {
             return Err(MultipathError::NoSchedulablePath.into());
         }
-        // A required retry may use another ready Path even when the Session
-        // has no budget for optional copies in this transmission round.
-        let start = retry_round % paths.len();
-        paths.rotate_left(start);
+        self.multipath.control_copy_order(&mut paths, retry_round);
         let copy_size = message.encode(self.limits)?.len().saturating_add(128) as u64;
         let mut sent = false;
         for path in paths {
