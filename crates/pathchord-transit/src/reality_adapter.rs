@@ -35,6 +35,10 @@ use crate::{
     TransitAdapter, TransitCredential, TransitError, TransitMetadata,
 };
 
+// Some endpoints return a trusted decoy for a warm immediate ClientHello.
+// Keep the first attempt fast and learn the guard per authenticated decoy.
+const DECOY_HELLO_DELAY: Duration = Duration::from_millis(50);
+
 pub(crate) struct RealityVlessAdapter {
     metadata: TransitMetadata,
     uuid: Zeroizing<[u8; 16]>,
@@ -47,6 +51,7 @@ pub(crate) struct RealityVlessAdapter {
     short_id: [u8; 8],
     allow_insecure: bool,
     preferred_hybrid: AtomicBool,
+    delay_hello: AtomicBool,
     retry_after: Mutex<Option<Instant>>,
     retry_generation: AtomicU64,
     retry_gate: tokio::sync::Mutex<()>,
@@ -227,6 +232,7 @@ impl RealityVlessAdapter {
             server_public_key: public_key,
             short_id,
             allow_insecure,
+            delay_hello: AtomicBool::new(false),
             preferred_hybrid: AtomicBool::new(profile != Some(ClientHelloProfile::Chrome133)),
             retry_after: Mutex::new(None),
             retry_generation: AtomicU64::new(0),
@@ -269,6 +275,7 @@ impl RealityVlessAdapter {
                 RealityAttempt::Failed(error) => return Err(error),
                 RealityAttempt::TrustedDecoy => {
                     if supports_retry && !retried {
+                        self.delay_hello.store(true, Ordering::Release);
                         // Serialize alternate probes and recheck after waiting:
                         // another request may have updated the preference.
                         let guard = self.retry_gate.lock().await;
@@ -343,9 +350,13 @@ impl RealityVlessAdapter {
             }
             _ => Err(protocol("REALITY peer failed authentication")),
         };
+        let delay = self
+            .delay_hello
+            .load(Ordering::Acquire)
+            .then_some(DECOY_HELLO_DELAY);
         match self
             .transport
-            .connect_reality(tls, self.vision.is_some(), &authenticate)
+            .connect_reality(tls, self.vision.is_some(), &authenticate, delay)
             .await
         {
             Ok((stream, direct)) => RealityAttempt::Authenticated(stream, direct),
@@ -836,6 +847,7 @@ mod tests {
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::atomic::AtomicUsize>,
         Arc<std::sync::atomic::AtomicUsize>,
+        Arc<AtomicU64>,
         tokio::task::JoinHandle<()>,
     ) {
         use std::sync::atomic::AtomicUsize;
@@ -868,13 +880,19 @@ mod tests {
         let connections = Arc::new(AtomicUsize::new(0));
         let application_data = Arc::new(AtomicUsize::new(0));
         let inspected = Arc::new(AtomicUsize::new(0));
+        let second_hello_ms = Arc::new(AtomicU64::new(0));
+        let measured = Arc::clone(&second_hello_ms);
         let counts = Arc::clone(&connections);
         let payloads = Arc::clone(&application_data);
         let finished = Arc::clone(&inspected);
         let task = tokio::spawn(async move {
             let acceptor = TlsAcceptor::from(Arc::new(server_config));
             while let Ok((stream, _)) = listener.accept().await {
-                counts.fetch_add(1, Ordering::SeqCst);
+                if counts.fetch_add(1, Ordering::SeqCst) == 1 {
+                    let accepted = Instant::now();
+                    stream.peek(&mut [0; 1]).await.unwrap();
+                    measured.store(accepted.elapsed().as_millis() as u64, Ordering::SeqCst);
+                }
                 let acceptor = acceptor.clone();
                 let payloads = Arc::clone(&payloads);
                 let finished = Arc::clone(&finished);
@@ -892,13 +910,31 @@ mod tests {
                 });
             }
         });
-        (adapter, connections, application_data, inspected, task)
+        (
+            adapter,
+            connections,
+            application_data,
+            inspected,
+            second_hello_ms,
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn trusted_decoy_retry_leaves_time_after_tcp_connect_before_hello() {
+        let (adapter, connections, _, _, second_hello_ms, task) =
+            decoy_server(true, false, "decoy.test").await;
+        assert!(adapter.connect(request()).await.is_err());
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        assert!(second_hello_ms.load(Ordering::SeqCst) >= 35);
+        assert!(adapter.delay_hello.load(Ordering::Acquire));
+        task.abort();
     }
 
     #[tokio::test]
     async fn trusted_decoy_retries_once_then_respects_backoff_without_vless_data() {
         for hybrid in [false, true] {
-            let (adapter, connections, payloads, inspected, task) =
+            let (adapter, connections, payloads, inspected, _, task) =
                 decoy_server(true, false, "decoy.test").await;
             adapter.preferred_hybrid.store(hybrid, Ordering::Release);
             assert!(matches!(
@@ -927,7 +963,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_decoy_connections_share_one_alternate_probe() {
         const CONCURRENCY: usize = 8;
-        let (adapter, connections, payloads, inspected, task) =
+        let (adapter, connections, payloads, inspected, _, task) =
             decoy_server(true, false, "decoy.test").await;
         let adapter = Arc::new(adapter);
         let barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENCY));
@@ -962,10 +998,11 @@ mod tests {
             (false, true, "decoy.test"),
             (true, false, "wrong.test"),
         ] {
-            let (adapter, connections, payloads, inspected, task) =
+            let (adapter, connections, payloads, inspected, _, task) =
                 decoy_server(trusted, insecure, name).await;
             assert!(adapter.connect(request()).await.is_err());
             assert_eq!(connections.load(Ordering::SeqCst), 1);
+            assert!(!adapter.delay_hello.load(Ordering::Acquire));
             timeout(Duration::from_secs(2), async {
                 while inspected.load(Ordering::SeqCst) < 1 {
                     tokio::task::yield_now().await;

@@ -45,6 +45,13 @@ changed from 17.10 to 19.06 MB/s and mean Egress data retransmissions per
 download from 35,619.5 to 135.5. These sequential runs used live Transit
 nodes and do not isolate the effect of changing network conditions.
 
+The [Transit diversity change](changes/improve-transit-path-diversity/)
+preserves the initial Chrome REALITY attempt and delays subsequent
+ClientHellos on an adapter that received a verified decoy. On one live node
+the first of eight unpaced connections authenticated. All eight authenticated
+when the alternate attempt was paced. The upstream reason for the timing
+sensitivity remains unknown.
+
 Ingress matches cache receipts to the current subscription row even after
 compaction. Recreating a deleted source offline cannot restore its old nodes.
 The [cache isolation change](changes/archive/2026-12-12-isolate-subscription-cache-files/)

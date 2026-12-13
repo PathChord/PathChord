@@ -334,6 +334,7 @@ impl NativeTransport {
         tls: Arc<ClientConfig>,
         vision: bool,
         authenticate: &(dyn Fn() -> Result<(), TransitError> + Send + Sync),
+        hello_delay: Option<Duration>,
     ) -> Result<
         (
             BoxedTransitConnection,
@@ -343,7 +344,7 @@ impl NativeTransport {
     > {
         let direct = vision.then(|| Arc::new(crate::vision_transport::VisionSwitch::default()));
         let stream = self
-            .connect_inner(direct.clone(), Some(tls), Some(authenticate))
+            .connect_inner(direct.clone(), Some((tls, hello_delay)), Some(authenticate))
             .await?;
         Ok((stream, direct))
     }
@@ -351,7 +352,7 @@ impl NativeTransport {
     async fn connect_inner(
         &self,
         direct: Option<Arc<crate::vision_transport::VisionSwitch>>,
-        tls_override: Option<Arc<ClientConfig>>,
+        tls_override: Option<(Arc<ClientConfig>, Option<Duration>)>,
         authenticate: Option<&(dyn Fn() -> Result<(), TransitError> + Send + Sync)>,
     ) -> Result<BoxedTransitConnection, TransitError> {
         if let Some(quic) = &self.quic {
@@ -364,7 +365,17 @@ impl NativeTransport {
             let stream = connect_tcp_endpoint(&self.endpoint, self.timeout).await?;
             let mut stream: BoxedTransitConnection = Box::new(stream);
             if let Some((tls, name)) = &self.tls {
-                let mut tls = tls_override.unwrap_or_else(|| Arc::clone(tls));
+                let mut tls = match tls_override {
+                    Some((config, delay)) => {
+                        // The wait belongs to this TCP connection and consumes
+                        // the existing connect deadline, including on retries.
+                        if let Some(delay) = delay {
+                            tokio::time::sleep(delay).await;
+                        }
+                        config
+                    }
+                    None => Arc::clone(tls),
+                };
                 let requires_h2 =
                     self.grpc.is_some() || self.http.as_ref().is_some_and(|http| http.is_http2());
                 if tls.alpn_protocols.is_empty() {
