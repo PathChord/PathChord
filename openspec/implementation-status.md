@@ -1,12 +1,26 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-13.
+Status snapshot: 2026-12-14.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
 `openspec/specs/`. User configuration and operation guides live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
+
+## Alpine package verification
+
+The 0.2.0 x86_64 musl binaries for both roles and `pathchordctl` built with
+the locked workspace. A local replay of the Alpine release build used an
+ephemeral RSA key and its matching public key in a disposable source copy.
+Both signed APKs passed verification and reported 0.2.0 after installation
+on separate Alpine 3.24.4 QEMU guests. Tests covered opposite-role conflicts,
+OpenRC service ownership, Egress port 443, active upgrade and rollback,
+preservation of operator configuration and enrollment, and removal.
+
+Both package versions in the upgrade test used the current TLS v2 source,
+with workspace versions 0.1.2 and 0.2.0. The test did not exercise migration
+from the published Noise release or use the GitHub release signing key.
 
 ## TLS-only Paths and reliable Session delivery
 
