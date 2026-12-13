@@ -300,9 +300,11 @@ requirements. `EgressService` does not accept an Ingress Path target.
 
 To use multiple subscriptions for an Egress, allow their nodes through
 the same Transit selector and set `pathPool.targetUsablePaths` to at least
-two. Ingress prefers distinct nodes and spreads equally occupied candidates
-across subscriptions. Availability and admission still determine the live
-mix. Inspect `pathchordctl get paths -o json` and group active entries by
+two. Ingress ranks eligible nodes by recent quality for this Egress.
+Among nodes of similar quality it favors unused relationships and then
+less represented subscriptions. A faster route may supply multiple Paths
+even when another subscription is available. Unknown nodes can still be
+tried. Availability and admission also affect the live mix. Inspect `pathchordctl get paths -o json` and group active entries by
 `egress_id` and `transit.transit_subscription_id`. Different subscriptions
 can share physical infrastructure.
 

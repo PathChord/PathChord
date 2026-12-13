@@ -41,6 +41,10 @@ use crate::{
     DnsRouteRequest, DnsRouteSelection, FlowBridgeError, MAX_DNS_MESSAGE_BYTES, TcpFlowOpener,
 };
 
+#[path = "data_plane_quality.rs"]
+mod quality;
+use quality::{QualityBand, TransitHistory, TransitRanks};
+
 pub const DEFAULT_PATH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ORDINARY_PROXY_ATTEMPTS: usize = 8;
 const MAX_EGRESS_DIAL_ATTEMPTS: usize = 4;
@@ -233,6 +237,7 @@ struct SessionSlot {
     session: Mutex<Option<AdmittedSession>>,
     dial_gate: Mutex<()>,
     tls_session: Mutex<Option<(SessionId, rustls::ClientConfig)>>,
+    transit_history: Mutex<TransitHistory>,
     transit_paths: Mutex<BTreeMap<TransitProxyId, BTreeSet<PathId>>>,
     draining_paths: Mutex<BTreeMap<PathId, (TransitProxyId, Instant)>>,
     autoscaler: Mutex<PathAutoscaler>,
@@ -312,6 +317,7 @@ impl SessionSlot {
             session: Mutex::new(None),
             dial_gate: Mutex::new(()),
             tls_session: Mutex::new(None),
+            transit_history: Mutex::default(),
             transit_paths: Mutex::new(BTreeMap::new()),
             draining_paths: Mutex::new(BTreeMap::new()),
             autoscaler: Mutex::new(
@@ -714,6 +720,9 @@ impl IngressDataPlane {
             status.capabilities.remove(&FlowProtocol::Tcp);
         }
         self.probes.lock().await.forget(&id);
+        for slot in self.sessions.values() {
+            slot.transit_history.lock().await.forget(&id);
+        }
         self.transit_adapters
             .write()
             .await
@@ -1020,6 +1029,14 @@ impl IngressDataPlane {
             probes.forget(id);
         }
         while retirement.try_join_next().is_some() {}
+        if !retired.is_empty() {
+            for slot in self.sessions.values() {
+                let mut history = slot.transit_history.lock().await;
+                for id in &retired {
+                    history.forget(id);
+                }
+            }
+        }
         for (session, mut paths, mut draining, mut eligible) in guarded_paths {
             for id in &retired {
                 let path_ids = paths.remove(id).unwrap_or_default();
@@ -1574,8 +1591,10 @@ impl IngressDataPlane {
             let mut paths = slot.transit_paths.lock().await;
             let mut draining = slot.draining_paths.lock().await;
             let mut eligible = slot.eligible_transits.lock().await;
+            let mut history = slot.transit_history.lock().await;
             let mut removed_paths = BTreeSet::new();
             for id in ids {
+                history.forget(id);
                 let path_ids = paths.remove(id).unwrap_or_default();
                 eligible.remove(id);
                 for path_id in path_ids {
@@ -1583,6 +1602,7 @@ impl IngressDataPlane {
                     removed_paths.insert(path_id);
                 }
             }
+            drop(history);
             if let Some(session) = session {
                 let ready = session.ready_path_ids();
                 if !removed_paths.is_empty() && ready.iter().all(|id| removed_paths.contains(id)) {
@@ -1652,6 +1672,9 @@ impl IngressDataPlane {
         }
         runtime.remove_dynamic_transit_proxy(id);
         probes.forget(id);
+        for slot in self.sessions.values() {
+            slot.transit_history.lock().await.forget(id);
+        }
     }
 
     pub fn dns_route_adapter(self: &Arc<Self>) -> Arc<dyn DnsRouteAdapter> {
@@ -1681,13 +1704,24 @@ impl IngressDataPlane {
                 eligible.clear();
                 eligible.extend(candidates.iter().cloned());
             }
-            if slot
-                .session_handle()
-                .await
-                .is_some_and(|session| !session.admission_summary().closed)
-                || !slot.baseline_attempt_due().await
-            {
+            if !slot.baseline_attempt_due().await {
                 continue;
+            }
+            if let Some(session) = slot.session_handle().await {
+                if !session.admission_summary().closed {
+                    continue;
+                }
+                // The last failed Path closes the Session before normal
+                // maintenance can record it. Do this once before redial.
+                let snapshot = session.snapshot();
+                let mut paths = slot.transit_paths.lock().await;
+                slot.transit_history.lock().await.observe(&paths, &snapshot);
+                paths.retain(|_, ids| {
+                    ids.retain(|id| {
+                        snapshot.path_states.get(id) != Some(&pathchord_core::PathState::Failed)
+                    });
+                    !ids.is_empty()
+                });
             }
             if candidates.is_empty() {
                 slot.finish_baseline_attempt(false).await;
@@ -1899,6 +1933,10 @@ impl IngressDataPlane {
                 .await
                 .retain(|path_id, _| known_paths.contains(path_id));
             let mut transit_paths = slot.transit_paths.lock().await;
+            slot.transit_history
+                .lock()
+                .await
+                .observe(&transit_paths, &observed);
             transit_paths.retain(|_, path_ids| {
                 path_ids.retain(|path_id| known_paths.contains(path_id));
                 !path_ids.is_empty()
@@ -2048,9 +2086,13 @@ impl IngressDataPlane {
                         .collect();
                     let mut candidates = Vec::new();
                     let sources = self.transit_sources(&transit_paths).await;
-                    for (id, transit_id) in
-                        drain_order(&transit_paths, &remaining, minimum, &sources)
-                    {
+                    for (id, transit_id) in drain_order(
+                        &transit_paths,
+                        &remaining,
+                        minimum,
+                        &sources,
+                        &quality::drain_ranks(&remaining, &snapshot),
+                    ) {
                         if candidates.len() == count || remaining.len() <= minimum {
                             break;
                         }
@@ -2082,6 +2124,10 @@ impl IngressDataPlane {
                     let count = candidates.len();
                     for (path_id, transit_id) in candidates {
                         session.drain_path(path_id).await?;
+                        slot.transit_history
+                            .lock()
+                            .await
+                            .drained(&transit_id, Instant::now());
                         slot.draining_paths
                             .lock()
                             .await
@@ -2200,7 +2246,16 @@ impl IngressDataPlane {
     ) -> Vec<TransitProxyId> {
         let sources = self.transit_sources(eligible).await;
         let cursor = slot.warmup_cursor.fetch_add(1, Ordering::Relaxed);
-        plan_transit_candidates(eligible, &BTreeMap::new(), &sources, count, cursor, false)
+        let ranks = self.transit_ranks(slot, eligible).await;
+        plan_transit_candidates(
+            eligible,
+            &BTreeMap::new(),
+            &sources,
+            &ranks,
+            count,
+            cursor,
+            false,
+        )
     }
 
     async fn eligible_transits_for_egress(
@@ -2965,12 +3020,16 @@ impl IngressDataPlane {
             .into_iter()
             .collect();
         let sources = self.transit_sources(&eligible).await;
+        let ranks = self.transit_ranks(slot, &eligible).await;
         if restore_diversity {
             let runtime = self.runtime.read().await;
+            let history = slot.transit_history.lock().await;
+            let now = Instant::now();
             eligible.retain(|id, _| {
-                runtime
-                    .transit_proxy(id)
-                    .is_some_and(|node| node.state == RuntimeNodeState::Ready)
+                history.can_probe_spare(id, now)
+                    && runtime
+                        .transit_proxy(id)
+                        .is_some_and(|node| node.state == RuntimeNodeState::Ready)
             });
         }
         let retry_failed = !restore_diversity && slot.baseline_retry.lock().await.failures > 0;
@@ -2979,12 +3038,17 @@ impl IngressDataPlane {
             // At most one spare above the target. Never sacrifice a working
             // Path before a new relationship has authenticated.
             let represented: BTreeSet<_> = current.keys().map(|id| sources.get(id)).collect();
-            if represented.len() >= target {
-                return 0;
-            }
+            let poor_carrier = current
+                .keys()
+                .any(|id| ranks.get(id).is_some_and(|rank| !rank.competitive()));
             eligible.retain(|id, _| {
-                !current.contains_key(id)
-                    && (current.len() < target || !represented.contains(&sources.get(id)))
+                let rank = ranks[id];
+                let quality_upgrade = poor_carrier && !rank.unknown;
+                let diversity_probe = represented.len() < target
+                    && (current.len() < target || !represented.contains(&sources.get(id)));
+                rank.competitive()
+                    && !current.contains_key(id)
+                    && (quality_upgrade || diversity_probe)
             });
             if eligible.is_empty() {
                 return 0;
@@ -2997,8 +3061,15 @@ impl IngressDataPlane {
         // A source that is eligible but unreachable must not monopolize
         // repeated refill batches. After a failed pass, explore without
         // subscription priority until an authenticated Path is added.
-        let candidates =
-            plan_transit_candidates(&eligible, &current, &sources, count, start, retry_failed);
+        let candidates = plan_transit_candidates(
+            &eligible,
+            &current,
+            &sources,
+            &ranks,
+            count,
+            start,
+            retry_failed,
+        );
         drop(current);
         let dial_timeout = BACKGROUND_PATH_CONNECT_TIMEOUT.min(self.path_connect_timeout);
         let session_id = snapshot.session_id;
@@ -3215,6 +3286,7 @@ impl IngressDataPlane {
                 PathAdmissionOutcome::Ready(path) => {
                     observe("path_admission", "success", started);
                     slot.record_endpoint_attempt(endpoint_index, None).await;
+                    slot.transit_history.lock().await.admitted(transit_id);
                     attribution.establishment_ms =
                         Some(establishment_started.elapsed().as_millis() as u64);
                     return Ok((path, attribution));
@@ -3226,6 +3298,12 @@ impl IngressDataPlane {
                     last_error = Some(DataPlaneError::AdmissionRejected);
                 }
             }
+        }
+        if last_error.is_some() {
+            slot.transit_history
+                .lock()
+                .await
+                .failed(transit_id, Instant::now());
         }
         Err(last_error.unwrap_or_else(|| {
             DataPlaneError::TransitUnavailable(slot.egress.id.as_str().to_owned())
@@ -3661,18 +3739,21 @@ fn refill_attempts(deficit: usize, slots: usize) -> usize {
     }
 }
 
-// Drain duplicate carriers first. Limit the number of singleton removals
-// even if the independent capacity check rejects an earlier candidate.
+// Drain poorer Paths first. Within a quality band, prefer duplicate
+// carriers followed by surplus relationships on the same source.
 fn drain_order(
     paths: &BTreeMap<TransitProxyId, BTreeSet<PathId>>,
     ready: &BTreeSet<PathId>,
     minimum: usize,
     sources: &TransitSources,
+    ranks: &BTreeMap<PathId, QualityBand>,
 ) -> Vec<(PathId, TransitProxyId)> {
     let mut duplicates = Vec::new();
     let mut singletons = Vec::new();
     for (transit, ids) in paths.iter().rev() {
-        let mut active = ids.intersection(ready);
+        let mut active: Vec<_> = ids.intersection(ready).collect();
+        active.sort_by_key(|id| ranks.get(id).copied().unwrap_or_default());
+        let mut active = active.into_iter();
         if let Some(id) = active.next() {
             singletons.push((*id, transit.clone()));
             duplicates.extend(active.map(|id| (*id, transit.clone())));
@@ -3680,7 +3761,7 @@ fn drain_order(
     }
     // Within the singleton tier, drain surplus relationships of a source
     // before its last one. Keep the same ordering for a single subscription.
-    let limit = singletons.len().saturating_sub(minimum);
+    let limit = ready.len().saturating_sub(minimum);
     let mut counts = BTreeMap::new();
     let mut ranked: Vec<_> = singletons
         .into_iter()
@@ -3696,9 +3777,11 @@ fn drain_order(
         ranked
             .into_iter()
             .rev()
-            .take(limit)
             .map(|(_, id, transit)| (id, transit)),
     );
+    // Keep the existing relationship/source tie order within a quality band.
+    duplicates.sort_by_key(|(id, _)| std::cmp::Reverse(ranks.get(id).copied().unwrap_or_default()));
+    duplicates.truncate(limit);
     duplicates
 }
 
@@ -3793,11 +3876,14 @@ fn plan_transit_candidates(
     eligible: &BTreeMap<TransitProxyId, u32>,
     current: &BTreeMap<TransitProxyId, BTreeSet<PathId>>,
     sources: &TransitSources,
+    ranks: &TransitRanks,
     count: usize,
     start: usize,
     explore: bool,
 ) -> Vec<TransitProxyId> {
-    // Relationship occupancy takes precedence over subscription diversity.
+    // Material differences in observed quality precede both relationship
+    // occupancy and source diversity. Unmeasured alternatives get a trial
+    // before reusing a busy carrier, after similarly occupied proven nodes.
     // Each Egress is already scoped to a single namespace. Static nodes
     // without a subscription share the None bucket.
     let mut loads = BTreeMap::new();
@@ -3806,16 +3892,18 @@ fn plan_transit_candidates(
             *loads.entry(sources.get(id)).or_insert(0usize) += paths.len();
         }
     }
-    let mut by_count = BTreeMap::<usize, Vec<_>>::new();
+    let mut by_count = BTreeMap::<_, Vec<_>>::new();
     for id in eligible.keys() {
+        let rank = ranks.get(id).copied().unwrap_or_default();
+        let load = current.get(id).map_or(0, BTreeSet::len);
         by_count
-            .entry(current.get(id).map_or(0, BTreeSet::len))
+            .entry((rank.impaired, rank.tier, load, rank.unknown))
             .or_default()
             .push(id);
     }
     let mut planned = Vec::with_capacity(count);
     while planned.len() < count
-        && let Some((active, tied)) = by_count.pop_first()
+        && let Some(((impaired, tier, active, unknown), tied)) = by_count.pop_first()
     {
         let mut groups = BTreeMap::<_, VecDeque<_>>::new();
         for id in &tied {
@@ -3843,8 +3931,12 @@ fn plan_transit_candidates(
             planned.push(id.clone());
             *loads.entry(*source).or_default() += 1;
         }
-        if planned.len() < count {
-            by_count.entry(active + 1).or_default().extend(tied);
+        // Foreground cold attempts must be distinct to preserve fallback.
+        if planned.len() < count && !current.is_empty() {
+            by_count
+                .entry((impaired, tier, active + 1, unknown))
+                .or_default()
+                .extend(tied);
         }
     }
     planned
@@ -4329,14 +4421,14 @@ mod tests {
         ]);
         let ready = BTreeSet::from([PathId::new(1), PathId::new(2), PathId::new(3)]);
         // Path 4 is already draining, so 3 is the only independent survivor.
-        let candidates = drain_order(&paths, &ready, 2, &TransitSources::new());
+        let candidates = drain_order(&paths, &ready, 2, &TransitSources::new(), &BTreeMap::new());
         assert_eq!(candidates, [(PathId::new(2), first)]);
         assert_eq!(
-            drain_order(&paths, &ready, 1, &TransitSources::new()).len(),
+            drain_order(&paths, &ready, 1, &TransitSources::new(), &BTreeMap::new()).len(),
             2
         );
         assert_eq!(
-            drain_order(&paths, &ready, 0, &TransitSources::new()).len(),
+            drain_order(&paths, &ready, 0, &TransitSources::new(), &BTreeMap::new()).len(),
             3
         );
     }
@@ -4380,15 +4472,30 @@ mod tests {
         let current = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for cursor in 0..6 {
-            let plan = plan_transit_candidates(&eligible, &current, &sources, 2, cursor, false);
+            let plan = plan_transit_candidates(
+                &eligible,
+                &current,
+                &sources,
+                &TransitRanks::new(),
+                2,
+                cursor,
+                false,
+            );
             assert_ne!(sources[&plan[0]], sources[&plan[1]]);
             seen.insert(plan[0].clone());
         }
         assert_eq!(seen.len(), 6);
         let firsts: Vec<_> = (0..4)
             .map(|cursor| {
-                sources
-                    [&plan_transit_candidates(&eligible, &current, &sources, 1, cursor, false)[0]]
+                sources[&plan_transit_candidates(
+                    &eligible,
+                    &current,
+                    &sources,
+                    &TransitRanks::new(),
+                    1,
+                    cursor,
+                    false,
+                )[0]]
                     .clone()
             })
             .collect();
@@ -4397,7 +4504,15 @@ mod tests {
             "avoid locking one subscription to IPv4"
         );
         let current = BTreeMap::from([(ids[0].clone(), BTreeSet::from([PathId::new(1)]))]);
-        let plan = plan_transit_candidates(&eligible, &current, &sources, 3, 0, false);
+        let plan = plan_transit_candidates(
+            &eligible,
+            &current,
+            &sources,
+            &TransitRanks::new(),
+            3,
+            0,
+            false,
+        );
         assert_eq!(sources[&plan[0]], "first");
         assert_eq!(plan.iter().filter(|id| sources[*id] == "first").count(), 2);
         assert!(!plan.contains(&ids[0]));
@@ -4416,11 +4531,19 @@ mod tests {
             .into_iter()
             .map(|id| (id, 100))
             .collect();
-        let plan = plan_transit_candidates(&eligible, &current, &sources, 2, 0, true);
+        let plan = plan_transit_candidates(
+            &eligible,
+            &current,
+            &sources,
+            &TransitRanks::new(),
+            2,
+            0,
+            true,
+        );
         assert!(plan.contains(&c));
         current.insert(z.clone(), BTreeSet::from([PathId::new(3)]));
         let ready = (1..=3).map(PathId::new).collect();
-        let candidates = drain_order(&current, &ready, 2, &sources);
+        let candidates = drain_order(&current, &ready, 2, &sources, &BTreeMap::new());
         assert_eq!(candidates.len(), 1);
         assert_ne!(candidates[0].1, z);
     }
@@ -4432,13 +4555,36 @@ mod tests {
         let c = TransitProxyId::new("c");
         let eligible = BTreeMap::from([(a.clone(), 100), (b.clone(), 100), (c.clone(), 100)]);
         let current = BTreeMap::from([(a.clone(), BTreeSet::from([PathId::new(1)]))]);
-        let first = plan_transit_candidates(&eligible, &current, &BTreeMap::new(), 1, 0, false);
-        let next = plan_transit_candidates(&eligible, &current, &BTreeMap::new(), 1, 1, false);
+        let first = plan_transit_candidates(
+            &eligible,
+            &current,
+            &BTreeMap::new(),
+            &TransitRanks::new(),
+            1,
+            0,
+            false,
+        );
+        let next = plan_transit_candidates(
+            &eligible,
+            &current,
+            &BTreeMap::new(),
+            &TransitRanks::new(),
+            1,
+            1,
+            false,
+        );
         assert_eq!(first, vec![b.clone()]);
         assert_eq!(next, vec![c.clone()]);
         for cursor in [2, 3, 4, 5, usize::MAX] {
-            let plan =
-                plan_transit_candidates(&eligible, &current, &BTreeMap::new(), 2, cursor, false);
+            let plan = plan_transit_candidates(
+                &eligible,
+                &current,
+                &BTreeMap::new(),
+                &TransitRanks::new(),
+                2,
+                cursor,
+                false,
+            );
             assert_eq!(
                 plan.iter().collect::<BTreeSet<_>>(),
                 BTreeSet::from([&b, &c])
@@ -4456,8 +4602,15 @@ mod tests {
         )]);
         let eligible = BTreeMap::from([(busy.clone(), 100), (idle.clone(), 100)]);
         for cursor in 0..4 {
-            let plan =
-                plan_transit_candidates(&eligible, &current, &BTreeMap::new(), 4, cursor, false);
+            let plan = plan_transit_candidates(
+                &eligible,
+                &current,
+                &BTreeMap::new(),
+                &TransitRanks::new(),
+                4,
+                cursor,
+                false,
+            );
             assert_eq!(plan[..2], [idle.clone(), idle.clone()]);
             assert!(plan[2..].contains(&busy));
             assert!(plan[2..].contains(&idle));
@@ -4465,12 +4618,28 @@ mod tests {
         // A single relationship can still carry every requested Path.
         let single = BTreeMap::from([(busy.clone(), 100)]);
         assert_eq!(
-            plan_transit_candidates(&single, &current, &BTreeMap::new(), 3, 1, false),
+            plan_transit_candidates(
+                &single,
+                &current,
+                &BTreeMap::new(),
+                &TransitRanks::new(),
+                3,
+                1,
+                false
+            ),
             vec![busy; 3]
         );
         assert!(
-            plan_transit_candidates(&BTreeMap::new(), &current, &BTreeMap::new(), 3, 1, false)
-                .is_empty()
+            plan_transit_candidates(
+                &BTreeMap::new(),
+                &current,
+                &BTreeMap::new(),
+                &TransitRanks::new(),
+                3,
+                1,
+                false
+            )
+            .is_empty()
         );
     }
 

@@ -60,6 +60,33 @@ Paths failed and were replaced while the Sessions survived. These runs
 demonstrate source diversity and continuity under churn. They do not
 establish a throughput improvement or independent physical routes.
 
+Ingress now ranks eligible Transit candidates by recent quality before
+using source diversity to separate comparable candidates. Unit tests cover
+the 20% boundary, observation expiry, failure recovery and scale-in.
+Draining Paths acknowledge heartbeats without returning to active service.
+A paused-time regression reproduced the invalid transition before the fix.
+A second regression prevents an optional spare from immediately undoing
+scale-in without preventing required recovery. The Linux workspace run
+passed 1,384 tests with 115 ignored.
+
+REALITY/Vision Paths use TCP_NODELAY for small control writes. After
+framing ends, Vision drains buffered bytes before reading directly into
+the caller's buffer. A separate loopback interoperability test against
+sing-box 1.14.7 passed 16 consecutive runs with nested TLS, 512 blocks
+of 16,391 bytes and 512 short replies per run. Earlier WAN TLS errors
+did not recur in isolated pre-fix transfers through four Vision Paths.
+Their original cause is unresolved. Path errors now distinguish typed
+TLS causes and wrapped carrier errors where available.
+
+After redeployment, each of the same two Linux routes downloaded the
+1,920,045,114-byte object again and verified its SHA-256. During the final
+runs Japan averaged 11.02 MB/s and Canada averaged 11.69 MB/s. Each route
+kept the same Session and three active Path IDs throughout its transfer,
+with frames received through both subscriptions. No TLS errors, Stream
+resets or client retries were recorded for those Sessions during the
+transfers. The prior comparison sampled ten and eleven different Path IDs
+respectively. Nodes and network conditions varied between runs.
+
 Ingress matches cache receipts to the current subscription row even after
 compaction. Recreating a deleted source offline cannot restore its old nodes.
 The [cache isolation change](changes/archive/2026-12-12-isolate-subscription-cache-files/)

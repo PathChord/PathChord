@@ -9,8 +9,8 @@ favor one subscription because Transit IDs share a source prefix.
 ## Goals and non-goals
 
 Preserve REALITY authentication, bounded attempts and per-Path TLS state.
-Improve source diversity without changing packet scheduling, replication
-budgets, planned drain rules or Path targets.
+Use measured quality first without changing the packet scheduler, replication
+budgets, minimum capacity or Path targets.
 
 ## Decisions
 
@@ -23,17 +23,33 @@ budgets, planned drain rules or Path targets.
 - Use the configured subscription identity of each eligible Transit Proxy.
   Group static candidates without a subscription together. Do not parse
   names or infer independent physical capacity from provenance.
-- Prefer less occupied Transit relationships first. Within ties, prefer
-  sources carrying fewer Paths for this Egress. Include reservations made
-  earlier in the same batch. Rotate tied choices so that repeated failures
-  cannot permanently hide later candidates.
-- Keep the original admission and eligibility checks. An unavailable source
-  must not prevent usable alternatives from filling the baseline. Leave
-  healthy existing Paths in service when subscriptions change. At the
-  baseline, probe at most one missing source within the existing spare
-  and backoff rules. During ordinary scale-in prefer surplus relationships
-  of the same source after duplicate carriers. Following failed refill,
-  rotate across sources without a load penalty until one Path succeeds.
+- Rank healthy candidates using current and recent observations for the
+  selected Egress. Only compare subscription representation inside a
+  quality band. Allow unknown routes a bounded opportunity to establish
+  measurements, and expire failures so a recovered node can return.
+- Use the best healthy sampled Path for each node on this Egress. Estimate
+  latency cost as the ceiling of (RTT plus jitter) divided by the delivered
+  fraction, with a one-millisecond minimum and a one-part-per-million floor
+  on delivery. Control retransmissions estimate loss. An existing, fresh
+  TCP probe can supply a fallback observation. Never infer bandwidth from
+  idle traffic. Begin a new band above 120% of the best cost in the current
+  band. Keep measurements for five minutes and penalize failures for
+  30 seconds. Clear history when the connection identity changes.
+- On Vision Paths enable TCP_NODELAY for prompt small ACK and heartbeat
+  writes. After draining all buffered framed content, read directly into
+  the caller's buffer. Preserve directional TLS handoff, wakeup ownership,
+  and the existing authentication and failure boundaries.
+- Keep admissions, replacement budgets, target limits and capacity guards
+  intact. Never probe or retain a known worse route solely to cover a
+  subscription. Count reservations made earlier in the same batch and
+  rotate among peers. A subscription is a tie-breaker, never a quota.
+
+- A heartbeat during planned drain confirms liveness for outstanding work.
+  Acknowledge it without attempting to reactivate the Path or changing
+  its deadline. A normal drain must not penalize the associated Transit.
+  Exclude that node from optional spare probes for five minutes to avoid
+  replacing and immediately reselecting it from the same observations.
+  Required recovery and demand expansion ignore this guard.
 
 ## Risks and trade-offs
 
