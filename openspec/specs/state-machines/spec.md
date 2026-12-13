@@ -252,6 +252,25 @@ The endpoints SHALL maintain bounded Session-scoped ticket inventories and suppo
 - **WHEN** the last ready Path is lost before replenishment completes
 - **THEN** terminal cleanup takes precedence and a late refill cannot restore the Session
 
+### Requirement: Stream recovery follows contiguous acknowledgment progress
+
+Each sender SHALL use bounded exponential retry backoff with jitter for retained TCP data. A fixed retry count alone SHALL NOT reset the Stream. While data remains outstanding, 30 seconds without an advance of the contiguous acknowledged prefix SHALL reset only that Stream. A fully covering queued ACK MAY suppress a timer retry but SHALL NOT release credit, extend the deadline or bypass ordered control processing.
+
+#### Scenario: A delayed ACK arrives after several retries
+
+- **WHEN** a Stream has retried a range three times and its contiguous ACK prefix advances before the deadline
+- **THEN** the Stream stays open and any remaining data receives a fresh no-progress interval
+
+#### Scenario: A control gap delays a covering ACK
+
+- **WHEN** a valid ACK waits behind an earlier control
+- **THEN** the sender retains its bytes and credit until ordered application or Stream termination
+
+#### Scenario: A hole persists while later bytes are acknowledged
+
+- **WHEN** the contiguous ACK prefix remains unchanged for 30 seconds with retained data
+- **THEN** the sender resets the stalled Stream and preserves other Streams and Paths
+
 ## Detailed contract
 
 This document defines externally observable lifecycle states and the guards and
@@ -397,6 +416,14 @@ failure enters `RESET` or `CLOSED` with a normalized error. FIN is ordered
 after preceding bytes and changes only its direction. RST discards pending
 bytes and closes the target connection. A Stream remains bound to its Egress
 and Session while its data MAY move between eligible Paths.
+
+Each Stream direction starts its 30-second ACK progress timer when the first
+chunk is retained and stops it when no retained data remains. Only an applied
+ACK advancing the contiguous prefix renews it. Duplicate, sparse and queued
+ACKs cannot renew it. Timer retries use the Path estimate with a floor based
+on recent unretried data ACK latency and bounded exponential backoff with
+jitter, capped at five seconds. A lost Path can trigger immediate failover.
+A local queue refusal consumes no retry.
 
 Egress starts the no-progress timer when a target write is pending and renews it after each successful partial write. A pending write shutdown also has a deadline. On expiry, Egress resets the affected Stream, releases the target reservation and returns the Session receive credit consumed by its discarded bytes.
 

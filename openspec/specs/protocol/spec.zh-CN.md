@@ -194,7 +194,7 @@ Egress SHALL 等待 Ingress 确认 Stream 打开后再发送下行业务字节�
 
 ### Requirement: Scheduling across Transit relationships
 
-调度器 SHALL 按发送时的评分计入本次服务量。新 Path 不补偿历史流量。补充 Path、计划排空和分配冗余副本时，Ingress SHALL 在满足资格、容量和复制预算的前提下优先保留不同的已知 Transit 关系。
+调度器 SHALL 按发送时的评分计入本次服务量。新 Path 不补偿历史流量。补充 Path 和计划排空时 SHALL 优先考虑质量，仅在候选质量接近时考虑 Transit 多样性。分配冗余副本时 SHALL 继续在满足资格、容量和复制预算的前提下优先选择不同的已知 Transit 关系。
 
 #### Scenario: A Path joins a busy Session
 
@@ -205,6 +205,54 @@ Egress SHALL 等待 Ingress 确认 Stream 打开后再发送下行业务字节�
 
 - **WHEN** 主副本经由 Transit A，且 A 和 B 都有合规的非排空 Path 可发送额外副本
 - **THEN** Ingress 优先选择 B，只有 A 可用时仍允许选择 A 的另一条合规 Path
+
+### Requirement: Subscription diversity during Path establishment
+
+Ingress SHALL 先按近期质量排列合规候选线路，再考虑关系或订阅的多样性。质量接近时 SHALL 优先选择承载 Path 较少的关系，再优先选择占比较低的来源，并计入本批次已预留的尝试。没有订阅的静态节点归为同一来源。质量未知的节点 MAY 在现有限制内试用。失败记录 SHALL 过期。多样性 SHALL NOT 形成订阅配额。
+
+#### Scenario: Quality differs materially
+
+- **WHEN** 实测较优的候选线路所属的订阅已经在使用，另一条线路质量明显较差
+- **THEN** 优先选择较优的线路，即使另一条线路能增加订阅来源
+
+#### Scenario: A large subscription sorts first
+
+- **WHEN** 空池中两个订阅均有质量接近的合规关系，且可安排两次尝试
+- **THEN** 即使一个订阅的所有 ID 都排在前面，Ingress 也为每个订阅各安排一次尝试
+
+#### Scenario: A missing source can supply a replacement
+
+- **WHEN** 所有已分配的 Path 来自同一订阅，且不同订阅中各有一条质量接近、未使用的合规关系可填补空缺
+- **THEN** Ingress 优先选择尚未使用的订阅中的关系
+
+#### Scenario: Only one source is usable
+
+- **WHEN** 仅一个来源拥有合规候选线路
+- **THEN** Ingress 可仅用该来源补足基线，并在占用相同的关系间轮转
+
+#### Scenario: A preferred subscription cannot refill the pool
+
+- **WHEN** 基线补池失败
+- **THEN** 在成功建立 Path 前，Ingress 可忽略现有来源负载，但仍计入本批次预留并尊重质量差异
+
+### Requirement: Preserve source diversity during Path pool maintenance
+
+Ingress 探测未知或质量接近的来源时 SHALL 遵守现有的单条备用 Path 和退避限制。计划缩容 SHALL 在满足最低数量和容量约束的前提下优先移除较差的 Path。质量接近时，先排空重复载体和同一来源的多余关系，再移除该来源的最后一条关系。
+
+#### Scenario: A new subscription joins an occupied pool
+
+- **WHEN** 所有基线 Path 均使用同一来源，另一个质量接近的来源获得资格
+- **THEN** Ingress 可在保留现有 Path 的同时探测一条备用 Path，仅按正常缩容规则移除多余 Path
+
+#### Scenario: Scale-in can preserve two sources
+
+- **WHEN** 目标从三条质量接近的不同关系降至两条，且其中两条关系来自同一订阅
+- **THEN** 若两种移除方式都满足容量和最低数量要求，Ingress 优先移除拥有两条关系的订阅中的一条
+
+#### Scenario: Scale-in must not immediately undo itself
+
+- **WHEN** 计划缩容刚排空一个节点
+- **THEN** 在观测有效期内，Ingress 抑制该节点的可选备用尝试，但必要恢复或需求增长时仍可立即使用该节点
 
 ## Detailed contract
 
@@ -360,9 +408,12 @@ Ingress 负责 Path 的创建和准入。Path 状态对 Stream 和 UDP Session �
 重传复制受协商的 Session 硬上限和每个发送方在所有 flow、Path 之间共享的 outbound allowance 限制。上下行分别受已接受的标量上限约束，不存在同步的双向合并桶。必要控制和普通重传优先，可选业务和控制副本只能使用剩余 allowance。Egress 不接收或解释 TrafficPolicy、TrafficClass、规则或 demand 身份；每 flow 队列仍有界并公平服务，不再提供公开业务类别配置。
 
 发送方按方向记录每条 Path 在发送当时评分下获得的服务量，新增 Path 不补偿历史流量。
-补充 Path 时优先选择承载 Path 较少的合规 Transit，计入同一批次已预留的尝试，同等条件下轮转。
+Ingress 按每个 Egress 的近期质量排列合规节点，用观测丢包率修正 RTT 与抖动之和，
+优先选择健康线路。各档成本不超过该档最低成本的 120%。Path 样本五分钟后过期，
+近期故障降权 30 秒。同档内先选占用较少的关系，再选占比较低的订阅，计入本批次预留，
+同等条件下轮转。
 Ingress 在同一关系的可用 Path 之间分摊权重，成员或资格变化时重新分配。
-计划排空在保留最低数量和所需容量的前提下，优先移除同一中转上的多余 Path。
+计划排空在保留最低数量和所需容量的前提下，先移除较差的 Path，质量同档时优先移除重复载体。
 发送额外副本时优先选用其他已知可用 Transit。可选副本预算为零时，主发送尝试仍可轮转。
 不能从未知的 Transit 归属推断链路独立性。
 独立认证的 Path 可共享同一传输连接。Transit 数量不替代准入所需的 Path 数。

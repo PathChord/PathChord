@@ -252,6 +252,25 @@ Session 所有者 SHALL 将 Path 准入提交、最后一条就绪 Path 丢失�
 - **WHEN** 票据补充完成前丢失最后一条就绪 Path
 - **THEN** 优先执行终止清理，迟到的票据补充无法恢复该 Session
 
+### Requirement: Stream recovery follows contiguous acknowledgment progress
+
+发送方 SHALL 对保留的 TCP 数据使用带抖动的有界指数退避。仅达到固定重试次数 SHALL NOT 重置 Stream。仍有未确认数据时，连续确认前缀持续 30 秒未推进，发送方 SHALL 仅重置该 Stream。完整覆盖数据范围的排队 ACK MAY 抑制定时重传，但 SHALL NOT 释放额度、延长时限或绕过有序控制处理。
+
+#### Scenario: A delayed ACK arrives after several retries
+
+- **WHEN** 同一范围重传三次后，Stream 的连续 ACK 前缀在时限前推进
+- **THEN** Stream 保持打开，剩余数据的无进展时限重新计时
+
+#### Scenario: A control gap delays a covering ACK
+
+- **WHEN** 有效 ACK 因更早的控制消息未到而排队
+- **THEN** 发送方保留数据和额度，直至按序应用该 ACK 或 Stream 终止
+
+#### Scenario: A hole persists while later bytes are acknowledged
+
+- **WHEN** 仍有保留数据且连续 ACK 前缀已 30 秒未推进
+- **THEN** 发送方重置停滞的 Stream，保留其他 Stream 和 Path
+
 ## Detailed contract
 
 本文档定义可观察的生命周期状态，以及使状态转换有效的守卫和动作。管理器MAY 在内部
@@ -370,6 +389,11 @@ OPEN → RESET
 Egress 或目标失败进入带规范化错误的 `RESET` 或 `CLOSED`。FIN 在方向上的前置字节之后有序
 到达，只改变该方向；RST 丢弃待处理字节并关闭目标连接。Stream 在整个生命周期内绑定其
 Egress 和 Session，但数据MAY 在符合要求的 Path 之间迁移。
+
+Stream 每个方向从保留首个数据块起启动 30 秒 ACK 进度计时器，保留数据清空后停表。
+只有按序应用且推进连续前缀的 ACK 才能续期。重复、稀疏和排队的 ACK 均不能续期。
+定时重传以 Path 估算值为基础，以近期未重传数据的 ACK 延迟确定下限，采用带抖动的
+有界指数退避，最长五秒。Path 失效可触发立即切换，本地队列拒绝不消耗重试次数。
 
 Egress 在目标写入挂起时开始计时，每次成功写入部分数据都重新计时。等待关闭目标连接的写端也有时限。超时后，Egress 重置受影响的 Stream，释放目标连接配额，并归还丢弃字节占用的 Session 接收窗口额度。
 

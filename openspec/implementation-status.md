@@ -28,7 +28,7 @@ exactly once with both Paths still live. Further tests cover a stalled local
 writer, conflicting overlaps on a different Path from the receipt, duplicate
 copies competing for credit, deferred cancellation, resets and close.
 
-The [Stream recovery change](changes/bound-stream-recovery/) bounds stalls
+The [Stream recovery change](changes/archive/2026-12-13-bound-stream-recovery/) bounds stalls
 by the time since the contiguous ACK prefix advanced. Timer retries back
 off with jitter and use a short-lived floor based on data ACK latency.
 A queued covering ACK can suppress a retry while ordered application still
@@ -45,7 +45,7 @@ changed from 17.10 to 19.06 MB/s and mean Egress data retransmissions per
 download from 35,619.5 to 135.5. These sequential runs used live Transit
 nodes and do not isolate the effect of changing network conditions.
 
-The [Transit diversity change](changes/improve-transit-path-diversity/)
+The [Transit diversity change](changes/archive/2026-12-13-improve-transit-path-diversity/)
 preserves the initial Chrome REALITY attempt and delays subsequent
 ClientHellos on an adapter that received a verified decoy. On one live node
 the first of eight unpaced connections authenticated. All eight authenticated

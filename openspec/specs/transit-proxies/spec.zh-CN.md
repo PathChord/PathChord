@@ -390,6 +390,25 @@ Transit SHALL 在准备导入节点时保留来源特有的传输选择、能力
 - **WHEN** 静态适配器未能在准备时限内完成构造
 - **THEN** 候选配置失败，原有可用配置不被替换
 
+### Requirement: Bounded Chrome REALITY handshake pacing
+
+Chrome REALITY 首次尝试 SHALL 使用传统 profile，不增加延迟。仅在验证可信伪装站点后，适配器 SHALL 在原有时限内，对备用及后续连接在 TCP 建连和发送 ClientHello 之间等待 50 ms。适配器 SHALL 保留单次备用尝试、并发重试限制、退避和 profile 偏好。伪装站点 SHALL NOT 收到 VLESS 数据。
+
+#### Scenario: A trusted decoy precedes successful recovery
+
+- **WHEN** 首次 Chrome 握手验证了可信伪装站点且允许备用尝试
+- **THEN** 适配器新建连接并在发送备用 ClientHello 前等待，仅在 REALITY 认证成功后才允许代理数据通过
+
+#### Scenario: An untrusted peer fails verification
+
+- **WHEN** 对端既未通过 REALITY 认证，也未通过可信伪装站点验证
+- **THEN** 适配器拒绝连接，不进行备用尝试，也不发送代理数据
+
+#### Scenario: The deadline expires during the pause
+
+- **WHEN** 发送备用 ClientHello 前剩余连接预算耗尽
+- **THEN** 尝试在原有时限内失败，不在该连接上发送 ClientHello
+
 ## Detailed contract
 
 本文档定义节点连接语义、订阅规范化、provider 展开及用量元数据。
@@ -451,7 +470,8 @@ VLESS 在明文 TCP、TLS 或不带 Vision 的 REALITY 上也支持 IP 目标的
 
 对于 REALITY，`clientHelloFingerprint: chrome` 选择 dae 2.1.2 的 Chrome 133 profile。它初次尝试
 传统 X25519 形式并记住成功的形式，仅在完整 TLS 握手验证了可信的伪装站点证书后才重试另一种形式，绝不向
-伪装站点发送 VLESS 数据。此 profile 不支持 TLS 1.2、HelloRetryRequest、恢复握手、真实 ECH
+伪装站点发送 VLESS 数据。仅在此验证通过后，适配器才在原有连接时限内对备用及后续连接
+于 TCP 建连后等待 50 ms 再发送 ClientHello。此 profile 不支持 TLS 1.2、HelloRetryRequest、恢复握手、真实 ECH
 和服务端 ALPS 响应。
 `clientHelloFingerprint: ios`、`safari`、`edge` 和 `qq` 分别选择 dae 的 iOS 14、Safari 16、
 Edge 85 和 QQ 11.1 profile，使用原有 X25519 key share。`clientHelloFingerprint: firefox` 选择 dae 的

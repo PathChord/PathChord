@@ -399,6 +399,30 @@ Static and imported Transit adapter preparation SHALL include construction and r
 - **WHEN** a static adapter cannot finish construction within its preparation deadline
 - **THEN** the candidate fails without replacing a working configuration
 
+### Requirement: Bounded Chrome REALITY handshake pacing
+
+Chrome REALITY SHALL initially use the classic profile without added delay.
+Only after verifying a trusted decoy SHALL the adapter wait 50 ms between
+TCP connect and ClientHello for its alternate and subsequent connections
+within the original deadline. It SHALL preserve the single alternate
+attempt, retry gate, backoff and profile preference. Decoys SHALL receive
+no VLESS data.
+
+#### Scenario: A trusted decoy precedes successful recovery
+
+- **WHEN** the first Chrome handshake verifies a trusted decoy and an alternate attempt is permitted
+- **THEN** the adapter opens a fresh connection and waits before the alternate ClientHello, allowing proxy data only after successful REALITY authentication
+
+#### Scenario: An untrusted peer fails verification
+
+- **WHEN** a peer fails both REALITY authentication and trusted decoy verification
+- **THEN** the adapter rejects the connection without an alternate attempt or proxy data
+
+#### Scenario: The deadline expires during the pause
+
+- **WHEN** the remaining connection budget expires before the alternate ClientHello
+- **THEN** the attempt fails within the original deadline without sending a ClientHello on that connection
+
 ## Detailed contract
 
 This document defines node connection semantics, subscription normalization,
@@ -477,7 +501,9 @@ multiplex; supported multiplex uses its own datagram framing.
 For REALITY, `clientHelloFingerprint: chrome` selects the dae 2.1.2 Chrome 133 profile.
 It initially attempts the classic X25519 form, remembers a successful form,
 and retries the other form only after a complete TLS handshake authenticates a trusted decoy certificate. It
-never sends VLESS data to the decoy. TLS 1.2, HelloRetryRequest, resumption,
+never sends VLESS data to the decoy. Only after that verification, the
+adapter waits 50 ms after TCP connect before the alternate and later
+ClientHellos, within the original connection deadline. TLS 1.2, HelloRetryRequest, resumption,
 real ECH and a server ALPS response are unavailable in this profile.
 `clientHelloFingerprint: ios`, `safari`, `edge` and `qq` select dae's iOS 14, Safari 16,
 Edge 85 and QQ 11.1 profiles respectively, using their original X25519 key
