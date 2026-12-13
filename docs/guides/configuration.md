@@ -298,6 +298,14 @@ expand above the target, and gradual scale-in returns to the baseline after
 load falls. `admission.requiredCapabilities` carries common Egress capability
 requirements. `EgressService` does not accept an Ingress Path target.
 
+To use multiple subscriptions for an Egress, allow their nodes through
+the same Transit selector and set `pathPool.targetUsablePaths` to at least
+two. Ingress prefers distinct nodes and spreads equally occupied candidates
+across subscriptions. Availability and admission still determine the live
+mix. Inspect `pathchordctl get paths -o json` and group active entries by
+`egress_id` and `transit.transit_subscription_id`. Different subscriptions
+can share physical infrastructure.
+
 `EgressService` Web Gateway settings, when needed, are grouped under `web`:
 
 ```yaml

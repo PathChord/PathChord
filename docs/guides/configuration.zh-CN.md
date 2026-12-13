@@ -241,6 +241,13 @@ profile 计算 Path 安全上限及 pending reservation。Path 池配置属于 I
 扩容到目标以上，负载下降后再逐步缩回基线。`admission.requiredCapabilities` 配置 Egress 的
 公共能力要求。`EgressService` 不接受 Ingress Path 目标。
 
+要让同一个 Egress 使用多个订阅，请让这些订阅的节点都符合 Transit 选择条件，
+并把 `pathPool.targetUsablePaths` 设为至少 2。Ingress 优先选择不同节点，
+在节点承载的 Path 数相同时优先分散到不同订阅。实际分布还取决于节点可达性和
+准入结果。运行 `pathchordctl get paths -o json`，按 `egress_id` 和
+`transit.transit_subscription_id` 对活跃 Path 分组即可核查。不同订阅
+可能共享物理基础设施。
+
 如需启用 Egress Web Gateway，其配置归组在 `web` 下：
 
 ```yaml

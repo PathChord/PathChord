@@ -52,6 +52,14 @@ the first of eight unpaced connections authenticated. All eight authenticated
 when the alternate attempt was paced. The upstream reason for the timing
 sensitivity remains unknown.
 
+In a Linux deployment with two subscriptions and a baseline of three Paths
+per Egress, both sources carried traffic to Japan and Canada. Downloads of
+the same 1,920,045,114-byte object through Japan and Canada matched SHA-256
+without client retries, averaging 9.03 and 7.76 MB/s respectively. Individual
+Paths failed and were replaced while the Sessions survived. These runs
+demonstrate source diversity and continuity under churn. They do not
+establish a throughput improvement or independent physical routes.
+
 Ingress matches cache receipts to the current subscription row even after
 compaction. Recreating a deleted source offline cannot restore its old nodes.
 The [cache isolation change](changes/archive/2026-12-12-isolate-subscription-cache-files/)
