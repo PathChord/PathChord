@@ -18,7 +18,7 @@ getrandom.workspace = true
 pathchord-config = { path = "../pathchord-config" }
 pathchord-policy = { path = "../pathchord-policy", features = ["schema"] }
 serde_yaml.workspace = true
-noyalib = "=0.0.64"
+noyalib = "=0.0.65"
 pathchord-control = { path = "../pathchord-control" }
 pathchord-core = { path = "../pathchord-core" }
 orion.workspace = true

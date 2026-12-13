@@ -18,8 +18,8 @@ getrandom.workspace = true
 bytes.workspace = true
 blake2 = "0.11.0"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 h2 = "=0.4.21"
 http = "1"
 http-body-util.workspace = true
