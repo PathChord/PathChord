@@ -3539,8 +3539,12 @@ impl SessionActor {
             health.last_peer_heartbeat = Some((heartbeat.control_seq, now));
         }
         self.paths_changed = true;
-        health.last_heartbeat_received = Instant::now();
-        self.multipath.activate_path(path_id)?;
+        health.last_heartbeat_received = now;
+        // A drain still carries receipts and heartbeats for outstanding work.
+        // Liveness must never reverse a planned drain or extend its deadline.
+        if !self.multipath.is_draining(path_id) {
+            self.multipath.activate_path(path_id)?;
+        }
         if let Some(highest_contiguous) = health.receiver.highest_contiguous() {
             let ranges = health.receiver.selective_ranges();
             self.send_message_on(
@@ -9048,6 +9052,41 @@ mod tests {
         )
         .unwrap();
         (actor, peer, admission, factory)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draining_path_acknowledges_heartbeats_without_reactivation() {
+        let (mut actor, mut peer, admission, _) = v2_actor_and_carrier();
+        let id = admission.path_id;
+        actor
+            .handle_message(
+                id,
+                Message::PathDrain(PathDrain {
+                    drain_reason: 0,
+                    deadline_ms: 5000,
+                }),
+            )
+            .await
+            .unwrap();
+        let deadline = actor.path_health[&id].drain_deadline;
+        for seq in [0, 0, 1] {
+            actor
+                .handle_heartbeat(id, Heartbeat { control_seq: seq })
+                .await
+                .unwrap();
+            let frame = crate::tls_records::read_frame(&mut peer, actor.limits)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(Message::decode(frame.header().frame_type(),frame.payload(),actor.limits).unwrap(),
+                Message::ControlAck(ack) if ack.highest_contiguous==seq)
+            );
+            assert!(actor.multipath.is_draining(id));
+            assert_eq!(actor.multipath.ready_path_count(), 0);
+            assert_eq!(actor.path_health[&id].drain_deadline, deadline);
+        }
+        actor.cleanup().await;
     }
 
     #[tokio::test]
