@@ -21,6 +21,8 @@ Upgrade both roles together. Test installations using Noise need
 [new identities and explicit re-enrollment](docs/guides/deployment.md#tls-13-v2-enrollment).
 Configuration resources still use `pathchord.io/v1`.
 
+**[Breaking changes and upgrade steps for v0.2.0](docs/guides/upgrade-to-0-2-0.md)**
+
 Linux, Windows, and FreeBSD support explicit HTTP, SOCKS4/4a/5 and Mixed
 listeners. HTTP supports forwarding, CONNECT, streaming bodies, persistent
 requests and Upgrade. SOCKS5 supports UDP ASSOCIATE. The `socks` spelling is

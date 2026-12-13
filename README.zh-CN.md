@@ -14,6 +14,8 @@ Ingress 和 Egress 的每条 Path 都要求使用 TLS 1.3 和第 2 版线协议�
 使用 Noise 的测试部署需要[生成新身份并重新显式登记](docs/guides/deployment.zh-CN.md#tls-13-v2-登记)。
 配置资源仍使用 `pathchord.io/v1`。
 
+**[v0.2.0 破坏性变更与升级步骤](docs/guides/upgrade-to-0-2-0.zh-CN.md)**
+
 Linux、Windows 和 FreeBSD 均支持 HTTP、SOCKS4/4a/5 和 Mixed 显式监听器。HTTP 支持转发、CONNECT、流式正文、持久连接和 Upgrade。SOCKS5 支持 UDP ASSOCIATE。`socks` 是 `socks5` 的别名。使用 `type: mixed` 可在同一个 TCP 端口上提供 HTTP 和 SOCKS。Windows 和 FreeBSD 的显式监听器与本地控制已通过各自的原生 QEMU 测试。
 
 Linux 的 TPROXY、REDIRECT 和 TUN 已通过特权 QEMU 测试，覆盖真实 TUN 设备和可选的 eBPF 接管。TPROXY 默认使用 `tproxy` 后端，也可在指定接口上使用 `backend: ebpf`。FreeBSD 会拒绝透明监听器和 TUN 监听器。Windows 已有 TUN 适配器，Wintun 打包和原生 TUN 验证仍待完成。主机版本、软件包结果和验证范围见[实现状态](openspec/implementation-status.md)。
