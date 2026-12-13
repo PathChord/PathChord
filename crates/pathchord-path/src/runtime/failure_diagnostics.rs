@@ -6,7 +6,41 @@ use super::{Instant, ProtocolLimits, SessionControl, SessionControlEntry, queued
 use crate::TlsRecordStreamError;
 use std::io::ErrorKind;
 
+// Peel off transport wrappers without logging peer-controlled error text.
+fn tls_error_label(io: &std::io::Error) -> Option<(&'static str, bool)> {
+    use rustls::{AlertDescription, Error, InvalidMessage};
+    let inner = io.get_ref()?;
+    // A carrier wrapping an outer TLS failure exposes its source. Preserve
+    // the distinction from TLS errors reported directly by the Path.
+    let (error, nested) = match inner.downcast_ref::<Error>() {
+        Some(error) => (error, false),
+        None => (inner.source()?.downcast_ref::<Error>()?, true),
+    };
+    let label = match error {
+        Error::DecryptError => "decrypt_error",
+        Error::EncryptError => "encrypt_error",
+        Error::AlertReceived(AlertDescription::BadRecordMac) => "peer_bad_record_mac",
+        Error::AlertReceived(AlertDescription::DecodeError) => "peer_decode_error",
+        Error::AlertReceived(_) => "peer_alert",
+        Error::InvalidMessage(InvalidMessage::InvalidContentType) => "invalid_content_type",
+        Error::InvalidMessage(InvalidMessage::UnknownProtocolVersion) => "unknown_protocol_version",
+        Error::InvalidMessage(_) => "invalid_message",
+        Error::PeerMisbehaved(_) => "peer_misbehaved",
+        Error::PeerSentOversizedRecord => "oversized_record",
+        _ => "other_tls_error",
+    };
+    Some((label, nested))
+}
+
 impl SessionRuntimeError {
+    fn tls_cause(&self) -> Option<(&'static str, bool)> {
+        match self {
+            Self::Io(io) | Self::Tls(TlsRecordStreamError::Io(io)) => tls_error_label(io),
+            Self::PathWrite { source, .. } => source.tls_cause(),
+            _ => None,
+        }
+    }
+
     fn diagnostic_cause(&self) -> (&'static str, Option<ErrorKind>) {
         let label = match self {
             Self::Io(err) => return ("io", Some(err.kind())),
@@ -127,10 +161,11 @@ impl SessionActor {
         if let Some(diag) = &self.diagnostics {
             diag.history.log(DiagnosticLevel::Warn, "path_error", || {
                 let (cause, kind) = error.diagnostic_cause();
+                let tls = error.tls_cause();
                 serde_json::json!({
                     "egress_id":diag.egress_id, "session_id":self.session_id.to_string(),
                     "path_id":path_id.to_string(), "operation":operation, "reason":cause,
-                    "io_kind":kind.map(|k| format!("{k:?}")),
+                    "io_kind":kind.map(|k| format!("{k:?}")), "cause":tls.map(|(label,_)| label), "nested_tls":tls.map(|(_,nested)| nested),
                 })
             });
         }
@@ -223,6 +258,27 @@ mod tests {
             "unspecified"
         );
         assert_eq!(reset_reason(&[0xff, 0x00]), "unspecified");
+    }
+
+    #[test]
+    fn tls_causes_keep_local_decrypt_and_remote_alert_distinct() {
+        for (error, label) in [
+            (rustls::Error::DecryptError, "decrypt_error"),
+            (
+                rustls::Error::AlertReceived(rustls::AlertDescription::BadRecordMac),
+                "peer_bad_record_mac",
+            ),
+            (rustls::Error::General("private".into()), "other_tls_error"),
+        ] {
+            let io = std::io::Error::new(ErrorKind::InvalidData, error);
+            assert_eq!(tls_error_label(&io), Some((label, false)));
+        }
+        #[derive(Debug, thiserror::Error)]
+        #[error("carrier")]
+        struct Carrier(#[source] rustls::Error);
+        let wrapped = std::io::Error::other(Carrier(rustls::Error::DecryptError));
+        assert_eq!(tls_error_label(&wrapped), Some(("decrypt_error", true)));
+        assert_eq!(tls_error_label(&std::io::Error::other("private")), None);
     }
 
     #[test]

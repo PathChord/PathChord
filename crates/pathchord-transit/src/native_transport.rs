@@ -19,6 +19,29 @@ use crate::{
     BoxedTransitConnection, Endpoint, TransitCredential, TransitError, connect_tcp_endpoint,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeFlow {
+    Tcp,
+    Udp,
+    Path,
+}
+
+async fn dial_native_tcp(
+    endpoint: &Endpoint,
+    timeout: Duration,
+    flow: NativeFlow,
+) -> Result<tokio::net::TcpStream, TransitError> {
+    let stream = connect_tcp_endpoint(endpoint, timeout).await?;
+    if flow == NativeFlow::Path {
+        // Path heartbeats and ACKs share the carrier with data. Set this on
+        // the actual TCP socket so it also survives the Vision DIRECT handoff.
+        stream.set_nodelay(true).map_err(|_| {
+            TransitError::Connection("setting TCP_NODELAY on native Path failed".into())
+        })?;
+    }
+    Ok(stream)
+}
+
 pub(crate) struct NativeTransport {
     endpoint: Endpoint,
     tls: Option<(Arc<ClientConfig>, rustls::pki_types::ServerName<'static>)>,
@@ -306,7 +329,7 @@ impl NativeTransport {
     }
 
     pub async fn connect(&self) -> Result<BoxedTransitConnection, TransitError> {
-        self.connect_inner(None, None, None).await
+        self.connect_inner(None, None, None, NativeFlow::Tcp).await
     }
 
     pub(crate) fn shutdown_closes_read_side(&self) -> bool {
@@ -315,6 +338,7 @@ impl NativeTransport {
 
     pub(crate) async fn connect_vision(
         &self,
+        flow: NativeFlow,
     ) -> Result<
         (
             BoxedTransitConnection,
@@ -324,7 +348,7 @@ impl NativeTransport {
     > {
         let direct = Arc::new(crate::vision_transport::VisionSwitch::default());
         let stream = self
-            .connect_inner(Some(Arc::clone(&direct)), None, None)
+            .connect_inner(Some(Arc::clone(&direct)), None, None, flow)
             .await?;
         Ok((stream, direct))
     }
@@ -335,6 +359,7 @@ impl NativeTransport {
         vision: bool,
         authenticate: &(dyn Fn() -> Result<(), TransitError> + Send + Sync),
         hello_delay: Option<Duration>,
+        flow: NativeFlow,
     ) -> Result<
         (
             BoxedTransitConnection,
@@ -344,7 +369,12 @@ impl NativeTransport {
     > {
         let direct = vision.then(|| Arc::new(crate::vision_transport::VisionSwitch::default()));
         let stream = self
-            .connect_inner(direct.clone(), Some((tls, hello_delay)), Some(authenticate))
+            .connect_inner(
+                direct.clone(),
+                Some((tls, hello_delay)),
+                Some(authenticate),
+                flow,
+            )
             .await?;
         Ok((stream, direct))
     }
@@ -354,6 +384,7 @@ impl NativeTransport {
         direct: Option<Arc<crate::vision_transport::VisionSwitch>>,
         tls_override: Option<(Arc<ClientConfig>, Option<Duration>)>,
         authenticate: Option<&(dyn Fn() -> Result<(), TransitError> + Send + Sync)>,
+        flow: NativeFlow,
     ) -> Result<BoxedTransitConnection, TransitError> {
         if let Some(quic) = &self.quic {
             if direct.is_some() || tls_override.is_some() || authenticate.is_some() {
@@ -362,7 +393,7 @@ impl NativeTransport {
             return quic.connect().await;
         }
         timeout(self.timeout, async {
-            let stream = connect_tcp_endpoint(&self.endpoint, self.timeout).await?;
+            let stream = dial_native_tcp(&self.endpoint, self.timeout, flow).await?;
             let mut stream: BoxedTransitConnection = Box::new(stream);
             if let Some((tls, name)) = &self.tls {
                 let mut tls = match tls_override {
@@ -579,6 +610,21 @@ impl AsyncWrite for WebSocketIo {
 mod tests {
     use super::*;
     use pathchord_policy::{TransitOptions, TransitProxyId, TransitTransport};
+
+    #[tokio::test]
+    async fn native_path_uses_nodelay_without_changing_ordinary_socket_defaults() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        for flow in [NativeFlow::Tcp, NativeFlow::Udp, NativeFlow::Path] {
+            let stream = dial_native_tcp(&endpoint, Duration::from_secs(1), flow)
+                .await
+                .unwrap();
+            assert_eq!(stream.nodelay().unwrap(), flow == NativeFlow::Path);
+        }
+    }
 
     #[test]
     fn websocket_rejects_duplicate_host_header_names() {

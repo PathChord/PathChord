@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::native_transport::NativeFlow;
 use crate::{
     AdapterKind, BoxedTransitConnection, BoxedTransitDatagram, ConnectRequest, Endpoint,
     TransitAdapter, TransitCredential, TransitDatagram, TransitError, TransitMetadata,
@@ -136,15 +137,16 @@ impl NativeProtocolAdapter {
     async fn open(
         &self,
         destination: &Endpoint,
-        udp: bool,
+        flow: NativeFlow,
     ) -> Result<BoxedTransitConnection, TransitError> {
+        let udp = flow == NativeFlow::Udp;
         if !(udp && self.packet_encoding == VlessPacketEncoding::PacketAddr) {
             crate::validate_destination(destination)?;
         }
         timeout(self.timeout, async {
             let vision = matches!(&self.authentication, Authentication::Vless(_, Some(_)));
             let (mut stream, direct) = if vision {
-                let (stream, direct) = self.transport.connect_vision().await?;
+                let (stream, direct) = self.transport.connect_vision(flow).await?;
                 (stream, Some(direct))
             } else {
                 (self.transport.connect().await?, None)
@@ -228,7 +230,14 @@ impl TransitAdapter for NativeProtocolAdapter {
         &self,
         request: ConnectRequest,
     ) -> Result<BoxedTransitConnection, TransitError> {
-        self.open(&request.destination, false).await
+        self.open(&request.destination, NativeFlow::Tcp).await
+    }
+
+    async fn connect_path(
+        &self,
+        request: ConnectRequest,
+    ) -> Result<BoxedTransitConnection, TransitError> {
+        self.open(&request.destination, NativeFlow::Path).await
     }
     async fn connect_udp(
         &self,
@@ -252,7 +261,7 @@ impl TransitAdapter for NativeProtocolAdapter {
         } else {
             request.destination.clone()
         };
-        let stream = self.open(&target, true).await?;
+        let stream = self.open(&target, NativeFlow::Udp).await?;
         match self.packet_encoding {
             VlessPacketEncoding::Xudp => crate::xudp::xudp_datagram(stream, request.destination),
             VlessPacketEncoding::PacketAddr => {

@@ -129,6 +129,20 @@ enum ShutdownState {
     Done,
 }
 
+// Keep a Vision carrier TLS failure distinct from an application TLS
+// failure. Callers can inspect the typed source without logging peer text.
+#[derive(Debug, thiserror::Error)]
+#[error("Vision outer TLS record failed")]
+struct VisionTlsError(#[source] rustls::Error);
+
+fn outer_tls_error(error: io::Error) -> io::Error {
+    let kind = error.kind();
+    match error.downcast::<rustls::Error>() {
+        Ok(tls) => io::Error::new(kind, VisionTlsError(tls)),
+        Err(original) => original,
+    }
+}
+
 /// Preserves rustls while switching either direction to raw I/O.
 pub(crate) struct VisionTlsIo {
     tls: TlsStream<RecordLimitedIo>,
@@ -191,7 +205,8 @@ impl AsyncRead for VisionTlsIo {
 
         // `TlsStream::poll_read` batches calls to poll_fill_buf and can read
         // past the DIRECT frame. Return at most one plaintext chunk per poll.
-        let plaintext = ready!(Pin::new(&mut this.tls).poll_fill_buf(cx))?;
+        let plaintext =
+            ready!(Pin::new(&mut this.tls).poll_fill_buf(cx)).map_err(outer_tls_error)?;
         let count = plaintext.len().min(output.remaining());
         output.put_slice(&plaintext[..count]);
         Pin::new(&mut this.tls).consume(count);
@@ -530,7 +545,11 @@ mod tests {
             .write_all(&[0x17, 0x03, 0x03, 0, 1, 0xff])
             .await
             .unwrap();
-        assert!(client.read(&mut [0; 1]).await.is_err());
+        let error = client.read(&mut [0; 1]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let cause = error.get_ref().unwrap();
+        assert!(cause.is::<VisionTlsError>());
+        assert!(cause.source().unwrap().is::<rustls::Error>());
         drop(client);
         let mut remaining = Vec::new();
         server

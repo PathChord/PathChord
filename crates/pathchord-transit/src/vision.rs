@@ -829,24 +829,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionStream<S> {
                 this.decode_available()?;
                 if !this.read_output.is_empty() {
                     let count = output.remaining().min(this.read_output.len());
-                    for byte in this.read_output.drain(..count) {
-                        output.put_slice(&[byte]);
-                    }
+                    let (first, second) = this.read_output.as_slices();
+                    let head = first.len().min(count);
+                    output.put_slice(&first[..head]);
+                    output.put_slice(&second[..count - head]);
+                    this.read_output.drain(..count);
                     return Poll::Ready(Ok(()));
                 }
                 if matches!(this.read_phase, ReadPhase::DirectUnsupported) {
                     return Poll::Ready(this.read_eof());
                 }
-                let mut raw = [0_u8; 8192];
-                let mut read = ReadBuf::new(&mut raw);
                 // TLS reads may write an alert while handling an invalid record.
                 // Use the same fan-out waker on both underlying I/O directions so
                 // that this rare write cannot replace a pending writer's wakeup.
                 this.drain_wake.register(DrainSide::Reader, cx.waker());
                 let waker = Waker::from(Arc::clone(&this.drain_wake));
-                match Pin::new(&mut this.inner)
-                    .poll_read(&mut Context::from_waker(&waker), &mut read)
-                {
+                let mut inner_cx = Context::from_waker(&waker);
+                if matches!(this.read_phase, ReadPhase::Plain) {
+                    // The transition frame, padding and any coalesced tail
+                    // have all drained. The stream never re-enters framing.
+                    // Keep observing ServerHello for the other direction.
+                    let before = output.filled().len();
+                    std::task::ready!(Pin::new(&mut this.inner).poll_read(&mut inner_cx, output))?;
+                    this.tls_probe.observe_download(&output.filled()[before..]);
+                    return Poll::Ready(Ok(()));
+                }
+                let mut raw = [0_u8; 8192];
+                let mut read = ReadBuf::new(&mut raw);
+                match Pin::new(&mut this.inner).poll_read(&mut inner_cx, &mut read) {
                     Poll::Ready(Ok(())) if read.filled().is_empty() => {
                         return Poll::Ready(this.read_eof());
                     }
@@ -1131,6 +1141,40 @@ mod tests {
         stream.read_to_end(&mut actual).await.unwrap();
         assert_eq!(actual, b"firstsecondtail");
         sender.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn long_direct_reads_use_the_callers_buffer_after_draining_the_transition() {
+        let uuid = [7; 16];
+        let mut wire = frame(Some(&uuid), DIRECT, b"last", 17);
+        let tail = b"already received";
+        wire.extend_from_slice(tail);
+        let direct = Arc::new(VisionSwitch::default());
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        let mut stream =
+            VisionStream::new(client, VisionContext::new(&uuid)).with_direct_signal(direct.clone());
+        peer.write_all(&wire).await.unwrap();
+        let mut marker = [0; 4];
+        stream.read_exact(&mut marker).await.unwrap();
+        assert_eq!(&marker, b"last");
+        assert!(direct.read_direct.load(Ordering::Acquire));
+        let mut received = [0; 16];
+        stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, tail);
+        let mut output = vec![0; 32 * 1024];
+        for sequence in 0..64_u8 {
+            let block = vec![sequence; output.len()];
+            peer.write_all(&block).await.unwrap();
+            let n = stream.read(&mut output).await.unwrap();
+            assert_eq!(
+                n,
+                block.len(),
+                "DIRECT must not stage reads in the 8 KiB decoder"
+            );
+            assert_eq!(output, block);
+        }
+        peer.shutdown().await.unwrap();
+        assert_eq!(stream.read(&mut output).await.unwrap(), 0);
     }
 
     #[tokio::test]

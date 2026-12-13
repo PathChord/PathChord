@@ -28,7 +28,7 @@ use tokio::time::timeout;
 use x509_parser::parse_x509_certificate;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::native_transport::NativeTransport;
+use crate::native_transport::{NativeFlow, NativeTransport};
 use crate::reality_codec::{RealityConfig, RealitySessionId};
 use crate::{
     AdapterKind, BoxedTransitConnection, BoxedTransitDatagram, ConnectRequest, Endpoint,
@@ -246,6 +246,7 @@ impl RealityVlessAdapter {
 
     async fn connect_authenticated(
         &self,
+        flow: NativeFlow,
     ) -> Result<
         (
             BoxedTransitConnection,
@@ -259,7 +260,7 @@ impl RealityVlessAdapter {
         let mut retry_guard = None;
         let mut probe_generation = 0;
         loop {
-            match self.connect_attempt(hybrid).await {
+            match self.connect_attempt(hybrid, flow).await {
                 RealityAttempt::Authenticated(stream, direct) => {
                     if supports_retry {
                         let mut deadline = self
@@ -323,7 +324,7 @@ impl RealityVlessAdapter {
         }
     }
 
-    async fn connect_attempt(&self, hybrid: bool) -> RealityAttempt {
+    async fn connect_attempt(&self, hybrid: bool, flow: NativeFlow) -> RealityAttempt {
         let (template, profile) = if hybrid {
             (&self.tls_hybrid, self.fingerprint_profile)
         } else if let Some(template) = &self.tls_classic {
@@ -356,7 +357,7 @@ impl RealityVlessAdapter {
             .then_some(DECOY_HELLO_DELAY);
         match self
             .transport
-            .connect_reality(tls, self.vision.is_some(), &authenticate, delay)
+            .connect_reality(tls, self.vision.is_some(), &authenticate, delay, flow)
             .await
         {
             Ok((stream, direct)) => RealityAttempt::Authenticated(stream, direct),
@@ -368,14 +369,15 @@ impl RealityVlessAdapter {
     async fn open(
         &self,
         destination: &Endpoint,
-        udp: bool,
+        flow: NativeFlow,
     ) -> Result<BoxedTransitConnection, TransitError> {
+        let udp = flow == NativeFlow::Udp;
         if !(udp && self.packet_encoding == crate::native_protocol::VlessPacketEncoding::PacketAddr)
         {
             crate::validate_destination(destination)?;
         }
         timeout(self.timeout, async {
-            let (mut stream, direct) = self.connect_authenticated().await?;
+            let (mut stream, direct) = self.connect_authenticated(flow).await?;
             let request = crate::native_protocol::vless_request_with_flow(
                 &self.uuid,
                 destination,
@@ -459,7 +461,14 @@ impl TransitAdapter for RealityVlessAdapter {
         &self,
         request: ConnectRequest,
     ) -> Result<BoxedTransitConnection, TransitError> {
-        self.open(&request.destination, false).await
+        self.open(&request.destination, NativeFlow::Tcp).await
+    }
+
+    async fn connect_path(
+        &self,
+        request: ConnectRequest,
+    ) -> Result<BoxedTransitConnection, TransitError> {
+        self.open(&request.destination, NativeFlow::Path).await
     }
 
     async fn connect_udp(
@@ -489,7 +498,7 @@ impl TransitAdapter for RealityVlessAdapter {
         } else {
             request.destination.clone()
         };
-        let stream = self.open(&target, true).await?;
+        let stream = self.open(&target, NativeFlow::Udp).await?;
         match self.packet_encoding {
             VlessPacketEncoding::Xudp => crate::xudp::xudp_datagram(stream, request.destination),
             VlessPacketEncoding::PacketAddr => {
@@ -1272,6 +1281,82 @@ mod tests {
         ));
     }
 
+    // Exercise nested TLS and concurrent short ACK-like writes during a bulk
+    // download. The previous seven-byte echo cannot trigger Vision DIRECT.
+    async fn sustained_vision_path(adapter: &RealityVlessAdapter) {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = target.local_addr().unwrap().port();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["inner.test".into()]).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        const BLOCK: usize = 16_391;
+        const ROUNDS: usize = 512;
+        let server = async {
+            let (io, _) = target.accept().await.unwrap();
+            let tls = TlsAcceptor::from(Arc::new(server))
+                .accept(io)
+                .await
+                .unwrap();
+            let (mut read, mut write) = tokio::io::split(tls);
+            tokio::join!(
+                async {
+                    for i in 0..ROUNDS {
+                        assert_eq!(read.read_u64().await.unwrap(), i as u64);
+                    }
+                },
+                async {
+                    for i in 0..ROUNDS {
+                        write.write_all(&vec![i as u8; BLOCK]).await.unwrap();
+                        write.flush().await.unwrap();
+                    }
+                },
+            );
+        };
+        let client = async {
+            let io = adapter
+                .connect_path(ConnectRequest {
+                    destination: Endpoint {
+                        host: "127.0.0.1".into(),
+                        port,
+                    },
+                })
+                .await
+                .unwrap();
+            let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client))
+                .connect(ServerName::try_from("inner.test").unwrap(), io)
+                .await
+                .unwrap();
+            let mut buf = vec![0; BLOCK];
+            for i in 0..ROUNDS {
+                tls.read_exact(&mut buf).await.unwrap();
+                assert!(buf.iter().all(|byte| *byte == i as u8));
+                tls.write_u64(i as u64).await.unwrap();
+                tls.flush().await.unwrap();
+            }
+        };
+        timeout(Duration::from_secs(20), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires PATHCHORD_TEST_SING_BOX"]
     async fn native_reality_vless_interoperates_with_sing_box() {
@@ -1459,6 +1544,7 @@ mod tests {
             result.unwrap();
         }
         target_task.await.unwrap();
+        sustained_vision_path(&adapter).await;
         peer.kill().await.unwrap();
         peer.wait().await.unwrap();
         decoy_task.abort();
