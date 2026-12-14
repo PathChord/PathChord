@@ -20,7 +20,7 @@ tokio-rustls = "0.26.6"
 
 [dev-dependencies]
 zeroize.workspace = true
-rcgen = { version = "0.14.10", features = ["aws_lc_rs_unstable"] }
+rcgen = { version = "0.14.12", features = ["aws_lc_rs_unstable"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "time"] }
 
 [lints]

@@ -58,7 +58,7 @@ netsock.workspace = true
 socket2.workspace = true
 
 [dev-dependencies]
-rcgen = { version = "0.14.10", features = ["aws_lc_rs_unstable"] }
+rcgen = { version = "0.14.12", features = ["aws_lc_rs_unstable"] }
 reqwest = { workspace = true, features = ["json"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "sync", "test-util"] }
 

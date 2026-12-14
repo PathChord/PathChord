@@ -14,7 +14,7 @@ pathchord-core = { path = "../pathchord-core" }
 pathchord-egress = { path = "../pathchord-egress" }
 pathchord-ingress = { path = "../pathchord-ingress" }
 pathchord-path = { path = "../pathchord-path" }
-rcgen = { version = "0.14.10", features = ["aws_lc_rs_unstable"] }
+rcgen = { version = "0.14.12", features = ["aws_lc_rs_unstable"] }
 zeroize.workspace = true
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-transit = { path = "../pathchord-transit" }

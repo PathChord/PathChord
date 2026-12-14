@@ -21,7 +21,7 @@ quinn = { version = "0.11.12", default-features = false, features = ["runtime-to
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 h2 = "=0.4.21"
-http = "1"
+http = "1.6.0"
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http2"] }
 hyper-util.workspace = true
@@ -51,12 +51,12 @@ tokio-util = { version = "0.7.20", features = ["compat"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 zeroize.workspace = true
 url.workspace = true
-uuid = "1.29.2"
+uuid = "1.29.3"
 x509-parser = "0.18.1"
 yamux = "=0.14.1"
 
 [dev-dependencies]
-rcgen = "0.14.10"
+rcgen = "0.14.12"
 tokio = { workspace = true, features = ["macros", "net", "rt", "test-util", "time"] }
 
 [lints]

@@ -16,7 +16,7 @@ orion.workspace = true
 prost.workspace = true
 regex.workspace = true
 serde.workspace = true
-schemars = { version = "1.2.1", optional = true }
+schemars = { version = "1.2.3", optional = true }
 noyalib = "=0.0.65"
 serde_yaml.workspace = true
 thiserror.workspace = true

@@ -20,7 +20,7 @@ x509-parser = "0.18.1"
 zeroize.workspace = true
 
 [dev-dependencies]
-rcgen = { version = "0.14.10", features = ["aws_lc_rs_unstable"] }
+rcgen = { version = "0.14.12", features = ["aws_lc_rs_unstable"] }
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
