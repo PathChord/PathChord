@@ -211,32 +211,25 @@ impl ShadowsocksTransitAdapter {
         };
         let destination = (destination.host, destination.port);
         let stream: BoxedTransitConnection = timeout(self.connect_timeout, async {
-            let mut stream = if let Some(Plugin::V2ray(plugin)) = &self.plugin {
-                let endpoint = crate::Endpoint {
-                    host: server.addr().host(),
-                    port: server.addr().port(),
-                };
-                let raw = crate::connect_tcp_endpoint(&endpoint, self.connect_timeout).await?;
-                let stream = plugin.wrap(Box::new(raw), self.connect_timeout).await?;
-                ProxyClientStream::from_stream(self.context.clone(), stream, server, destination)
-            } else {
-                ProxyClientStream::connect_map(
-                    self.context.clone(),
-                    server,
-                    destination,
-                    |stream| -> BoxedTransitConnection {
-                        match &self.plugin {
-                            Some(Plugin::Simple(config)) => {
-                                Box::new(simple_obfs::Stream::new(stream, config.clone()))
-                            }
-                            None => Box::new(stream),
-                            Some(Plugin::V2ray(_)) => unreachable!(),
-                        }
-                    },
-                )
-                .await
-                .map_err(|_| TransitError::Connection("Shadowsocks connection failed".into()))?
+            let raw = crate::connect_tcp_endpoint(
+                &crate::Endpoint {
+                    host: server.tcp_external_addr().host(),
+                    port: server.tcp_external_addr().port(),
+                },
+                self.connect_timeout,
+            )
+            .await?;
+            let stream: BoxedTransitConnection = match &self.plugin {
+                Some(Plugin::V2ray(plugin)) => {
+                    plugin.wrap(Box::new(raw), self.connect_timeout).await?
+                }
+                Some(Plugin::Simple(config)) => {
+                    Box::new(simple_obfs::Stream::new(raw, config.clone()))
+                }
+                None => Box::new(raw),
             };
+            let mut stream =
+                ProxyClientStream::from_stream(self.context.clone(), stream, server, destination);
             // Finish the address handshake before accepting caller data.
             // The dependency batches its first write into one encrypted
             // record, which can otherwise truncate a large first payload.

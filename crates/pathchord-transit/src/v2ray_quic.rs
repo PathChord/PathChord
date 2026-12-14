@@ -97,7 +97,7 @@ impl QuicTransport {
         } else {
             "0.0.0.0:0"
         };
-        let mut endpoint = quinn::Endpoint::client(bind.parse().expect("fixed local bind"))
+        let mut endpoint = crate::outbound::quic_endpoint(bind.parse().expect("fixed local bind"))
             .map_err(|_| connection_error("V2Ray QUIC local bind failed"))?;
         endpoint.set_default_client_config(self.client.clone());
         let connection = endpoint

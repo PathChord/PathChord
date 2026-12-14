@@ -14,7 +14,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, Endpoint, RecvStream, SendStream, TransportConfig};
+use quinn::{ClientConfig, RecvStream, SendStream, TransportConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
 
@@ -220,7 +220,7 @@ impl TuicAdapter {
         } else {
             "0.0.0.0:0"
         };
-        let mut endpoint = Endpoint::client(
+        let mut endpoint = crate::outbound::quic_endpoint(
             bind.parse()
                 .map_err(|_| TransitError::Connection("TUIC local bind failed".into()))?,
         )

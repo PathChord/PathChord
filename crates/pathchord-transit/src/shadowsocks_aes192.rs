@@ -16,7 +16,7 @@ use hkdf::Hkdf;
 use sha1::Sha1;
 use shadowsocks::relay::socks5::Address;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{UdpSocket, lookup_host};
+use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -146,22 +146,10 @@ impl Config {
         connect_timeout: Duration,
     ) -> Result<BoxedTransitDatagram, TransitError> {
         crate::validate_destination(&destination)?;
-        let socket = timeout(connect_timeout, async {
-            let addresses = lookup_host((self.server.host.as_str(), self.server.port)).await?;
-            for address in addresses {
-                let bind = if address.is_ipv4() {
-                    "0.0.0.0:0"
-                } else {
-                    "[::]:0"
-                };
-                if let Ok(socket) = UdpSocket::bind(bind).await
-                    && socket.connect(address).await.is_ok()
-                {
-                    return Ok(socket);
-                }
-            }
-            Err(io::Error::other("Shadowsocks UDP connect failed"))
-        })
+        let socket = timeout(
+            connect_timeout,
+            crate::outbound::connect_udp(&self.server.host, self.server.port),
+        )
         .await
         .map_err(|_| TransitError::Connection("Shadowsocks UDP connection timed out".into()))?
         .map_err(|_| connection())?;

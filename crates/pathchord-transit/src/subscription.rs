@@ -21,6 +21,8 @@ mod cache_transaction;
 
 #[path = "subscription_import.rs"]
 mod import;
+#[path = "subscription_protected.rs"]
+mod protected;
 #[path = "subscription_providers.rs"]
 mod providers;
 #[path = "subscription_usage.rs"]
@@ -190,7 +192,7 @@ impl SubscriptionCredentialProvider for NoSubscriptionCredentials {
 }
 
 pub struct HttpSubscriptionFetcher {
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
     credentials: Arc<dyn SubscriptionCredentialProvider>,
 }
 
@@ -210,11 +212,18 @@ impl HttpSubscriptionFetcher {
     pub fn with_credentials(
         credentials: Arc<dyn SubscriptionCredentialProvider>,
     ) -> Result<Self, SubscriptionError> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .user_agent(DEFAULT_SUBSCRIPTION_USER_AGENT)
-            .build()
-            .map_err(|_| SubscriptionError::Fetch)?;
+        // The stock connector owns its sockets and cannot protect them.
+        let client = if crate::outbound::required() {
+            None
+        } else {
+            Some(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::limited(5))
+                    .user_agent(DEFAULT_SUBSCRIPTION_USER_AGENT)
+                    .build()
+                    .map_err(|_| SubscriptionError::Fetch)?,
+            )
+        };
         Ok(Self {
             client,
             credentials,
@@ -237,29 +246,57 @@ impl HttpSubscriptionFetcher {
             return Err(SubscriptionError::InvalidUrl);
         }
 
-        let mut builder = self.client.get(parsed).timeout(request.timeout);
+        let mut headers = http::HeaderMap::new();
         if let Some(user_agent) = &request.user_agent {
             if !pathchord_policy::valid_subscription_user_agent(user_agent) {
                 return Err(SubscriptionError::InvalidUserAgent);
             }
             let value = reqwest::header::HeaderValue::from_str(user_agent)
                 .map_err(|_| SubscriptionError::InvalidUserAgent)?;
-            builder = builder.header(reqwest::header::USER_AGENT, value);
+            headers.insert(http::header::USER_AGENT, value);
         }
         if let Some(reference) = request.credentials_ref.as_deref() {
             let token = self
                 .credentials
                 .bearer_token(reference)
                 .ok_or(SubscriptionError::MissingCredential)?;
-            builder = builder.bearer_auth(token);
+            let mut value = http::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| SubscriptionError::MissingCredential)?;
+            value.set_sensitive(true);
+            headers.insert(http::header::AUTHORIZATION, value);
         }
-        let mut response = builder.send().await.map_err(|error| {
-            if error.is_timeout() {
-                SubscriptionError::Timeout
-            } else {
-                SubscriptionError::Fetch
-            }
-        })?;
+        if crate::outbound::required() {
+            return tokio::time::timeout(
+                request.timeout,
+                protected::fetch(parsed, headers, &request, budget),
+            )
+            .await
+            .map_err(|_| SubscriptionError::Timeout)?;
+        }
+        let response = self
+            .client
+            .as_ref()
+            .ok_or(SubscriptionError::Fetch)?
+            .get(parsed)
+            .headers(headers)
+            .timeout(request.timeout)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    SubscriptionError::Timeout
+                } else {
+                    SubscriptionError::Fetch
+                }
+            })?;
+        Self::read_response(response, &request, budget).await
+    }
+
+    async fn read_response(
+        mut response: reqwest::Response,
+        request: &SubscriptionFetchRequest,
+        budget: Option<&SubscriptionDownloadBudget>,
+    ) -> Result<SubscriptionDocument, SubscriptionError> {
         let status = response.status();
         if !status.is_success() {
             return Err(SubscriptionError::HttpStatus(status.as_u16()));

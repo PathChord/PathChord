@@ -59,7 +59,7 @@ pub(crate) async fn direct_connect_udp(
             } else {
                 "[::]:0"
             };
-            let socket = UdpSocket::bind(bind)
+            let socket = crate::outbound::bind_udp(bind)
                 .await
                 .map_err(|_| connection("direct UDP bind failed"))?;
             if socket.connect(address).await.is_ok() {
@@ -152,7 +152,7 @@ pub(crate) async fn socks5_connect_udp(
     {
         return Err(protocol("SOCKS5 relay endpoint is invalid"));
     }
-    let socket = UdpSocket::bind(if relay.is_ipv4() {
+    let socket = crate::outbound::bind_udp(if relay.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
@@ -490,10 +490,16 @@ pub(crate) async fn ss_connect_udp(
     connect_timeout: Duration,
 ) -> Result<BoxedTransitDatagram, TransitError> {
     validate_destination(destination)?;
-    let socket = timeout(connect_timeout, ProxySocket::connect(context, server))
-        .await
-        .map_err(|_| connection("Shadowsocks UDP connection timed out"))?
-        .map_err(|_| connection("Shadowsocks UDP connection failed"))?;
+    use shadowsocks::relay::udprelay::proxy_socket::UdpSocketType;
+    let remote = server.udp_external_addr();
+    let socket = timeout(
+        connect_timeout,
+        crate::outbound::connect_udp(&remote.host(), remote.port()),
+    )
+    .await
+    .map_err(|_| connection("Shadowsocks UDP connection timed out"))?
+    .map_err(|_| connection("Shadowsocks UDP connection failed"))?;
+    let socket = ProxySocket::from_socket(UdpSocketType::Client, context, server, socket.into());
     let mut identifier = [0; 8];
     getrandom::fill(&mut identifier)
         .map_err(|_| connection("Shadowsocks UDP identifier generation failed"))?;

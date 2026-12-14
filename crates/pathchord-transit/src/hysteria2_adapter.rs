@@ -644,7 +644,7 @@ impl Hysteria2Adapter {
         };
         let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
         let std_socket =
-            std::net::UdpSocket::bind(bind.parse::<std::net::SocketAddr>().map_err(|_| {
+            crate::outbound::bind_quic(bind.parse::<std::net::SocketAddr>().map_err(|_| {
                 TransitError::Connection("Hysteria2 local QUIC bind failed".into())
             })?)
             .map_err(|_| TransitError::Connection("Hysteria2 QUIC socket failed".into()))?;

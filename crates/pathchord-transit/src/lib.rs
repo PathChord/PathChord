@@ -28,6 +28,7 @@ mod hysteria2_adapter;
 mod hysteria2_codec;
 mod native_protocol;
 mod native_transport;
+pub mod outbound;
 mod quic_session;
 mod reality_adapter;
 #[allow(dead_code)]
@@ -295,7 +296,7 @@ pub(crate) async fn connect_tcp_endpoint(
         .map_err(|_| TransitError::Connection("Transit endpoint resolution failed".into()))?;
     let mut last_error = None;
     for address in addresses {
-        match timeout(connect_timeout, TcpStream::connect(address)).await {
+        match timeout(connect_timeout, outbound::connect_tcp(address)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(_)) => last_error = Some("Transit endpoint connection failed"),
             Err(_) => last_error = Some("Transit endpoint connection timed out"),
@@ -359,7 +360,7 @@ impl DirectTransitAdapter {
         &self,
         address: std::net::SocketAddr,
     ) -> Result<TcpStream, TransitError> {
-        timeout(self.connect_timeout, TcpStream::connect(address))
+        timeout(self.connect_timeout, outbound::connect_tcp(address))
             .await
             .map_err(|_| TransitError::Connection("direct Transit connection timed out".into()))?
             .map_err(|_| TransitError::Connection("direct Transit connection failed".into()))

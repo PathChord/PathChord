@@ -238,7 +238,17 @@ pub(crate) fn load_truststore(sources: &[String]) -> Result<RootCertStore, Trans
     let mut roots = RootCertStore::empty();
     for source in sources {
         if source == "system" {
-            let load = || validate_system_roots(rustls_native_certs::load_native_certs());
+            let load = || {
+                #[cfg(unix)]
+                if crate::outbound::required() {
+                    return crate::outbound::system_roots()
+                        .filter(|roots| !roots.is_empty())
+                        .ok_or_else(|| {
+                            TransitError::Unsupported("platform TLS roots unavailable".into())
+                        });
+                }
+                validate_system_roots(rustls_native_certs::load_native_certs())
+            };
             let system_roots = BATCH_ROOTS
                 .try_with(|batch| batch.get_or_init(load).clone())
                 .unwrap_or_else(|_| load())?;

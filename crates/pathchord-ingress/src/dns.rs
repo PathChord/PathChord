@@ -13,7 +13,9 @@ use pathchord_path::{SessionUdpError, SessionUdpHandle};
 use pathchord_policy::{DnsBlockedResponse, DnsPolicyConfig, DnsRoute, Endpoint, Selector};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket, lookup_host};
+#[cfg(test)]
+use tokio::net::UdpSocket;
+use tokio::net::lookup_host;
 use tokio::sync::{Mutex, Semaphore};
 
 pub const MAX_DNS_MESSAGE_BYTES: usize = u16::MAX as usize;
@@ -532,7 +534,7 @@ impl LocalDnsAdapter {
             IpAddr::V4(_) => "0.0.0.0:0",
             IpAddr::V6(_) => "[::]:0",
         };
-        let socket = UdpSocket::bind(bind)
+        let socket = pathchord_transit::outbound::bind_udp(bind)
             .await
             .map_err(|_| DnsAdapterError::Unavailable)?;
         socket
@@ -592,7 +594,7 @@ impl DnsRouteAdapter for LocalDnsAdapter {
 
 async fn tcp_dns_exchange(address: SocketAddr, query: &[u8]) -> Result<Vec<u8>, DnsAdapterError> {
     let length = u16::try_from(query.len()).map_err(|_| DnsAdapterError::ResponseTooLarge)?;
-    let mut stream = TcpStream::connect(address)
+    let mut stream = pathchord_transit::outbound::connect_tcp(address)
         .await
         .map_err(|_| DnsAdapterError::Unavailable)?;
     stream
