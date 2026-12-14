@@ -279,6 +279,15 @@ impl IngressPlatformRuntime {
         }
     }
 
+    /// Observe the single TUN admitted by an embedded VPN profile.
+    pub fn monitor_tun(&mut self) -> crate::TunTraffic {
+        let traffic = crate::TunTraffic::default();
+        if let [entry] = self.tun.as_mut_slice() {
+            entry.runtime.traffic = Some(traffic.clone());
+        }
+        traffic
+    }
+
     pub fn set_listener_event_sender(&mut self, sender: crate::ListenerRuntimeEventSender) {
         if let Some(runtime) = self.listeners.as_mut() {
             runtime.set_event_sender(sender.clone());

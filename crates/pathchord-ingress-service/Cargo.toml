@@ -17,6 +17,9 @@ pathchord-ingress = { path = "../pathchord-ingress" }
 pathchord-path = { path = "../pathchord-path" }
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-transit = { path = "../pathchord-transit" }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "sync", "macros", "time"] }
 url.workspace = true

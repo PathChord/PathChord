@@ -47,6 +47,10 @@ use pathchord_transit::{
 };
 use thiserror::Error;
 use tokio::sync::oneshot;
+mod android_profile;
+pub use android_profile::AndroidProfile;
+mod management;
+pub use management::{EmbeddedManagement, EmbeddedReceiver, embedded_management};
 mod endpoint_protection;
 use endpoint_protection::EndpointProtection;
 #[cfg(test)]
@@ -162,6 +166,7 @@ pub async fn run_daemon(
             socket,
             identity,
         },
+        None,
         ready,
         stop,
     ))
@@ -219,11 +224,53 @@ pub async fn run_embedded(
     private_dir: PathBuf,
     factories: IngressPlatformFactories,
     ready: oneshot::Sender<()>,
+    stop: oneshot::Receiver<()>,
+) -> Result<(), ServiceError> {
+    run_host(config, private_dir, factories, ready, stop, None).await
+}
+
+/// Run an immutable, in-memory Android profile. The private management receiver
+/// is owned by this invocation and cannot outlive the VPN generation.
+pub async fn run_embedded_managed(
+    config: PathBuf,
+    private_dir: PathBuf,
+    factories: IngressPlatformFactories,
+    ready: oneshot::Sender<()>,
+    stop: oneshot::Receiver<()>,
+    control: EmbeddedReceiver,
+    profile: AndroidProfile,
+) -> Result<(), ServiceError> {
+    run_host(
+        config,
+        private_dir,
+        factories,
+        ready,
+        stop,
+        Some((control, profile)),
+    )
+    .await
+}
+
+async fn run_host(
+    config: PathBuf,
+    private_dir: PathBuf,
+    factories: IngressPlatformFactories,
+    ready: oneshot::Sender<()>,
     mut stop: oneshot::Receiver<()>,
+    managed: Option<(EmbeddedReceiver, AndroidProfile)>,
 ) -> Result<(), ServiceError> {
     if !config.is_absolute() || !private_dir.is_absolute() {
         return Err(ServiceError::InvalidEmbeddedProfile);
     }
+    let config = if managed.is_some() {
+        let root = config
+            .parent()
+            .ok_or(ServiceError::InvalidEmbeddedProfile)?;
+        tokio::fs::create_dir_all(root).await?;
+        root.to_owned()
+    } else {
+        config
+    };
     let source = tokio::select! {
         biased;
         _ = &mut stop => return Ok(()),
@@ -235,6 +282,7 @@ pub async fn run_embedded(
             private_dir,
             factories,
         },
+        managed,
         move || {
             let _ = ready.send(());
         },
@@ -249,17 +297,24 @@ pub async fn run_embedded(
 async fn run(
     source: ConfigurationSource,
     host: Host,
+    managed: Option<(EmbeddedReceiver, AndroidProfile)>,
     ready: impl FnOnce(),
     stop: impl Future<Output = std::io::Result<()>>,
 ) -> Result<(), ServiceError> {
-    let reloader = ConfigHotReloader::bind(source.path().to_owned(), 1)
-        .await
-        .map_err(|error| ServiceError::ConfigurationLoad {
-            path: source.path().to_owned(),
-            source: error,
-        })?;
-    let reload_handle = reloader.handle();
-    reload_handle.enable_runtime_commit()?;
+    let (reloader, reload_handle, management, embedded_identity) =
+        if let Some((receiver, profile)) = managed {
+            (None, profile.handle()?, Some(receiver), profile.identity)
+        } else {
+            let reloader = ConfigHotReloader::bind(source.path().to_owned(), 1)
+                .await
+                .map_err(|error| ServiceError::ConfigurationLoad {
+                    path: source.path().to_owned(),
+                    source: error,
+                })?;
+            let handle = reloader.handle();
+            handle.enable_runtime_commit()?;
+            (Some(reloader), handle, None, None)
+        };
     let initial_snapshot = reload_handle.snapshot()?;
     let policy_config = (*initial_snapshot.config).clone();
     let policy =
@@ -317,7 +372,11 @@ async fn run(
     };
     source.validate_private_path("dataDir", &data_dir)?;
     source.validate_private_path("credentialsDir", &credentials_dir)?;
-    let identity = identity_path.as_deref().map(load_identity).transpose()?;
+    let identity = if management.is_some() {
+        embedded_identity
+    } else {
+        identity_path.as_deref().map(load_identity).transpose()?
+    };
     let ingress_id = settings
         .and_then(|spec| spec.ingress_id.clone())
         .unwrap_or_else(|| "local-ingress".to_owned());
@@ -357,9 +416,13 @@ async fn run(
     // Durable subscription mutations are authoritative before cache loading,
     // Path warmup, or listener startup. Reconcile only actual declarative
     // changes, then use the effective control snapshot for runtime sources.
-    let control_store = Arc::new(IngressControlStore::open(
-        data_dir.join("ingress-control.db"),
-    )?);
+    // The embedded profile can contain sensitive subscription URLs. Never
+    // replicate its control snapshot to a plaintext on-disk database.
+    let control_store = Arc::new(IngressControlStore::open(if management.is_some() {
+        PathBuf::from(":memory:")
+    } else {
+        data_dir.join("ingress-control.db")
+    })?);
     let cache_root = data_dir.join("subscriptions");
     let mut control_service = IngressControlService::open_with_cache_root(
         control_store,
@@ -518,6 +581,7 @@ async fn run(
         platform_factories,
     )
     .await?;
+    let traffic = management.as_ref().map(|_| runtime.monitor_tun());
     let startup_generation = control_service.current_snapshot().generation;
     let mut dispatcher = LocalControlDispatcher::with_service(platform, control_service);
     dispatcher.set_subscription_data_plane(Arc::clone(&data_plane));
@@ -824,15 +888,40 @@ async fn run(
         cancellable_ingress_work(probe_shutdown, probe_plane.run_node_probes()).await;
         Ok(())
     };
-    let reload_future = reloader.run_until_shutdown(wait_for_shutdown(shutdown.subscribe()));
-    let reload_apply_future = apply_reloaded_policies(
-        reload_handle,
-        Arc::clone(&data_plane),
-        control_dispatcher,
-        Arc::clone(&adapter_registry),
-        protection.clone(),
-        shutdown.subscribe(),
-    );
+    let management_future = async {
+        if let (Some(receiver), Some(traffic)) = (management, traffic) {
+            cancellable_ingress_work(
+                shutdown.subscribe(),
+                receiver.run(
+                    control_dispatcher.clone(),
+                    data_plane.clone(),
+                    traffic,
+                    policy_config.node_probe.is_some(),
+                    dynamic_snapshot.clone(),
+                ),
+            )
+            .await;
+        }
+        Ok::<(), ServiceError>(())
+    };
+    let reload_future = async {
+        let Some(reloader) = reloader else {
+            return Ok(());
+        };
+        let watcher = reloader.run_until_shutdown(wait_for_shutdown(shutdown.subscribe()));
+        let apply = apply_reloaded_policies(
+            reload_handle,
+            Arc::clone(&data_plane),
+            control_dispatcher.clone(),
+            Arc::clone(&adapter_registry),
+            protection.clone(),
+            shutdown.subscribe(),
+        );
+        tokio::try_join!(Box::pin(apply), async {
+            Box::pin(watcher).await.map_err(ServiceError::from)
+        })?;
+        Ok::<(), ServiceError>(())
+    };
     let protection_future = protection.run(shutdown.subscribe());
     // Network and scheduled probe tasks must keep polling while a publisher waits
     // for its durable transaction. Dropping the JoinSet cancels all children.
@@ -872,8 +961,8 @@ async fn run(
             },
             Box::pin(listener_events_future),
             Box::pin(subscription_future),
-            Box::pin(reload_apply_future),
-            async { Box::pin(reload_future).await.map_err(ServiceError::from) },
+            Box::pin(management_future),
+            Box::pin(reload_future),
         )?;
         Ok::<(), ServiceError>(())
     });

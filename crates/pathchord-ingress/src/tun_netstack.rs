@@ -118,7 +118,85 @@ pub struct TunFlowRuntimeReport {
     pub udp_datagrams_sent: u64,
 }
 
+/// A bounded read-only view of the active device. Counters represent payload
+/// accepted by the reactor in the application's send and receive directions.
+#[derive(Clone, Default, Debug)]
+pub struct TunTraffic(Arc<std::sync::Mutex<TrafficState>>);
+
+#[derive(Default, Debug)]
+struct TrafficState {
+    sent: u64,
+    received: u64,
+    next: u64,
+    active: BTreeMap<TrafficKey, TunConnection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TrafficKey {
+    Tcp(u64),
+    Udp(UdpKey),
+}
+
+#[derive(Debug, Clone)]
+pub struct TunConnection {
+    pub id: u64,
+    pub protocol: &'static str,
+    pub target: SocketAddr,
+    pub sent: u64,
+    pub received: u64,
+}
+
+impl TunTraffic {
+    pub fn snapshot(&self, limit: usize) -> (u64, u64, Vec<TunConnection>) {
+        let state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        (
+            state.sent,
+            state.received,
+            state.active.values().take(limit).cloned().collect(),
+        )
+    }
+
+    fn open(&self, key: TrafficKey, target: SocketAddr) {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        state.next += 1;
+        let id = state.next;
+        let protocol = match key {
+            TrafficKey::Tcp(_) => "tcp",
+            TrafficKey::Udp(_) => "udp",
+        };
+        state.active.insert(
+            key,
+            TunConnection {
+                id,
+                protocol,
+                target,
+                sent: 0,
+                received: 0,
+            },
+        );
+    }
+
+    fn count(&self, key: TrafficKey, sent: usize, received: usize) {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        state.sent = state.sent.saturating_add(sent as u64);
+        state.received = state.received.saturating_add(received as u64);
+        if let Some(flow) = state.active.get_mut(&key) {
+            flow.sent = flow.sent.saturating_add(sent as u64);
+            flow.received = flow.received.saturating_add(received as u64);
+        }
+    }
+
+    fn close(&self, key: TrafficKey) {
+        self.0
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .active
+            .remove(&key);
+    }
+}
+
 pub struct TunFlowRuntime {
+    pub(crate) traffic: Option<TunTraffic>,
     config: TunFlowRuntimeConfig,
     tcp_opener: Arc<dyn TcpFlowOpener>,
     udp_opener: Arc<dyn UdpFlowOpener>,
@@ -143,6 +221,7 @@ impl TunFlowRuntime {
     ) -> Result<Self, TunFlowRuntimeError> {
         config.validate()?;
         Ok(Self {
+            traffic: None,
             config,
             tcp_opener,
             udp_opener,
@@ -164,6 +243,7 @@ impl TunFlowRuntime {
             self.udp_opener,
             self.protected,
         )?;
+        reactor.traffic = self.traffic;
         let mut tcp_tasks = JoinSet::new();
         let mut udp_tasks = JoinSet::new();
         let mut shutdown = Box::pin(shutdown);
@@ -339,6 +419,7 @@ type TcpTaskResult = (u64, Result<crate::FlowBridgeStats, crate::FlowBridgeError
 type UdpTaskResult = (UdpKey, Result<(), TunFlowRuntimeError>);
 
 struct Reactor {
+    traffic: Option<TunTraffic>,
     config: TunFlowRuntimeConfig,
     tcp_opener: Arc<dyn TcpFlowOpener>,
     udp_opener: Arc<dyn UdpFlowOpener>,
@@ -385,6 +466,7 @@ impl Reactor {
         let waker = Waker::from(Arc::new(ReactorWake(Arc::clone(&notify))));
         let reassembler = crate::tun_fragmentation::Reassembler::new(config.packet_queue.min(16));
         Ok(Self {
+            traffic: None,
             config,
             tcp_opener,
             udp_opener,
@@ -611,6 +693,9 @@ impl Reactor {
                     crate::bridge_connection(accepted, opener.as_ref()).await,
                 )
             });
+            if let Some(traffic) = &self.traffic {
+                traffic.open(TrafficKey::Tcp(flow_id), local);
+            }
             self.tcp_flows.insert(
                 flow_id,
                 TcpFlowState {
@@ -648,6 +733,9 @@ impl Reactor {
                 {
                     match Pin::new(&mut flow.io).poll_write(&mut context, &buffer[..length]) {
                         Poll::Ready(Ok(written)) if written > 0 => {
+                            if let Some(traffic) = &self.traffic {
+                                traffic.count(TrafficKey::Tcp(id), written, 0);
+                            }
                             let _ = socket.recv(|data| (written.min(data.len()), ()));
                             flow.last_activity = StdInstant::now();
                         }
@@ -667,7 +755,10 @@ impl Reactor {
                             socket.close();
                         }
                         Poll::Ready(Ok(())) => {
-                            if socket.send_slice(read.filled()).is_ok() {
+                            if let Ok(n) = socket.send_slice(read.filled()) {
+                                if let Some(traffic) = &self.traffic {
+                                    traffic.count(TrafficKey::Tcp(id), 0, n);
+                                }
                                 flow.last_activity = StdInstant::now();
                             }
                         }
@@ -699,6 +790,9 @@ impl Reactor {
             })
             .collect();
         for (id, handle) in closed {
+            if let Some(traffic) = &self.traffic {
+                traffic.close(TrafficKey::Tcp(id));
+            }
             if let Some(flow) = self.tcp_flows.remove(&id)
                 && !flow.local_eof
                 && !flow.remote_eof
@@ -731,8 +825,13 @@ impl Reactor {
             self.report.udp_datagrams_received =
                 self.report.udp_datagrams_received.saturating_add(1);
             let key = UdpKey { source, target };
+            let length = payload.len();
             if let Some(sender) = self.udp_associations.get(&key) {
-                let _ = sender.try_send(payload);
+                if sender.try_send(payload).is_ok()
+                    && let Some(traffic) = &self.traffic
+                {
+                    traffic.count(TrafficKey::Udp(key), length, 0);
+                }
                 continue;
             }
             if self.udp_associations.len() >= self.config.max_udp_associations {
@@ -742,6 +841,10 @@ impl Reactor {
             let (sender, receiver) = mpsc::channel(self.config.udp_packet_queue);
             if sender.try_send(payload).is_err() {
                 continue;
+            }
+            if let Some(traffic) = &self.traffic {
+                traffic.open(TrafficKey::Udp(key.clone()), target);
+                traffic.count(TrafficKey::Udp(key.clone()), length, 0);
             }
             self.udp_associations.insert(key.clone(), sender);
             let opener = Arc::clone(&self.udp_opener);
@@ -796,6 +899,9 @@ impl Reactor {
                 meta: Default::default(),
             };
             if socket.send_slice(&payload, metadata).is_ok() {
+                if let Some(traffic) = &self.traffic {
+                    traffic.count(TrafficKey::Udp(key), 0, payload.len());
+                }
                 self.report.udp_datagrams_sent = self.report.udp_datagrams_sent.saturating_add(1);
             } else if remaining.len() < self.config.udp_packet_queue {
                 remaining.push_back((key, payload));
@@ -834,6 +940,9 @@ impl Reactor {
         match joined {
             Some(Ok((key, result))) => {
                 self.udp_associations.remove(&key);
+                if let Some(traffic) = &self.traffic {
+                    traffic.close(TrafficKey::Udp(key));
+                }
                 if result.is_err() {
                     self.report.packets_rejected = self.report.packets_rejected.saturating_add(1);
                 }
@@ -1426,9 +1535,11 @@ mod tests {
         let tcp = Arc::new(crate::FixedTargetDialer::new(|_| {
             Err::<tokio::io::DuplexStream, _>(crate::FlowBridgeError::Dial("unused".to_owned()))
         }));
-        let runtime =
+        let mut runtime =
             TunFlowRuntime::new(config(), tcp, udp.clone(), ProtectedEndpointSet::default())
                 .unwrap();
+        let traffic = TunTraffic::default();
+        runtime.traffic = Some(traffic.clone());
         let (shutdown, signal) = oneshot::channel();
         let task = tokio::spawn(runtime.run(device.clone(), async move {
             let _ = signal.await;
@@ -1459,6 +1570,11 @@ mod tests {
         assert_eq!(udp_payload(&response), Some(vec![6, 5, 4]));
         assert_eq!(udp.contexts.lock().unwrap().len(), 2);
 
+        let (sent, received, active) = traffic.snapshot(1);
+        assert_eq!((sent, received), (6, 6));
+        assert_eq!(active.len(), 1);
+        assert_eq!((active[0].sent, active[0].received), (3, 3));
+        assert_eq!(traffic.snapshot(2).2.len(), 2);
         shutdown.send(()).unwrap();
         let report = task.await.unwrap().unwrap();
         assert_eq!(report.udp_associations_opened, 2);

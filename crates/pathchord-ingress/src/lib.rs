@@ -164,7 +164,8 @@ pub use tun_device::{
     run_packet_device,
 };
 pub use tun_netstack::{
-    TunFlowRuntime, TunFlowRuntimeConfig, TunFlowRuntimeError, TunFlowRuntimeReport,
+    TunConnection, TunFlowRuntime, TunFlowRuntimeConfig, TunFlowRuntimeError, TunFlowRuntimeReport,
+    TunTraffic,
 };
 pub use udp_flow::{BoxedUdpFlowHandle, UdpFlowError, UdpFlowHandle, UdpFlowOpener};
 

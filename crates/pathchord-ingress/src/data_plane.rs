@@ -504,6 +504,7 @@ pub struct IngressDataPlane {
     retired_paths: Mutex<JoinSet<()>>,
     probes: Mutex<crate::node_probe::ProbeStore>,
     probe_running: Mutex<()>,
+    preferred_proxy: std::sync::RwLock<Option<TransitProxyId>>,
 }
 
 impl std::fmt::Debug for IngressDataPlane {
@@ -639,6 +640,7 @@ impl IngressDataPlane {
             retired_paths: Mutex::new(JoinSet::new()),
             probes: Mutex::new(probes),
             probe_running: Mutex::new(()),
+            preferred_proxy: std::sync::RwLock::default(),
             diagnostics: Arc::new(
                 DiagnosticHistory::new(DiagnosticRole::Ingress)
                     .map_err(|_| DataPlaneError::IdentifierGeneration)?,
@@ -2365,6 +2367,30 @@ impl IngressDataPlane {
         Err(last_error)
     }
 
+    /// An embedded host may prefer one admitted ordinary Proxy candidate.
+    /// Evaluation still owns route admission, exclusions and failover limits.
+    pub fn set_preferred_proxy(&self, id: Option<TransitProxyId>) {
+        *self
+            .preferred_proxy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = id;
+    }
+
+    fn prefer_proxy(&self, mut evaluation: Evaluation) -> Evaluation {
+        if let Evaluation::Route(RoutePlan::Proxy(plan)) = &mut evaluation
+            && let Some(id) = self
+                .preferred_proxy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            && let Some(index) = plan.candidates.iter().position(|candidate| candidate == id)
+        {
+            plan.candidates[..=index].rotate_right(1);
+            plan.transit_proxy_id = id.clone();
+        }
+        evaluation
+    }
+
     fn log_policy(&self, protocol: &'static str, evaluation: &Evaluation) {
         self.diagnostics.log(DiagnosticLevel::Debug, "flow_policy", || {
             let fields = match evaluation {
@@ -2407,6 +2433,7 @@ impl IngressDataPlane {
                 .await
                 .evaluate(&policy_context, &runtime)
         };
+        let evaluation = self.prefer_proxy(evaluation);
         self.log_policy("tcp", &evaluation);
         match evaluation {
             Evaluation::Direct { .. } => self.connect_direct(&policy_context).await,
@@ -2480,6 +2507,7 @@ impl IngressDataPlane {
                 .await
                 .evaluate(&policy_context, &runtime)
         };
+        let evaluation = self.prefer_proxy(evaluation);
         self.log_policy("udp", &evaluation);
         let route = match evaluation {
             Evaluation::Reject {
@@ -5058,6 +5086,47 @@ mod tests {
                 .await,
             Err(DataPlaneError::NoUsableRoute)
         ));
+    }
+
+    #[test]
+    fn proxy_preference_reorders_only_policy_eligible_candidates() {
+        let policy = ValidatedPolicySnapshot::new(
+            Generation::new(1),
+            PolicyConfig {
+                fallback: Some(FallbackAction::Reject),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let plane =
+            IngressDataPlane::new(IngressDataPlaneConfig::new("local", None, policy)).unwrap();
+        let candidates = vec![
+            TransitProxyId::new("a"),
+            TransitProxyId::new("b"),
+            TransitProxyId::new("c"),
+        ];
+        let route = Evaluation::Route(RoutePlan::Proxy(ProxyRoutePlan {
+            generation: Generation::new(1),
+            proxy_rule_id: RuleId::new("rule"),
+            transit_proxy_id: candidates[0].clone(),
+            selection_score: 1,
+            candidates: candidates.clone(),
+        }));
+        plane.set_preferred_proxy(Some(TransitProxyId::new("excluded")));
+        assert_eq!(plane.prefer_proxy(route.clone()), route);
+        plane.set_preferred_proxy(Some(candidates[2].clone()));
+        let Evaluation::Route(RoutePlan::Proxy(plan)) = plane.prefer_proxy(route) else {
+            panic!()
+        };
+        assert_eq!(plan.transit_proxy_id, candidates[2]);
+        assert_eq!(
+            plan.candidates,
+            [
+                candidates[2].clone(),
+                candidates[0].clone(),
+                candidates[1].clone()
+            ]
+        );
     }
 
     #[tokio::test]

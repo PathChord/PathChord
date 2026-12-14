@@ -2285,10 +2285,13 @@ dependencies = [
  "pathchord-policy",
  "pathchord-transit",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
