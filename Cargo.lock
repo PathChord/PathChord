@@ -1967,20 +1967,6 @@ dependencies = [
 
 [[package]]
 name = "noyalib"
-version = "0.0.64"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3cf2ffa70c599216d9382e0d5c6be46e487ca311ad32d330b7e331246eea0ae"
-dependencies = [
- "hashbrown",
- "indexmap",
- "memchr",
- "rustc-hash",
- "serde_core",
- "smallvec",
-]
-
-[[package]]
-name = "noyalib"
 version = "0.0.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eed30659ad0dfec75af515cee2927caf08038ba330d5a39ca89de64e57453a39"
@@ -1998,11 +1984,11 @@ dependencies = [
 
 [[package]]
 name = "noyalib-serde-yaml"
-version = "0.0.64"
+version = "0.0.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f70a9efd5af821a1d100225ca9b3418f2c72cb0c0ee933f67f3ef51d8e66b118"
+checksum = "382fbe6a50b26d87c0a27d2addacff68e90a280ccab545b8c1906a1ba34cebed"
 dependencies = [
- "noyalib 0.0.64",
+ "noyalib",
 ]
 
 [[package]]
@@ -2322,7 +2308,7 @@ version = "0.2.0"
 dependencies = [
  "aho-corasick",
  "base64",
- "noyalib 0.0.65",
+ "noyalib",
  "noyalib-serde-yaml",
  "orion",
  "prost",
@@ -2395,7 +2381,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "getrandom 0.4.4",
- "noyalib 0.0.65",
+ "noyalib",
  "noyalib-serde-yaml",
  "orion",
  "pathchord-config",
