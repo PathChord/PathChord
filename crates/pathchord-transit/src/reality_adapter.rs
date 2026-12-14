@@ -847,6 +847,27 @@ mod tests {
         }
     }
 
+    fn decoy_tls_config(
+        cert: &rcgen::Certificate,
+        signing_key: &rcgen::KeyPair,
+    ) -> rustls::ServerConfig {
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+
+        // Both Chrome variants must reach certificate verification. A server
+        // preferring P-384 sends a HelloRetryRequest, which REALITY rejects.
+        let mut provider = default_provider();
+        provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519];
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .unwrap()
+    }
+
     async fn decoy_server(
         trusted: bool,
         insecure: bool,
@@ -862,17 +883,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![certificate_name.into()]).unwrap();
-        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-        )
-        .unwrap();
+        let server_config = decoy_tls_config(&cert, &signing_key);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut adapter = test_adapter(port, insecure, Duration::from_secs(3));
@@ -1047,17 +1058,7 @@ mod tests {
     async fn alternate_attempt_uses_the_original_overall_deadline() {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["decoy.test".into()]).unwrap();
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-        )
-        .unwrap();
+        let server = decoy_tls_config(&cert, &signing_key);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut adapter = test_adapter(
             listener.local_addr().unwrap().port(),
@@ -1101,17 +1102,7 @@ mod tests {
     async fn trusted_certificate_with_corrupt_finished_does_not_retry() {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["decoy.test".into()]).unwrap();
-        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-        )
-        .unwrap();
+        let mut server = decoy_tls_config(&cert, &signing_key);
         server.max_fragment_size = Some(32);
         let server = Arc::new(server);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1367,19 +1358,7 @@ mod tests {
         let public_key = "Q7VhOFla3pZJiGzjiNfwi3j-QfEr9FOdDpQIiDANtRM";
         let short_id = "0123456789abcdef";
         let decoy_key = rcgen::generate_simple_self_signed(vec!["decoy.test".into()]).unwrap();
-        let decoy_server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![decoy_key.cert.der().clone()],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
-                decoy_key.signing_key.serialize_der(),
-            )),
-        )
-        .unwrap();
+        let decoy_server = decoy_tls_config(&decoy_key.cert, &decoy_key.signing_key);
         let decoy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let decoy_port = decoy.local_addr().unwrap().port();
         let decoy_acceptor = TlsAcceptor::from(Arc::new(decoy_server));

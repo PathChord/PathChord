@@ -1,8 +1,8 @@
 # PathChord rustls patch
 
-This directory vendors rustls 0.23.47 from crates.io. The original registry
+This directory vendors rustls 0.23.49 from crates.io. The original registry
 archive SHA-256 is
-`4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c`.
+`4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f`.
 The upstream licenses remain in this directory.
 
 PathChord adds a narrow REALITY ClientHello callback and key-exchange hook,
@@ -21,6 +21,12 @@ inbound limit or increasing a stricter configured fragment limit.
 Android 11 is TLS 1.2 only and advertises no ALPN; a peer choosing an
 advertised cipher unsupported by rustls fails explicitly. The 360 7.5 preset
 has no cipher suite supported by rustls and is rejected before dialing.
+
+The upstream key share selector chooses the initial groups. Firefox 120 also
+selects P-256 alongside X25519. The primary exchange supplies the REALITY
+proof and can own an independent alternate key. The handshake uses the same
+offered shares for encoding, retry validation and completion. A REALITY
+callback requires an active exchange.
 
 When a fingerprint emits ECH GREASE, rustls records the actual offer as GREASE
 and handles retry configurations without enabling real ECH. Fingerprints that
@@ -43,10 +49,12 @@ rustls, rebase and review this patch against the upstream handshake state
 machine, rerun key-share and certificate-proof fixtures, and do not remove the
 patch until an equivalent supported upstream interface exists.
 
-The buffered server connection has an opt-in TLS 1.3 stateful ticket issuer
-for Path admission. Enable it before the handshake and invoke it after
-application authorization. Refills use a per-connection nonce counter in a
-separate nonce length from the automatic handshake tickets. The caller owns
+For Join, the server can require TLS 1.3 resumption and reject a full handshake
+when no offered PSK is accepted. The buffered server connection has an opt-in
+TLS 1.3 stateful ticket issuer for Path admission. Enable it before the
+handshake and invoke it after application authorization. Refills use a
+per-connection nonce counter with a nonce length distinct from that of
+automatic handshake tickets. The caller owns
 the ticket store, inventory limits and connection authorization.
 `crates/pathchord-transit/tests/tls_ticket_refill.rs` covers repeated batches
 on full and resumed connections and OpenSSL resumption after post-handshake

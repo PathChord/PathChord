@@ -93,9 +93,13 @@ async fn standard_http_connect_auth_and_tls_interoperate_with_sing_box() {
             ]);
             let credential = TransitCredential::new(fields);
             let adapter: Box<dyn TransitAdapter> = if tls {
-                let base = rustls::ClientConfig::builder()
-                    .with_root_certificates(rustls::RootCertStore::empty())
-                    .with_no_client_auth();
+                let base = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
                 Box::new(
                     HttpsConnectTransitAdapter::from_config(
                         &node,

@@ -42,7 +42,7 @@ serde_json.workspace = true
 serde_yaml.workspace = true
 shadowsocks.workspace = true
 sha1 = "0.11.0"
-rustls = { version = "0.23.47", features = ["brotli", "zlib"] }
+rustls = { version = "0.23.49", features = ["brotli", "zlib"] }
 rustls-native-certs = "0.8.5"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }

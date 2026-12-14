@@ -24,11 +24,11 @@ the Brutal controller without changing the selected controller for other users:
 
 The Hysteria2 controller and tests live in `crates/pathchord-transit`; the
 upstream source comparison and test scope are recorded in the change research
-`openspec/changes/support-sing-box-dae-transit-protocols/research/2026-11-16-hysteria2-brutal-pacing.md`.
+`openspec/changes/archive/2026-11-17-support-sing-box-dae-transit-protocols/research/2026-11-16-hysteria2-brutal-pacing.md`.
 Reassess this patch whenever upgrading Quinn; prefer upstream equivalents if
 they become available. The independent-pacer hook is not enabled for TUIC or
 other Quinn users.
 
-Pass the incoming QUIC packet number space to rustls 0.23.47 so it checks
+Pass the incoming QUIC packet number space to rustls 0.23.49 so it checks
 that TLS handshake messages stay within one encryption level. This applies to
 all Quinn users of the rustls session implementation.
