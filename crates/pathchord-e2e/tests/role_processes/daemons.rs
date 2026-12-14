@@ -219,6 +219,104 @@ async fn both_roles_reject_obsolete_identities_without_replacing_them() {
     }
 }
 
+// The only configured Transit is withdrawn while the original end-to-end
+// stream is in use. A successful new connection would not satisfy this check.
+async fn interrupt_transit(
+    transit: relay::HttpRelay,
+    egress: std::net::SocketAddr,
+    proxy: u16,
+    socket: &Path,
+    datagrams: (&UdpSocket, std::net::SocketAddr, &[u8]),
+) -> relay::HttpRelay {
+    let query = |resource| {
+        command_json(&["--socket", socket.to_str().unwrap(), "get", resource])["result"]["items"]
+            .clone()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+    client
+        .write_all(format!("CONNECT {address} HTTP/1.1\r\nHost: {address}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let (mut target, _) = listener.accept().await.unwrap();
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        header.push(client.read_u8().await.unwrap());
+    }
+    assert!(header.starts_with(b"HTTP/1.1 200"));
+    target.write_all(b"hello").await.unwrap();
+    let mut hello = [0; 5];
+    client.read_exact(&mut hello).await.unwrap();
+    assert_eq!(&hello, b"hello");
+    let before = query("sessions")[0]["session_id"].clone();
+    assert!(before.is_string());
+    let paths = query("paths");
+    let port = transit.port;
+    drop(transit);
+    let start = Instant::now();
+    loop {
+        let sessions = query("sessions");
+        if sessions[0]["state"] == "suspended" {
+            assert_eq!(sessions[0]["session_id"], before);
+            assert_eq!(sessions[0]["ready_paths"], 0);
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "suspension not observed: {sessions}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (udp, relay, packet) = datagrams;
+    let mut outage = packet[..10].to_vec();
+    outage.extend_from_slice(b"never replay");
+    udp.send_to(&outage, relay).await.unwrap();
+    let payload = (0..=255u8).cycle().take(65536).collect::<Vec<_>>();
+    client.write_all(&payload).await.unwrap();
+    client.shutdown().await.unwrap();
+    target.write_all(b"buffered").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let resumed = relay::HttpRelay::bind_at(egress, port).await;
+    let mut received = Vec::new();
+    target.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, payload);
+    target.write_all(b"reply").await.unwrap();
+    target.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(reply, b"bufferedreply");
+    udp.send_to(packet, relay).await.unwrap();
+    let mut data = [0; 128];
+    let (count, _) = udp.recv_from(&mut data).await.unwrap();
+    assert_eq!(&data[..count], packet);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let sessions = query("sessions");
+        assert_eq!(sessions[0]["session_id"], before);
+        if sessions[0]["suspension_recoveries"] == 1 {
+            let new_paths = query("paths");
+            if new_paths.as_array().unwrap().iter().any(|p| {
+                p["session_id"] == before
+                    && p["state"] == "active"
+                    && paths
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|old| old["path_id"] != p["path_id"])
+            }) {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recovery not observed: {sessions}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    resumed
+}
+
 #[tokio::test]
 async fn separate_cli_processes_enroll_and_forward_http_and_udp_through_a_transit() {
     binaries();
@@ -357,8 +455,13 @@ spec: {{action: reject}}
         let target_address = target.local_addr().unwrap();
         let udp_task = Task(tokio::spawn(async move {
             let mut data = [0; 128];
-            let (count, peer) = target.recv_from(&mut data).await.unwrap();
-            target.send_to(&data[..count], peer).await.unwrap();
+            let mut original = None;
+            for _ in 0..2 {
+                let (count, peer) = target.recv_from(&mut data).await.unwrap();
+                assert_eq!(&data[..count], b"datagram");
+                assert_eq!(*original.get_or_insert(peer), peer);
+                target.send_to(&data[..count], peer).await.unwrap();
+            }
         }));
         let mut control = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
         control.write_all(&[5, 1, 0]).await.unwrap();
@@ -369,6 +472,7 @@ spec: {{action: reject}}
         let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1]; packet.extend_from_slice(&target_address.port().to_be_bytes()); packet.extend_from_slice(b"datagram");
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap(); udp.send_to(&packet, relay).await.unwrap();
         let mut data = [0; 128]; let (count, _) = udp.recv_from(&mut data).await.unwrap(); assert_eq!(&data[..count], packet);
+        let transit = interrupt_transit(transit,egress_address.parse().unwrap(),proxy_port,&ingress_socket,(&udp,relay,&packet)).await;
         drop(control);
         let replacement = std::fs::read_to_string(&egress_config).unwrap()
             .replace(&format!("127.0.0.1:{egress_port}"), "127.0.0.1:7444");

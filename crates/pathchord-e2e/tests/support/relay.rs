@@ -12,8 +12,12 @@ pub(super) struct HttpRelay {
 
 impl HttpRelay {
     pub(super) async fn bind(egress: SocketAddr) -> Self {
+        Self::bind_at(egress, 0).await
+    }
+
+    pub(super) async fn bind_at(egress: SocketAddr, port: u16) -> Self {
         assert!(egress.ip().is_loopback());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
