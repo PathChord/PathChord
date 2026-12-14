@@ -1,6 +1,6 @@
 services:
   prometheus:
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3.17.0
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -16,7 +16,7 @@ services:
       - --web.enable-lifecycle
 
   grafana:
-    image: grafana/grafana:13.3.2
+    image: grafana/grafana:13.4.0
     depends_on:
       - prometheus
     ports:
