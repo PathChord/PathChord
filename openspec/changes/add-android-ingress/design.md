@@ -6,7 +6,7 @@ The Ingress platform runtime already injects a TunPacketDeviceFactory and drives
 
 ## Goals / Non-Goals
 
-Support non-root Android 9+ on arm64-v8a and x86_64 with the same routing, subscription and trust semantics as standalone Ingress. Keep desktop startup and independent builds intact. Exclude an Android Egress, root interception, a second TCP stack, arbitrary IP tunneling and wire changes. Package-name routing inside policy and a full visual rule editor are follow-ups beyond VPN inclusion lists and YAML import.
+Support non-root Android 9+ on arm64-v8a and x86_64 with the same routing, subscription and trust semantics as standalone Ingress. Keep desktop startup and independent builds intact. Exclude an Android Egress, root interception, a second TCP stack, arbitrary IP tunneling and changes to final-Path retention. Package-name routing inside policy and a full visual rule editor are follow-ups beyond VPN inclusion lists and YAML import.
 
 ## Decisions
 
@@ -30,9 +30,32 @@ Compose uses an app-private adapter to the typed service. Stage imported documen
 
 ### Network changes and power
 
-Observe non-VPN networks and invalidate lost handles by generation. First recover on the default network. Later rank eligible network and Transit combinations independently within existing Path ceilings. Bind each new transport before use, including supporting UDP sockets. Never relabel live sockets. Preserve a live Session through surviving authenticated Paths. Apply existing closure and fresh Session rules on total loss.
+Keep the foreground VPN, TUN reactor, application sockets and Session owners running across physical network changes. Replace only the affected transports. The existing default-network restart path is a migration baseline and interrupts flows. Never claim continuity for Direct or ordinary Proxy sockets. A surviving business Path or a successfully promoted standby can preserve admitted PathChord Streams. A closed Session always starts fresh.
 
-Default to system network selection. Additional cellular usage is opt-in. Compare default, standby and concurrent modes under matched signal, screen, duration and traffic conditions. Record bytes per network, idle wakeups, energy, recovery time and failed flows. Tune probes, background refresh, observation cadence and idle Paths within protocol and provider limits.
+| Mode | While preferred Wi-Fi is eligible | On Wi-Fi loss |
+|---|---|---|
+| System default | Follow Android's selected non-VPN network without requesting an extra radio | Follow the new permitted default, which can be cellular |
+| Cold standby | No secondary cellular request, dial, DNS, probe or keepalive | Request an allowed fallback and attempt a join, otherwise bootstrap after retirement |
+| Hot standby | Maintain at most one authenticated cellular reserve per Egress Session by default, with bounded maintenance traffic only | Promote explicitly before scheduling business on that Path |
+| Aggregation | Schedule ordinary traffic over permitted Wi-Fi and cellular Paths using existing weights and ceilings | Retain surviving eligible Paths |
+
+Selecting an optional mode requires explicit cellular consent. Prefer eligible Wi-Fi on return for both standby modes. Use make-before-break when possible, then retire the promoted cellular Path and recreate a restricted reserve only in hot mode. Keep the sole surviving Path only while policy permits. Avoid churn on flapping Wi-Fi through bounded hysteresis. Show a visible unavailable state if the OS denies simultaneous networks, the pool has no room or a peer cannot enforce the requested restriction.
+
+### Cost controls and accounting
+
+Store settings outside portable YAML. Apply metered and roaming restrictions to initial attempts, live sockets and background work, including Direct, Transit, DNS, subscriptions, probes and recovery. Recheck the network generation after resolution and before sending. Reject unenforceable routes. Explicitly distinguish following Android's default from requesting additional cellular use. Cellular and metered classifications are independent.
+
+Count inbound and outbound bytes at each outer transport once, including framing, authentication, keepalives, retransmissions, copies and failed attempts. Attribute them to a physical network generation, then aggregate across Sessions and providers. Keep TUN payload counters separate. Display unavailable attribution and distinguish measured bytes from operator billing. Unobservable radio overhead, kernel retries and in-flight bytes can cause differences. Do not claim an exact carrier cap.
+
+Use a shared persistent metered allowance in bytes with explicit manual reset. Reserve before sending, charge received bytes immediately, and close affected sockets at exhaustion. A crash or accounting failure must not reopen the budget. Prevent a profile change, network replacement or service restart from resetting it. Disable optional cellular copies by default. A Session replication rate cannot cap primary traffic. If a peer cannot enforce per-Path copy restrictions, use a negotiated zero Session replication allowance or decline the cellular Path.
+
+### Bilateral scheduling and dependency order
+
+Ingress and Egress schedule independently. A local weight of zero cannot constrain downstream traffic. A reserve therefore starts restricted at both ends and requires an authenticated promotion exchange. Send only opaque usage permissions to Egress. Gate all extensions on negotiated support, including during mixed-version rollout. Never send a normal unrestricted join and try to restrict it afterward.
+
+Prioritize the feasibility work in `add-session-suspension` before hot standby and aggregation. Its optional bit 2 is independent of Path usage bit 3. Preserve the original Session during a zero-Path gap only if the separate suspension contract applies. Otherwise retire immediately. Cold standby can reconnect without that feature but cannot promise Stream continuity. A reserve surviving final business Path loss is still authenticated, so promotion does not depend on suspension.
+
+Compare all four modes under matched signal, screen, duration and traffic conditions. Measure idle and loaded transfer costs, per-network bytes, wakeups, energy, recovery delay and flow failures. Tune background activity within existing retry, trust and provider limits.
 
 ## Risks / Trade-offs
 
@@ -44,4 +67,4 @@ Default to system network selection. Additional cellular usage is opt-in. Compar
 
 1. Prove the native bridge and forwarding on a minimal debug host. Gate product work on real device evidence.
 2. Deliver the default-network client. Keep independent daemon tests and deployed Egress checks as separate release evidence.
-3. Enable optional network modes after device and energy comparisons. Roll back to default mode by retiring extra Paths. Preserve private profiles during upgrades and keep experimental builds isolated from production identity data.
+3. Preserve TUN ownership across network changes and validate cold standby first. Enable hot standby and aggregation after bilateral, device and energy checks. Roll back to system default by retiring extra Paths. Preserve private profiles during upgrades and keep experimental builds isolated from production identity data.

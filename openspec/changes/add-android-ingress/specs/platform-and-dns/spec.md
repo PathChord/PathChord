@@ -27,19 +27,34 @@ Ingress SHALL prevent VPN recapture of every outbound connection and datagram, i
 
 ### Requirement: Physical network selection for Android Paths
 
-Android SHALL default to system network selection and recover on default-network changes. It SHALL offer optional cellular standby and concurrent Wi-Fi and cellular operation independently of Transit selection. Additional cellular use SHALL require opt-in. Metered restrictions SHALL exclude disallowed networks before dialing and retire ineligible Paths on change. Each Path SHALL retain independent authentication and obey existing Path ceilings, Session closure rules and retry limits.
+Android SHALL default to system selection and offer cold standby, hot standby and aggregation independently of Transit selection. It SHALL preserve the VPN and TUN reactor on physical handoff, bind new sockets and DNS to eligible networks before use and retire stale bindings. It SHALL NOT reassign a live socket or restart the entire Ingress solely because the default network changed.
 
-#### Scenario: Default network changes
+#### Scenario: System default moves to cellular
 
-- **WHEN** the selected network disappears and another eligible network becomes available
-- **THEN** new attempts use the eligible network and a closed Session is replaced only under existing reconnect rules with a fresh SessionID.
+- **WHEN** Android chooses cellular as its default and policy permits it
+- **THEN** new traffic may use cellular without a second network request and the client reports that usage.
+
+#### Scenario: Cold standby loses Wi-Fi
+
+- **WHEN** Wi-Fi was usable and then disappears
+- **THEN** no cellular traffic was initiated by the client while Wi-Fi was eligible and only then may an opted-in, permitted cellular fallback be requested.
+
+#### Scenario: No ready Path survives
+
+- **WHEN** the final Path fails before a replacement is ready
+- **THEN** only a separately negotiated and eligible suspension permits same-Session recovery, otherwise the Session closes and any replacement has a fresh SessionID.
 
 #### Scenario: Concurrent networks lose Wi-Fi
 
-- **WHEN** concurrent mode has authenticated Paths on both networks and Wi-Fi disappears
-- **THEN** the surviving eligible cellular Path continues the live Session without reassigning the lost socket.
+- **WHEN** an aggregated Session has a surviving permitted cellular Path
+- **THEN** it can carry existing work while the lost Path is retired and Wi-Fi recovery uses a fresh socket.
 
-#### Scenario: Cellular standby is restricted
+#### Scenario: Wi-Fi returns during standby failover
 
-- **WHEN** Wi-Fi fails and the only cellular network is prohibited by the metered preference
-- **THEN** Ingress reports no eligible network and sends no probes or payload on that network.
+- **WHEN** the preferred network is stable and its replacement Path is ready
+- **THEN** both directions return to Wi-Fi, the temporary cellular data Path retires and only hot standby may retain a restricted reserve.
+
+#### Scenario: An outdated callback races a prohibited network
+
+- **WHEN** roaming becomes forbidden or the network disappears during resolution or binding
+- **THEN** Ingress discards stale results, closes affected sockets and issues no new traffic on that network, including background probes and DNS.

@@ -20,3 +20,17 @@ Android management SHALL use the shared typed service with actor, capability, ge
 
 - **WHEN** a valid profile uses only direct and ordinary Transit Proxy routes
 - **THEN** the user can start capture and manage subscriptions without enrolling an Egress.
+
+### Requirement: Android physical network usage and policy feedback
+
+The app SHALL expose requested and effective mode, per-network sent and received transport bytes, metering and roaming status, remaining allowance, standby and promotion state, and reasons for restrictions. It SHALL distinguish these counters from TUN payload and carrier billing. Controls SHALL disclose cellular charges before opt-in and permit returning to system default.
+
+#### Scenario: An idle reserve uses maintenance traffic
+
+- **WHEN** only heartbeat and required control bytes cross the cellular reserve
+- **THEN** cellular usage increases while application payload remains unchanged and the UI reports the reserve as standby.
+
+#### Scenario: A peer or device lacks required support
+
+- **WHEN** simultaneous networks or bilateral restrictions cannot be provided
+- **THEN** the client reports unavailable protection and the effective mode without silently enabling aggregation or opening a forbidden route.
