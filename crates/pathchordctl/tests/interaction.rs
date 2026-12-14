@@ -253,7 +253,10 @@ async fn shows_status_in_human_json_and_yaml_and_reports_typed_errors() {
         let human = fixture.run(&["get", "status"]);
         let json = fixture.run(&["status", "-o", "json"]);
         let yaml = fixture.run(&["describe", "status", "-o", "yaml"]);
-        let failure = fixture.run(&["status", "-o", "json"]);
+        // Discovery may continue to an installed daemon after a rejected probe.
+        // The error assertion must target the fixture that returned the rejection.
+        let socket = runtime.join("ingress.sock");
+        let failure = fixture.run(&["--socket", socket.to_str().unwrap(), "status", "-o", "json"]);
         (human, json, yaml, failure)
     })
     .await
