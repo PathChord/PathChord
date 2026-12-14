@@ -984,6 +984,25 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
 
 ## Validation evidence
 
+The 2026-12-14 dependency refresh rebased the local rustls patch on 0.23.49.
+Path connections still require X25519MLKEM768. The REALITY decoy test servers
+offer X25519 and X25519MLKEM768 so the classic and hybrid Chrome handshakes
+reach certificate verification. A P-384 HelloRetryRequest remains fatal for
+REALITY. All seven normalized ClientHello captures matched after the Go
+dependency refresh. The three Go fixtures passed module verification, build,
+`go vet` and `govulncheck`. The sing-box peer remains at 1.14.7.
+
+On Linux, all 1,384 default workspace tests and all 115 ignored tests passed
+in separate runs, including the worker benchmark, OpenSSL ticket resumption,
+the independent Gecko relay, TUIC UDP over Stream and the sing-box and Xray
+REALITY handshakes. The CLI interaction tests ran with the host's
+`/run/pathchord` sockets hidden in a private mount namespace.
+
+Cargo Audit and Cargo Deny passed the advisory checks. The Linux role
+binaries passed artifact isolation, HTTP forwarding and SOCKS5 UDP echo
+checks. A disposable Prometheus 3.17.0 and Grafana 13.4.0 stack passed the
+scrape, alert and provisioning checks with the updated Ingress binary.
+
 The 2026-12-05 local v2 prototype exercised application-triggered stateful TLS
 ticket issuance in vendored Rustls. In-memory Rustls peers consumed tickets
 from repeated batches and issued new tickets after resumption. An OpenSSL
