@@ -2258,12 +2258,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "pathchord-ingressd"
+name = "pathchord-ingress-service"
 version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64",
- "clap",
  "getifaddrs",
  "pathchord-config",
  "pathchord-control",
@@ -2273,9 +2272,22 @@ dependencies = [
  "pathchord-policy",
  "pathchord-transit",
  "rusqlite",
+ "tempfile",
  "thiserror",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "pathchord-ingressd"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "pathchord-config",
+ "pathchord-control",
+ "pathchord-ingress-service",
+ "pathchord-path",
+ "tokio",
 ]
 
 [[package]]
