@@ -11,6 +11,33 @@ packet interception or TUN privileges. Linux transparent and TUN examples are
 provided separately and require the platform privileges and routing setup
 described below.
 
+## Build the Android debug host
+
+Use JDK 21, the repository Rust toolchain and an Android SDK with command-line
+tools and platform tools on PATH. Set `ANDROID_HOME` to that SDK. Run from the
+repository root. The native build must precede APK assembly.
+
+```sh
+sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk --locked --version 4.1.2
+scripts/build-android.sh
+android/gradlew -p android :app:assembleDebug :app:assembleDebugAndroidTest
+python3 android/check-apk.py
+```
+
+Run `android/smoke-test.sh emulator-5554` on a disposable Android 9 or newer
+x86_64 emulator, substituting its serial. The script installs the debug and test
+APKs, changes test VPN consent and resets consent to the system default on exit.
+
+For manual checks, install `android/app/build/outputs/apk/debug/app-debug.apk`
+on a dedicated test device. Open PathChord Debug, start it and approve Android
+VPN consent. The VPN captures IPv4 and IPv6 traffic from other apps. First launch
+uses the [public TUN example](../../examples/ingress-tun.yaml), with direct
+forwarding and DNS sent to `9.9.9.9:53`. This profile provides no encrypted
+Egress tunnel. Stop from the notification. Uninstalling
+`org.pathchord.android.debug` removes local debug state.
+
 ## Migrate daemon startup arguments
 
 Before upgrading, move startup options into the selected `IngressService` or

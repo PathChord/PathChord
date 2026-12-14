@@ -8,6 +8,30 @@
 拥有独立进程。普通示例使用显式代理监听器，不需要流量拦截或 TUN 权限。Linux 透明代理和 TUN 示例
 单独提供，需要下面描述的平台权限和路由设置。
 
+## 构建 Android 调试宿主
+
+使用 JDK 21、仓库指定的 Rust 工具链和 Android SDK，将命令行工具和平台工具加入 PATH。
+将 `ANDROID_HOME` 指向该 SDK。在仓库根目录执行以下命令，先构建原生库，再组装 APK。
+
+```sh
+sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+rustup target add aarch64-linux-android x86_64-linux-android
+cargo install cargo-ndk --locked --version 4.1.2
+scripts/build-android.sh
+android/gradlew -p android :app:assembleDebug :app:assembleDebugAndroidTest
+python3 android/check-apk.py
+```
+
+在可丢弃的 Android 9 或更高版本 x86_64 模拟器上运行
+`android/smoke-test.sh emulator-5554`，按实际情况替换序列号。脚本会安装调试和测试 APK，
+切换测试应用的 VPN 授权，并在退出时将授权恢复为系统默认值。
+
+如需手动检查，可在专用测试设备上安装 `android/app/build/outputs/apk/debug/app-debug.apk`。
+打开 PathChord Debug，启动并确认系统 VPN 授权。VPN 会接管其他应用的 IPv4 和 IPv6 流量。
+首次启动使用[公开 TUN 示例](../../examples/ingress-tun.yaml)，默认直连并将 DNS 查询发送至
+`9.9.9.9:53`。该配置不提供 Egress 加密隧道。可从通知停止服务，卸载
+`org.pathchord.android.debug` 会清除本地调试数据。
+
 ## 迁移守护进程启动参数
 
 升级前，先将原有启动参数迁入所选配置中的 `IngressService` 或 `EgressService`。

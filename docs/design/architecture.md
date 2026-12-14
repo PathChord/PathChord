@@ -4,9 +4,24 @@
 
 ## 1. Scope
 
-PathChord supports Linux, Windows, and FreeBSD. All three platforms MUST support ordinary HTTP forwarding, HTTP CONNECT, SOCKS4/4a/5 CONNECT, and SOCKS5 UDP ASSOCIATE listeners. Linux supports TPROXY and REDIRECT and MAY support TUN; Windows supports TUN and system-proxy integration through a control-plane listener selection. FreeBSD MUST NOT expose TPROXY, REDIRECT, or TUN listeners in the v1 platform contract. All three platforms share the policy, node, transport security, Session, and multipath cores.
+Standalone daemons support Linux, Windows, and FreeBSD. All three platforms MUST support ordinary HTTP forwarding, HTTP CONNECT, SOCKS4/4a/5 CONNECT, and SOCKS5 UDP ASSOCIATE listeners. Linux supports TPROXY and REDIRECT and MAY support TUN; Windows supports TUN and system-proxy integration through a control-plane listener selection. FreeBSD MUST NOT expose TPROXY, REDIRECT, or TUN listeners in the v1 platform contract. All three platforms share the policy, node, transport security, Session, and multipath cores.
 
 The system supports TCP, UDP, and independent DNS. Fake-IP, general ICMP forwarding, multicast proxying, and arbitrary IP tunneling are outside the protocol scope.
+
+### Android VPN ownership
+
+Android hosts Ingress inside a foreground VPN service. The service owns consent,
+foreground state and one system TUN interface. The activity only observes and
+controls it. Kotlin lends the established descriptor during startup and closes
+its copy when the call returns. Rust owns a nonblocking duplicate and runs the
+bounded TCP, UDP and DNS data plane without forwarding packets across JNI.
+Activation requires native readiness. Stop, revocation and failed startup release
+the interface and terminate the service generation before another can start.
+
+The host excludes its own package from capture for platform resolution and calls
+`VpnService.protect` on outbound sockets before network use. A failed protection
+attempt closes that socket. Android authorization never grants trust in an
+Egress. Enrollment and independent Path authentication still apply.
 
 ## 2. Topology
 

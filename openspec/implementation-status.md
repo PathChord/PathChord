@@ -8,6 +8,44 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Android Ingress debug host
+
+The debug APK hosts the shared Ingress service through a typed JNI bridge.
+The fixed dual-stack VPN plan accepts the public TUN example. A private host
+can supply an explicitly enrolled Egress profile. The debug activity has no
+profile editor or enrollment UI. The standalone executables retain their own
+startup and management transports.
+
+Local verification on 2026-12-14 covered the following environments.
+
+- Both Android API 28 native targets built with NDK 28.2.13676358 and
+  cargo-ndk 4.1.2. APK inspection checked the arm64-v8a and x86_64 ELF
+  libraries, JNI exports and public example. Neither Cargo graph included
+  the Egress runtime. The GitHub Actions workflow has no remote run evidence.
+- An Android 9 API 28 x86_64 emulator passed the JNI version check, invalid
+  profile and descriptor cases, denied VPN consent, repeated start, activity
+  recreation, stop, revocation and restart. Revocation used the service callback.
+- A Lenovo TB-X606F tablet running Android 10 API 29 on arm64-v8a ran two
+  start and stop cycles using an unprivileged app. Each cycle returned TCP
+  and UDP echoes through both direct forwarding and a separately enrolled
+  local Egress reached through ADB reverse. The controlled echo service saw
+  exactly one request per test and transport from the expected source.
+  Queries to the virtual DNS endpoint retained ID `0x1234` and returned
+  `REFUSED` under a blocked policy. The UDP clients were stopped after
+  responses arrived. After cleanup no test package, VPN or test mapping
+  remained. This covers a tablet and a controlled peer. API 28 arm64 loading,
+  phone-specific operation, live upstream DNS and deployed interoperability
+  remain unverified.
+- Host packet fixtures exercised dual-stack TCP half-close, UDP boundaries,
+  DNS blocking and queue limits. Descriptor tests verified ownership and
+  cancellation. Protection failure injection rejected 26 attempts before
+  any TCP connection or UDP payload reached the test endpoints. Platform
+  resolver traffic relies on the VPN exclusion of the host package.
+- The locked workspace passed formatting, Clippy with warnings denied,
+  binary builds and all-target tests (1,393 passed, 115 ignored).
+  The CLI rejection fixture selects its own socket to prevent discovery
+  from reaching another installed daemon after a test rejection.
+
 ## Alpine package verification
 
 The 0.2.0 x86_64 musl binaries for both roles and `pathchordctl` built with

@@ -4,9 +4,21 @@
 
 ## 1. 范围
 
-PathChord 支持 Linux、Windows 和 FreeBSD。三个平台都必须支持普通 HTTP 转发、HTTP CONNECT、SOCKS4/4a/5 CONNECT 和 SOCKS5 UDP ASSOCIATE 监听器。Linux 支持 TPROXY、REDIRECT，可以支持 TUN；Windows 通过控制面选择监听器来提供 TUN 和系统代理集成。v1 平台契约禁止 FreeBSD 暴露 TPROXY、REDIRECT 或 TUN 监听器。三个平台共享策略、节点、传输安全、Session 和多路径核心。
+独立守护进程支持 Linux、Windows 和 FreeBSD。三个平台都必须支持普通 HTTP 转发、HTTP CONNECT、SOCKS4/4a/5 CONNECT 和 SOCKS5 UDP ASSOCIATE 监听器。Linux 支持 TPROXY、REDIRECT，可以支持 TUN；Windows 通过控制面选择监听器来提供 TUN 和系统代理集成。v1 平台契约禁止 FreeBSD 暴露 TPROXY、REDIRECT 或 TUN 监听器。三个平台共享策略、节点、传输安全、Session 和多路径核心。
 
 系统支持 TCP、UDP 和独立 DNS。Fake-IP、通用 ICMP 转发、组播代理和任意 IP 隧道不在协议范围内。
+
+### Android VPN 所有权
+
+Android 在前台 VPN 服务内运行 Ingress。服务负责授权、前台状态和单个系统 TUN 接口。
+Activity 只负责观察和控制。启动时 Kotlin 临时借出已建立的描述符，调用返回时关闭原件。
+Rust 持有独立的非阻塞副本，运行有界的 TCP、UDP 和 DNS 数据面，无需通过 JNI 传送数据包。
+只有原生运行时就绪后才能报告激活。停止、撤销授权或启动失败时必须释放接口，
+结束这一代服务后才能再次启动。
+
+宿主将自身应用排除在接管范围之外以支持系统解析，并在出站套接字使用网络前调用
+`VpnService.protect`。保护失败时关闭该套接字。Android 授权不代表对 Egress 的信任，
+仍须显式登记并独立认证每条 Path。
 
 ## 2. 拓扑
 
