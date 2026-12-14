@@ -1,0 +1,29 @@
+[package]
+name = "pathchord-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Android VPN host bindings for PathChord Ingress"
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+async-trait.workspace = true
+jni = "=0.22.4"
+nix = { workspace = true, features = ["fs"] }
+pathchord-ingress = { path = "../pathchord-ingress" }
+pathchord-ingress-service = { path = "../pathchord-ingress-service" }
+pathchord-transit = { path = "../pathchord-transit" }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"

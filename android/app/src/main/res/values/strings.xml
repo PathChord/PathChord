@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">PathChord Debug</string>
+    <string name="start">Start VPN</string>
+    <string name="stop">Stop VPN</string>
+    <string name="starting">Starting…</string>
+    <string name="stopping">Stopping…</string>
+    <string name="active">Ingress active</string>
+    <string name="failed">Start or forwarding failed. VPN inactive.</string>
+    <string name="denied">VPN permission unavailable</string>
+    <string name="inactive">VPN inactive</string>
+    <string name="profile_notice">The bundled profile forwards traffic directly and uses Quad9 for DNS.</string>
+</resources>

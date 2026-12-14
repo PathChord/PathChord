@@ -168,9 +168,13 @@ impl TunFlowRuntime {
         let mut udp_tasks = JoinSet::new();
         let mut shutdown = Box::pin(shutdown);
 
-        reactor.tick(&mut tcp_tasks, &mut udp_tasks).await?;
-        reactor.flush_packets(packet_device.as_ref()).await?;
         loop {
+            reactor.tick(&mut tcp_tasks, &mut udp_tasks).await?;
+            tokio::select! {
+                biased;
+                () = shutdown.as_mut() => break,
+                result = reactor.flush_packets(packet_device.as_ref()) => result?,
+            }
             let delay = reactor.poll_delay();
             let sleep = tokio::time::sleep(delay);
             tokio::pin!(sleep);
@@ -197,8 +201,6 @@ impl TunFlowRuntime {
                 () = reactor.notify.notified() => {}
                 () = &mut sleep => {}
             }
-            reactor.tick(&mut tcp_tasks, &mut udp_tasks).await?;
-            reactor.flush_packets(packet_device.as_ref()).await?;
         }
 
         reactor.tcp_flows.clear();
@@ -1219,19 +1221,28 @@ mod tests {
         target: (Ipv4Address, u16),
         segment: TestTcpSegment<'_>,
     ) -> Vec<u8> {
-        let ip = Ipv4Repr {
-            src_addr: source.0,
-            dst_addr: target.0,
-            next_header: IpProtocol::Tcp,
-            payload_len: 20 + segment.payload.len(),
-            hop_limit: 64,
-        };
-        let mut bytes = vec![0_u8; ip.buffer_len() + 20 + segment.payload.len()];
-        ip.emit(
-            &mut Ipv4Packet::new_unchecked(&mut bytes),
-            &ChecksumCapabilities::default(),
+        build_tcp(
+            (source.0.into(), source.1),
+            (target.0.into(), target.1),
+            segment,
+        )
+    }
+
+    fn build_tcp(
+        source: (IpAddr, u16),
+        target: (IpAddr, u16),
+        segment: TestTcpSegment<'_>,
+    ) -> Vec<u8> {
+        let ip = smoltcp::wire::IpRepr::new(
+            source.0.into(),
+            target.0.into(),
+            IpProtocol::Tcp,
+            20 + segment.payload.len(),
+            64,
         );
-        let mut tcp = TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]);
+        let mut bytes = vec![0_u8; ip.buffer_len()];
+        ip.emit(&mut bytes, &ChecksumCapabilities::default());
+        let mut tcp = TcpPacket::new_unchecked(&mut bytes[ip.header_len()..]);
         tcp.set_src_port(source.1);
         tcp.set_dst_port(target.1);
         tcp.set_seq_number(segment.sequence);
@@ -1249,8 +1260,14 @@ mod tests {
     }
 
     fn tcp_packet(packet: &[u8]) -> Option<TcpPacket<&[u8]>> {
-        let ip = Ipv4Packet::new_checked(packet).ok()?;
-        TcpPacket::new_checked(ip.payload()).ok()
+        match IpVersion::of_packet(packet).ok()? {
+            IpVersion::Ipv4 => {
+                TcpPacket::new_checked(Ipv4Packet::new_checked(packet).ok()?.payload()).ok()
+            }
+            IpVersion::Ipv6 => {
+                TcpPacket::new_checked(Ipv6Packet::new_checked(packet).ok()?.payload()).ok()
+            }
+        }
     }
 
     fn udp_payload(packet: &[u8]) -> Option<Vec<u8>> {
@@ -1322,6 +1339,84 @@ mod tests {
             .await
             .unwrap();
         server_seq
+    }
+
+    #[tokio::test]
+    async fn dual_stack_virtual_dns_is_blocked_without_opening_a_direct_flow() {
+        use crate::dns_udp_opener::tests::{policy, query};
+        use hickory_proto::op::{Message, ResponseCode};
+        use pathchord_policy::{DnsBlockedResponse, DnsRoute};
+        let dns = crate::DnsRuntime::new(
+            policy(DnsRoute::Blocked, DnsBlockedResponse::Refused),
+            crate::DnsAdapters::default(),
+        )
+        .unwrap();
+        let device = crate::FakePacketDevice::new(1500, 8);
+        let delegate = Arc::new(FakeUdpOpener::default());
+        let udp = Arc::new(crate::DnsAwareUdpFlowOpener::new(
+            Arc::new(dns),
+            delegate.clone(),
+        ));
+        let tcp = Arc::new(crate::FixedTargetDialer::new(|_| {
+            Err::<tokio::io::DuplexStream, _>(crate::FlowBridgeError::Dial("unexpected TCP".into()))
+        }));
+        let mut plan = config();
+        plan.addresses = vec![
+            ("198.18.0.1".parse().unwrap(), 30),
+            ("fd00:7063::1".parse().unwrap(), 126),
+        ];
+        let runtime = TunFlowRuntime::new(plan, tcp, udp, ProtectedEndpointSet::default()).unwrap();
+        let (stop, signal) = oneshot::channel();
+        let task = tokio::spawn(runtime.run(device.clone(), async move {
+            let _ = signal.await;
+        }));
+        for packet in [
+            build_udp_v4(
+                ("198.18.0.1".parse().unwrap(), 40000),
+                ("198.18.0.2".parse().unwrap(), 53),
+                &query(),
+            ),
+            build_udp_v6(
+                ("fd00:7063::1".parse().unwrap(), 40001),
+                ("fd00:7063::2".parse().unwrap(), 53),
+                &query(),
+            ),
+        ] {
+            device.inject(packet).await.unwrap();
+            let response = wait_for_packet(&device, |p| udp_payload(p).is_some()).await;
+            let answer = Message::from_vec(&udp_payload(&response).unwrap()).unwrap();
+            assert_eq!(answer.metadata.response_code, ResponseCode::Refused);
+            assert_eq!(answer.metadata.id, 7);
+        }
+        assert!(delegate.contexts.lock().unwrap().is_empty());
+        stop.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap().udp_datagrams_sent, 2);
+    }
+
+    #[test]
+    fn bounded_queue_rejects_overflow_without_replacing_the_first_packet() {
+        let mut plan = config();
+        plan.packet_queue = 1;
+        let tcp = Arc::new(crate::FixedTargetDialer::new(|_| {
+            Err::<tokio::io::DuplexStream, _>(crate::FlowBridgeError::Dial("unexpected TCP".into()))
+        }));
+        let mut reactor = Reactor::new(
+            plan,
+            tcp,
+            Arc::new(FakeUdpOpener::default()),
+            ProtectedEndpointSet::default(),
+        )
+        .unwrap();
+        for byte in [1, 2] {
+            reactor.receive_packet(build_udp_v4(
+                ("10.0.0.2".parse().unwrap(), 41000),
+                ("198.51.100.20".parse().unwrap(), 443),
+                &[byte],
+            ));
+        }
+        assert_eq!(reactor.report.packets_rejected, 1);
+        assert_eq!(reactor.device.inbound.len(), 1);
+        assert_eq!(udp_payload(&reactor.device.inbound[0]), Some(vec![1]));
     }
 
     #[tokio::test]
@@ -1438,6 +1533,11 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_handshake_backpressure_and_half_close_use_smoltcp_state_machine() {
+        tcp_half_close("10.0.0.2", "198.51.100.20").await;
+        tcp_half_close("fd00::1", "2001:db8::20").await;
+    }
+
+    async fn tcp_half_close(local: &str, remote: &str) {
         let device = crate::FakePacketDevice::new(1500, 64);
         let target_slot = Arc::new(Mutex::new(None));
         let target_slot_for_opener = target_slot.clone();
@@ -1467,16 +1567,12 @@ mod tests {
             let _ = signal.await;
         }));
 
-        let source = (Ipv4Address::new(10, 0, 0, 2), 40_000);
-        let target = (Ipv4Address::new(198, 51, 100, 20), 443);
+        let source = (local.parse::<IpAddr>().unwrap(), 40_000);
+        let target = (remote.parse().unwrap(), 443);
         let client_seq = TcpSeqNumber(1_000);
         let payload: Vec<_> = (0_u8..128).collect();
         device
-            .inject(build_tcp_v4(
-                source,
-                target,
-                TestTcpSegment::syn(client_seq),
-            ))
+            .inject(build_tcp(source, target, TestTcpSegment::syn(client_seq)))
             .await
             .unwrap();
         let syn_ack = wait_for_packet(&device, |packet| {
@@ -1485,7 +1581,7 @@ mod tests {
         .await;
         let server_seq = tcp_packet(&syn_ack).unwrap().seq_number();
         device
-            .inject(build_tcp_v4(
+            .inject(build_tcp(
                 source,
                 target,
                 TestTcpSegment::ack(client_seq + 1, server_seq + 1),
@@ -1493,7 +1589,7 @@ mod tests {
             .await
             .unwrap();
         device
-            .inject(build_tcp_v4(
+            .inject(build_tcp(
                 source,
                 target,
                 TestTcpSegment::data(client_seq + 1, server_seq + 1, &payload),
@@ -1501,7 +1597,7 @@ mod tests {
             .await
             .unwrap();
         device
-            .inject(build_tcp_v4(
+            .inject(build_tcp(
                 source,
                 target,
                 TestTcpSegment::fin(client_seq + 1 + payload.len(), server_seq + 1),
@@ -1532,7 +1628,7 @@ mod tests {
         assert_eq!(report.tcp_flows_reset, 0);
         let seen = seen_context.lock().unwrap();
         let context = seen.as_ref().unwrap();
-        assert_eq!(context.source, "10.0.0.2:40000".parse().unwrap());
+        assert_eq!(context.source, SocketAddr::from(source));
         assert_eq!(context.target.port, 443);
     }
 

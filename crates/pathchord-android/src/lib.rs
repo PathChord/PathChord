@@ -1,0 +1,196 @@
+//! Android foreground VPN bridge. Linux builds exercise the same JNI and descriptor code in CI.
+#![cfg(any(target_os = "android", target_os = "linux"))]
+
+mod device;
+
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use jni::{
+    Env, JValue, NativeMethod,
+    errors::Result,
+    jni_str, native_method,
+    objects::{JByteArray, JObject, JObjectArray, JString},
+    sys::jint,
+};
+use pathchord_ingress::IngressPlatformFactories;
+use pathchord_ingress_service::{preflight_embedded, run_embedded};
+use tokio::sync::oneshot;
+
+#[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
+const _: NativeMethod = native_method! {
+    java_type = "org.pathchord.android.NativeBridge",
+    extern fn version() -> jint,
+};
+#[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
+const _: NativeMethod = native_method! {
+    java_type = "org.pathchord.android.NativeBridge",
+    extern fn preflight(root: JString) -> jboolean,
+};
+#[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
+const _: NativeMethod = native_method! {
+    java_type = "org.pathchord.android.NativeBridge",
+    extern fn start(root: JString, fd: jint, service: JObject, roots: jbyte[][]) -> jboolean,
+};
+#[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
+const _: NativeMethod = native_method! {
+    java_type = "org.pathchord.android.NativeBridge",
+    extern fn stop(),
+};
+#[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
+const _: NativeMethod = native_method! {
+    java_type = "org.pathchord.android.NativeBridge",
+    extern fn running() -> jboolean,
+};
+
+fn version(_: &mut Env, _: JObject) -> Result<jint> {
+    Ok(1)
+}
+
+fn preflight(env: &mut Env, _: JObject, root: JString) -> Result<bool> {
+    let config = PathBuf::from(root.try_to_string(env)?).join("config/ingress.yaml");
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .is_ok_and(|rt| {
+            rt.block_on(preflight_embedded(config))
+                .is_ok_and(|c| device::compatible(&c))
+        }))
+}
+
+// The JVM retains ownership of its descriptor. Duplicate atomically, even if
+// the caller supplies an invalid integer, without constructing a borrowed FD.
+#[allow(unsafe_code)]
+fn duplicate(fd: i32) -> std::io::Result<OwnedFd> {
+    use nix::libc;
+    // SAFETY: F_DUPFD_CLOEXEC takes a scalar minimum FD and no pointers.
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if copy < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful fcntl returned a new descriptor owned by this call.
+    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+}
+
+struct Owner {
+    stop: oneshot::Sender<()>,
+    worker: JoinHandle<()>,
+}
+
+impl Owner {
+    fn shutdown(self) {
+        let _ = self.stop.send(());
+        let _ = self.worker.join();
+    }
+}
+
+// Service calls run on a serialized Kotlin worker. Also serialize here so even
+// racing JNI callers cannot replace a still-running reactor or its protector.
+static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
+
+fn start(
+    env: &mut Env,
+    _: JObject,
+    root: JString,
+    fd: jint,
+    service: JObject,
+    roots: JObjectArray<JByteArray>,
+) -> Result<bool> {
+    let mut owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    if owner.as_ref().is_some_and(|o| !o.worker.is_finished()) {
+        return Ok(false);
+    }
+    if let Some(previous) = owner.take() {
+        previous.shutdown();
+    }
+    let root = PathBuf::from(root.try_to_string(env)?);
+    let Ok(fd) = duplicate(fd) else {
+        return Ok(false);
+    };
+    let vm = env.get_java_vm()?;
+    let service = env.new_global_ref(service)?;
+    let mut certificates = Vec::new();
+    for index in 0..roots.len(env)? {
+        let bytes = roots.get_element(env, index)?;
+        certificates.push(env.convert_byte_array(bytes)?);
+    }
+    let protect = move |socket| {
+        vm.attach_current_thread(|env| -> Result<bool> {
+            env.call_method(
+                &service,
+                jni_str!("protect"),
+                jni::jni_sig!("(I)Z"),
+                &[JValue::Int(socket)],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
+    };
+    let (stop, stopped) = oneshot::channel();
+    let (started, status) = mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("pathchord-vpn".into())
+        .spawn(move || {
+            let Ok(_guard) = pathchord_transit::outbound::install_protector(protect, certificates)
+            else {
+                return;
+            };
+            let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            let factories = IngressPlatformFactories {
+                tun: Arc::new(device::AndroidFactory(Mutex::new(Some(fd)))),
+                ..Default::default()
+            };
+            let (ready, readiness) = oneshot::channel();
+            runtime.block_on(async {
+                let run = run_embedded(
+                    root.join("config/ingress.yaml"),
+                    root.join("private"),
+                    factories,
+                    ready,
+                    stopped,
+                );
+                tokio::pin!(run);
+                tokio::select! {
+                    _ = &mut run => {}
+                    result = tokio::time::timeout(Duration::from_secs(20),readiness) => {
+                        if matches!(result,Ok(Ok(()))) && started.send(()).is_ok() {
+                            let _ = run.await;
+                        }
+                    }
+                }
+            });
+        });
+    let Ok(worker) = worker else { return Ok(false) };
+    let current = Owner { stop, worker };
+    if status.recv().is_err() {
+        current.shutdown();
+        return Ok(false);
+    }
+    *owner = Some(current);
+    Ok(true)
+}
+
+fn stop(_: &mut Env, _: JObject) -> Result<()> {
+    let mut owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(current) = owner.take() {
+        current.shutdown();
+    }
+    Ok(())
+}
+
+fn running(_: &mut Env, _: JObject) -> Result<bool> {
+    Ok(OWNER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|o| !o.worker.is_finished()))
+}

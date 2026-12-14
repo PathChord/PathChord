@@ -98,7 +98,7 @@ fn servfail_response(query: &[u8]) -> Result<Vec<u8>, ()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use hickory_proto::op::{MessageType, OpCode, Query};
@@ -147,7 +147,7 @@ mod tests {
         }
     }
 
-    fn policy(route: DnsRoute, blocked_response: DnsBlockedResponse) -> DnsPolicyConfig {
+    pub(crate) fn policy(route: DnsRoute, blocked_response: DnsBlockedResponse) -> DnsPolicyConfig {
         DnsPolicyConfig {
             id: DnsPolicyId::new("dns"),
             default_route: route,
@@ -167,7 +167,7 @@ mod tests {
         }
     }
 
-    fn query() -> Vec<u8> {
+    pub(crate) fn query() -> Vec<u8> {
         let mut query = Message::new(7, MessageType::Query, OpCode::Query);
         query.add_query(Query::query(
             Name::from_ascii("example.test.").unwrap(),

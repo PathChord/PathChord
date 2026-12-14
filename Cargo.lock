@@ -2110,6 +2110,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathchord-android"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "jni",
+ "nix 0.32.0",
+ "pathchord-ingress",
+ "pathchord-ingress-service",
+ "pathchord-transit",
+ "tokio",
+]
+
+[[package]]
 name = "pathchord-config"
 version = "0.2.0"
 dependencies = [

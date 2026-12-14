@@ -383,7 +383,7 @@ pub use linux::LinuxProcessMetadataProvider;
 #[cfg(target_os = "linux")]
 pub type SystemProcessMetadataProvider = LinuxProcessMetadataProvider;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod native_platform {
     use std::collections::BTreeMap;
     use std::net::IpAddr;
@@ -481,10 +481,10 @@ mod native_platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use native_platform::NativeProcessMetadataProvider;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub type SystemProcessMetadataProvider = NativeProcessMetadataProvider;
 
 #[cfg(test)]
@@ -562,3 +562,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(target_os = "android")]
+pub type SystemProcessMetadataProvider = UnavailableProcessMetadataProvider;

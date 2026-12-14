@@ -113,16 +113,16 @@ pub trait TunPacketDeviceFactory: std::fmt::Debug + Send + Sync {
 pub struct TunRsPacketDeviceFactory;
 
 impl TunPacketDeviceFactory for TunRsPacketDeviceFactory {
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(not(any(target_os = "freebsd", target_os = "android")))]
     fn create(&self, config: &TunDeviceConfig) -> Result<Arc<dyn PacketDevice>, String> {
         crate::TunRsPacketDevice::create(config)
             .map(|device| Arc::new(device) as Arc<dyn PacketDevice>)
             .map_err(|error| error.to_string())
     }
 
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "android"))]
     fn create(&self, _config: &TunDeviceConfig) -> Result<Arc<dyn PacketDevice>, String> {
-        Err("TUN listeners are unsupported on FreeBSD".to_owned())
+        Err("native TUN creation is unsupported on this platform".to_owned())
     }
 }
 
@@ -565,6 +565,7 @@ impl IngressPlatformRuntime {
                     };
                     let mut runtime_config =
                         TunFlowRuntimeConfig::from_tun(listener.id.clone(), &tun_config);
+                    runtime_config.addresses.extend(device.additional_address());
                     runtime_config.flow_tags = listener.flow_tags.clone();
                     runtime_config.allowed_sources = listener.allowed_sources.clone();
                     runtime_config.process_metadata = listener.process_metadata;

@@ -68,6 +68,11 @@ pub enum PacketDeviceError {
 pub trait PacketDevice: std::fmt::Debug + Send + Sync {
     fn mtu(&self) -> usize;
 
+    /// Additional interface address installed by a dual-stack platform host.
+    fn additional_address(&self) -> Option<(IpAddr, u8)> {
+        None
+    }
+
     async fn receive_packet(&self) -> Result<Vec<u8>, PacketDeviceError>;
 
     async fn send_packet(&self, packet: &[u8]) -> Result<(), PacketDeviceError>;
@@ -80,13 +85,13 @@ pub trait PacketFlowEngine: std::fmt::Debug + Send + Sync {
     async fn ingest_packet(&self, packet: Vec<u8>) -> Result<Vec<Vec<u8>>, PacketDeviceError>;
 }
 
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "android")))]
 pub struct TunRsPacketDevice {
     device: tun_rs::AsyncDevice,
     mtu: usize,
 }
 
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "android")))]
 impl std::fmt::Debug for TunRsPacketDevice {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -96,7 +101,7 @@ impl std::fmt::Debug for TunRsPacketDevice {
     }
 }
 
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "android")))]
 impl TunRsPacketDevice {
     pub fn create(config: &TunDeviceConfig) -> Result<Self, PacketDeviceError> {
         let mut builder = tun_rs::DeviceBuilder::new()
@@ -116,7 +121,7 @@ impl TunRsPacketDevice {
     }
 }
 
-#[cfg(not(target_os = "freebsd"))]
+#[cfg(not(any(target_os = "freebsd", target_os = "android")))]
 #[async_trait]
 impl PacketDevice for TunRsPacketDevice {
     fn mtu(&self) -> usize {
