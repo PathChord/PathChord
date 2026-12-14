@@ -715,12 +715,14 @@ async fn run(
                 }
                 _ = interval.tick() => {
                     let session_snapshots = observation_plane.session_snapshots().await;
+                    let mut suspension = observation_plane.suspension_totals().await;
                     let egress_runtime = observation_egresses.iter().map(|egress_id| {
                         let session = session_snapshots.iter().find(|entry| &entry.egress_id == egress_id);
                         let status = session.and_then(|entry| entry.session.egress_status.as_ref());
                         (
                             egress_id.clone(),
                             pathchord_ingress::EgressRuntimeObservation {
+                                suspension: suspension.remove(egress_id).unwrap_or_default(),
                                 report: status.map(|status| status.report.clone()),
                                 age_ms: status.map_or(0, |status| status.age_ms),
                                 fresh: status.is_some_and(|status| status.fresh),
@@ -746,6 +748,7 @@ async fn run(
                             session_id: entry.session.session_id,
                             egress_id: entry.egress_id.clone(),
                             state: entry.session.state,
+                            suspension: entry.session.suspension,
                             admission_generation: Some(entry.admission_generation),
                             created_at_ms: entry.session.created_at_ms,
                             last_change_at_ms: entry.session.last_change_at_ms,

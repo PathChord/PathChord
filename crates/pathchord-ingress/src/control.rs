@@ -526,6 +526,7 @@ pub struct SubscriptionRuntimeObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressRuntimeObservation {
+    pub suspension: pathchord_path::SuspensionStats,
     pub report: Option<pathchord_core::StatusReport>,
     pub age_ms: u64,
     pub fresh: bool,
@@ -562,6 +563,7 @@ pub struct ConnectionObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionObservation {
+    pub suspension: pathchord_path::SuspensionStats,
     pub ingress_id: Option<String>,
     pub control_acked: Option<u64>,
     pub control_retransmissions: Option<u64>,
@@ -776,6 +778,7 @@ impl IngressObservationHandle {
             });
         }
         let next = EgressRuntimeObservation {
+            suspension: Default::default(),
             report,
             age_ms,
             fresh,
@@ -1395,6 +1398,9 @@ impl SharedObservationState {
                         "created_at_ms": session.created_at_ms,
                         "last_change_at_ms": session.last_change_at_ms,
                         "close_reason": session.close_reason,
+                        "suspension_count": session.suspension.count,
+                        "suspension_recoveries": session.suspension.recoveries,
+                        "suspension_last_reason": session.suspension.last_reason,
                         "ready_path_count": session.ready_paths,
                         "usable_path_count": session.usable_paths,
                         "minimum_usable_paths": session.minimum_usable_paths,
@@ -4249,6 +4255,7 @@ mod tests {
                     control_acked: None,
                     control_retransmissions: None,
                     reconnect_attempts: None,
+                    suspension: Default::default(),
                     session_id,
                     egress_id: "egress-a".into(),
                     state: SessionState::Active,
@@ -4586,6 +4593,7 @@ mod tests {
                 (
                     i.to_string(),
                     EgressRuntimeObservation {
+                        suspension: Default::default(),
                         report: None,
                         age_ms: 0,
                         fresh: false,

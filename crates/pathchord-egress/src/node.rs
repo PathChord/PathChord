@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pathchord_core::{
-    AdmissionReason, CapacityState, ErrorClass, PathReady, ProtocolLimits, SessionId,
-    TargetEndpoint,
+    AdmissionReason, CAPABILITY_SESSION_SUSPEND, CapacityState, ErrorClass, PathReady,
+    ProtocolLimits, SessionId, SessionState, TargetEndpoint,
 };
 use pathchord_path::diagnostics::{
     DiagnosticHistory, DiagnosticLevel, DiagnosticRole, DiagnosticSnapshot, PathAttribution,
@@ -20,8 +20,8 @@ use pathchord_path::{
     EgressSessionHandle, EgressStatusConfig, EgressStatusProvider, EgressStatusSample,
     EgressStreamFactory, EgressStreamOpenError, MultipathPathObservation, PathTlsCredentials,
     PathTlsMode, PathTlsPins, SessionDiagnostics, SessionRuntimeError, SessionTicketStore,
-    TlsAttach, TlsPathAdmission, TlsRecordStream, UdpTargetError, UdpTargetFactory,
-    UdpTargetSocket, WireBudget, WirePriority, accept_path_tls,
+    SuspensionStats, TicketClaim, TlsAttach, TlsPathAdmission, TlsRecordStream, UdpTargetError,
+    UdpTargetFactory, UdpTargetSocket, WireBudget, WirePriority, accept_path_tls,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -76,6 +76,11 @@ pub struct EgressNodeSnapshot {
     pub completed_sessions: u64,
     pub active_paths: usize,
     pub active_sessions: usize,
+    /// Subset of live Sessions currently holding resources without a ready Path.
+    pub suspended_sessions: usize,
+    /// Counters cover live and retired Sessions. The duration and reason
+    /// describe the latest retired Session that encountered a suspension.
+    pub suspension: SuspensionStats,
     pub active_streams: usize,
     pub active_target_connections: u64,
     pub target_open_attempts: u64,
@@ -228,7 +233,7 @@ where
             wire_budget,
             estimator: Mutex::new(CapacityEstimator::new(now)),
         });
-        let tickets = Arc::new(SessionTicketStore::new(config.max_concurrent_paths));
+        let tickets = Arc::new(SessionTicketStore::new(path_safety_ceiling(&config)));
         Ok(Self {
             listeners,
             local_addr,
@@ -309,15 +314,23 @@ where
             .map_err(|_| EgressNodeError::RuntimeStateLock)?;
         // Sample each controller once so connectivity cannot combine a closed
         // Session's remaining Paths with another Session's live count.
-        let (active_paths, active_sessions) = runtime
+        let mut suspension = runtime.retired_suspension;
+        let (mut active_paths, mut active_sessions, mut suspended_sessions, mut active_streams) =
+            (0, 0, 0, 0);
+        for controller in runtime
             .sessions
             .values()
             .filter_map(|session| session.controller.as_ref())
-            .map(|controller| controller.snapshot())
-            .filter(|snapshot| !snapshot.closed)
-            .fold((0, 0), |(paths, sessions), snapshot| {
-                (paths + snapshot.ready_paths, sessions + 1)
-            });
+        {
+            let snapshot = controller.snapshot();
+            add_suspension_counters(&mut suspension, &snapshot.suspension);
+            if !snapshot.closed {
+                active_paths += snapshot.ready_paths;
+                active_sessions += 1;
+                suspended_sessions += usize::from(snapshot.state == SessionState::Suspended);
+                active_streams += snapshot.active_streams;
+            }
+        }
         Ok(EgressNodeSnapshot {
             local_addr: self.local_addr,
             local_addrs: self.local_addrs.clone(),
@@ -335,12 +348,9 @@ where
             completed_sessions: self.observations.completed.load(Ordering::Relaxed),
             active_paths,
             active_sessions,
-            active_streams: runtime
-                .sessions
-                .values()
-                .filter_map(|session| session.controller.as_ref())
-                .map(|controller| controller.active_stream_count())
-                .sum(),
+            suspended_sessions,
+            suspension,
+            active_streams,
             active_target_connections: self.observations.active_targets.load(Ordering::Relaxed),
             target_open_attempts: self
                 .observations
@@ -425,6 +435,14 @@ where
                 "session_id": session_id.to_string(), "ingress_id": ingress_id,
                 "egress_id": self.config.egress_id,
                 "state": format!("{:?}", snapshot.state).to_ascii_lowercase(),
+                "suspension_count": snapshot.suspension.count,
+                "suspension_recoveries": snapshot.suspension.recoveries,
+                "suspension_expired": snapshot.suspension.expired,
+                "suspension_rejected": snapshot.suspension.rejected,
+                "suspension_udp_drops": snapshot.suspension.udp_drops,
+                "suspension_duration_ms": snapshot.suspension.duration_ms,
+                "suspension_last_reason": snapshot.suspension.last_reason,
+                "retained_outbound_bytes": snapshot.retained_outbound_bytes,
                 "ready_path_count": snapshot.ready_paths,
                 "usable_path_count": snapshot.usable_paths,
                 "replication_downstream_used_bps": snapshot.local_replication_used_bps,
@@ -647,7 +665,14 @@ where
                         }
                     };
                     self.observations.accepted.fetch_add(1, Ordering::Relaxed);
-                    if !self.status_provider.sample().admission_allowed {
+                    // Retained targets can occupy every slot. The TLS mode is
+                    // unknown here, so leave room for bounded recovery handshakes
+                    // and recheck admission after authentication.
+                    let status = self.status_provider.sample();
+                    if !status.admission_allowed
+                        && (status.active_sessions == 0
+                            || self.config.supported_capabilities & CAPABILITY_SESSION_SUSPEND == 0)
+                    {
                         self.observations.rejected.fetch_add(1, Ordering::Relaxed);
                         drop(stream);
                         continue;
@@ -755,6 +780,7 @@ where
                 mode,
                 reply,
             } => {
+                let admit_new = self.status_provider.sample().admission_allowed;
                 let mut runtime = self
                     .runtime
                     .lock()
@@ -778,9 +804,28 @@ where
                     let _ = reply.send(ClaimDecision::Reject);
                     return Ok(());
                 }
-                if mode == PathTlsMode::Bootstrap && existing.is_some()
-                    || mode == PathTlsMode::Join && existing.is_none()
-                {
+                // A suspended owner keeps its Session slot even after releasing
+                // the physical Path permit. A ticket joins only that same owner
+                // with the original peer credential, including during key overlap.
+                let admissible = match mode {
+                    PathTlsMode::Bootstrap => {
+                        admit_new
+                            && existing.is_none()
+                            && runtime.sessions.len() < path_safety_ceiling(&self.config)
+                    }
+                    PathTlsMode::Join => existing.as_ref().is_some_and(|controller| {
+                        let snapshot = controller.snapshot();
+                        !snapshot.closed
+                            && (admit_new || snapshot.state == SessionState::Suspended)
+                            && runtime
+                                .sessions
+                                .get(&key)
+                                .and_then(|entry| runtime.paths.get(&entry.owner_token))
+                                .and_then(|owner| owner.metadata.as_ref())
+                                .is_some_and(|owner| owner.ingress_public_key == ingress_public_key)
+                    }),
+                };
+                if !admissible {
                     self.observations.rejected.fetch_add(1, Ordering::Relaxed);
                     let _ = reply.send(ClaimDecision::Reject);
                     return Ok(());
@@ -926,8 +971,17 @@ fn path_safety_ceiling(config: &EgressNodeConfig) -> usize {
 
 #[derive(Default)]
 struct NodeRuntimeState {
+    retired_suspension: SuspensionStats,
     paths: HashMap<u64, PathControl>,
     sessions: HashMap<(String, SessionId), SessionRegistration>,
+}
+
+fn add_suspension_counters(total: &mut SuspensionStats, current: &SuspensionStats) {
+    total.count = total.count.saturating_add(current.count);
+    total.recoveries = total.recoveries.saturating_add(current.recoveries);
+    total.expired = total.expired.saturating_add(current.expired);
+    total.rejected = total.rejected.saturating_add(current.rejected);
+    total.udp_drops = total.udp_drops.saturating_add(current.udp_drops);
 }
 
 async fn accept_connections<F>(
@@ -1400,7 +1454,16 @@ impl Drop for PathTaskGuard {
                 .get(&key)
                 .is_some_and(|session| session.owner_token == self.token)
             {
-                runtime.sessions.remove(&key);
+                // Transfer counters under the same lock as removal. A concurrent
+                // snapshot sees either the live or the retired copy, never both.
+                if let Some(controller) = runtime.sessions.remove(&key).and_then(|s| s.controller) {
+                    let stats = controller.snapshot().suspension;
+                    add_suspension_counters(&mut runtime.retired_suspension, &stats);
+                    if stats.last_reason.is_some() {
+                        runtime.retired_suspension.last_reason = stats.last_reason;
+                        runtime.retired_suspension.duration_ms = stats.duration_ms;
+                    }
+                }
             }
         }
     }
@@ -1427,6 +1490,7 @@ impl Drop for RunGuard<'_> {
 type EgressTlsStream = tokio_rustls::server::TlsStream<BoxedSessionStream>;
 
 struct TlsCandidate {
+    claim: TicketClaim,
     records: TlsRecordStream<EgressTlsStream>,
     request: TlsAttach,
     admission: TlsPathAdmission,
@@ -1488,6 +1552,7 @@ impl TlsConfigCache {
 async fn accept_tls_candidate(
     stream: TcpStream,
     tls_configs: TlsConfigs,
+    tickets: &Arc<SessionTicketStore>,
     config: &EgressNodeConfig,
 ) -> Result<Option<TlsCandidate>, pathchord_path::PathAdmissionError> {
     use pathchord_path::PathAdmissionError;
@@ -1495,10 +1560,11 @@ async fn accept_tls_candidate(
     // Do not wait for an outstanding transport ACK before sending small
     // Session controls. This socket carries a Path, never the target flow.
     stream.set_nodelay(true)?;
+    let (join, claim) = tickets.track_join(&tls_configs.join);
     let (mode, stream) = accept_path_tls(
         Box::new(stream) as BoxedSessionStream,
         tls_configs.bootstrap,
-        tls_configs.join,
+        join,
     )
     .await?;
     let tls = stream.get_ref().1;
@@ -1509,6 +1575,9 @@ async fn accept_tls_candidate(
     let fingerprint =
         PathTlsCredentials::peer_fingerprint(certificate).map_err(std::io::Error::other)?;
     let ticket_session = if mode == PathTlsMode::Join {
+        if !claim.valid() {
+            return Err(PathAdmissionError::InvalidSessionAttach);
+        }
         let bytes = tls
             .received_resumption_data()
             .and_then(|bytes| bytes.try_into().ok())
@@ -1541,6 +1610,7 @@ async fn accept_tls_candidate(
         next_frame_seq: 2,
     };
     Ok(Some(TlsCandidate {
+        claim,
         records,
         request,
         admission,
@@ -1578,7 +1648,7 @@ async fn run_path_task<C>(
             Arc::clone(&tickets),
             &config.authorizations,
         )?;
-        accept_tls_candidate(stream, configs, &config).await
+        accept_tls_candidate(stream, configs, &tickets, &config).await
     })
     .await;
     let attribution = PathAttribution {
@@ -1728,14 +1798,34 @@ async fn run_path_task<C>(
             }
         }
         ClaimDecision::Existing(controller) => {
+            // Hold the one-use claim across the command queue. The Session
+            // actor runs this check at commit, before confirmation or dispatch.
+            let ingress = IngressId::new(ingress_id);
+            let generation = path.generation;
+            let authorizations = Arc::clone(&config.authorizations);
             let attached = controller
-                .add_tls_path(
+                .add_checked_tls_path(
                     path.records.into_inner(),
                     path.admission,
                     confirmation,
                     Arc::clone(&tickets),
                     MultipathPathObservation::default(),
                     Some(attribution),
+                    move || {
+                        // The Claim was authorized after loading the TLS
+                        // config. Re-read the enrollment only on a mutation.
+                        let authorized = match authorizations.generation() {
+                            Ok(current) if current == generation => true,
+                            Ok(_) => authorizations.snapshot().is_ok_and(|state| {
+                                matches!(
+                                    state.authorize(&ingress, &ingress_public_key),
+                                    AuthorizationDecision::Authorized { .. }
+                                )
+                            }),
+                            Err(_) => false,
+                        };
+                        authorized && path.claim.valid()
+                    },
                 )
                 .await;
             if attached.is_err() {
@@ -2250,13 +2340,26 @@ mod tests {
         session: u128,
         path: u128,
     ) -> Result<TestPath, PathAdmissionError> {
-        let stream = TcpStream::connect(address).await.unwrap();
+        admit_client(
+            TcpStream::connect(address).await.unwrap(),
+            client,
+            mode,
+            ingress_attach(session, path),
+        )
+        .await
+    }
+
+    async fn admit_client(
+        stream: TcpStream,
+        client: tokio_rustls::rustls::ClientConfig,
+        mode: PathTlsMode,
+        attach: TlsAttach,
+    ) -> Result<TestPath, PathAdmissionError> {
         stream.set_nodelay(true).unwrap();
         let stream =
             connect_path_tls(Box::new(stream) as BoxedSessionStream, &client, mode).await?;
         let limits = ProtocolLimits::default();
         let mut records = TlsRecordStream::new(stream, limits);
-        let attach = ingress_attach(session, path);
         attach.send(&mut records, limits).await?;
         let PathAdmissionOutcome::Ready(admission) =
             attach.receive_ready(&mut records, limits, 1, 2).await?
@@ -3607,6 +3710,271 @@ mod tests {
         drop(node);
         drop(store);
         std::fs::remove_file(database).expect("remove authorization database");
+    }
+
+    #[tokio::test]
+    async fn suspended_session_recovers_even_with_all_target_slots_occupied() {
+        exercise_final_path_loss(FinalLoss::Recover).await;
+    }
+
+    #[tokio::test]
+    async fn revocation_releases_suspended_target_and_invalidates_tickets() {
+        exercise_final_path_loss(FinalLoss::Revoke).await;
+    }
+
+    #[tokio::test]
+    async fn deadline_retires_suspended_resources_once() {
+        exercise_final_path_loss(FinalLoss::Expire).await;
+    }
+
+    #[tokio::test]
+    async fn final_transport_loss_on_legacy_egress_still_closes_immediately() {
+        exercise_final_path_loss(FinalLoss::Legacy).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum FinalLoss {
+        Recover,
+        Revoke,
+        Expire,
+        Legacy,
+    }
+
+    async fn exercise_final_path_loss(action: FinalLoss) {
+        tokio::time::timeout(Duration::from_secs(25), final_path_loss(action))
+            .await
+            .expect("bounded TLS loss exercise");
+    }
+
+    async fn final_path_loss(action: FinalLoss) {
+        use pathchord_path::ClientTicketStore;
+        use tokio_rustls::rustls::client::Resumption;
+
+        let ingress = test_identity();
+        let egress = Arc::new(test_identity());
+        let store = Arc::new(
+            AuthorizationStore::open(
+                ":memory:",
+                EgressId::new("runtime-egress"),
+                egress.fingerprint().unwrap(),
+            )
+            .unwrap(),
+        );
+        enroll(&store, &ingress);
+        let mut config = node_config(Arc::clone(&egress), Arc::clone(&store));
+        config.max_concurrent_paths = 1;
+        config.max_inbound_target_connections = 1;
+        let legacy = matches!(action, FinalLoss::Legacy);
+        if !legacy {
+            config.supported_capabilities |= CAPABILITY_SESSION_SUSPEND;
+        }
+        let connector = EchoConnector::default();
+        let node = Arc::new(EgressNode::bind(config, connector.clone()).await.unwrap());
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
+
+        let tickets = Arc::new(ClientTicketStore::default());
+        let mut client = client_config(&ingress, &egress);
+        client.resumption = Resumption::store(tickets.clone());
+        let mut attach = ingress_attach(7, 7);
+        attach.capabilities |= CAPABILITY_SESSION_SUSPEND;
+        let session = attach.session_id;
+        let socket = TcpStream::connect(node.local_addr())
+            .await
+            .unwrap()
+            .into_std()
+            .unwrap();
+        let cut = socket.try_clone().unwrap();
+        let initial = admit_client(
+            TcpStream::from_std(socket).unwrap(),
+            client.clone(),
+            PathTlsMode::Bootstrap,
+            attach.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            initial.admission.capabilities & CAPABILITY_SESSION_SUSPEND != 0,
+            !legacy
+        );
+        let viability = Arc::clone(&tickets);
+        let retire = Arc::clone(&tickets);
+        let owner = IngressSessionHandle::start_tls_with_recovery(
+            initial.stream,
+            initial.admission,
+            None,
+            None,
+            Arc::new(move || viability.can_recover()),
+            move || retire.retire(),
+        )
+        .unwrap();
+        let mut app = owner
+            .open_tcp(TargetEndpoint {
+                hostname: b"echo.test".to_vec(),
+                port: 443,
+                resolved_addresses: vec![],
+            })
+            .await
+            .unwrap();
+        app.write_all(b"before").await.unwrap();
+        let mut reply = [0; 6];
+        app.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"before");
+        assert!(tickets.has_ticket());
+        assert!(node.tickets.has_ticket(session));
+
+        // Transport failure, not an administrative close of either endpoint.
+        cut.shutdown(std::net::Shutdown::Both).unwrap();
+        if !legacy {
+            while node.snapshot().unwrap().suspended_sessions == 0
+                || owner.snapshot().state != SessionState::Suspended
+            {
+                assert!(!owner.snapshot().closed, "Ingress prematurely retired");
+                assert_eq!(
+                    node.snapshot().unwrap().active_sessions,
+                    1,
+                    "Egress prematurely retired"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let state = node.snapshot().unwrap();
+            assert_eq!(
+                (
+                    state.active_sessions,
+                    state.active_paths,
+                    state.active_streams
+                ),
+                (1, 0, 1)
+            );
+            assert_eq!(state.active_target_connections, 1);
+            assert_eq!(state.suspension.count, 1);
+            assert_eq!(
+                node.status_sample().admission_reason,
+                AdmissionReason::ConnectionLimit
+            );
+            assert_eq!(
+                node.authorization_activity().unwrap()["runtime-ingress"],
+                (0, 1)
+            );
+            assert_eq!(
+                node.management_resource_snapshot().unwrap().sessions[0]["state"],
+                "suspended"
+            );
+        }
+        match action {
+            FinalLoss::Recover => {
+                // Replacement of existing work is allowed, bootstrap is not.
+                assert!(dial_ingress(&node, &ingress, &egress, 8, 8).await.is_err());
+                tokio::task::yield_now().await;
+                app.write_all(b"during").await.unwrap();
+                attach.path_id = pathchord_core::PathId::new(9);
+                let (tracked, claim) = tickets.track_join(&client);
+                let replacement = admit_client(
+                    TcpStream::connect(node.local_addr()).await.unwrap(),
+                    tracked,
+                    PathTlsMode::Join,
+                    attach,
+                )
+                .await
+                .unwrap();
+                assert_eq!(replacement.admission.session_id, session);
+                owner
+                    .add_checked_tls_path(
+                        replacement.stream,
+                        replacement.admission,
+                        MultipathPathObservation::default(),
+                        None,
+                        move || claim.valid(),
+                    )
+                    .await
+                    .unwrap();
+                app.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"during");
+                app.write_all(b"after!").await.unwrap();
+                app.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"after!");
+                let snapshot = node.snapshot().unwrap();
+                assert_eq!(snapshot.suspended_sessions, 0);
+                assert_eq!(snapshot.suspension.recoveries, 1);
+                assert_eq!(snapshot.target_open_attempts, 1);
+                assert_eq!(snapshot.active_target_connections, 1);
+                app.shutdown().await.unwrap();
+                owner.shutdown().await.unwrap();
+            }
+            FinalLoss::Revoke => {
+                // Consume a ticket and hold the authenticated transport just
+                // before PATH_HELLO. Withdrawal must fence the pending Join as
+                // well as the suspended owner, without counting a ready Path.
+                let (tracked, claim) = tickets.track_join(&client);
+                let candidate = TcpStream::connect(node.local_addr()).await.unwrap();
+                let pending = connect_path_tls(
+                    Box::new(candidate) as BoxedSessionStream,
+                    &tracked,
+                    PathTlsMode::Join,
+                )
+                .await
+                .unwrap();
+                assert!(claim.valid());
+                store
+                    .mutate(AuthorizationMutationRequest {
+                        actor_id: "test-admin".into(),
+                        request_id: "disable-suspended".into(),
+                        expected_generation: 1,
+                        ingress_id: IngressId::new("runtime-ingress"),
+                        mutation: AuthorizationMutation::Disable,
+                    })
+                    .unwrap();
+                let cleanup = node
+                    .reconcile_authorizations_until(Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (
+                        cleanup.sessions,
+                        cleanup.paths,
+                        cleanup.streams,
+                        cleanup.target_connections
+                    ),
+                    (1, 0, 1, 1)
+                );
+                assert_eq!(
+                    node.snapshot().unwrap().last_session_end,
+                    Some("authorization_disabled")
+                );
+                assert!(node.runtime.lock().unwrap().paths.is_empty());
+                drop(pending);
+            }
+            FinalLoss::Expire => {
+                tokio::time::pause();
+                tokio::time::advance(pathchord_path::SESSION_SUSPEND_GRACE).await;
+                tokio::time::resume();
+            }
+            FinalLoss::Legacy => {}
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !node.runtime.lock().unwrap().sessions.is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("terminal cleanup does not wait for another suspension window");
+        let state = node.snapshot().unwrap();
+        assert_eq!(state.active_target_connections, 0);
+        assert_eq!(state.suspended_sessions, 0);
+        assert_eq!(state.suspension.count, u64::from(!legacy));
+        assert_eq!(
+            state.suspension.recoveries,
+            u64::from(matches!(action, FinalLoss::Recover))
+        );
+        assert_eq!(
+            state.suspension.expired,
+            u64::from(matches!(action, FinalLoss::Expire))
+        );
+        assert_eq!(node.status_provider.target_slots.available_permits(), 1);
+        assert!(!node.tickets.can_recover(session));
+        shutdown.send(()).unwrap();
+        runner.await.unwrap().unwrap();
+        connector.join().await;
     }
 
     #[tokio::test]

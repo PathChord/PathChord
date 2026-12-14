@@ -328,7 +328,14 @@ impl State {
             .sessions
             .values()
             .take(MAX_ROWS)
-            .map(|s| json!({"id":s.egress_id,"readyPaths":s.ready_paths}))
+            .map(|s| json!({
+                "id":s.egress_id,"readyPaths":s.ready_paths,
+                "suspended":s.state == pathchord_core::SessionState::Suspended,
+                "suspensionCount":s.suspension.count,"suspensionRecoveries":s.suspension.recoveries,
+                "suspensionDurationMs":s.suspension.duration_ms,
+                "suspensionLastReason":s.suspension.last_reason,
+                "suspensionUdpDrops":s.suspension.udp_drops
+            }))
             .collect();
         json!({
             "ok":true,"generation":self.generation,

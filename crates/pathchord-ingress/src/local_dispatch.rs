@@ -1243,6 +1243,15 @@ impl LocalControlDispatcher {
             })
             .count();
         let plane_fresh = snapshot.data_plane_state == crate::control::RuntimeSnapshotState::Fresh;
+        let suspension_total = |field: fn(&pathchord_path::SuspensionStats) -> u64| {
+            measured.then(|| {
+                snapshot
+                    .egress_runtime
+                    .values()
+                    .map(|e| field(&e.suspension))
+                    .fold(0_u64, u64::saturating_add)
+            })
+        };
         let egress_state_count = |wanted| {
             snapshot
                 .egress_runtime
@@ -1394,6 +1403,12 @@ impl LocalControlDispatcher {
                 "sessions": {
                     "configured": measured.then_some(snapshot.egress_runtime.len()),
                     "active": measured.then_some(snapshot.runtime.sessions),
+                    "suspended": measured.then(|| session_count(pathchord_core::SessionState::Suspended)),
+                    "suspension_count": suspension_total(|s|s.count),
+                    "suspension_recoveries": suspension_total(|s|s.recoveries),
+                    "suspension_expired": suspension_total(|s|s.expired),
+                    "suspension_rejected": suspension_total(|s|s.rejected),
+                    "suspension_udp_drops": suspension_total(|s|s.udp_drops),
                     "degraded": measured.then(|| session_count(pathchord_core::SessionState::Degraded)),
                     "draining": measured.then(|| session_count(pathchord_core::SessionState::Draining)),
                 },
@@ -2167,6 +2182,13 @@ fn session_value(
         "bytes_sent": session.bytes_sent,
         "bytes_received": session.bytes_received,
     });
+    row["suspension_count"] = session.suspension.count.into();
+    row["suspension_recoveries"] = session.suspension.recoveries.into();
+    row["suspension_expired"] = session.suspension.expired.into();
+    row["suspension_rejected"] = session.suspension.rejected.into();
+    row["suspension_udp_drops"] = session.suspension.udp_drops.into();
+    row["suspension_duration_ms"] = session.suspension.duration_ms.into();
+    row["suspension_last_reason"] = session.suspension.last_reason.into();
     row["traffic_policy_id"] = json!(session.traffic_policy_id);
     row["traffic_policy_generation"] = session.traffic_policy_generation.into();
     row["demand_upstream_bps"] = session.demand_upstream_bps.into();
@@ -3195,6 +3217,7 @@ mod tests {
                     control_acked: None,
                     control_retransmissions: None,
                     reconnect_attempts: None,
+                    suspension: Default::default(),
                     session_id,
                     egress_id: "egress-a".into(),
                     state: pathchord_core::SessionState::Active,
@@ -3344,6 +3367,73 @@ mod tests {
             assert_eq!(detail["freshness"], "fresh");
             assert!(!detail.to_string().contains("private.example"));
         }
+    }
+
+    #[test]
+    fn reports_suspended_sessions_and_preserves_counters_after_retirement() {
+        let mut dispatcher = with_session_and_path();
+        let observations = dispatcher.service().observation_handle();
+        let mut session = dispatcher
+            .service()
+            .observation_snapshot()
+            .sessions
+            .into_values()
+            .next()
+            .unwrap();
+        session.state = pathchord_core::SessionState::Suspended;
+        session.ready_paths = 0;
+        session.usable_paths = 0;
+        session.suspension = pathchord_path::SuspensionStats {
+            count: 1,
+            duration_ms: 100,
+            udp_drops: 7,
+            last_reason: Some("transport_loss"),
+            ..Default::default()
+        };
+        let mut runtime = crate::EgressRuntimeObservation {
+            report: None,
+            fresh: false,
+            age_ms: 0,
+            active_udp_associations: 0,
+            pending_session_controls: 0,
+            suspension: session.suspension,
+        };
+        let egress = session.egress_id.clone();
+        observations
+            .replace_data_plane_observations(
+                [(egress.clone(), runtime.clone())].into(),
+                [session],
+                [],
+                [],
+            )
+            .unwrap();
+        let rows = dispatcher
+            .dispatch(request("sessions.list", &["status:read"], json!({})))
+            .result
+            .unwrap();
+        let row = &rows["items"][0];
+        assert_eq!(row["state"], "suspended");
+        assert_eq!(row["suspension_last_reason"], "transport_loss");
+        assert_eq!(row["suspension_duration_ms"], 100);
+        assert_eq!(row["suspension_udp_drops"], 7);
+        let metrics = |dispatcher: &mut LocalControlDispatcher| {
+            dispatcher
+                .dispatch(request("metrics.snapshot", &["metrics:read"], json!({})))
+                .result
+                .unwrap()["sessions"]
+                .clone()
+        };
+        assert_eq!(metrics(&mut dispatcher)["suspended"], 1);
+        runtime.suspension.expired = 1;
+        runtime.suspension.last_reason = Some("expired");
+        observations
+            .replace_data_plane_observations([(egress, runtime)].into(), [], [], [])
+            .unwrap();
+        let totals = metrics(&mut dispatcher);
+        assert_eq!(totals["suspended"], 0);
+        assert_eq!(totals["suspension_count"], 1);
+        assert_eq!(totals["suspension_expired"], 1);
+        assert_eq!(totals["suspension_udp_drops"], 7);
     }
 
     #[test]
@@ -3829,6 +3919,7 @@ mod tests {
                     control_acked: None,
                     control_retransmissions: None,
                     reconnect_attempts: None,
+                    suspension: Default::default(),
                     session_id,
                     egress_id: "egress-a".into(),
                     state: pathchord_core::SessionState::Active,

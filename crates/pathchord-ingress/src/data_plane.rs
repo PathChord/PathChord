@@ -8,17 +8,20 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::stream::{self, StreamExt};
-use pathchord_core::{PathId, ProtocolLimits, SessionId, TargetEndpoint as WireTargetEndpoint};
+use pathchord_core::{
+    CAPABILITY_SESSION_SUSPEND, ErrorClass, PathId, ProtocolLimits, SessionId, SessionState,
+    TargetEndpoint as WireTargetEndpoint,
+};
 use pathchord_path::diagnostics::{
     DiagnosticHistory, DiagnosticLevel, DiagnosticRole, DiagnosticSnapshot, PathAttribution,
 };
 use pathchord_path::{
-    AutoscaleDecision, AutoscaleInput, BoxedSessionStream, DEFAULT_MAX_SESSION_PATHS,
-    IngressSessionHandle, MultipathConfig, MultipathPathObservation, OpenStreamError, OpenUdpError,
-    PathAdmissionError, PathAdmissionOutcome, PathAutoscaler, PathAutoscalerConfig,
-    PathEconomicStatus, PathQualitySnapshot, PathTlsCredentials, PathTlsMode, PathTlsPins,
-    SessionDiagnostics, SessionRuntimeError, SessionSnapshot, TlsAttach, TlsPathAdmission,
-    TlsRecordStream, connect_path_tls,
+    AutoscaleDecision, AutoscaleInput, BoxedSessionStream, ClientTicketStore,
+    DEFAULT_MAX_SESSION_PATHS, IngressSessionHandle, MultipathConfig, MultipathPathObservation,
+    OpenStreamError, OpenUdpError, PathAdmissionError, PathAdmissionOutcome, PathAutoscaler,
+    PathAutoscalerConfig, PathEconomicStatus, PathQualitySnapshot, PathTlsCredentials, PathTlsMode,
+    PathTlsPins, SESSION_SUSPEND_GRACE, SessionDiagnostics, SessionRuntimeError, SessionSnapshot,
+    TicketClaim, TlsAttach, TlsPathAdmission, TlsRecordStream, connect_path_tls,
 };
 use pathchord_policy::{
     CompiledPolicy, EgressConfig, EgressId, EgressRouteCandidate, EgressRuntimeStatus, Evaluation,
@@ -52,8 +55,8 @@ const MAX_EGRESS_DIAL_ATTEMPTS: usize = 4;
 // connections that cannot possibly resume before a peer issues more.
 const MAX_CONCURRENT_REFILL_HANDSHAKES: usize = pathchord_path::MAX_TICKETS_PER_SESSION;
 const BACKGROUND_PATH_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const TCP_CAPABILITY: u64 = 1;
-const UDP_CAPABILITY: u64 = 1 << 1;
+const TCP_CAPABILITY: u64 = pathchord_core::CAPABILITY_TCP_STREAM;
+const UDP_CAPABILITY: u64 = pathchord_core::CAPABILITY_UDP_SESSION;
 const STATIC_PATH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const TRUST_FAILURE_WINDOW: Duration = Duration::from_secs(60);
 const TRUST_FAILURE_COOLDOWN: Duration = Duration::from_secs(300);
@@ -116,6 +119,32 @@ impl IngressDataPlaneConfig {
 struct DialedPath {
     stream: tokio_rustls::client::TlsStream<BoxedSessionStream>,
     admission: TlsPathAdmission,
+    claim: Option<TicketClaim>,
+}
+
+// The Session owns its ticket inventory and immutable capability intersection.
+// A replacement attempt always carries that owner and can never fall back to
+// bootstrap if a concurrent maintenance pass retires the slot.
+struct SessionTls {
+    id: SessionId,
+    client: rustls::ClientConfig,
+    tickets: Arc<ClientTicketStore>,
+    capabilities: u64,
+}
+
+#[derive(Clone, Copy)]
+enum PathIntent<'a> {
+    Bootstrap(&'a SessionTls),
+    Join(&'a AdmittedSession),
+}
+
+impl<'a> PathIntent<'a> {
+    fn tls(self) -> &'a SessionTls {
+        match self {
+            Self::Bootstrap(tls) => tls,
+            Self::Join(session) => &session.tls,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -228,6 +257,7 @@ pub enum DataPlaneError {
 
 #[derive(Clone)]
 struct AdmittedSession {
+    tls: Arc<SessionTls>,
     handle: Arc<IngressSessionHandle>,
     generation: u64,
 }
@@ -235,8 +265,9 @@ struct AdmittedSession {
 struct SessionSlot {
     egress: EgressConfig,
     session: Mutex<Option<AdmittedSession>>,
+    retired_suspension: std::sync::Mutex<pathchord_path::SuspensionStats>,
     dial_gate: Mutex<()>,
-    tls_session: Mutex<Option<(SessionId, rustls::ClientConfig)>>,
+    recovery_generation: Mutex<Option<(SessionId, u64)>>,
     transit_history: Mutex<TransitHistory>,
     transit_paths: Mutex<BTreeMap<TransitProxyId, BTreeSet<PathId>>>,
     draining_paths: Mutex<BTreeMap<PathId, (TransitProxyId, Instant)>>,
@@ -296,7 +327,45 @@ impl PathRetryState {
     }
 }
 
+fn add_suspension(
+    total: &mut pathchord_path::SuspensionStats,
+    current: &pathchord_path::SuspensionStats,
+) {
+    total.count = total.count.saturating_add(current.count);
+    total.recoveries = total.recoveries.saturating_add(current.recoveries);
+    total.expired = total.expired.saturating_add(current.expired);
+    total.rejected = total.rejected.saturating_add(current.rejected);
+    total.udp_drops = total.udp_drops.saturating_add(current.udp_drops);
+    if current.count > 0 || current.last_reason.is_some() {
+        total.last_reason = current.last_reason;
+        total.duration_ms = current.duration_ms;
+    }
+}
+
 impl SessionSlot {
+    // Call under the slot lock so a snapshot cannot include a retired actor twice.
+    fn retire(&self, owner: &mut Option<AdmittedSession>) -> Option<AdmittedSession> {
+        let retired = owner.take()?;
+        let mut total = self
+            .retired_suspension
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        add_suspension(&mut total, &retired.handle.suspension_stats());
+        Some(retired)
+    }
+
+    async fn suspension_totals(&self) -> pathchord_path::SuspensionStats {
+        let owner = self.session.lock().await;
+        let mut total = *self
+            .retired_suspension
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = owner.as_ref() {
+            add_suspension(&mut total, &active.handle.suspension_stats());
+        }
+        total
+    }
+
     async fn session_handle(&self) -> Option<Arc<IngressSessionHandle>> {
         self.session
             .lock()
@@ -315,8 +384,9 @@ impl SessionSlot {
         Self {
             egress,
             session: Mutex::new(None),
+            retired_suspension: std::sync::Mutex::default(),
             dial_gate: Mutex::new(()),
-            tls_session: Mutex::new(None),
+            recovery_generation: Mutex::new(None),
             transit_history: Mutex::default(),
             transit_paths: Mutex::new(BTreeMap::new()),
             draining_paths: Mutex::new(BTreeMap::new()),
@@ -356,6 +426,18 @@ impl SessionSlot {
                 now.checked_sub(AUTOSCALE_DECISION_INTERVAL).unwrap_or(now),
             ),
             maintenance_epoch: now,
+        }
+    }
+
+    // Called under the dial gate. A failed baseline refill while a Path
+    // was usable may have backed off for minutes. Give each suspension
+    // one immediate attempt without resetting the actor's grace deadline.
+    async fn begin_recovery(&self, session: SessionId, generation: u64) {
+        let episode = (session, generation);
+        let mut last = self.recovery_generation.lock().await;
+        if *last != Some(episode) {
+            self.reset_baseline_retry().await;
+            *last = Some(episode);
         }
     }
 
@@ -1607,11 +1689,11 @@ impl IngressDataPlane {
             drop(history);
             if let Some(session) = session {
                 let ready = session.ready_path_ids();
-                if !removed_paths.is_empty() && ready.iter().all(|id| removed_paths.contains(id)) {
+                if !ready.is_empty() && ready.iter().all(|id| removed_paths.contains(id)) {
                     // The last drained Path cannot return its Session to
                     // Active; preserve the old actor for admitted flows and
                     // let the next open establish a fresh Session.
-                    session_guard.take();
+                    slot.retire(&mut session_guard);
                     self.admission_changes.mark(&slot.egress.id);
                     paths.clear();
                     draining.clear();
@@ -1748,14 +1830,22 @@ impl IngressDataPlane {
         // Existing Sessions still receive their low-frequency aggregate demand
         // sample and autoscaling decision after the unconditional bootstrap.
         for (egress_id, slot) in &self.sessions {
-            let session = slot.session_handle().await;
-            if session
-                .as_ref()
-                .is_none_or(|current| current.admission_summary().closed)
-            {
+            let Some(owner) = slot.session.lock().await.clone() else {
+                continue;
+            };
+            let summary = owner.handle.admission_summary();
+            if summary.closed {
                 continue;
             }
-            let snapshot = session.as_ref().map(|session| session.snapshot());
+            // A long-lived single Path would otherwise lose all tickets after
+            // the TLS lifetime. The store throttles replenishment requests.
+            if summary.ready_paths > 0
+                && owner.tls.capabilities & CAPABILITY_SESSION_SUSPEND != 0
+                && owner.tls.tickets.needs_refill()
+            {
+                owner.handle.request_tls_tickets();
+            }
+            let snapshot = Some(owner.handle.snapshot());
             let total_bytes = snapshot.as_ref().map_or(0, |snapshot| {
                 snapshot.bytes_sent.saturating_add(snapshot.bytes_received)
             });
@@ -1949,6 +2039,21 @@ impl IngressDataPlane {
                 .await
                 .retain(|path_id, _| observed.path_lifecycles.contains_key(path_id));
             let snapshot = session.snapshot();
+            if snapshot.state == SessionState::Suspended {
+                // Status from a dead Path will age out. A join revalidates the
+                // Session, it is not business admission. Keep terminal hard
+                // failures disallowed and defer all capacity adjustments.
+                let added = if input.hard_available {
+                    self.refill_session_paths(slot, 1).await
+                } else {
+                    0
+                };
+                return Ok(if added == 0 {
+                    AutoscaleDecision::Hold
+                } else {
+                    AutoscaleDecision::Add { count: added }
+                });
+            }
             let usable_paths = snapshot.usable_paths;
             input.ready_paths = usable_paths;
             let max_paths = slot.autoscaler.lock().await.config().max_paths;
@@ -2602,6 +2707,15 @@ impl IngressDataPlane {
         snapshot
     }
 
+    /// Per-Egress counters survive Session retirement but never store ticket identifiers.
+    pub async fn suspension_totals(&self) -> BTreeMap<String, pathchord_path::SuspensionStats> {
+        let mut totals = BTreeMap::new();
+        for (id, slot) in &self.sessions {
+            totals.insert(id.as_str().to_owned(), slot.suspension_totals().await);
+        }
+        totals
+    }
+
     pub async fn session_snapshots(&self) -> Vec<DataPlaneSessionSnapshot> {
         let mut snapshots = Vec::new();
         for (egress_id, slot) in &self.sessions {
@@ -2683,7 +2797,7 @@ impl IngressDataPlane {
         while retired.join_next().await.is_some() {}
         drop(retired);
         for slot in self.sessions.values() {
-            let session = slot.session.lock().await.take();
+            let session = slot.retire(&mut *slot.session.lock().await);
             if let Some(session) = session {
                 shutdown_session(session.handle).await?;
             }
@@ -2874,20 +2988,28 @@ impl IngressDataPlane {
         // locks across a network dial. Observability and flows with an
         // existing eligible Path must remain responsive while a node stalls.
         let _dial = slot.dial_gate.lock().await;
-        let existing = slot.session_handle().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(DataPlaneError::ShuttingDown);
+        }
+        let existing = slot.session.lock().await.clone();
         let now = Instant::now();
         let mut trust = slot.trust_failures.lock().await;
         if let Some(session) = existing.as_ref() {
-            trust.observe(session.admission_summary(), now);
+            trust.observe(session.handle.admission_summary(), now);
         }
         if !trust.can_attempt(now) {
             return Err(DataPlaneError::NoUsableRoute);
         }
         drop(trust);
-        if let Some(session) = existing.as_ref()
-            && !session.admission_summary().closed
+        if let Some(admitted) = existing.as_ref()
+            && !admitted.handle.admission_summary().closed
         {
+            let session = &admitted.handle;
             let session_snapshot = session.snapshot();
+            if session_snapshot.state == SessionState::Suspended {
+                // Only the maintenance owner may spend recovery tickets.
+                return Err(DataPlaneError::NoUsableRoute);
+            }
             let draining = slot.draining_paths.lock().await;
             let mut transit_paths = slot.transit_paths.lock().await;
             transit_paths.retain(|_, path_ids| {
@@ -2922,7 +3044,7 @@ impl IngressDataPlane {
                 .dial_session_path(
                     slot,
                     transit_id,
-                    session_snapshot.session_id,
+                    PathIntent::Join(admitted),
                     path_id,
                     dial_timeout,
                 )
@@ -2931,8 +3053,8 @@ impl IngressDataPlane {
                 .await?;
             return Ok((Arc::clone(session), path_id));
         }
-        slot.session.lock().await.take();
-        slot.tls_session.lock().await.take();
+        slot.retire(&mut *slot.session.lock().await);
+        *slot.recovery_generation.lock().await = None;
         self.admission_changes.mark(egress_id);
         slot.transit_paths.lock().await.clear();
         slot.draining_paths.lock().await.clear();
@@ -2956,9 +3078,32 @@ impl IngressDataPlane {
         slot.session_attempts.fetch_add(1, Ordering::Relaxed);
         let session_id = SessionId::new(random_u128()?);
         let path_id = PathId::new(random_u128()?);
+        let mut pins = vec![decode_key(&slot.egress.public_key)?];
+        if let Some(next) = &slot.egress.next_public_key {
+            pins.push(decode_key(next)?);
+        }
+        let (client, tickets) = self
+            .identity
+            .as_ref()
+            .ok_or(DataPlaneError::InvalidIngressIdentity)?
+            .client_config_with_tickets(Arc::new(PathTlsPins::from_fingerprints(pins)), false)
+            .map_err(|_| DataPlaneError::InvalidIngressIdentity)?;
+        let mut tls = SessionTls {
+            id: session_id,
+            client,
+            tickets,
+            capabilities: TCP_CAPABILITY | UDP_CAPABILITY | CAPABILITY_SESSION_SUSPEND,
+        };
         let (path, attribution) = self
-            .dial_session_path(slot, transit_id, session_id, path_id, dial_timeout)
+            .dial_session_path(
+                slot,
+                transit_id,
+                PathIntent::Bootstrap(&tls),
+                path_id,
+                dial_timeout,
+            )
             .await?;
+        tls.capabilities = path.admission.capabilities;
         let endpoint = attribution.egress_endpoint_index;
         let changes = Arc::clone(&self.admission_changes);
         let changed_egress = egress_id.clone();
@@ -2969,11 +3114,15 @@ impl IngressDataPlane {
         });
         let observer =
             Some(Box::new(move || changes.mark(&changed_egress)) as Box<dyn Fn() + Send + Sync>);
-        let session = Arc::new(IngressSessionHandle::start_tls(
+        let available = Arc::clone(&tls.tickets);
+        let terminal = Arc::clone(&tls.tickets);
+        let session = Arc::new(IngressSessionHandle::start_tls_with_recovery(
             path.stream,
             path.admission,
             diagnostics,
             observer,
+            Arc::new(move || available.can_recover()),
+            move || terminal.retire(),
         )?);
         let weight = slot
             .eligible_transits
@@ -3000,10 +3149,17 @@ impl IngressDataPlane {
             slot.record_path_endpoint(path_id, endpoint).await;
         }
         slot.reset_baseline_retry().await;
-        *slot.session.lock().await = Some(AdmittedSession {
-            handle: Arc::clone(&session),
-            generation: self.policy_generation(),
-        });
+        {
+            let mut owner = slot.session.lock().await;
+            if self.shutting_down.load(Ordering::Acquire) {
+                return Err(DataPlaneError::ShuttingDown);
+            }
+            *owner = Some(AdmittedSession {
+                tls: Arc::new(tls),
+                handle: Arc::clone(&session),
+                generation: self.policy_generation(),
+            });
+        }
         self.admission_changes.mark(egress_id);
         self.mark_egress(egress_id, RuntimeNodeState::Ready, 1)
             .await;
@@ -3012,19 +3168,29 @@ impl IngressDataPlane {
 
     async fn refill_session_paths(&self, slot: &SessionSlot, target: usize) -> usize {
         let _dial = slot.dial_gate.lock().await;
-        if self.shutting_down.load(Ordering::Acquire) || !slot.baseline_attempt_due().await {
+        if self.shutting_down.load(Ordering::Acquire) {
             return 0;
         }
-        let Some(session) = slot.session_handle().await else {
+        let Some(admitted) = slot.session.lock().await.clone() else {
             return 0;
         };
+        let session = &admitted.handle;
         let snapshot = session.snapshot();
+        let suspended = snapshot.state == SessionState::Suspended;
         if snapshot.closed
-            || snapshot
-                .egress_status
-                .as_ref()
-                .is_some_and(|status| !status.fresh || !status.report.admission_allowed)
+            || (!suspended
+                && snapshot
+                    .egress_status
+                    .as_ref()
+                    .is_some_and(|status| !status.fresh || !status.report.admission_allowed))
         {
+            return 0;
+        }
+        if suspended {
+            slot.begin_recovery(snapshot.session_id, snapshot.suspension.count)
+                .await;
+        }
+        if !slot.baseline_attempt_due().await {
             return 0;
         }
         let deficit = target.saturating_sub(snapshot.usable_paths);
@@ -3047,6 +3213,11 @@ impl IngressDataPlane {
             .await
             .into_iter()
             .collect();
+        if suspended && eligible.is_empty() {
+            // No dial took place. A permitted network arriving during the
+            // grace interval should not wait out a connection-failure timer.
+            return 0;
+        }
         let sources = self.transit_sources(&eligible).await;
         let ranks = self.transit_ranks(slot, &eligible).await;
         if restore_diversity {
@@ -3062,7 +3233,11 @@ impl IngressDataPlane {
         }
         let retry_failed = !restore_diversity && slot.baseline_retry.lock().await.failures > 0;
         let current = slot.transit_paths.lock().await;
-        let count = if restore_diversity {
+        let count = if suspended {
+            // No refill until a Path commits. Avoid exhausting the inventory
+            // on a simultaneous wave of speculative reconnects.
+            1
+        } else if restore_diversity {
             // At most one spare above the target. Never sacrifice a working
             // Path before a new relationship has authenticated.
             let represented: BTreeSet<_> = current.keys().map(|id| sources.get(id)).collect();
@@ -3099,9 +3274,14 @@ impl IngressDataPlane {
             retry_failed,
         );
         drop(current);
-        let dial_timeout = BACKGROUND_PATH_CONNECT_TIMEOUT.min(self.path_connect_timeout);
-        let session_id = snapshot.session_id;
-        let session = &*session;
+        let mut dial_timeout = BACKGROUND_PATH_CONNECT_TIMEOUT.min(self.path_connect_timeout);
+        if suspended {
+            dial_timeout = dial_timeout.min(
+                SESSION_SUSPEND_GRACE
+                    .saturating_sub(Duration::from_millis(snapshot.suspension.duration_ms)),
+            );
+        }
+        let admitted = &admitted;
         // Keep the original pass deadline. Starting every TLS handshake at
         // once can exhaust that deadline before the Session can service its Paths.
         let deadline = Instant::now() + dial_timeout;
@@ -3111,7 +3291,13 @@ impl IngressDataPlane {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let path_id = PathId::new(random_u128()?);
                 let (path, attribution) = self
-                    .dial_session_path(slot, transit, session_id, path_id, remaining)
+                    .dial_session_path(
+                        slot,
+                        transit,
+                        PathIntent::Join(admitted),
+                        path_id,
+                        remaining,
+                    )
                     .await?;
                 self.attach_session_path(slot, session, transit, path, attribution)
                     .await
@@ -3154,8 +3340,15 @@ impl IngressDataPlane {
             weight_basis_points: weight,
             ..MultipathPathObservation::default()
         };
+        let claim = path.claim.ok_or(DataPlaneError::AdmissionRejected)?;
         session
-            .add_tls_path(path.stream, path.admission, observation, Some(attribution))
+            .add_checked_tls_path(
+                path.stream,
+                path.admission,
+                observation,
+                Some(attribution),
+                move || claim.valid(),
+            )
             .await?;
         slot.transit_paths
             .lock()
@@ -3179,10 +3372,11 @@ impl IngressDataPlane {
         &self,
         slot: &SessionSlot,
         transit_id: &TransitProxyId,
-        session_id: SessionId,
+        intent: PathIntent<'_>,
         path_id: PathId,
         dial_timeout: Duration,
     ) -> Result<(DialedPath, PathAttribution), DataPlaneError> {
+        let session_id = intent.tls().id;
         let (adapter, mut attribution) = {
             let configs = self.transit_configs.read().await;
             let dynamic = self.dynamic_transit_configs.read().await;
@@ -3214,27 +3408,39 @@ impl IngressDataPlane {
             (adapter, attribution)
         };
         let deadline = Instant::now() + dial_timeout;
-        let responder_key = decode_key(&slot.egress.public_key)?;
         let replication_budget_bytes_per_second = self.session_replication_budget_bytes(slot).await;
         let attach = TlsAttach {
             egress_id: slot.egress.id.resource_name().as_bytes().to_vec(),
             ingress_id: self.ingress_id.as_bytes().to_vec(),
             session_id,
             path_id,
-            capabilities: TCP_CAPABILITY | UDP_CAPABILITY,
+            capabilities: intent.tls().capabilities,
             replication_budget_bytes_per_second,
         };
-        let required_capabilities = if slot.egress.capabilities.tcp {
-            TCP_CAPABILITY
+        let required_capabilities = if matches!(intent, PathIntent::Join(_)) {
+            intent.tls().capabilities
         } else {
-            0
-        } | if slot.egress.capabilities.udp {
-            UDP_CAPABILITY
-        } else {
-            0
+            (if slot.egress.capabilities.tcp {
+                TCP_CAPABILITY
+            } else {
+                0
+            }) | if slot.egress.capabilities.udp {
+                UDP_CAPABILITY
+            } else {
+                0
+            }
         };
         let mut last_error = None;
         for (endpoint_index, endpoint) in slot.endpoint_candidates() {
+            if let PathIntent::Join(admitted) = intent {
+                let state = admitted.handle.admission_summary();
+                if state.closed || !admitted.tls.tickets.has_ticket() {
+                    if state.ready_paths > 0 {
+                        admitted.handle.request_tls_tickets();
+                    }
+                    return Err(DataPlaneError::NoUsableRoute);
+                }
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
@@ -3288,7 +3494,7 @@ impl IngressDataPlane {
             let started = Instant::now();
             let outcome = match timeout(
                 remaining,
-                self.dial_admitted_path(io, slot, &responder_key, &attach, required_capabilities),
+                Self::dial_admitted_path(io, intent, &attach, required_capabilities),
             )
             .await
             {
@@ -3297,6 +3503,17 @@ impl IngressDataPlane {
                     slot.record_endpoint_attempt(endpoint_index, Some("admission_error"))
                         .await;
                     observe("path_admission", "error", started);
+                    if let PathIntent::Join(admitted) = intent
+                        && matches!(
+                            error,
+                            PathAdmissionError::WrongPathIdentity
+                                | PathAdmissionError::InvalidSessionAttach
+                                | PathAdmissionError::InvalidCapabilities
+                        )
+                    {
+                        admitted.handle.reject_recovery(true).await;
+                        return Err(DataPlaneError::Admission(error));
+                    }
                     last_error = Some(DataPlaneError::Admission(error));
                     continue;
                 }
@@ -3319,10 +3536,16 @@ impl IngressDataPlane {
                         Some(establishment_started.elapsed().as_millis() as u64);
                     return Ok((path, attribution));
                 }
-                PathAdmissionOutcome::Rejected { .. } => {
+                PathAdmissionOutcome::Rejected { error, .. } => {
                     observe("path_admission", "rejected", started);
                     slot.record_endpoint_attempt(endpoint_index, Some("admission_rejected"))
                         .await;
+                    if let PathIntent::Join(admitted) = intent
+                        && matches!(error, ErrorClass::EgressFailure | ErrorClass::LocalPolicy)
+                    {
+                        admitted.handle.reject_recovery(false).await;
+                        return Err(DataPlaneError::AdmissionRejected);
+                    }
                     last_error = Some(DataPlaneError::AdmissionRejected);
                 }
             }
@@ -3339,55 +3562,32 @@ impl IngressDataPlane {
     }
 
     async fn dial_admitted_path(
-        &self,
         io: pathchord_transit::BoxedTransitConnection,
-        slot: &SessionSlot,
-        responder_key: &[u8; 32],
+        intent: PathIntent<'_>,
         attach: &TlsAttach,
         required_capabilities: u64,
     ) -> Result<PathAdmissionOutcome<DialedPath>, PathAdmissionError> {
-        let credentials = self
-            .identity
-            .as_ref()
-            .ok_or(PathAdmissionError::InvalidIdentity)?;
         let limits = ProtocolLimits::default();
-        let existing = slot
-            .tls_session
-            .lock()
-            .await
-            .as_ref()
-            .filter(|(id, _)| *id == attach.session_id)
-            .map(|(_, client)| client.clone());
-        let (mode, client) = if let Some(client) = existing {
-            (PathTlsMode::Join, client)
-        } else {
-            let mut pins = vec![*responder_key];
-            if let Some(next) = &slot.egress.next_public_key {
-                pins.push(decode_key(next).map_err(std::io::Error::other)?);
+        let (mode, client, claim) = match intent {
+            PathIntent::Join(session) => {
+                let (client, claim) = session.tls.tickets.track_join(&session.tls.client);
+                (PathTlsMode::Join, client, Some(claim))
             }
-            let pins = Arc::new(PathTlsPins::from_fingerprints(pins));
-            (
-                PathTlsMode::Bootstrap,
-                credentials
-                    .client_config(pins, false)
-                    .map_err(std::io::Error::other)?,
-            )
+            PathIntent::Bootstrap(tls) => (PathTlsMode::Bootstrap, tls.client.clone(), None),
         };
         let result = connect_path_tls(Box::new(io) as BoxedSessionStream, &client, mode).await;
         if result.is_err()
-            && mode == PathTlsMode::Join
-            && let Some(session) = slot.session_handle().await
-            && session.admission_summary().session_id == attach.session_id
+            && let PathIntent::Join(session) = intent
+            && session.handle.admission_summary().ready_paths > 0
         {
-            session.request_tls_tickets();
+            session.handle.request_tls_tickets();
         }
         let stream = result?;
         let mut records = TlsRecordStream::new(stream, limits);
-        let retries = if mode == PathTlsMode::Join
-            && let Some(session) = slot.session_handle().await
-            && session.admission_summary().session_id == attach.session_id
+        let retries = if let PathIntent::Join(session) = intent
+            && session.handle.admission_summary().ready_paths > 0
         {
-            session.tls_join_retries().await
+            session.handle.tls_join_retries().await
         } else {
             Vec::new()
         };
@@ -3399,15 +3599,11 @@ impl IngressDataPlane {
                 .receive_ready(&mut records, limits, required_capabilities, next_frame_seq)
                 .await?
             {
-                PathAdmissionOutcome::Ready(admission) => {
-                    if mode == PathTlsMode::Bootstrap {
-                        *slot.tls_session.lock().await = Some((attach.session_id, client));
-                    }
-                    PathAdmissionOutcome::Ready(DialedPath {
-                        stream: records.into_inner(),
-                        admission,
-                    })
-                }
+                PathAdmissionOutcome::Ready(admission) => PathAdmissionOutcome::Ready(DialedPath {
+                    stream: records.into_inner(),
+                    admission,
+                    claim,
+                }),
                 PathAdmissionOutcome::Rejected { error, reason } => {
                     PathAdmissionOutcome::Rejected { error, reason }
                 }
@@ -4462,6 +4658,62 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn suspension_bypasses_stale_baseline_backoff_only_once_per_generation() {
+        let slot = SessionSlot::new(test_egress("edge"));
+        for _ in 0..10 {
+            slot.finish_baseline_attempt(false).await;
+        }
+        assert!(!slot.baseline_attempt_due().await);
+        let session = SessionId::new(12);
+        slot.begin_recovery(session, 1).await;
+        assert!(slot.baseline_attempt_due().await);
+        slot.finish_baseline_attempt(false).await;
+        slot.begin_recovery(session, 1).await;
+        assert!(!slot.baseline_attempt_due().await);
+        tokio::time::advance(BASELINE_RETRY_BASE).await;
+        assert!(slot.baseline_attempt_due().await);
+        slot.finish_baseline_attempt(false).await;
+        slot.begin_recovery(session, 2).await;
+        assert!(slot.baseline_attempt_due().await);
+        slot.finish_baseline_attempt(false).await;
+        slot.begin_recovery(SessionId::new(13), 1).await;
+        assert!(slot.baseline_attempt_due().await);
+    }
+
+    #[test]
+    fn a_new_session_cannot_erase_the_previous_terminal_suspension_reason() {
+        let mut total = pathchord_path::SuspensionStats::default();
+        let expiry = pathchord_path::SuspensionStats {
+            count: 1,
+            expired: 1,
+            udp_drops: 4,
+            last_reason: Some("expired"),
+            duration_ms: SESSION_SUSPEND_GRACE.as_millis() as u64,
+            ..Default::default()
+        };
+        add_suspension(&mut total, &expiry);
+        add_suspension(&mut total, &Default::default());
+        assert_eq!(total, expiry);
+        add_suspension(
+            &mut total,
+            &pathchord_path::SuspensionStats {
+                count: 1,
+                recoveries: 1,
+                udp_drops: 2,
+                duration_ms: 342,
+                last_reason: Some("resumed"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(total.count, 2);
+        assert_eq!(total.expired, 1);
+        assert_eq!(total.recoveries, 1);
+        assert_eq!(total.udp_drops, 6);
+        assert_eq!(total.duration_ms, 342);
+        assert_eq!(total.last_reason, Some("resumed"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn optional_relationship_retry_is_bounded_and_independent_of_path_recovery() {
         let slot = SessionSlot::new(test_egress("edge"));
         for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
@@ -4822,6 +5074,146 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn only_a_negotiated_session_retains_a_pending_open_across_final_path_loss() {
+        use pathchord_core::{FrameType, PathReady};
+        use pathchord_path::{CompleteFrameTransport, SessionTicketStore, accept_path_tls};
+
+        for supported in [false, true] {
+            let ingress = test_identity();
+            let egress = test_identity();
+            let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let profile = include_str!("../../../examples/ingress-egress.yaml").replace(
+                "REPLACE_WITH_EGRESS_PUBLIC_KEY",
+                &URL_SAFE_NO_PAD.encode(egress.fingerprint().unwrap()),
+            );
+            let mut config = pathchord_policy::KubeConfig::from_documents([profile.as_str()])
+                .unwrap()
+                .into_policy_config()
+                .unwrap();
+            config.egresses[0].endpoints.truncate(1);
+            config.egresses[0].endpoints[0].port = address.local_addr().unwrap().port();
+            let id = config.egresses[0].id.clone();
+            let transit = config.transit_proxies[0].id.clone();
+            let tickets = Arc::new(SessionTicketStore::new(1));
+            let pins = Arc::new(PathTlsPins::from_fingerprints([ingress
+                .fingerprint()
+                .unwrap()]));
+            let server = Arc::new(
+                egress
+                    .server_config(pins, tickets.clone(), false, PathTlsMode::Bootstrap)
+                    .unwrap(),
+            );
+            let policy = ValidatedPolicySnapshot::new(Generation::new(1), config).unwrap();
+            let plane =
+                IngressDataPlane::new(IngressDataPlaneConfig::new("mobile", ingress, policy))
+                    .unwrap();
+            let peer = async {
+                let (stream, _) = address.accept().await.unwrap();
+                let (mode, stream) = accept_path_tls(stream, server.clone(), server)
+                    .await
+                    .unwrap();
+                assert_eq!(mode, PathTlsMode::Bootstrap);
+                let limits = ProtocolLimits::default();
+                let mut records = TlsRecordStream::new(stream, limits);
+                let request = TlsAttach::receive(&mut records, limits, None)
+                    .await
+                    .unwrap();
+                assert_ne!(request.capabilities & CAPABILITY_SESSION_SUSPEND, 0);
+                assert!(tickets.open_session(request.session_id));
+                let mut stream = records.into_inner();
+                let tls = &mut stream.get_mut().1;
+                tls.set_resumption_data(&request.session_id.to_be_bytes());
+                assert!(tls.issue_tls13_ticket().unwrap());
+                let mut records = TlsRecordStream::new(stream, limits);
+                let admission = TlsPathAdmission {
+                    session_id: request.session_id,
+                    path_id: request.path_id,
+                    capabilities: if supported {
+                        request.capabilities
+                    } else {
+                        TCP_CAPABILITY | UDP_CAPABILITY
+                    },
+                    replication_budget_bytes_per_second: 0,
+                    next_frame_seq: 2,
+                    limits,
+                    ready: PathReady {
+                        max_frame_payload: 4096,
+                        max_control_payload: 1024,
+                        max_session_buffering: 65536,
+                    },
+                };
+                request
+                    .send_ready(&mut records, &admission, 1)
+                    .await
+                    .unwrap();
+                records
+            };
+            let ((), mut peer) = timeout(Duration::from_secs(5), async {
+                tokio::join!(plane.bootstrap_paths(), peer)
+            })
+            .await
+            .unwrap();
+            let slot = &plane.sessions[&id];
+            let admitted = slot.session.lock().await.clone().unwrap();
+            assert!(admitted.tls.tickets.can_recover());
+            let session = Arc::clone(&admitted.handle);
+            let open = tokio::spawn(async move {
+                session
+                    .open_tcp(WireTargetEndpoint {
+                        hostname: b"example.test".to_vec(),
+                        resolved_addresses: Vec::new(),
+                        port: 443,
+                    })
+                    .await
+                    .is_err()
+            });
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    let frame = peer.receive_frame().await.unwrap().unwrap();
+                    if frame.header().frame_type() == FrameType::SessionControl {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            drop(peer);
+            timeout(Duration::from_secs(2), async {
+                while admitted.handle.snapshot().ready_paths != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let snapshot = admitted.handle.snapshot();
+            if supported {
+                assert_eq!(snapshot.state, SessionState::Suspended);
+                assert!(!open.is_finished());
+                assert!(matches!(
+                    plane.ensure_session(&id, &transit).await,
+                    Err(DataPlaneError::NoUsableRoute)
+                ));
+                plane.bootstrap_paths().await;
+                assert_eq!(slot.session_attempts.load(Ordering::Relaxed), 1);
+                assert!(admitted.handle.tls_join_retries().await.is_empty());
+                admitted.handle.reject_recovery(true).await;
+            } else {
+                assert!(snapshot.closed);
+                assert_eq!(snapshot.suspension.count, 0);
+            }
+            assert!(
+                timeout(Duration::from_secs(2), open)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            );
+            assert!(admitted.handle.snapshot().closed);
+            assert!(!admitted.tls.tickets.can_recover());
+            assert_eq!(admitted.handle.snapshot().trust_failure, supported);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn egress_dns_requires_the_session_path_minimum_and_fresh_status() {
         use pathchord_core::{FrameType, Message, PathReady};
@@ -4839,7 +5231,9 @@ mod tests {
                     .fingerprint()
                     .unwrap()]))
             };
-            let client_config = ingress_key.client_config(pins(&egress_key), false).unwrap();
+            let (client_config, tickets) = ingress_key
+                .client_config_with_tickets(pins(&egress_key), false)
+                .unwrap();
             let server_config = Arc::new(
                 egress_key
                     .server_config(
@@ -4938,6 +5332,12 @@ mod tests {
             );
             let slot = &plane.sessions[&egress_id];
             *slot.session.lock().await = Some(AdmittedSession {
+                tls: Arc::new(SessionTls {
+                    id: session_id,
+                    client: client_config,
+                    tickets,
+                    capabilities: TCP_CAPABILITY | UDP_CAPABILITY,
+                }),
                 handle: session,
                 generation: plane.policy_generation(),
             });
