@@ -80,7 +80,7 @@ endpoint 支持的 ready Path，就保留关系可用。
 - `up`：已连接并满足当前全局资源和准入要求。
 - `degraded`：已连接，但容量、Path、质量或资源要求低于理想状态；可以允许或拒绝新准入。
 - `draining`：管理员或生命周期正在排空；拒绝新流并排空现有流。
-- `down`：没有就绪 Path、授权失败或管理员显式关闭；关闭相关 Session 和业务资源。
+- `down`：经认证的硬故障、授权失败或管理员显式关闭会关闭相关 Session 和业务资源。仅凭传输中断不能判定 Egress 故障。
 
 Egress 通过现有 Path 上报聚合资源事实：配置的 wire 容量上限、有效容量、
 当前 wire 速率、容量可信度、活跃目标连接数、服务状态和全局准入状态。
@@ -106,8 +106,7 @@ Egress 资源的 authored 配置只有全局资源上限：wire 带宽上限
 Egress 严格一一对应。Session 拥有自己的 Path 集合、流控、demand 窗口、
 复制记账和生命周期。Session 重连始终创建新的 SessionID，并重置运行时状态。
 
-每个存活的 Session 至少包含一条处于 `PATH_READY` 状态、双向且长连接的
-Path。Session 管理器可以保留一条 Path 数量为零、正在重连的记录，但该记录
+Session 至少需要一条处于 `PATH_READY` 状态的双向 Path 才能传输流量。Session 管理器可以保留一条 Path 数量为零、正在重连的记录，但该记录
 不能承载业务流量。Transit 关系与 Path 实例分离，因此同一个 Transit Proxy
 可以承载多条独立 Path。关系权重只计算一次，再由这些 Path 实例共享该关系分配。
 
@@ -120,7 +119,14 @@ Ingress 创建、扩展、排空和关闭 Path。Stream 和 UDP 会话独立于 
 `pathPool.minUsablePaths` 是公共准入最小值；只有非排空的 ready Path 计入新业务
 准入。`pathPool.targetUsablePaths` 是尽力维持的空闲基线；省略时默认是最小值
 加一。只要最小值仍满足，未达到基线不会让 Session 降级。低于最小值时 Session
-进入 degraded 但保留已有工作；最后一条 ready Path 丢失时关闭 Session。
+进入 degraded 但保留已有工作。最后一条就绪 Path 意外丢失时，可选的
+`session-suspend/1` 允许满足条件的 Session 进入 `SUSPENDED`，最长 15 秒。
+不满足条件时立即关闭。
+
+原内存所有者保留槽位、套接字、控制序列、ACK 账本和流控额度。挂起期间拒绝新业务，
+限制 TCP 预读并丢弃普通 UDP 数据报。各流的截止时间和资源计费继续生效。
+在窗口过期前，新授权的 Path 可以恢复原 Session。终止清理后只能建立新的已认证 Session。
+任何一端都不能仅凭 ID 重建已退役的 Session，应用自身的超时也可能提前结束业务。
 
 Session 控制和可选额外复制使用协商出的 Session 硬上限。每个发送方在所有 flow
 和 Path 之间共享一个 outbound allowance，上下行分别受该标量上限约束。即使

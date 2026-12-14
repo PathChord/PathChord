@@ -61,6 +61,22 @@ was never reached. Prometheus exposes `pathchord_path_terminations_total` and
 `pathchord_diagnostic_records_dropped_total` when the authenticated Web
 Gateway is enabled.
 
+## Diagnose a temporary transport gap
+
+On Ingress, compare `pathchordctl get sessions -o json` and
+`pathchordctl get paths -o json` before, during and after a transport outage.
+A `suspended` row has zero ready Paths. Watch `suspension_duration_ms` and
+`suspension_last_reason`. A successful join preserves `session_id`, changes
+`path_id` and increments `suspension_recoveries`. Check application byte
+progress separately. The counters `suspension_count`, `suspension_expired`,
+`suspension_rejected` and `suspension_udp_drops` distinguish the outcomes.
+
+Both roles must support `session-suspend/1`. The 15-second window starts on
+local detection. If the row disappears, check ticket availability, enrollment,
+resource limits and application deadlines. A restart, explicit stop or trust
+failure requires fresh authentication. Do not log private credentials or TLS
+tickets. Direct and ordinary Proxy connections have no Session recovery.
+
 ## Target timeouts
 
 When one connection stops transferring, compare its Stream ID with other

@@ -19,7 +19,7 @@ Lifecycle owners SHALL enforce all state graphs, guards, actions, failure reason
 
 ### Requirement: Draining and terminal Session cleanup
 
-Draining Paths and Sessions SHALL reject new business work while retaining existing work according to their deadlines. Losing the last ready Path, whole-Egress runtime restart or hard failure, or authorization failure SHALL close affected Session resources and retire the old SessionID. Failure or administrative drain of one configured Egress endpoint SHALL only affect Paths using that endpoint while another ready endpoint-backed Path remains eligible.
+Draining Paths and Sessions SHALL reject new business work while retaining existing work according to their deadlines. Final Path loss outside negotiated suspension, whole-Egress restart, hard failure or authorization failure SHALL close affected resources and retire the SessionID. Failure or administrative drain of one configured Egress endpoint SHALL only affect Paths using that endpoint while another ready endpoint-backed Path remains eligible.
 
 #### Scenario: Only draining Paths remain
 
@@ -28,7 +28,7 @@ Draining Paths and Sessions SHALL reject new business work while retaining exist
 
 #### Scenario: Last ready Path disappears
 
-- **WHEN** the Session loses its last ready Path
+- **WHEN** the Session loses its last ready Path without meeting suspension guards
 - **THEN** business resources close, the SessionID is retired, and any later Session uses a new SessionID
 
 #### Scenario: One configured endpoint fails
@@ -145,7 +145,7 @@ When a Session closes because of Egress failure, Path loss, authorization failur
 
 ### Requirement: Egress Session Path pool lifecycle
 
-The Ingress owner SHALL maintain one authenticated Path pool per Egress relationship, independently of routing matches or business connections. Planned maintenance SHALL preserve eligibility and hard ceilings. A shortfall below the requested baseline SHALL not alone degrade service or deny admission while the minimum is met. Falling below the minimum SHALL deny new work without closing existing work solely for that shortfall; loss of the last ready Path SHALL retire the Session.
+The Ingress owner SHALL maintain one authenticated Path pool per Egress relationship, independently of routing matches or business connections. Planned maintenance SHALL preserve eligibility and hard ceilings. A shortfall below the requested baseline SHALL not alone degrade service or deny admission while the minimum is met. Falling below the minimum SHALL deny new work without closing existing work solely for that shortfall; final Path loss SHALL retire the Session unless suspension applies.
 
 #### Scenario: Ready Paths fall below the configured minimum
 
@@ -159,7 +159,7 @@ The Ingress owner SHALL maintain one authenticated Path pool per Egress relation
 
 #### Scenario: Last ready Path is lost
 
-- **WHEN** the last ready Path in the common pool fails
+- **WHEN** the last ready Path in the common pool fails without suspension eligibility
 - **THEN** all related business resources close and the retired SessionID is not reused
 
 #### Scenario: A baseline Path fails above the minimum
@@ -230,7 +230,7 @@ The Session owner SHALL serialize Path commitment with final ready Path loss, sh
 
 #### Scenario: Last ready Path fails while a candidate is joining
 
-- **WHEN** final ready Path loss commits before candidate admission
+- **WHEN** final ready Path loss commits before candidate admission and suspension is unavailable
 - **THEN** the Session closes immediately, the late completion is rejected and recovery requires a fresh SessionID and full mutual authentication
 
 #### Scenario: Replacement commits first
@@ -240,7 +240,7 @@ The Session owner SHALL serialize Path commitment with final ready Path loss, sh
 
 ### Requirement: Ticket exhaustion delays only joins
 
-The endpoints SHALL maintain bounded Session-scoped ticket inventories and support replenishment over a ready Path. Exhaustion SHALL preserve the live Session and existing business traffic while delaying further joins.
+The endpoints SHALL maintain bounded Session-scoped ticket inventories and support replenishment over a ready Path. While a ready Path survives, exhaustion SHALL preserve the live Session and existing business traffic while delaying further joins.
 
 #### Scenario: Failed joins consume the remaining tickets
 
@@ -249,7 +249,7 @@ The endpoints SHALL maintain bounded Session-scoped ticket inventories and suppo
 
 #### Scenario: Last Path fails while awaiting refill
 
-- **WHEN** the last ready Path is lost before replenishment completes
+- **WHEN** the last ready Path is lost before replenishment completes and no valid ticket or viable join remains
 - **THEN** terminal cleanup takes precedence and a late refill cannot restore the Session
 
 ### Requirement: Stream recovery follows contiguous acknowledgment progress
@@ -270,6 +270,34 @@ Each sender SHALL use bounded exponential retry backoff with jitter for retained
 
 - **WHEN** the contiguous ACK prefix remains unchanged for 30 seconds with retained data
 - **THEN** the sender resets the stalled Stream and preserves other Streams and Paths
+
+### Requirement: Bounded suspension after involuntary final Path loss
+
+The Session owner SHALL enter `SUSPENDED` only on involuntary transport loss of the last ready Path of a live, non-draining Session with negotiated suspension, retained business work, valid authorization, available resources and an unexpired ticket or viable authenticated join in progress. It SHALL set a local monotonic deadline 15 seconds from observing the loss. Existing shorter deadlines SHALL prevail.
+
+#### Scenario: A retry races expiry
+
+- **WHEN** a replacement is still handshaking or commits at or after the deadline
+- **THEN** expiry wins, the owner releases all retained resources and invalidates tickets, and late callbacks cannot restore the retired SessionID.
+
+#### Scenario: A replacement commits in time
+
+- **WHEN** the owner validates the same Session and commits a fresh ready Path strictly before expiry
+- **THEN** it cancels suspension, resumes existing work under normal admission guards and ignores stale timers from that suspension.
+
+#### Scenario: Authorization changes during suspension
+
+- **WHEN** authorization is withdrawn, trust fails, an endpoint restarts, an authenticated hard-down or close arrives, or the owner stops the service
+- **THEN** terminal cleanup takes precedence immediately even if a recovery handshake is pending.
+
+### Requirement: Suspended resource accounting
+
+Suspended Sessions SHALL continue to consume all applicable Session, socket, buffer and peer quotas. Owners SHALL keep flow, progress, idle and ticket timers running, never extend the grace interval on failed attempts and retire on resource exhaustion, loss of all recovery credentials or release of the last business resource. They SHALL report suspension, duration, recovery or terminal reason without exporting secrets.
+
+#### Scenario: Resource pressure while offline
+
+- **WHEN** a suspended Session cannot retain required state under its limits
+- **THEN** the owner closes it, releases the charges exactly once and permits only fresh authenticated bootstrap if policy allows.
 
 ## Detailed contract
 
@@ -292,8 +320,8 @@ and limit negotiation have succeeded. `ACTIVE` and `DEGRADED` Path states are
 ready states; `DRAINING` is still authenticated and MAY finish existing work,
 but it is not eligible for new business work.
 
-A protocol-live Session MUST contain at least one ready Path, including a
-draining Path. A Session MAY admit a new Stream or UDP Association only when it
+Except during bounded `SUSPENDED` retention, a protocol-live Session MUST contain
+at least one ready Path, including a draining Path. A Session MAY admit a new Stream or UDP Association only when it
 contains at least one `ACTIVE` or `DEGRADED` Path. A Session with only draining
 Paths is a closing Session and MUST reject new business operations.
 
@@ -328,7 +356,10 @@ derived as follows:
 | `down` | no ready Path or administrative shutdown/authorization failure is active |
 
 `CONNECTED` and `DEGRADED` are relationship-manager states; `up` and
-`degraded` are service-state values. `DOWN` always closes related Sessions,
+`degraded` are service-state values. During suspension, local connectivity
+is false and new work is unavailable. This observation alone MUST NOT trigger
+a terminal relationship transition. An authenticated hard-down report still
+terminates the Session immediately. Terminal `DOWN` closes related Sessions,
 Streams, UDP Associations, local connections, and Egress target connections.
 The manager MAY retry `DOWN → CONNECTING` with bounded exponential backoff
 when configuration and authorization permit it.
@@ -368,6 +399,8 @@ outstanding work remains.
 ```text
 CONFIGURED → CONNECTING → ACTIVE
 ACTIVE ↔ DEGRADED
+ACTIVE/DEGRADED → SUSPENDED → ACTIVE
+SUSPENDED → CLOSED
 ACTIVE/DEGRADED → DRAINING
 CONNECTING → CLOSED
 CONFIGURED → CLOSED
@@ -379,9 +412,40 @@ business operations. `DEGRADED` has at least one ready Path but fails a current
 capacity, common-minimum, or capability requirement. Falling below the
 requested baseline alone does not make the Session degraded. `DRAINING` rejects new
 Streams and associations and waits for existing work; it MAY contain ready
-draining Paths. Losing the last ready Path closes the protocol Session
-permanently, closes all business resources, retires the SessionID, and permits
-the manager to create a new `CONFIGURED` record with a new SessionID.
+draining Paths. On final ready Path loss the owner MUST apply the suspension
+guards below. If any guard fails, it closes all business resources, retires
+the SessionID and permits a new `CONFIGURED` record with a fresh SessionID.
+
+#### Suspension guards and recovery
+
+Only a live `ACTIVE` or `DEGRADED` Session with negotiated `SESSION_SUSPEND`
+(bit 2) can enter `SUSPENDED`. Transport failure or heartbeat timeout must
+remove the final non-draining ready Path. Planned drain or closure, invalid
+authentication, protocol failure, administrative shutdown and idle maintenance
+alone MUST NOT trigger suspension. The owner must retain business work, valid
+authorization, sufficient quota and an unexpired unused ticket or a viable
+in-flight join holding an unexpired ticket claim.
+
+During suspension the ready and usable counts are zero. Keep the Session slot,
+its SessionID, local and target sockets and reliable state charged to normal
+limits. Reject new opens, apply TCP backpressure, preserve ACK progress,
+RequestIDs, offsets, credits, cancellation and half-closes. Drop queued and
+new ordinary UDP datagrams without replay. Keep unexpired associations and
+their existing target socket identities. Flow, progress, ticket and idle timers
+continue. Losing the last business resource, exhausting all recovery credentials
+or failing to retain state within limits ends suspension immediately.
+
+Each endpoint uses its own monotonic observation time plus 15 seconds.
+Neither retries nor duplicate loss events move the deadline. The owner MUST
+recheck the ticket claim, binding, authorization and expiry at commit. A timely
+authenticated join with a fresh PathID and independent keys restores the same
+Session. Re-evaluate normal capacity and admission guards immediately and
+resume only outstanding work. Ignore obsolete timers. At or after expiry,
+cleanup wins even over a pending handshake. Retire all tickets and pending
+claims and release resources exactly once. Any replacement after retirement
+requires fresh mutual authentication and a new SessionID.
+
+#### Terminal events
 
 Endpoint restart, Egress hard failure, or authorization disable/revoke closes
 the Session and all related target resources. Endpoint restart and
@@ -582,9 +646,11 @@ these guards, hysteresis, drain action, and budget accounting are normative.
 | Trigger | Required guard and action |
 |---|---|
 | Path authentication and attach succeed | identity, EgressID, capability, and limits match. Create or join one Session and emit `SESSION_ATTACH_OK` followed by `PATH_READY_CAPABILITIES` |
-| Last ready Path lost | close business resources, retire SessionID, emit `session.changed`, schedule a new record if allowed |
+| Last ready Path lost | emit `session.changed`, suspend only when all guards pass, otherwise retire immediately |
+| Recovery join committed before expiry | retain SessionID, resume existing work and check new admission separately |
+| Suspension expires or retention becomes impossible | release business resources, invalidate tickets, retire SessionID and allow fresh bootstrap only under policy |
 | Path drain | no new work on that Path; finish acknowledged work until deadline, then close |
-| Egress offline or endpoint restart | close all related resources; do not reuse the old SessionID |
+| Authenticated Egress hard failure or endpoint runtime restart | close all related resources and retire the SessionID |
 | Authorization disable/revoke | atomically publish the authorization generation, reject new handshakes, close all matching live resources |
 | Subscription refresh failure | retain last successful snapshot, emit `subscription.changed` with failure, retry with bounded backoff |
 | Resource limit | reject the new operation or apply backpressure according to its resource class; never silently drop accepted TCP bytes |
@@ -594,6 +660,15 @@ Close reasons are stable identifiers: `last_path_lost`, `egress_unavailable`,
 `drain_deadline`, `target_failure`, `local_policy`, `path_failure`, and
 `resource_limit`. Every close event includes the reason and the generation that
 caused it.
+
+Session observations expose `suspension_count`, `suspension_recoveries`,
+`suspension_expired`, `suspension_rejected` and `suspension_udp_drops`.
+Count entry once, classify its outcome once as recovered, expired or otherwise
+terminated and count discarded datagrams independently. Report elapsed or
+last duration as `suspension_duration_ms` and the bounded outcome as
+`suspension_last_reason`. Preserve role totals after retirement without double
+counting. Suspended Session counts are a subset of live Sessions. No observation
+may contain tickets, key material or payloads.
 
 ### Timers and retries
 
@@ -608,8 +683,9 @@ authorization revocation.
 
 The Session owner orders Path commitment and final ready Path loss. If the
 replacement commits first it counts as ready. If the last ready Path is lost
-first, the owner retires the SessionID, invalidates tickets and releases
-business resources. A late completion cannot restore that Session. During
+first, the owner checks suspension guards before deciding whether to retire.
+A late completion cannot restore a retired Session. No ticket refill is
+possible at zero ready Paths. A failed join spends its ticket. During
 planned rotation Ingress waits for readiness confirmation before closing the
 last old ready Path. Ticket exhaustion delays joins while a ready Path
 continues business and can carry a refill request.

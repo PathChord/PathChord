@@ -79,7 +79,10 @@ ML-DSA-65 认证及 X25519MLKEM768 密钥交换。每条替换 Path 使用一张
 并独立执行 X25519MLKEM768 密钥交换。TLS 记录直接保护带长度前缀的 PathChord 帧。
 Session 控制序号和 Stream 偏移负责跨 Path 去重。
 
-Egress 将每张票据绑定到获准的 Session。Session 失去最后一条就绪 Path 时作废其票据。
+Egress 将每张票据绑定到获准的 Session。Session 终止清理时作废其票据。
+协商挂起时，仅在一次性票据和有界在途握手凭证尚未过期且 Session 未退役时保留它们。
+恢复使用新的 PathID 和独立 TLS 密钥，禁止早期数据和证书回退。
+Ingress 的恢复尝试须等待已认证的就绪确认后再发送业务。
 幸存的 Path 可以承载补票请求。Session 所有者提交 Path 后才能分发其业务帧。
 
 每条 Path 使用独立的 TLS 连接和有序且有界的写队列。

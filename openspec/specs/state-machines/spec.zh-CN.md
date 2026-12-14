@@ -19,7 +19,7 @@
 
 ### Requirement: Draining and terminal Session cleanup
 
-排空中的 Path 和 Session SHALL 拒绝新业务工作，并按其截止时间保留已有工作。最后一条 ready Path 丢失、整个 Egress runtime 重启或硬故障、授权失败时 SHALL 关闭受影响的 Session 资源并废弃旧 SessionID。单个配置 Egress endpoint 故障或排空时，只影响使用该 endpoint 的 Path，只要仍有其他 endpoint 支持的 ready Path 就保持关系可用。
+排空中的 Path 和 Session SHALL 拒绝新业务工作，并按其截止时间保留已有工作。最后一条 ready Path 丢失且不符合协商的挂起条件、整个 Egress 运行时重启、发生硬故障或授权失败时，SHALL 关闭受影响的资源并退役 SessionID。只要仍有其他端点支持的就绪 Path，单个已配置 Egress 端点的故障或管理排空 SHALL 只影响使用该端点的 Path。
 
 #### Scenario: Only draining Paths remain
 
@@ -28,7 +28,7 @@
 
 #### Scenario: Last ready Path disappears
 
-- **WHEN** Session 失去最后一条 ready Path
+- **WHEN** Session 失去最后一条 ready Path 且不满足挂起守卫
 - **THEN** 关闭业务资源、废弃 SessionID，后续任何 Session 都使用新 SessionID
 
 #### Scenario: One configured endpoint fails
@@ -145,7 +145,7 @@ Session 因 Egress 故障、Path 丢失、授权失败或协议信任失败关�
 
 ### Requirement: Egress Session Path pool lifecycle
 
-Ingress owner SHALL 为每个 Egress 关系维护一个认证 Path 池，不依赖路由命中或业务连接。计划维护 SHALL 保留 Path 资格和硬上限。低于请求基线本身不得在达到最小值时降级或拒绝准入。低于最小值时 SHALL 拒绝新业务，但不得仅因数量不足关闭已有工作；最后一条 ready Path 丢失时退休 Session。
+Ingress owner SHALL 为每个 Egress 关系维护一个认证 Path 池，不依赖路由命中或业务连接。计划维护 SHALL 保留 Path 资格和硬上限。低于请求基线本身不得在达到最小值时降级或拒绝准入。低于最小值时 SHALL 拒绝新业务，但不得仅因数量不足关闭已有工作。除非满足挂起条件，最后一条 ready Path 丢失时 SHALL 退役 Session。
 
 #### Scenario: Ready Paths fall below the configured minimum
 
@@ -159,7 +159,7 @@ Ingress owner SHALL 为每个 Egress 关系维护一个认证 Path 池，不依�
 
 #### Scenario: Last ready Path is lost
 
-- **WHEN** 公共池最后一条 ready Path 失败
+- **WHEN** 公共池最后一条 ready Path 失败且不具备挂起资格
 - **THEN** 关闭所有相关业务资源，废弃的 SessionID 不得复用
 
 #### Scenario: A baseline Path fails above the minimum
@@ -230,7 +230,7 @@ Session 所有者 SHALL 将 Path 准入提交、最后一条就绪 Path 丢失�
 
 #### Scenario: Last ready Path fails while a candidate is joining
 
-- **WHEN** 最后一条就绪 Path 的丢失先于候选 Path 的准入提交
+- **WHEN** 最后一条就绪 Path 的丢失先于候选 Path 的准入提交，且无法挂起
 - **THEN** Session 立即关闭，迟到的准入结果被拒绝；恢复时必须使用新的 SessionID 并重新进行完整的双向认证
 
 #### Scenario: Replacement commits first
@@ -240,7 +240,7 @@ Session 所有者 SHALL 将 Path 准入提交、最后一条就绪 Path 丢失�
 
 ### Requirement: Ticket exhaustion delays only joins
 
-两端 SHALL 按 Session 维护容量有界的票据库存，并支持通过就绪 Path 补充票据。票据耗尽时 SHALL 保持 Session 存活、维持现有业务流量，并推迟后续 Path 的加入。
+两端 SHALL 按 Session 维护容量有界的票据库存，并支持通过就绪 Path 补充票据。仍有就绪 Path 存活时，票据耗尽 SHALL 保持 Session 存活、维持现有业务流量，并推迟后续 Path 的加入。
 
 #### Scenario: Failed joins consume the remaining tickets
 
@@ -249,7 +249,7 @@ Session 所有者 SHALL 将 Path 准入提交、最后一条就绪 Path 丢失�
 
 #### Scenario: Last Path fails while awaiting refill
 
-- **WHEN** 票据补充完成前丢失最后一条就绪 Path
+- **WHEN** 票据补充完成前丢失最后一条就绪 Path，且不再有有效票据或可行的加入尝试
 - **THEN** 优先执行终止清理，迟到的票据补充无法恢复该 Session
 
 ### Requirement: Stream recovery follows contiguous acknowledgment progress
@@ -271,6 +271,34 @@ Session 所有者 SHALL 将 Path 准入提交、最后一条就绪 Path 丢失�
 - **WHEN** 仍有保留数据且连续 ACK 前缀已 30 秒未推进
 - **THEN** 发送方重置停滞的 Stream，保留其他 Stream 和 Path
 
+### Requirement: Bounded suspension after involuntary final Path loss
+
+Session 所有者 SHALL 仅在最后一条就绪 Path 因传输故障意外丢失时进入 `SUSPENDED`。该 Session 必须仍然存活、未排空、已协商挂起能力、保留业务、授权有效、资源充足，且有未过期的票据或有效的认证加入正在进行。所有者 SHALL 使用本地单调时钟，从观察到丢失时起设置 15 秒期限。已有的更短时限 SHALL 优先。
+
+#### Scenario: A retry races expiry
+
+- **WHEN** 到期时替换 Path 仍在握手，或在到期时或之后才提交
+- **THEN** 到期优先。所有者释放全部保留资源并作废票据，迟到的回调不得恢复已退役的 SessionID。
+
+#### Scenario: A replacement commits in time
+
+- **WHEN** 所有者验证同一 Session，并在到期前提交一条新的就绪 Path
+- **THEN** 所有者结束挂起，按正常准入守卫恢复已有业务，并忽略本次挂起的过期定时器。
+
+#### Scenario: Authorization changes during suspension
+
+- **WHEN** 撤销授权、信任失败、端点重启、收到经认证的硬故障或关闭通知，或者所有者停止服务
+- **THEN** 即使恢复握手尚未完成，也立即优先执行终止清理。
+
+### Requirement: Suspended resource accounting
+
+挂起中的 Session SHALL 继续占用适用的 Session、套接字、缓冲区和对端配额。所有者 SHALL 维持流、进度、空闲和票据定时器运行，失败尝试不得延长挂起窗口。资源耗尽、失去全部恢复凭据或释放最后一项业务资源时 SHALL 退役 Session。所有者 SHALL 报告挂起、时长、恢复或终止原因，不得泄露秘密。
+
+#### Scenario: Resource pressure while offline
+
+- **WHEN** 挂起中的 Session 无法在限制内保留必要状态
+- **THEN** 所有者关闭 Session，恰好释放一次所占配额，并且仅在策略允许时才可重新认证并引导新 Session。
+
 ## Detailed contract
 
 本文档定义可观察的生命周期状态，以及使状态转换有效的守卫和动作。管理器MAY 在内部
@@ -288,7 +316,7 @@ Association。
 全部成功后，Path 才是 **ready**。`ACTIVE` 和 `DEGRADED` Path 属于 ready 状态；
 `DRAINING` 仍经过认证，MAY 完成已有工作，但不能准入新的业务工作。
 
-协议层面的存活 Session MUST 至少包含一条 ready Path，包括 draining Path。只有包含至少一条
+除有界的 `SUSPENDED` 保留期外，协议层面的存活 Session MUST 至少包含一条 ready Path，包括 draining Path。只有包含至少一条
 `ACTIVE` 或 `DEGRADED` Path 的 Session 才能准入新的 Stream 或 UDP Association。仅有 draining
 Path 的 Session 属于关闭中的 Session，MUST 拒绝新的业务操作。
 
@@ -320,7 +348,9 @@ DOWN → CONNECTING
 | `draining` | 管理排空生效；拒绝新流并完成已有工作 |
 | `down` | 没有 ready Path，或处于管理员关闭/授权失败状态 |
 
-`CONNECTED` 和 `DEGRADED` 是关系管理器状态；`up` 和 `degraded` 是服务状态值。`DOWN`
+`CONNECTED` 和 `DEGRADED` 是关系管理器状态，`up` 和 `degraded` 是服务状态值。
+挂起时本地连通性为假，不能准入新业务。仅凭该观测 MUST NOT 触发关系终止转换。
+经认证的硬故障报告仍立即终止 Session。终止性的 `DOWN`
 MUST 关闭相关 Session、Stream、UDP Association、本地连接和 Egress 目标连接。配置和授权允许
 时，管理器MAY 使用有界指数退避重试 `DOWN → CONNECTING`。
 
@@ -352,6 +382,8 @@ Path 所有者MUST 为每次状态转换发出变更事件。质量采样MAY 导
 ```text
 CONFIGURED → CONNECTING → ACTIVE
 ACTIVE ↔ DEGRADED
+ACTIVE/DEGRADED → SUSPENDED → ACTIVE
+SUSPENDED → CLOSED
 ACTIVE/DEGRADED → DRAINING
 CONNECTING → CLOSED
 CONFIGURED → CLOSED
@@ -360,9 +392,30 @@ ACTIVE/DEGRADED/DRAINING → CLOSED
 
 `ACTIVE` 要求至少一条 `ACTIVE` 或 `DEGRADED` Path，并允许新的业务操作。`DEGRADED` 至少有
 一条 ready Path，但当前容量、Path 数量或能力要求未满足。`DRAINING` 拒绝新的 Stream 和
-Association，并等待已有工作；MAY 包含 ready 的 draining Path。最后一条 ready Path 丢失时，
-协议 Session 永久关闭，关闭所有业务资源，废弃 SessionID；若允许，管理器MAY 使用新的
-SessionID 创建新的 `CONFIGURED` 记录。
+Association，并等待已有工作，MAY 包含 ready 的 draining Path。最后一条 ready Path 丢失时，
+所有者 MUST 检查下列挂起守卫。任一条件不满足时，关闭所有业务资源并退役 SessionID。
+管理器可以使用新的 SessionID 创建新的 `CONFIGURED` 记录。
+
+#### 挂起守卫与恢复
+
+仅已协商 `SESSION_SUSPEND`（位 2）的存活 `ACTIVE` 或 `DEGRADED` Session 可进入
+`SUSPENDED`。最后一条未排空的就绪 Path 必须因传输故障或心跳超时而丢失。
+计划排空或关闭、认证无效、协议错误、管理员关闭或单纯空闲维护 MUST NOT 触发挂起。
+所有者必须保留业务工作、有效授权、足够配额，以及一张未过期且未使用的票据，
+或一个持有未过期票据使用权且仍可完成的加入尝试。
+
+挂起时，就绪和可用 Path 数均为零。继续保留 Session 槽位、SessionID、本地和目标套接字及可靠传输状态，
+并计入正常配额。拒绝新建业务，对 TCP 施加背压，保留 ACK 进度、RequestID、偏移、额度、取消和半关闭状态。
+丢弃排队和新到的普通 UDP 数据报，不重放。保留未过期的关联和原目标套接字身份。
+流、进度、票据及空闲定时器继续运行。最后一项业务资源释放、恢复凭据耗尽或无法在限制内保留状态时立即结束挂起。
+
+每一端以自身单调时钟观测到丢失的时刻加 15 秒为截止时间。重试和重复丢失通知均不改变期限。
+提交时所有者 MUST 重新核验票据使用权、绑定、授权和到期时间。到期前使用新 PathID 和独立密钥成功认证并加入后，
+恢复同一 Session。立即重新检查正常容量及准入守卫，仅恢复未完成的工作，并忽略过期定时器。
+到期时及其后，即使握手仍在进行也优先清理。作废全部票据及待处理的票据使用权，恰好释放一次资源。
+退役后任何替代 Session 都必须重新双向认证并使用新的 SessionID。
+
+#### 终止事件
 
 端点重启、Egress 硬故障或授权 disable/revoke 会关闭 Session 和所有相关目标资源。端点重启
 和授权失败MUST NOT 自动恢复旧 SessionID。心跳及其确认属于 Path 本地消息。Session 控制重传
@@ -512,9 +565,11 @@ Path 硬上限，则有效基线为 `B = min(R, H)`。当前需求目标为
 | 触发条件 | REQUIRED 守卫和动作 |
 |---|---|
 | Path 认证及 attach 成功 | 身份、EgressID、能力和限制匹配。创建或加入一个 Session 并依次发出 `SESSION_ATTACH_OK` 和 `PATH_READY_CAPABILITIES` |
-| 最后一条 ready Path 丢失 | 关闭业务资源、废弃 SessionID、发出 `session.changed`，并在允许时调度新记录 |
+| 最后一条 ready Path 丢失 | 发出 `session.changed`，满足所有守卫时挂起，否则立即退役 |
+| 到期前提交恢复加入 | 保留 SessionID，恢复已有业务，单独检查新业务的准入条件 |
+| 挂起到期或无法继续保留 | 释放业务资源、作废票据、退役 SessionID，仅按策略允许重新引导 |
 | Path 排空 | 不接受新工作；在截止时间前完成已确认工作，然后关闭 |
-| Egress 离线或端点重启 | 关闭所有相关资源，不复用旧 SessionID |
+| 经认证的 Egress 硬故障或端点运行时重启 | 关闭所有相关资源并退役 SessionID |
 | 授权 disable/revoke | 原子发布授权代次，拒绝新握手，关闭所有匹配的存量资源 |
 | 订阅刷新失败 | 保留最近成功快照，带失败发出 `subscription.changed`，用有界退避重试 |
 | 资源达到上限 | 按资源类别拒绝新操作或施加背压；绝不静默丢弃已接受的 TCP 字节 |
@@ -522,6 +577,12 @@ Path 硬上限，则有效基线为 `B = min(R, H)`。当前需求目标为
 关闭原因使用稳定标识符：`last_path_lost`、`egress_unavailable`、`endpoint_restart`、
 `authorization_disabled`、`authorization_revoked`、`drain_deadline`、`target_failure`、
 `local_policy`、`path_failure` 和 `resource_limit`。每个关闭事件包含原因及触发它的代次。
+
+Session 观测提供 `suspension_count`、`suspension_recoveries`、`suspension_expired`、
+`suspension_rejected` 和 `suspension_udp_drops`。每次进入挂起计一次，结果只计入恢复、到期或其他终止中的一类，
+单独统计丢弃的数据报。使用 `suspension_duration_ms` 报告当前已用时间或最近一次时长，
+使用 `suspension_last_reason` 报告有界结果。退役后保留角色累计计数且不得重复计入。
+挂起的 Session 数是存活 Session 数的子集。观测不得包含票据、密钥材料或载荷。
 
 ### 定时器和重试
 
@@ -532,6 +593,7 @@ Path 硬上限，则有效基线为 `B = min(R, H)`。当前需求目标为
 ### TLS v2 加入和终止顺序
 
 Session 所有者决定 Path 提交与最后一条就绪 Path 丢失的顺序。替换 Path 先提交时即计为就绪。
-最后一条就绪 Path 先丢失时，所有者退役 SessionID、作废票据并释放业务资源。迟到的完成结果
-不能恢复该 Session。计划轮替时，Ingress 等待新 Path 的就绪确认再关闭最后一条旧就绪 Path。
+最后一条就绪 Path 先丢失时，所有者先检查挂起守卫再决定是否退役。迟到的完成结果
+不能恢复已退役的 Session。没有就绪 Path 时无法补票，失败的加入也会消耗其票据。
+计划轮替时，Ingress 等待新 Path 的就绪确认再关闭最后一条旧就绪 Path。
 票据耗尽时推迟加入，幸存的就绪 Path 继续承载业务并可发送补票请求。

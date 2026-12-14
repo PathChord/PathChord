@@ -95,7 +95,7 @@ can additionally be `up`, `degraded`, `draining`, or `down`, and a separate
 - `up`: connected and meeting the current global resource and admission requirements.
 - `degraded`: connected, but capacity, Path, quality, or resource requirements are below the ideal state; admission may remain allowed or may be denied.
 - `draining`: administrative or lifecycle drain; new flows are denied and existing flows drain.
-- `down`: no ready Path, authorization failure, or explicit administrative shutdown; related Sessions and business resources close.
+- `down`: authenticated hard failure, authorization failure or explicit administrative shutdown closes related Sessions and business resources. A transport gap alone does not prove Egress failure.
 
 Egress reports aggregate resource facts over existing Paths: configured and
 effective wire capacity, current wire rate, active target connections, capacity
@@ -124,8 +124,7 @@ strict one-to-one relationship with that Egress. A Session owns its own Path
 set, flow control, demand windows, replication accounting, and lifecycle. A
 Session reconnect always creates a new SessionID and resets its runtime state.
 
-Each live Session contains at least one `PATH_READY` bidirectional, long-lived
-Path. The Session manager may retain a reconnecting record with zero Paths, but
+A Session needs at least one `PATH_READY` bidirectional Path to carry traffic. The Session manager may retain a reconnecting record with zero Paths, but
 that record cannot carry business traffic. A Transit relationship is separate
 from its Path instances, so one Transit Proxy may carry multiple independent
 Paths. Relationship weight is applied once before those Path instances share
@@ -144,7 +143,16 @@ admission minimum; only non-draining ready Paths count for new admission.
 `pathPool.targetUsablePaths` is the best-effort idle baseline, defaulting to
 the minimum plus one when omitted. Missing the baseline does not degrade a
 Session while the minimum remains met. A Session below the minimum is degraded
-while existing work continues; losing the last ready Path closes the Session.
+while existing work continues. On involuntary loss of the final ready Path,
+the optional `session-suspend/1` profile allows an eligible Session to enter
+`SUSPENDED` for at most 15 seconds. Otherwise it closes immediately.
+
+The same in-memory owner holds the slot, sockets, control sequence, ACK ledger
+and credits. It refuses new work, bounds TCP read-ahead and drops ordinary UDP
+during the gap. Flow deadlines and resource charges continue. A fresh authorized
+Path can resume the same Session before expiry. After terminal cleanup only
+a new authenticated Session can start. Neither endpoint can reconstruct a
+retired Session from its ID, and application-level timeouts may end work sooner.
 
 Session control and optional extra replication use the negotiated Session hard
 cap. Each sender shares one outbound allowance across all flows and Paths; the

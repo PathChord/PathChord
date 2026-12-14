@@ -261,6 +261,29 @@ Ingress SHALL 以 v2 帧类型 16 发送空载荷的 TICKET_REFILL。Egress SHAL
 - **WHEN** 受保护帧的版本不等于 2
 - **THEN** 接收端在业务分发之前拒绝该帧，不回退到其他 profile
 
+### Requirement: Optional v2 Session suspension negotiation
+
+版本化的 v2 扩展 profile `session-suspend/1` SHALL 在现有能力交集中为 `SESSION_SUSPEND` 分配可选位 2。协商结果 SHALL 在所有 Path 上保持不变。仅当双方确认该位时，才允许使用固定的 15 秒恢复窗口。现有帧布局、版本、ALPN 和票据有效期 SHALL 保持不变。
+
+#### Scenario: One peer omits the capability
+
+- **WHEN** 任一端未提供位 2，或能力交集不包含该位
+- **THEN** 最后一条就绪 Path 丢失时立即退役 Session，线上不会出现挂起专用字节。
+
+### Requirement: Authenticated recovery joins
+
+挂起时 SHALL 仅在既有库存限制内保留未过期的 Session 票据。恢复 SHALL 使用正常的一次性 TLS 加入、独立密钥、全新 PathID、加密绑定和当前授权。仅凭 SessionID、首次建立握手、重放的票据或迟到的补票均 SHALL NOT 取回所保留的状态。发起恢复的一方 SHALL 等到认证就绪后才发送业务帧。
+
+#### Scenario: A ticket is used twice
+
+- **WHEN** 两次恢复尝试出示同一张票据
+- **THEN** 至多一次能成功消费它，失败尝试不能延长期限或补充库存。
+
+#### Scenario: Only one endpoint still retains state
+
+- **WHEN** 另一端已退役 Session 或已经重启
+- **THEN** 加入失败，已确认的退役触发清理，保留的字节不会进入新 Session。
+
 ## Detailed contract
 
 [协议规范](../protocol/spec.zh-CN.md)定义行为模型；本文档定义实现该模型所需的字节、
@@ -366,10 +389,27 @@ PATH_HELLO 携带的 v2 capability 位集合如下：
 |---:|---|
 | 0 | TCP_STREAM |
 | 1 | UDP_SESSION |
+| 2 | SESSION_SUSPEND |
 
 未知 capability 位 MUST 忽略。若配置要求的 capability 缺失，则使用
 EGRESS_FAILURE 拒绝 SESSION_ATTACH；OPTIONAL capability 取双方交集。一个
 Session 中所有 Path 使用同一组已协商语义。
+
+#### 可选扩展 profile `session-suspend/1`
+
+此版本化扩展将 v2 能力位 2（掩码 `0x04`）分配给 `SESSION_SUSPEND`。
+该位只在 v2 中具有此含义。无论已退役的业务类别分配如何，解码器均 MUST 在解释此位前
+拒绝 v1 帧。此扩展不新增帧类型、字段、TLS 版本或 ALPN。
+
+Ingress 在受保护的 PATH_HELLO 中提供此位。仅当双方均支持时，Egress 才在
+PATH_READY_CAPABILITIES 中确认它。若未提供此已知位却收到确认，Ingress MUST 拒绝。
+加入 MUST 保持原协商交集不变。若缺少此位或此位被忽略，最后一条就绪 Path 丢失时
+仍立即退役 Session。
+
+该位仅在 Session 所有者现有的信任和资源检查通过时才允许
+[有界挂起](../protocol/spec.zh-CN.md#最后一条就绪-path-丢失后的挂起)。
+它不赋予仅凭 SessionID 加入、延长票据有效期、重放早期数据或恢复已退役 Session 的权限。
+两端分别从本地观察到最后一条就绪 Path 丢失时起计时 15 秒，双方不交换时钟或截止时间字段。
 
 ### Profile 限制
 
@@ -683,6 +723,21 @@ reason 字节仅用于诊断，MUST NOT 作为分支 API。格式错误帧、未
 零端口、超长字段、认证失败、重复控制消息及过期状态报告。
 下文向量覆盖两种密码套件、建立与恢复加入。
 
+#### 挂起协商载荷向量
+
+以下载荷省略帧头和 TLS 分帧。使用 PathID 2、版本 2、空元数据及 TCP 和挂起能力
+（`0x05`）。就绪限制按线上顺序分别为 1024、512 和 4096 字节。
+
+~~~text
+PATH_HELLO              02 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00
+PATH_READY_CAPABILITIES 44 00 42 00 50 00 05
+~~~
+
+仅使用 TCP 时，将 PATH_HELLO 的第二个字节及 PATH_READY_CAPABILITIES 的最后一个字节
+替换为 `01`。未启用挂起的对端收到 `05` 提议时以 `01` 回复。提议 `01` 后收到 `05` 无效。
+将 PATH_HELLO 的第一个字节改为 `01` 时版本校验 MUST 失败。
+只实现本注册表能力的接收端忽略未知位 3，因此支持 TCP 时，提议 `09` 仍得到 `01`。
+
 ### 安全考虑
 
 每条 Path MUST 使用独立的 TLS 状态。TLS 实现管理记录 nonce 和序号。
@@ -717,7 +772,20 @@ PATH_READY_CAPABILITIES 作为首批两帧发送。两者继续使用现有的�
 Egress 为已提交 Session 发出标准 TLS NewSessionTicket 消息。票据使用随机 32 字节标识，
 有效期为 120 秒，且仅能原子取出一次。Egress 每个 Session 最多保存八张待用票据。Ingress
 在幸存的就绪 Path 上发送空的 TICKET_REFILL，v2 帧类型为 16。收到显式补票请求后，Egress
-每秒每个 Session 最多替换一次已满的票据池。最后一条 Path 丢失或凭据被撤销时作废相应票据。
+每秒每个 Session 最多替换一次已满的票据池。存活且协商了挂起的 Session MAY 在库存过期前
+主动发起有界补票请求。没有就绪 Path 时禁止请求补票。
+
+除非 Session 进入 `SUSPENDED`，最后一条就绪 Path 丢失时立即作废所有 Session 票据。
+挂起期间沿用相同的库存和过期限制。已消费的票据仅可在原截止时间前支持其所属的在途尝试，
+绝不退回库存。没有待用票据或可行的在途加入时，恢复结束。凭据撤销或 Session 退役时
+立即作废剩余票据及在途尝试的准入资格。
+
+Ingress 恢复本地挂起的 Session 时，MUST 完成普通 `pathchord/2/join` 交换，
+验证两个受保护的确认帧后才可发送业务帧。每次尝试都需要全新密钥和新的 PathID。
+所有者 MUST 在准入前重新检查票据绑定、当前授权和本地的两个截止时间。
+在票据或挂起到期时或之后提交均失败。若仅 Egress 观察到最后一条就绪 Path 丢失，
+Egress 也 MUST 等到通过同一准入检查后才能分发流水发送的工作。
+迟到的确认和补票不能重新激活已退役的状态。
 
 以下心跳向量在两种 TLS 密码套件下具有相同的明文。长度前缀声明 38 字节。
 

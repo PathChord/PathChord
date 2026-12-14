@@ -15,7 +15,7 @@
 #### Scenario: Last ready Path is lost
 
 - **WHEN** Session 失去最后一条 `PATH_READY` Path
-- **THEN** 两端各自在观察到该事件时退役 Session 并释放其业务资源，建立替代 Session 时须重新进行双向认证
+- **THEN** 各所有者只挂起已协商且符合条件的 Session，否则立即退役该 Session，建立替代 Session 时须重新进行双向认证
 
 ### Requirement: Explicit trust and independent Path admission
 
@@ -61,7 +61,7 @@ Session 控制消息 SHALL 使用 Session 范围内的序列空间、重复抑�
 #### Scenario: Flow loses all eligible Paths
 
 - **WHEN** 某个流所属的共用 Session 池失去最后一条就绪 Path
-- **THEN** 该 Session 关闭，其待处理工作不能迁移到新的 Session
+- **THEN** 符合挂起条件时待处理工作仍绑定到同一 Session，关闭时丢弃，绝不迁移到新 Session
 
 #### Scenario: One flow is cancelled while the Session remains live
 
@@ -98,7 +98,7 @@ Session 控制消息 SHALL 使用 Session 范围内的序列空间、重复抑�
 
 ### Requirement: Egress hard failure closes the Session
 
-经认证的 Egress 硬故障报告、授权失败或最后一条就绪 Path 丢失时 SHALL 关闭相关 Session 及其业务资源。替换连接 SHALL 使用新的 SessionID；除非另有硬故障，`degraded` 和过时状态 SHALL 保留已有工作。
+经认证的 Egress 硬故障报告、授权失败或最后一条就绪 Path 丢失且不符合挂起条件时 SHALL 关闭相关 Session 及其业务资源。替换连接 SHALL 使用新的 SessionID；除非另有硬故障，`degraded` 和过时状态 SHALL 保留已有工作。
 
 #### Scenario: Egress reports down
 
@@ -157,7 +157,7 @@ Egress SHALL 只接收 wire 所需的窄资源限制和调度数据，不得接�
 
 ### Requirement: Pipelined join preserves business semantics
 
-Ingress MAY 在发送其 TLS Finished 后，连续发送加密的加入请求和紧随其后的业务帧。Egress SHALL 验证 Finished 并提交准入后才可分发这些帧。若加入确认丢失而 Session 仍存活，重试 SHALL 保留 RequestID、控制序列和 Stream 偏移量。普通 UDP 数据报 SHALL NOT 自动重传。
+本地未挂起时，Ingress MAY 在发送其 TLS Finished 后，连续发送加密的加入请求和紧随其后的业务帧。Egress SHALL 验证 Finished 并提交准入后才可分发这些帧。若加入确认丢失而 Session 仍存活，重试 SHALL 保留 RequestID、控制序列和 Stream 偏移量。普通 UDP 数据报 SHALL NOT 自动重传。
 
 #### Scenario: Confirmation is lost after an open executes
 
@@ -253,6 +253,29 @@ Ingress 探测未知或质量接近的来源时 SHALL 遵守现有的单条备�
 
 - **WHEN** 计划缩容刚排空一个节点
 - **THEN** 在观测有效期内，Ingress 抑制该节点的可选备用尝试，但必要恢复或需求增长时仍可立即使用该节点
+
+### Requirement: Reliable work survives only within its suspended Session
+
+符合条件的 Session 挂起期间，双方 SHALL 保留 SessionID、策略、控制序号、请求去重状态、TCP 偏移量、ACK 和信用账本、半关闭状态及留存字节。双方 SHALL 暂停新业务准入，并在现有上限内施加背压。恢复时 SHALL 按既有的顺序、取消和重试规则核对待处理控制消息，且只重传尚未确认的可靠数据范围。
+
+#### Scenario: An ACK and an open confirmation were lost
+
+- **WHEN** 对端在中断前已执行打开操作并交付字节，此后同一 Session 恢复
+- **THEN** 重试沿用原标识符和偏移量，不再建立第二条目标连接，也不重复交付字节。
+
+#### Scenario: A target closes during suspension
+
+- **WHEN** 保留的目标连接关闭或 Stream 截止时间到达
+- **THEN** 所有者记录相应的终止或半关闭结果，在可行时通过正常可靠控制机制传播该结果，且绝不自动重新打开目标。
+
+### Requirement: Suspended datagram handling
+
+所有者 SHALL 在正常限额内保留未过期的 UDP Association 及其既有目标套接字。它 SHALL 丢弃 Path 丢失时待发送或挂起期间到达的普通数据报，且恢复时 SHALL NOT 重放这些数据报。
+
+#### Scenario: UDP arrives with no ready Path
+
+- **WHEN** 挂起期间收到数据包，随后该 Association 恢复
+- **THEN** 只有新数据报可以使用保留的套接字，且计入中断期间的丢包数。
 
 ## Detailed contract
 
@@ -352,7 +375,7 @@ SESSION_CLOSE
 
 版本和能力协商属于 `PATH_HELLO`，并遵循[线协议 profile 注册表](../wire-profile/spec.zh-CN.md#帧封装)。`STATUS_REPORT` 是 Egress 状态报告的规范名称，`HEARTBEAT` 用于 Path 存活检测。需要返回结果的操作使用各自的成功和错误帧，例如 `STREAM_OPEN_OK` 和 `STREAM_OPEN_ERR`，而不是通用 `ERROR` 帧。
 
-控制流量拥有预留容量。一个 Session 至少需要一条活跃 Path；最后一条 Path 丢失时，Session 终止。状态报告和心跳使用各自的 Path 本地序列。Session 控制消息使用 Session 范围的控制序列号抑制重复，并 MAY 携带依赖序列号。控制和数据交换使用可用且符合策略的 Path。
+控制流量拥有预留容量。传输流量需要就绪 Path。除非适用已协商的挂起机制，最后一条就绪 Path 丢失即终止 Session。状态报告和心跳使用各自的 Path 本地序列。Session 控制消息使用 Session 范围的控制序列号抑制重复，并 MAY 携带依赖序列号。控制和数据交换使用可用且符合策略的 Path。
 
 当剩余 Session allowance 允许时，Session 控制消息可以在当前多条可用且符合条件的 Path 上复制；必要控制和普通重传优先于可选副本。接收方对每个 `control_seqno` 最多应用一次。`SESSION_CONTROL_ACK` 报告已应用的最高连续序列号，不携带选择性范围。发送方保留未确认的 Session 控制消息，并持续重传，直至消息得到确认或 Session transport 关闭。`CONTROL_ACK` 用于确认 Path 本地心跳。
 
@@ -420,7 +443,7 @@ Ingress 在同一关系的可用 Path 之间分摊权重，成员或资格变化
 
 ### 8. 版本控制
 
-创建 Session 时协商 `wire-profile-v2` 及其注册能力。如果 REQUIRED 能力不匹配，则从有效规则集中排除该 Egress。 OPTIONAL 能力取交集。一个 Session 中的所有 Path 使用相同的 Session 语义。版本、能力 ID 以及拒绝行为由 [wire-profile-v2](../wire-profile/spec.zh-CN.md) 定义。
+创建 Session 时协商 `wire-profile-v2` 及其注册能力，包括可选的 `session-suspend/1`。如果 REQUIRED 能力不匹配，则从有效规则集中排除该 Egress。 OPTIONAL 能力取交集。一个 Session 中的所有 Path 使用相同的 Session 语义。版本、能力 ID 以及拒绝行为由 [wire-profile-v2](../wire-profile/spec.zh-CN.md) 定义。
 
 ### 9. 帧格式与编号
 
@@ -467,7 +490,7 @@ SessionID，并使用新的 SessionID 恢复。
 
 Session 控制帧使用 Session 范围的 `control_seqno`。控制帧 MAY 包含 OPTIONAL 的 `depends_on` 序列号。接收方丢弃已经应用的序列号，并延迟处理其依赖尚未应用的帧。控制帧应尽可能保持幂等。
 
-Path 管理帧使用 Path 本地管理序列号，并且仅对承载它们的 Path 有效。只要还有另一条 Path 可用，Path 管理失败就不能使 Stream 状态失效。
+Path 管理帧使用 Path 本地管理序列号，并且仅对承载它们的 Path 有效。只要还有另一条 Path 可用或 Session 仍处于有效的挂起状态，单独的 Path 管理失败就不能使 Stream 状态失效。
 
 流量控制帧分别报告 Stream、Session 和 Path 作用域的限制。Path 级限制由 Path 拥塞控制器生成；Session 调度将这些限制视为当前可准入容量，不直接修改它们。
 
@@ -476,7 +499,8 @@ Path 管理帧使用 Path 本地管理序列号，并且仅对承载它们的 Pa
 TLS 握手后，Ingress 发送包含版本 2、能力、PathID 和空传输元数据的 PATH_HELLO。
 随后发送 SESSION_ATTACH，包含双方身份、SessionID、值为零的初始控制序号和请求的复制上限。
 Egress 以 SESSION_ATTACH_REJECT 拒绝请求，或提交 Path 并依次发送 SESSION_ATTACH_OK
-和 PATH_READY_CAPABILITIES。加入时可流水发送可靠重试，但 Egress MUST 在准入后才分发。
+和 PATH_READY_CAPABILITIES。本地未挂起时，加入可流水发送可靠重试。
+即使只有 Egress 观察到中断，Egress 也 MUST 在准入后才分发。
 加入无需重放现有 Stream 状态。
 
 Path 生命周期消息为：
@@ -499,7 +523,23 @@ SESSION_CONTROL_CANCEL  opaque cancellation of a flow's control sequence
 TICKET_REFILL    replenishment request on a surviving Path
 ```
 
-`PATH_DRAIN` 是建议性的，可能被紧急故障中断。`PATH_CLOSE` 对该 Path 而言是最终状态。`SESSION_CLOSE` 对该 Session 而言是最终状态；最后一条 Path 消失或任一端点重启后，MUST 建立新 Session。载荷布局和排空原因由 [wire-profile-v2](../wire-profile/spec.zh-CN.md#path-和-session-控制) 定义。
+`PATH_DRAIN` 是建议性的，可能被紧急故障中断。`PATH_CLOSE` 对该 Path 而言是最终状态。`SESSION_CLOSE` 对该 Session 而言是最终状态；Path 丢失导致 Session 终止、挂起期满或任一端点重启后，MUST 建立新 Session。载荷布局和排空原因由 [wire-profile-v2](../wire-profile/spec.zh-CN.md#path-和-session-控制) 定义。
+
+#### 最后一条就绪 Path 丢失后的挂起
+
+仅当双方确认 `SESSION_SUSPEND` 且存活的 Session 未处于排空状态时，意外传输中断才允许
+进入 `SUSPENDED`。所有者 MUST 保留原 Session 槽位和现有套接字，前提是仍有业务工作、
+授权有效、资源充足，且有未过期票据或可行的在途加入。
+[生命周期契约](../state-machines/spec.zh-CN.md)规定状态迁移。每个所有者用单调时钟从本地
+观察到中断时起计时 15 秒。重试不能延长此期限。主动关闭、经认证的硬故障、信任失效、
+凭据撤销和端点重启仍会终止 Session。逾期即退役 SessionID 并取消待处理的加入。
+
+所有者 MUST 阻止新业务，遵守全部现有截止时间，保留的状态仍计入既有限额。
+所有者 MUST 对 TCP 施加背压，保留原请求、ACK、信用、数据和关闭状态，并丢弃已排队和
+新到达的普通 UDP 数据报。可靠控制消息继续排队。本地发起恢复的一方 MUST 等到认证就绪
+后才发送业务。恢复成功后，双方在同一 Session 上按正常重试限制核对待处理工作。
+新业务仍须满足配置的可用 Path 最小数量和最新准入状态要求。若恢复失败，待处理工作
+和目标套接字均不得转移到新 Session。
 
 ### 11. TCP Stream 消息
 
@@ -541,7 +581,7 @@ RESOURCE_LIMIT     a bounded Egress or local resource is exhausted
 RESOURCE_LIMIT     a bounded Egress or local resource is exhausted
 ```
 
-目标 FIN/RST 和目标连接错误会作为目标结果传播。只要还有另一条符合要求的 Path 可用，Path 故障就不会暴露为目标重置。Egress 或 Session 故障会关闭本地连接，以便普通应用程序重试。
+目标 FIN/RST 和目标连接错误会作为目标结果传播。只要还有另一条符合要求的 Path 可用或 Session 仍处于有效的挂起状态，Path 故障就不会暴露为目标重置。Egress 或 Session 故障会关闭本地连接，以便普通应用程序重试。
 
 ### 14. 线格式编码默认值
 
@@ -567,7 +607,7 @@ v2 的硬上限、协商限制规则和一致性测试向量由 [wire-profile-v2
 以下不变量具有规范性：
 
 1. 一个 Session 恰好有一个 Ingress 和一个 Egress。
-2. 一个活跃 Session 始终至少有一条 `PATH_READY` Path。
+2. 除有界且已协商的挂起期外，存活的 Session 至少有一条 `PATH_READY` Path。
 3. 一个 Stream 在其整个生命周期内只属于一个 Session。
 4. 一个 Stream 偏移量绝不会用于不同字节。
 5. Path 故障不能改变目标套接字的身份。

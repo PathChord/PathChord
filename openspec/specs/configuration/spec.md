@@ -93,7 +93,7 @@ Administrator label/tag edits SHALL modify only `admin.*`, require the expected 
 
 ### Requirement: Session maintenance per Egress
 
-Ingress SHALL maintain one Session slot per configured Egress, best-effort maintain its requested usable-Path baseline without business connections, reuse live idle Sessions for subsequent Streams and UDP Associations, and destroy the Session and related business connections when that Egress goes offline or suffers a hard failure. Baseline shortfall alone SHALL NOT degrade service or deny admission while the common minimum is met.
+Ingress SHALL maintain one Session slot per configured Egress, best-effort maintain its requested usable-Path baseline without business connections, reuse live idle Sessions for subsequent Streams and UDP Associations, and destroy the Session and related business connections on terminal Egress failure or expiry of negotiated suspension. Baseline shortfall alone SHALL NOT degrade service or deny admission while the common minimum is met.
 
 #### Scenario: Egress recovers after hard failure
 
@@ -142,7 +142,21 @@ change service health, admission permission, or the common minimum. Existing
 capability, authorization, resource, freshness, and hard-failure checks remain
 independent and can still deny admission. A shortfall below the common minimum
 continues to deny new business while preserving existing work on remaining
-ready Paths; loss of the last ready Path retires the Session.
+ready Paths; final Path loss retires the Session unless eligible for negotiated suspension.
+
+### Requirement: Suspended slots retain immutable admission policy
+
+Ingress SHALL keep the existing Egress slot occupied during suspension. It SHALL attempt only eligible same-peer joins within existing backoff, network policy, ticket, resource and Path limits. It SHALL neither bootstrap a competing Session for the slot nor use a different Egress or implicit Direct route to rescue admitted work.
+
+#### Scenario: Policy forbids the only remaining network
+
+- **WHEN** no network is permitted during the grace interval
+- **THEN** maintenance waits without dialing, the deadline continues and terminal expiry releases the slot.
+
+#### Scenario: One replacement Path restores a two-Path minimum only partially
+
+- **WHEN** a valid recovery join becomes ready below the admission minimum
+- **THEN** existing work can progress and new admission remains blocked until normal count, health and authorization checks pass.
 
 ### Requirement: Ingress owns Path target decisions
 
@@ -798,11 +812,25 @@ effective baseline \`min(requested target, hard runtime ceiling)\`; the requeste
 target defaults to the common minimum plus one, while an explicit target adds
 no implicit reserve. A baseline shortfall alone does not degrade service or
 deny new business while the common minimum is met. Falling below the minimum
-continues to deny new business while ready Paths remain; loss of the last ready
-Path or a hard Egress failure destroys the Session and related business
-connections. When the Egress becomes online again, Ingress creates a new
-Session and Path set and restores the configured baseline without inheriting
-an old load-expanded target.
+denies new business. On final Path loss the owner MUST retire the Session unless
+the [suspension guards](../state-machines/spec.md#session) permit `SUSPENDED`.
+Idle warmth alone never justifies suspension.
+
+During suspension the existing slot retains its SessionID, admission generation,
+TrafficPolicy and replication accounting. Only maintenance may spend recovery
+tickets. Its immediate goal is one ready Path to the same Egress. Normal
+scaling pauses. Stale status or a full target quota alone MUST NOT prevent a
+recovery join for retained work. Hard failure, authorization and transport
+eligibility checks still apply. Retry backoff is bounded by the remaining
+15-second window. No eligible candidate means no dial or policy bypass.
+These rules introduce no authored configuration field.
+
+A successful recovery resumes the existing slot and ordinary baseline
+maintenance. New work still requires the configured minimum and fresh
+admission permission. Terminal failure or expiry closes the Session and
+related business connections. Only after retirement may Ingress bootstrap
+a fresh Session with a new SessionID and the configured baseline. The new
+Session inherits neither retained work nor the old load-expanded target.
 
 Capacity-driven scale-out can exceed the baseline. When demand subsides,
 Ingress recomputes the target from current directional requirements and

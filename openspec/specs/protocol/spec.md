@@ -15,7 +15,7 @@ Implementations claiming v2 conformance SHALL satisfy the complete [detailed con
 #### Scenario: Last ready Path is lost
 
 - **WHEN** a Session loses its last `PATH_READY` Path
-- **THEN** both roles retire the Session on observing the loss, release its business resources and require fresh mutual authentication for its replacement
+- **THEN** each owner suspends only an eligible negotiated Session and otherwise retires it immediately with fresh mutual authentication required for replacement
 
 ### Requirement: Explicit trust and independent Path admission
 
@@ -61,7 +61,7 @@ Session control SHALL use its Session-wide sequence space, duplicate suppression
 #### Scenario: Flow loses all eligible Paths
 
 - **WHEN** the last ready Path in a flow's common Session pool is lost
-- **THEN** the Session closes and its pending work cannot migrate into a fresh Session
+- **THEN** pending work remains bound to the same Session during eligible suspension and is discarded on closure, never migrated into a fresh Session
 
 #### Scenario: One flow is cancelled while the Session remains live
 
@@ -98,7 +98,7 @@ Each sender SHALL account optional copies for all flows and control against one 
 
 ### Requirement: Egress hard failure closes the Session
 
-An authenticated Egress hard-down report, authorization failure, or loss of the last ready Path SHALL close the related Session and business resources. A replacement connection SHALL use a new SessionID; `degraded` and stale status SHALL retain existing work unless a separate hard failure occurs.
+An authenticated Egress hard-down report, authorization failure, or final Path loss ineligible for suspension SHALL close the related Session and business resources. A replacement connection SHALL use a new SessionID; `degraded` and stale status SHALL retain existing work unless a separate hard failure occurs.
 
 #### Scenario: Egress reports down
 
@@ -157,7 +157,7 @@ Egress SHALL receive only the narrow Session resource limits and scheduler data 
 
 ### Requirement: Pipelined join preserves business semantics
 
-Ingress MAY send an encrypted join request followed immediately by business frames after its TLS Finished. Egress SHALL verify Finished and commit admission before dispatching any such frame. When join confirmation is lost while the Session remains live, retries SHALL preserve RequestID, control sequence and Stream offsets. Ordinary UDP datagrams SHALL NOT be automatically retransmitted.
+Outside local suspension, Ingress MAY send an encrypted join request followed immediately by business frames after its TLS Finished. Egress SHALL verify Finished and commit admission before dispatching any such frame. When join confirmation is lost while the Session remains live, retries SHALL preserve RequestID, control sequence and Stream offsets. Ordinary UDP datagrams SHALL NOT be automatically retransmitted.
 
 #### Scenario: Confirmation is lost after an open executes
 
@@ -262,6 +262,29 @@ before removing the last representative of a source.
 
 - **WHEN** a node has just drained during planned scale-in
 - **THEN** Ingress suppresses optional spare attempts for that node during the observation lifetime but may immediately use it for required recovery or demand growth
+
+### Requirement: Reliable work survives only within its suspended Session
+
+Peers SHALL preserve SessionID, policy, control sequences, request deduplication, TCP offsets, ACK and credit ledgers, half-closes and retained bytes during eligible suspension. They SHALL pause new business admission and apply backpressure within existing bounds. Recovery SHALL reconcile outstanding control and retransmit only outstanding reliable ranges under existing ordering, cancellation and retry rules.
+
+#### Scenario: An ACK and an open confirmation were lost
+
+- **WHEN** the same Session recovers after the peer executed an open and delivered bytes before the outage
+- **THEN** retries reuse the original identifiers and offsets, create no second target connection and deliver no duplicate bytes.
+
+#### Scenario: A target closes during suspension
+
+- **WHEN** a retained target closes or a Stream deadline expires
+- **THEN** the owner records the applicable terminal or half-close outcome, propagates it through normal reliable control when possible and never reopens the target automatically.
+
+### Requirement: Suspended datagram handling
+
+An owner SHALL preserve an unexpired UDP Association and its existing target socket within normal limits. It SHALL discard ordinary datagrams awaiting transmission at Path loss or arriving during suspension and SHALL NOT replay them on recovery.
+
+#### Scenario: UDP arrives with no ready Path
+
+- **WHEN** a packet arrives during suspension and the Association later recovers
+- **THEN** only new datagrams can use the surviving socket and the outage drop is counted.
 
 ## Detailed contract
 
@@ -373,7 +396,7 @@ canonical Egress-status name, and `HEARTBEAT` provides Path liveness. Operations
 with a result use their specific success and error frames, such as
 `STREAM_OPEN_OK` and `STREAM_OPEN_ERR`, rather than a generic `ERROR` frame.
 
-Control traffic has reserved capacity. A Session requires at least one active Path; loss of the last Path terminates the Session. Status reports and heartbeats use their own Path-local sequence. Session control messages use a Session-wide control sequence for duplicate suppression and MAY carry a dependency sequence number. Control and data exchanges use available, policy-compliant Paths.
+Control traffic has reserved capacity. Traffic requires a ready Path. Final ready Path loss terminates the Session unless negotiated suspension applies. Status reports and heartbeats use their own Path-local sequence. Session control messages use a Session-wide control sequence for duplicate suppression and MAY carry a dependency sequence number. Control and data exchanges use available, policy-compliant Paths.
 
 Session control messages are replicated across multiple currently available, eligible Paths when the residual Session allowance permits; required control and ordinary retransmissions take priority over optional copies. The receiver applies each `control_seqno` at most once. `SESSION_CONTROL_ACK` reports the highest contiguous applied sequence without selective ranges. The sender retains unacknowledged Session control messages and retransmits them until acknowledged or until the Session transport closes. `CONTROL_ACK` acknowledges Path-local heartbeats.
 
@@ -467,8 +490,8 @@ Admission continues to count usable Paths.
 
 ### 8. Versioning
 
-Session creation negotiates `wire-profile-v2` and its registered TCP/UDP
-capabilities. REQUIRED capability mismatch rejects the Egress from the
+Session creation negotiates `wire-profile-v2` and its registered capabilities,
+including optional `session-suspend/1`. REQUIRED capability mismatch rejects the Egress from the
 effective rule set. All Paths in one Session use the same Session semantics.
 Version, capability IDs, and rejection behavior are defined in
 [wire-profile-v2](../wire-profile/spec.md).
@@ -524,7 +547,7 @@ Retransmission does not allocate a new Stream offset. A retransmitted frame carr
 
 Session control frames use a Session-wide `control_seqno`. A control frame MAY include an OPTIONAL `depends_on` sequence number. Receivers discard an already applied sequence number, and defer a frame whose dependency has not been applied. Control frames are idempotent wherever possible.
 
-Path management frames use a Path-local management sequence and are valid only for the Path that carries them. A Path management failure cannot invalidate Stream state while another Path remains available.
+Path management frames use a Path-local management sequence and are valid only for the Path that carries them. A Path management failure alone cannot invalidate Stream state while another Path remains available or the Session is validly suspended.
 
 Flow-control frames report independent limits for Stream, Session, and Path scopes. Path-level limits are generated by the Path congestion controller; Session scheduling treats them as current admissible capacity and does not modify them directly.
 
@@ -534,8 +557,9 @@ After the TLS handshake, Ingress sends PATH_HELLO with version 2, capabilities,
 PathID and empty transport metadata. SESSION_ATTACH follows with both peer IDs,
 the SessionID, initial control sequence zero and requested replication cap.
 Egress either rejects the request with SESSION_ATTACH_REJECT or commits the Path
-and sends SESSION_ATTACH_OK followed by PATH_READY_CAPABILITIES. A join may
-pipeline reliable retries, but Egress MUST defer dispatch until admission.
+and sends SESSION_ATTACH_OK followed by PATH_READY_CAPABILITIES. Outside local
+suspension a join may pipeline reliable retries. Egress MUST defer dispatch
+until admission even when only Egress observed the outage.
 Joining requires no replay of existing Stream state.
 
 Path lifecycle messages are:
@@ -560,8 +584,30 @@ TICKET_REFILL    replenishment request on a surviving Path
 
 `PATH_DRAIN` is advisory and MAY be interrupted by an urgent failure. `PATH_CLOSE`
 is final for that Path. `SESSION_CLOSE` is final for the Session; a new Session
-is REQUIRED after the last Path disappears or either endpoint restarts. Payload
+is REQUIRED after terminal Path loss, suspension expiry or endpoint restart. Payload
 layouts and drain reasons are defined by [wire-profile-v2](../wire-profile/spec.md#path-and-session-control).
+
+#### Suspension after final ready Path loss
+
+Only a live, non-draining Session with mutually confirmed `SESSION_SUSPEND`
+may enter `SUSPENDED` after involuntary transport loss. The owner MUST retain
+the same Session slot and existing sockets only while business work,
+authorization, resource capacity and an unexpired ticket or viable join remain.
+The [lifecycle contract](../state-machines/spec.md) governs the transition.
+Each owner measures 15 seconds from its own observation using a monotonic
+clock. Retries cannot extend this deadline. Deliberate shutdown, authenticated
+hard failure, lost trust, credential withdrawal and endpoint restart remain
+terminal. Missing the deadline retires the SessionID and cancels pending joins.
+
+The owner MUST block new business, respect all existing deadlines and charge
+retained state to the existing limits. It MUST apply TCP backpressure, preserve
+the original request, ACK, credit, data and close state, and discard queued
+and newly arriving ordinary UDP datagrams. Reliable control stays queued.
+A local recovery initiator MUST await authenticated readiness before business
+transmission. Successful recovery reconciles outstanding work on the same
+Session under the normal retry limits. New business still requires the
+configured usable Path minimum and fresh admission status. If recovery fails,
+no pending work or target socket can transfer to a fresh Session.
 
 ### 11. TCP Stream messages
 
@@ -602,7 +648,7 @@ TARGET_FAILURE     the Egress-to-target operation failed
 RESOURCE_LIMIT     a bounded Egress or local resource is exhausted
 ```
 
-Target FIN/RST and target connection errors are propagated as target results. A Path failure is not exposed as a target reset while another compliant Path remains available. An Egress or Session failure closes local connections so ordinary applications can retry.
+Target FIN/RST and target connection errors are propagated as target results. A Path failure is not exposed as a target reset while another compliant Path remains available or the Session is validly suspended. An Egress or Session failure closes local connections so ordinary applications can retry.
 
 Before a `STREAM_OPEN` or `UDP_OPEN` is admitted, Ingress MAY try another
 compliant Egress candidate from the same captured generation after a Path or
@@ -640,7 +686,7 @@ before allocation.
 The following invariants are normative:
 
 1. A Session has exactly one Ingress and one Egress.
-2. A live Session always has at least one `PATH_READY` Path.
+2. A live Session has at least one `PATH_READY` Path except during bounded negotiated suspension.
 3. A Stream belongs to exactly one Session for its entire lifetime.
 4. A Stream offset is never reused for different bytes.
 5. A Path failure cannot change a target socket's identity.

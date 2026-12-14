@@ -261,6 +261,29 @@ Peers SHALL use TLS 1.3 and frame version 2 exclusively. SESSION_CONTROL_ACK SHA
 - **WHEN** a protected frame specifies a version other than 2
 - **THEN** the receiver rejects the frame before business dispatch without falling back to another profile
 
+### Requirement: Optional v2 Session suspension negotiation
+
+The versioned v2 extension profile `session-suspend/1` SHALL assign optional bit 2 to `SESSION_SUSPEND` in the existing capability intersection. The result SHALL remain immutable across Paths. Only a mutually confirmed bit permits the fixed 15-second recovery window. Existing frame layouts, version, ALPNs and ticket lifetimes SHALL remain unchanged.
+
+#### Scenario: One peer omits the capability
+
+- **WHEN** either peer omits bit 2 or the intersection lacks it
+- **THEN** final ready Path loss causes immediate retirement and no suspension-specific bytes appear on the wire.
+
+### Requirement: Authenticated recovery joins
+
+Suspension SHALL preserve only unexpired Session tickets under the existing inventory limits. Recovery SHALL use an ordinary one-use TLS join with independent keys, a fresh PathID, encrypted binding and current authorization. No SessionID alone, bootstrap, replayed ticket or late refill SHALL reclaim retained state. Recovery initiators SHALL wait for authenticated readiness before sending business frames.
+
+#### Scenario: A ticket is used twice
+
+- **WHEN** two recovery attempts present one ticket
+- **THEN** at most one consumes it successfully and a failed attempt cannot renew a deadline or replenish the inventory.
+
+#### Scenario: Only one endpoint still retains state
+
+- **WHEN** the other endpoint has retired the Session or restarted
+- **THEN** the join fails, any definitive retirement triggers cleanup and no retained bytes enter a new Session.
+
 ## Detailed contract
 
 The [protocol specification](../protocol/spec.md) defines the behavioral model. This
@@ -378,11 +401,32 @@ The v2 capability bitset carried by PATH_HELLO assigns bits as follows:
 |---:|---|
 | 0 | TCP_STREAM |
 | 1 | UDP_SESSION |
+| 2 | SESSION_SUSPEND |
 
 Unknown capability bits are ignored. A configured REQUIRED capability that is
 absent causes SESSION_ATTACH_REJECT with EGRESS_FAILURE; OPTIONAL capabilities
 are the intersection of both peers. All Paths in a Session use the same
 negotiated set.
+
+#### Optional extension profile `session-suspend/1`
+
+This versioned extension assigns v2 capability bit 2 (mask `0x04`) to
+`SESSION_SUSPEND`. The bit is meaningful only in v2. Decoders MUST reject
+v1 frames before interpreting the bit, regardless of the retired traffic-class
+assignment. No frame type, field, TLS version or ALPN is added.
+
+Ingress offers the bit in the protected PATH_HELLO. Egress confirms it in
+PATH_READY_CAPABILITIES only when both endpoints support it. Ingress MUST
+reject an unsolicited confirmation of this known bit. Joins MUST preserve
+the original negotiated intersection. An absent or ignored bit leaves
+immediate retirement on final ready Path loss in effect.
+
+The bit permits [bounded suspension](../protocol/spec.md#suspension-after-final-ready-path-loss)
+only under the Session owner's existing trust and resource checks. It confers
+no authority to join by SessionID, extend ticket validity, replay early data
+or restore a retired Session. The local deadline is 15 seconds from observing
+final loss, measured independently at each endpoint. No clock or deadline
+field is exchanged.
 
 ### Profile limits
 
@@ -732,6 +776,24 @@ invalid address families, zero ports, oversized lengths, failed authentication,
 duplicate controls and stale status reports. The vectors below cover both
 cipher suites, bootstrap and resumed admission.
 
+#### Suspension negotiation payload vectors
+
+These payloads omit frame headers and TLS framing. They use PathID 2, version
+2, empty metadata and TCP plus suspension (`0x05`). The ready limits are
+1024, 512 and 4096 bytes in wire order.
+
+~~~text
+PATH_HELLO              02 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 00
+PATH_READY_CAPABILITIES 44 00 42 00 50 00 05
+~~~
+
+For TCP alone, replace the second PATH_HELLO byte and the last
+PATH_READY_CAPABILITIES byte with `01`. A peer that omits suspension
+answers an offer of `05` with `01`. An offer of `01` followed by `05` is
+invalid. Changing the first PATH_HELLO byte to `01` MUST fail version
+validation. A receiver implementing only the capabilities in this registry
+ignores unknown bit 3, so offer `09` still yields `01` when TCP is supported.
+
 ### Security considerations
 
 Each Path MUST use independent TLS state. The TLS implementation owns record
@@ -779,8 +841,25 @@ A ticket has a random 32-byte identity, a 120-second lifetime and one atomic
 take. Egress stores at most eight outstanding tickets per Session. Ingress
 sends the empty TICKET_REFILL frame, v2 type 16, on a surviving ready Path.
 Egress can replace a full inventory after an explicit refill request at most
-once per second per Session. Final Path loss or credential withdrawal
-invalidates the corresponding tickets.
+once per second per Session. A live negotiated Session MAY request bounded
+proactive refill before the inventory expires. No refill may be requested
+with zero ready Paths.
+
+Final ready Path loss invalidates all Session tickets immediately unless the
+Session enters `SUSPENDED`. During suspension, the same inventory and expiry
+limits apply. A consumed ticket may support only its own in-flight attempt
+until its original deadline. It never returns to inventory. If no unspent
+ticket or viable join remains, recovery ends. Credential withdrawal or Session
+retirement invalidates remaining tickets and pending claims immediately.
+
+An Ingress recovering a locally suspended Session MUST complete the ordinary
+`pathchord/2/join` exchange and verify both protected confirmation frames
+before sending business frames. Each attempt requires fresh keys and a new
+PathID. The owner MUST recheck ticket binding, current authorization and
+both local deadlines before admission. A commit at or after ticket expiry
+or suspension expiry fails. If only Egress observed final loss, Egress MUST
+hold any pipelined work behind that same admission check. Late confirmations
+and late refills cannot reopen retired state.
 
 The following heartbeat vector is the same plaintext under both supported TLS cipher suites. The prefix declares 38 bytes.
 

@@ -93,7 +93,7 @@ Ingress 必须（SHALL）先评估有效 Egress 规则，再评估普通 Proxy �
 
 ### Requirement: Session maintenance per Egress
 
-Ingress SHALL 为每个已配置 Egress 维护一个 Session 槽位；即使没有业务连接，也尽力维持其请求的可用 Path 基线；存活的空闲 Session 供后续 Stream 和 UDP Association 复用；当该 Egress 离线或发生硬故障时销毁 Session 及相关业务连接。只要达到公共最小值，基线缺口本身 SHALL NOT 使服务降级或拒绝准入。
+Ingress SHALL 为每个已配置 Egress 维护一个 Session 槽位，即使没有业务连接，也尽力维持其请求的可用 Path 基线。存活的空闲 Session 供后续 Stream 和 UDP Association 复用。当该 Egress 发生终止性故障或协商的挂起期限届满时，Ingress SHALL 销毁 Session 及相关业务连接。只要达到公共最小值，基线缺口本身 SHALL NOT 使服务降级或拒绝准入。
 
 #### Scenario: Egress recovers after hard failure
 
@@ -133,7 +133,21 @@ Egress 的 `pathPool.minUsablePaths` 是基于数量的公共准入最小值。
 
 基线缺口表示期望状态，不得单独改变服务健康、准入许可或公共最小值。现有能力、授权、资源、
 新鲜度和硬故障检查独立生效。低于公共最小值仍会拒绝新业务，但保留剩余 ready Path 上的现有
-工作；最后一条 ready Path 丢失时退休 Session。
+工作。除非符合协商的挂起条件，最后一条 ready Path 丢失时须退役 Session。
+
+### Requirement: Suspended slots retain immutable admission policy
+
+挂起期间，Ingress SHALL 保留原有 Egress 槽位。它 SHALL 遵守现有退避、网络策略、票据、资源及 Path 限制，只尝试向同一对端加入合格的 Path。Ingress SHALL NOT 为该槽位并行引导另一个 Session，也不得为恢复已准入的业务而改用其他 Egress 或隐式 Direct 路由。
+
+#### Scenario: Policy forbids the only remaining network
+
+- **WHEN** 挂起窗口内没有策略允许的网络
+- **THEN** 维护过程等待而不拨号，期限继续计时，到期终止并释放槽位。
+
+#### Scenario: One replacement Path restores a two-Path minimum only partially
+
+- **WHEN** 恢复加入成功的 Path 已就绪，但数量仍低于准入最小值
+- **THEN** 已有业务可以继续，新业务须等到正常的数量、健康及授权检查通过后才能准入。
 
 ### Requirement: Ingress owns Path target decisions
 
@@ -710,7 +724,16 @@ Ingress 管理员 label/tag 编辑属于控制面动态 mutation，只能更新 
 
 ### Session 维护
 
-Ingress 为每个已配置 Egress 维护一个 Session 槽位，可以在任何业务 flow 命中规则前预热或补充其绑定对应的 Path。Session 捕获一个不可变 TrafficPolicy 和协商的复制上限，拥有一个公共 Path 池；空闲时由后续 Stream、UDP Association 以及经 Egress 路由的 DNS 复用。Ingress 尽力维持有效基线（请求目标与硬运行时上限中的较小值）；请求目标默认为公共最小值加一，显式目标不额外增加备用 Path。只要达到公共最小值，基线缺口本身不会使服务降级或拒绝新业务。低于最小值时，若仍有 ready Path，则拒绝新业务；最后一个 ready Path 丢失或 Egress 发生硬故障时，销毁 Session 和相关业务连接。Egress 再次上线后，Ingress 创建新的 Session 和 Path 集合，并恢复配置基线，不继承旧的负载扩张目标。
+Ingress 为每个已配置 Egress 维护一个 Session 槽位，可以在任何业务 flow 命中规则前预热或补充其绑定对应的 Path。Session 捕获一个不可变 TrafficPolicy 和协商的复制上限，拥有一个公共 Path 池，空闲时由后续 Stream、UDP Association 以及经 Egress 路由的 DNS 复用。Ingress 尽力维持有效基线（请求目标与硬运行时上限中的较小值）。请求目标默认为公共最小值加一，显式目标不额外增加备用 Path。只要达到公共最小值，基线缺口本身不会使服务降级或拒绝新业务。低于最小值时拒绝新业务。最后一条 Path 丢失时，除非[挂起守卫](../state-machines/spec.zh-CN.md#session)允许进入 `SUSPENDED`，所有者 MUST 退役 Session。仅为空闲预热不得挂起。
+
+挂起期间，原槽位保留 SessionID、准入代次、TrafficPolicy 和复制用量。只有维护过程可消耗恢复票据。
+此时暂停正常扩缩容，优先恢复一条通往同一 Egress 的就绪 Path。仅因状态过期或目标连接配额已满，
+MUST NOT 阻止为保留业务而发起的恢复加入。硬故障、授权和传输资格检查仍然有效。重试退避受
+15 秒窗口剩余时间限制。没有可用候选时不拨号，也不得绕过策略。这些规则不增加用户配置字段。
+
+恢复成功后继续使用原槽位并恢复正常的基线维护。新业务仍需达到配置的最小值并取得有效期内的准入许可。
+终止性故障或到期会关闭 Session 和相关业务连接。只有退役后，Ingress 才能以新 SessionID 和配置基线
+引导新的 Session。新 Session 不继承保留的业务或旧的负载扩张目标。
 
 容量驱动的扩张可以超过基线。需求降低后，Ingress 根据当前方向需求重算目标，并在容量、生命周期和排空守卫下逐步将多余 Path 收缩到有效基线。基线补充有界运行，且不依赖业务路由规则命中。
 

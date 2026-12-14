@@ -127,8 +127,11 @@ stateful ticket and performs its own X25519MLKEM768 key exchange. TLS records
 protect the length-delimited PathChord frames directly. Session control
 sequences and Stream offsets handle duplicates across Paths.
 
-Egress associates each ticket with the authorized Session. A Session's last
-ready Path loss retires its tickets. A surviving Path can carry a refill
+Egress associates each ticket with the authorized Session. Terminal Session cleanup invalidates its tickets.
+Negotiated suspension retains unexpired one-use tickets and bounded in-flight claims
+only until their own expiry or Session retirement. Recovery uses a fresh PathID
+and independent TLS keys. No early data or certificate fallback is permitted.
+The Ingress recovery attempt waits for authenticated readiness before dispatch. A surviving Path can carry a refill
 request. New application frames become eligible for dispatch only after the
 Session owner commits the Path.
 

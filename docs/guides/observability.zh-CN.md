@@ -54,6 +54,20 @@ Egress 的记录位于 `response.result.path_diagnostics.records`。
 Gateway 后，Prometheus 暴露 `pathchord_path_terminations_total` 和
 `pathchord_diagnostic_records_dropped_total`。
 
+## 排查短时传输中断
+
+在 Ingress 端对比传输中断前、中、后的 `pathchordctl get sessions -o json` 和
+`pathchordctl get paths -o json` 输出。`suspended` 记录的就绪 Path 数为零。
+观察 `suspension_duration_ms` 和 `suspension_last_reason`。成功加入后，
+`session_id` 不变，`path_id` 改变，`suspension_recoveries` 增加。
+另行核对应用字节进度。可通过 `suspension_count`、`suspension_expired`、
+`suspension_rejected` 和 `suspension_udp_drops` 区分结果。
+
+两端都要支持 `session-suspend/1`。15 秒窗口从本端检测到中断开始计时。
+记录消失时，请检查票据可用性、登记状态、资源限制和应用截止时间。
+重启、显式停止或信任失败后需要重新认证。不要记录私有凭据或 TLS 票据。
+直连和普通 Proxy 连接不具备 Session 恢复能力。
+
 ## 目标连接超时
 
 如果某个连接停止传输，可以用 Stream ID 对比同一 Session 上其他 Stream 的状态。

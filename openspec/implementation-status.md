@@ -8,6 +8,51 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Bounded Session suspension
+
+The optional v2 `session-suspend/1` profile uses bit 2. On involuntary final
+Path loss the live actor can keep a qualifying Session for up to 15 seconds.
+The original ticket and progress deadlines still apply. The actor blocks
+admission, retains bounded TCP work, drops ordinary UDP and rechecks ticket
+claims and authorization before publishing a replacement. Normal joins and
+legacy Session closure remain available independently.
+
+### Controlled validation
+
+The [window comparison](changes/add-session-suspension/research/window.md)
+uses simulated time and a fixed payload model. Fake clocks exercised late
+commit, expiration, repeated gaps, ticket exhaustion and ACK deadlines.
+Loopback TLS tests exercised recovery with a saturated target quota, revocation
+during join and both hybrid TLS cipher suites. With the sole HTTP Transit
+withdrawn, separate daemons preserved the Stream across EOF, transferred
+65,536 bytes and a reverse-direction response, retained the target UDP source
+port and dropped a datagram sent during suspension.
+
+A separate local relay cut all Paths to the static musl Egress. The original
+target returned 65,536 bytes on the same Session after 6,391 ms with a fresh
+PathID. Either stock 0.2.0 peer caused immediate closure. Restarting Egress
+during loss forced a new SessionID. The locked Rust workspace passed formatting,
+Clippy with warnings denied, independent builds, role artifact checks, binary
+builds and all-target tests (1,416 passed and 115 ignored).
+
+### Deployed validation
+
+On 2026-12-14 JP and CA received the static x86_64 musl Egress build with
+SHA-256 `2d9567165c88f4c391631e4888ccfbd172106783e66ba9184d70df91f7b35d5a`.
+The binary still reports 0.2.0. Running process hashes and listener readiness
+were checked. Both original clients returned to three active Paths.
+
+A separate newly built Ingress used temporary enrollment and a local fault
+relay to each actual IPv6 listener. Each remote target accepted only one
+connection. After complete Path loss both tests observed zero ready Paths,
+the same SessionID on recovery, a new PathID and an exact 65,536-byte echo.
+Observed Ingress suspension durations were 1,298 ms for JP and 7,789 ms for CA.
+Both test authorizations were revoked and deleted. These are single runs, not
+latency bounds. The initial JP IPv4 test timed out during admission. No claim
+is made for that route, Android physical handoff or cellular savings.
+The installed Ingress and the previous Android APK were not upgraded.
+The Android client still tears down its owner when the physical network changes.
+
 ## Android Ingress client
 
 The debug APK hosts the shared Ingress service through a typed JNI bridge.
@@ -707,7 +752,7 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
   ready Path without changing its Egress or target socket. The configured
   `minUsablePaths` is an Egress Session minimum: below it, new admission is
   denied while existing work remains when another ready Path exists; loss of
-  the last ready Path closes the Session. Planned scale-in counts only usable
+  the last ready Path closes the Session unless suspension is eligible. Planned scale-in counts only usable
   non-draining Paths after all selected drain candidates.
 - Ingress has ordinary HTTP forwarding and CONNECT, SOCKS4/4a/5 CONNECT,
   SOCKS5 UDP ASSOCIATE, Linux REDIRECT
@@ -1093,8 +1138,8 @@ the SessionID and TCP Stream. Ten successive rotation steps exposed one
 bootstrap ClientHello and 22 distinct join ticket identities. The same run exercised authorization
 withdrawal, final Path loss and endpoint restart. A separate in-memory test
 dropped all client-side tickets and verified replenishment while a Stream
-remained live. Ingress batches protected admission with already-emitted
-reliable retries on joining Paths. Local tests cover rejection before
+remained live. Ingress can batch protected admission with already-emitted
+reliable retries on normal joins. Recovery after suspension waits for readiness. Local tests cover rejection before
 dispatch, an unobserved confirmation followed by retry, identical TCP
 offsets, and exclusion of UDP datagrams from the retry batch. Both orders
 of the final Path race were tested, with ticket invalidation owned by
