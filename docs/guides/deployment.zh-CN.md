@@ -32,6 +32,28 @@ python3 android/check-apk.py
 `9.9.9.9:53`。该配置不提供 Egress 加密隧道。可从通知停止服务，卸载
 `org.pathchord.android.debug` 会清除本地调试数据。
 
+### 使用 Android 客户端
+
+1. 打开 **Profiles**，选择 **Import YAML file**，导入一个自包含的多文档 YAML 文件，
+   大小上限为 4 MiB。可以从 [TUN 示例](../../examples/ingress-tun.yaml)开始。
+   保留单个同时支持 TCP 和 UDP 的监听器、地址和 MTU，并包含 DNS 策略。
+   应用拒绝宿主路径、Web Gateway 设置、地理数据库文件、订阅磁盘缓存和外部凭据引用。
+2. 使用 Egress 时，在配置中指定唯一的 `IngressService.spec.ingressId`。
+   选择一次 **Generate identity**，复制公钥指纹。使用此 ID 和指纹在各 Egress 上
+   [登记](#ingress-与-egress-登记)。使用配置前独立核验 Egress ID 和公钥。
+   直连及普通 Proxy 配置无需 Egress 身份。
+3. 在 **Apps** 选择所有应用、仅所选应用或排除所选应用。PathChord 始终排除自身。
+   启动 VPN 或应用更改，确认系统授权。替换 VPN 会短暂中断接管。
+4. 在 **Overview** 查看运行中的配置、网络、Session、就绪 Path、流量和活动连接。
+   在 **Nodes** 刷新已有订阅。节点偏好只影响符合策略的新建普通 Proxy 流量。
+   延迟测试需启用节点探测策略。服务重启时会重置偏好和已获取的节点，
+   包括默认网络变化导致的重启。
+
+激活失败时，在 **Overview** 确认正在运行的配置。即使 VPN 未能恢复，
+应用也可能仍保留上次选择。请先处理缺失的应用再重试。
+Keystore 密钥丢失需要显式恢复或重新登记。卸载会清除应用身份和配置。
+替换安装前请先停止 VPN。使用相同应用 ID 和签名密钥原地升级可保留私有数据。
+
 ## 迁移守护进程启动参数
 
 升级前，先将原有启动参数迁入所选配置中的 `IngressService` 或 `EgressService`。

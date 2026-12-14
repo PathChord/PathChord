@@ -8,13 +8,46 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
-## Android Ingress debug host
+## Android Ingress client
 
 The debug APK hosts the shared Ingress service through a typed JNI bridge.
-The fixed dual-stack VPN plan accepts the public TUN example. A private host
-can supply an explicitly enrolled Egress profile. The debug activity has no
-profile editor or enrollment UI. The standalone executables retain their own
-startup and management transports.
+Compose provides profile selection, public identity fingerprints, per-app VPN
+settings, subscription refresh, eligible node preferences, probe requests,
+connections and traffic counters. Android Keystore protects private profiles,
+identity and selection records. The validated graph and managed control database
+remain in memory. The fixed dual-stack VPN rejects external files, disk caches
+and host-specific service options. Changes to the default physical network
+restart the runtime and interrupt existing flows. The standalone executables
+retain their own startup and management transports.
+
+### Default-network client evidence
+
+- The Android 9 API 28 x86_64 emulator passed Keystore and activation rollback
+  tests, configuration import, rotation, stale network callback handling and
+  two-package allowlist and denylist replacement. Removing a disposable selected
+  app stopped capture. After forced process death, relaunch showed an inactive
+  VPN. An in-place debug upgrade retained the identity fingerprint.
+- On that emulator, switching from Wi-Fi to LTE, disabling both networks,
+  restoring LTE and returning to Wi-Fi updated availability and recreated TUN
+  on recovery and network replacement. These were virtual networks. No physical
+  radio handoff or SessionID trace across that handoff was collected. The
+  separate Rust reconnection tests verified fresh SessionID allocation.
+- With a separately generated Android identity, two authorized HTTPS providers
+  refreshed successfully with 64 and 32 eligible nodes. Subscription contents
+  and endpoints were omitted from the evidence. JP and CA Egress services
+  remained on 0.2.0. Two simultaneous Sessions reached two authenticated Paths
+  each using imported Transit nodes. Exchanging the pinned Egress keys yielded
+  zero ready Paths despite 96 eligible nodes. Restoring the correct pins
+  restored both Sessions. Separate port-based routes returned HTTP 301 and
+  HTTP 400 for plaintext probes to ports 80 and 443 respectively. The latter
+  verifies a response from the TLS port, not a successful target HTTPS request.
+  Temporary registrations were revoked and deleted on both Egress services.
+- Host fixtures exercised the bounded management queue, capability checks,
+  stale generations, idempotent requests, credential redaction, subscription
+  replacement and node selection without Egress. The workspace passed formatting,
+  Clippy, binary builds and all-target tests (1,399 passed, 115 ignored).
+
+### Initial data plane evidence
 
 Local verification on 2026-12-14 covered the following environments.
 
@@ -34,8 +67,7 @@ Local verification on 2026-12-14 covered the following environments.
   `REFUSED` under a blocked policy. The UDP clients were stopped after
   responses arrived. After cleanup no test package, VPN or test mapping
   remained. This covers a tablet and a controlled peer. API 28 arm64 loading,
-  phone-specific operation, live upstream DNS and deployed interoperability
-  remain unverified.
+  phone-specific operation and live upstream DNS remain unverified.
 - Host packet fixtures exercised dual-stack TCP half-close, UDP boundaries,
   DNS blocking and queue limits. Descriptor tests verified ownership and
   cancellation. Protection failure injection rejected 26 attempts before

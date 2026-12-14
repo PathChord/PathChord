@@ -16,16 +16,16 @@ Complete each phase before relying on its results in the next. Record build, emu
 
 ## 2. Deliver the default-network client
 
-- [ ] 2.1 Stage private YAML imports and device-local settings. Test graph conflicts, path escapes, unsupported settings, failed re-establishment and restoration of the last selected profile.
-- [ ] 2.2 Implement Keystore-backed private storage and public fingerprint display. Verify backup exclusions, key loss, wrong peer rejection and explicit enrollment without trust on first use.
-- [ ] 2.3 Bind the typed management service to Compose. Test unauthorized operations, stale generations, duplicate mutations, bounded observation delivery and secret redaction without a listening management port.
-- [ ] 2.4 Add start, stop, profile selection, live status, counters and connection views. Exercise rotation, UI detachment, process death and relaunch without stale active indicators.
-- [ ] 2.5 Add subscription refresh, eligibility diagnostics, selection and latency probes. Test a fixture provider with credential-origin changes, fetch budgets, unsupported nodes and operation without Egress.
-- [ ] 2.6 Validate refresh against a live authorized provider separately and record sanitized eligibility and failure results.
-- [ ] 2.7 Implement all-app, allowlist and denylist capture. Test two applications on device, package removal, invalid lists and list changes requiring VPN replacement.
+- [x] 2.1 Stage private YAML imports and device-local settings. Test graph conflicts, path escapes, unsupported settings, failed re-establishment and restoration of the last selected profile.
+- [x] 2.2 Implement Keystore-backed private storage and public fingerprint display. Verify backup exclusions, key loss, wrong peer rejection and explicit enrollment without trust on first use.
+- [x] 2.3 Bind the typed management service to Compose. Test unauthorized operations, stale generations, duplicate mutations, bounded observation delivery and secret redaction without a listening management port.
+- [x] 2.4 Add start, stop, profile selection, live status, counters and connection views. Exercise rotation, UI detachment, process death and relaunch without stale active indicators.
+- [x] 2.5 Add subscription refresh, eligibility diagnostics, selection and latency probes. Test a fixture provider with credential-origin changes, fetch budgets, unsupported nodes and operation without Egress.
+- [x] 2.6 Validate refresh against a live authorized provider separately and record sanitized eligibility and failure results.
+- [x] 2.7 Implement all-app, allowlist and denylist capture. Test two applications on device, package removal, invalid lists and list changes requiring VPN replacement.
 - [ ] 2.8 Follow default-network callbacks. Simulate stale callbacks and verify Wi-Fi to cellular and reverse transitions on device, including offline recovery and fresh Session identity after closure.
-- [ ] 2.9 Verify a deployed unchanged Egress with explicit enrollment, independent Path TLS, Transit forwarding and negative identity checks. Record deployed evidence separately from controlled fixtures.
-- [ ] 2.10 Publish paired client setup and troubleshooting guides. Reproduce import, enrollment, VPN activation and stop from a clean install and verify upgrade preservation of the private profile.
+- [x] 2.9 Verify a deployed unchanged Egress with explicit enrollment, independent Path TLS, Transit forwarding and negative identity checks. Record deployed evidence separately from controlled fixtures.
+- [x] 2.10 Publish paired client setup and troubleshooting guides. Reproduce import, enrollment, VPN activation and stop from a clean install and verify upgrade preservation of the private profile.
 
 ## 3. Add optional multi-network operation and tune power
 

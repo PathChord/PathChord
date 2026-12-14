@@ -38,6 +38,34 @@ forwarding and DNS sent to `9.9.9.9:53`. This profile provides no encrypted
 Egress tunnel. Stop from the notification. Uninstalling
 `org.pathchord.android.debug` removes local debug state.
 
+### Use the Android client
+
+1. Open **Profiles** and select **Import YAML file**. Choose one self-contained
+   multi-document YAML file up to 4 MiB. Start from the [TUN example](../../examples/ingress-tun.yaml).
+   Keep its single TCP and UDP listener, address and MTU. Include a DNS policy.
+   Omit host paths, Web Gateway settings, geodata files, subscription disk caches
+   and external credential references. The app rejects those resources.
+2. For an Egress route, set a unique `IngressService.spec.ingressId` in the
+   profile. Choose **Generate identity** once and copy the public fingerprint.
+   Follow [enrollment](#ingress-and-egress-enrollment) on each Egress using this
+   ID and fingerprint. Verify the Egress ID and public key independently before
+   using the profile. Direct and ordinary Proxy profiles need no Egress identity.
+3. In **Apps**, choose all apps, only selected apps, or all except selected apps.
+   PathChord always excludes itself. Start the VPN or apply the change and
+   approve Android consent. A replacement briefly interrupts capture.
+4. Check **Overview** for the running profile, network, Sessions, ready Paths,
+   traffic and active connections. **Nodes** refreshes configured subscriptions.
+   A preference affects eligible new ordinary Proxy flows. Latency checks
+   require an enabled node probe policy. Preferences and fetched nodes reset
+   when the service restarts, including after a change of default network.
+
+If activation fails, check the running profile on **Overview**. A previous
+selection can remain saved even if the VPN could not be restored. Resolve
+missing apps before retrying. Loss of a Keystore key requires explicit
+recovery or re-enrollment. Uninstalling clears the app identity and profiles.
+Stop the VPN before replacing an installation. A signed in-place upgrade with
+the same app ID and key preserves private data.
+
 ## Migrate daemon startup arguments
 
 Before upgrading, move startup options into the selected `IngressService` or

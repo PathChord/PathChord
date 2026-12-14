@@ -23,6 +23,14 @@ The host excludes its own package from capture for platform resolution and calls
 attempt closes that socket. Android authorization never grants trust in an
 Egress. Enrollment and independent Path authentication still apply.
 
+Profile activation validates the complete in-memory resource graph before
+replacing the VPN. The host persists the selection only after startup and
+attempts to restore the previous selection on failure. Keystore-backed keys
+protect the profile and identity separately. Management runs through a bounded
+in-process channel with generation checks and redacted observations. Network
+callbacks follow the best eligible non-VPN network and discard stale losses.
+A replacement runtime opens fresh Sessions under the existing trust rules.
+
 ## 2. Topology
 
 ```text
