@@ -52,6 +52,7 @@ impl PathState {
 /// Lifecycle of one live Ingress-to-Egress Session.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SessionState {
+    Suspended,
     Configured,
     Connecting,
     Active,
@@ -67,11 +68,13 @@ impl SessionState {
                 (self, next),
                 (Self::Configured, Self::Connecting | Self::Closed)
                     | (Self::Connecting, Self::Active | Self::Closed)
+                    | (Self::Active | Self::Degraded, Self::Suspended)
+                    | (Self::Suspended, Self::Active | Self::Closed)
                     | (Self::Active, Self::Degraded | Self::Draining | Self::Closed)
                     | (Self::Degraded, Self::Active | Self::Draining | Self::Closed)
                     | (Self::Draining, Self::Closed)
             );
-        if !valid {
+        if !valid || (next == Self::Suspended && ready_paths != 0) {
             return Err(StateTransitionError::InvalidSession {
                 from: self,
                 to: next,

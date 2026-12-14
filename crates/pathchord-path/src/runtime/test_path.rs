@@ -97,7 +97,7 @@ impl IngressSessionHandle {
     pub(super) fn start_test<S: SessionStream + 'static>(
         path: TestPath<S>,
     ) -> Result<Self, SessionRuntimeError> {
-        Self::start_inner(path.into_path(), None, None)
+        Self::start_inner(path.into_path(), None, None, None)
     }
 
     pub(super) async fn add_test_path<S: SessionStream + 'static>(

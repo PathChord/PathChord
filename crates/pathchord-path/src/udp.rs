@@ -529,6 +529,7 @@ pub(crate) fn udp_datagram_fits(
 }
 
 pub(crate) struct UdpTargetEvent {
+    pub(crate) queued: tokio::time::Instant,
     pub worker: Id,
     pub association_id: u64,
     pub outcome: UdpTargetOutcome,
@@ -567,6 +568,7 @@ impl UdpTargetWorker {
         let association_id = open.association_id;
         let task = tokio::spawn(async move {
             let event = |outcome| UdpTargetEvent {
+                queued: tokio::time::Instant::now(),
                 worker: tokio::task::id(),
                 association_id,
                 outcome,

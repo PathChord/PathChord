@@ -39,7 +39,9 @@ use test_path::{TestPath, admit_duplex_pair, attachment, run_egress_session};
 mod flow_diagnostics;
 mod stream_lifetime;
 use flow_diagnostics::{FlowDiagnostics, ReaderWait};
+mod suspension;
 mod udp_associations;
+pub use suspension::{SESSION_SUSPEND_GRACE, SuspensionStats};
 
 use path_io::{
     PathEvent, PathIo, PathRecords, PathWrite, PathWriteProgress, RecordEmission, StreamEmission,
@@ -158,6 +160,7 @@ impl IngressUdpHandle {
         let (reply, result) = oneshot::channel();
         self.commands
             .send(IngressCommand::SendUdp {
+                queued: Instant::now(),
                 association_id: self.association_id,
                 payload,
                 reply,
@@ -361,6 +364,7 @@ pub struct StreamSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSnapshot {
+    pub suspension: SuspensionStats,
     pub session_id: SessionId,
     pub path_id: PathId,
     /// Authenticated Paths, including those finishing existing work while draining.
@@ -407,6 +411,7 @@ impl SessionSnapshot {
             path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
             path_lifecycles: BTreeMap::new(),
             state: pathchord_core::SessionState::Active,
+            suspension: SuspensionStats::default(),
             created_at_ms: None,
             last_change_at_ms: None,
             degraded_paths: 0,
@@ -633,13 +638,39 @@ impl IngressSessionHandle {
             ErasedAdmittedPath::from_tls(Box::new(io), admission, None, Vec::new()),
             diagnostics,
             observer,
+            None,
         )
+    }
+
+    pub fn start_tls_with_recovery(
+        io: tokio_rustls::client::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        diagnostics: Option<SessionDiagnostics>,
+        observer: Option<Box<dyn Fn() + Send + Sync>>,
+        can_recover: Arc<dyn Fn() -> bool + Send + Sync>,
+        retire: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<Self, SessionRuntimeError> {
+        let owner = suspension::ClientInventory::new(can_recover, retire);
+        Self::start_inner(
+            ErasedAdmittedPath::from_tls(Box::new(io), admission, None, Vec::new()),
+            diagnostics,
+            observer,
+            Some(owner),
+        )
+    }
+
+    pub async fn reject_recovery(&self, trust_failure: bool) {
+        let _ = self
+            .commands
+            .send(IngressCommand::RejectRecovery(trust_failure))
+            .await;
     }
 
     fn start_inner(
         path: ErasedAdmittedPath,
         diagnostics: Option<SessionDiagnostics>,
         observer: Option<Box<dyn Fn() + Send + Sync>>,
+        inventory: Option<suspension::ClientInventory>,
     ) -> Result<Self, SessionRuntimeError> {
         let ErasedAdmittedPath {
             session_id,
@@ -672,6 +703,7 @@ impl IngressSessionHandle {
             },
         )?;
         actor.admission_observer = observer;
+        actor.suspension.client = inventory;
         actor.publish_snapshot(false);
         let attached_paths = actor.attached_paths.subscribe();
         let task = tokio::spawn(actor.run());
@@ -878,6 +910,22 @@ impl IngressSessionHandle {
         enqueue_path(&self.commands, path, observation).await
     }
 
+    /// Recheck ticket and authorization at the serialized commit point.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_checked_tls_path(
+        &self,
+        io: tokio_rustls::client::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        observation: MultipathPathObservation,
+        attribution: Option<PathAttribution>,
+        guard: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), SessionRuntimeError> {
+        let mut path =
+            ErasedAdmittedPath::from_tls(Box::new(io), admission, attribution, Vec::new());
+        path.commit_guard = Some(Box::new(guard));
+        enqueue_path(&self.commands, path, observation).await
+    }
+
     pub async fn drain_path(&self, path_id: PathId) -> Result<(), SessionRuntimeError> {
         send_path_command(&self.commands, path_id, false).await
     }
@@ -950,6 +998,10 @@ impl IngressSessionHandle {
     }
 
     #[must_use]
+    pub fn suspension_stats(&self) -> SuspensionStats {
+        self.snapshots.borrow().suspension
+    }
+
     pub fn snapshot(&self) -> SessionSnapshot {
         self.snapshots.borrow().clone()
     }
@@ -1067,6 +1119,24 @@ impl EgressSessionController {
     ) -> Result<(), SessionRuntimeError> {
         let path =
             ErasedAdmittedPath::from_egress_tls(io, admission, attribution, confirmation, tickets);
+        enqueue_path(&self.commands, path, observation).await
+    }
+
+    /// Recheck ticket and authorization at the serialized commit point.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_checked_tls_path(
+        &self,
+        io: tokio_rustls::server::TlsStream<BoxedSessionStream>,
+        admission: TlsPathAdmission,
+        confirmation: Vec<u8>,
+        tickets: Arc<crate::SessionTicketStore>,
+        observation: MultipathPathObservation,
+        attribution: Option<PathAttribution>,
+        guard: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(), SessionRuntimeError> {
+        let mut path =
+            ErasedAdmittedPath::from_egress_tls(io, admission, attribution, confirmation, tickets);
+        path.commit_guard = Some(Box::new(guard));
         enqueue_path(&self.commands, path, observation).await
     }
 
@@ -1275,6 +1345,7 @@ struct SessionActorInit {
 }
 
 enum IngressCommand {
+    RejectRecovery(bool),
     RequestTickets,
     JoinRetries(oneshot::Sender<Vec<Message>>),
     OpenTcp {
@@ -1292,6 +1363,7 @@ enum IngressCommand {
         reply: oneshot::Sender<Result<u64, OpenUdpError>>,
     },
     SendUdp {
+        queued: Instant,
         association_id: u64,
         payload: Vec<u8>,
         reply: oneshot::Sender<Result<(), OpenUdpError>>,
@@ -1337,6 +1409,7 @@ pub struct TlsPathAdmission {
 }
 
 struct ErasedAdmittedPath {
+    commit_guard: Option<Box<dyn Fn() -> bool + Send>>,
     attribution: Option<PathAttribution>,
     capabilities: u64,
     replication_budget_bytes_per_second: u64,
@@ -1355,6 +1428,7 @@ impl ErasedAdmittedPath {
     ) -> Self {
         Self {
             attribution,
+            commit_guard: None,
             capabilities: admission.capabilities,
             replication_budget_bytes_per_second: admission.replication_budget_bytes_per_second,
             session_id: admission.session_id,
@@ -1813,6 +1887,7 @@ impl Drop for SessionTicketRegistration {
 }
 
 struct SessionActor {
+    suspension: suspension::Suspension,
     ticket_registration: Option<SessionTicketRegistration>,
     admission_observer: Option<Box<dyn Fn() + Send + Sync>>,
     attached_paths: watch::Sender<BTreeSet<PathId>>,
@@ -1978,6 +2053,7 @@ impl SessionActor {
             status_provider.unwrap_or_else(|| Arc::new(StaticEgressStatusProvider(egress_status)));
         Ok(Self {
             ticket_registration: None,
+            suspension: suspension::Suspension::default(),
             admission_observer: None,
             diagnostics,
             control_acked: 0,
@@ -2107,6 +2183,18 @@ impl SessionActor {
             result = self.run_loop() => result,
         };
         self.ticket_registration.take();
+        self.suspension.client.take();
+        if self.suspension.active() {
+            let reason = match &result {
+                _ if self.authorization_close.is_some() => "authorization",
+                Err(SessionRuntimeError::SessionTrustFailure) => "trust_failure",
+                Err(SessionRuntimeError::WireBudgetExhausted) => "resource_limit",
+                Err(_) => "failed",
+                Ok(()) => "closed",
+            };
+            self.suspension.finish(reason);
+            self.multipath.retire_suspended()?;
+        }
         if matches!(result, Err(SessionRuntimeError::SessionTrustFailure)) {
             self.trust_failure = true;
         }
@@ -2161,8 +2249,9 @@ impl SessionActor {
         // timers, so queued acknowledgements can suppress needless retries.
         let mut reader_events = Vec::with_capacity(MAX_READER_EVENTS_PER_TURN);
         loop {
+            self.check_suspension()?;
             tokio::select! {
-                _ = tokio::task::yield_now(), if !self.writer_backpressured && !self.is_closing() && self.business_ready() => {},
+                _ = tokio::task::yield_now(), if !self.suspension.active() && !self.writer_backpressured && !self.is_closing() && self.business_ready() => {},
                 () = self.writer_available.notified(), if self.writer_backpressured => self.writer_backpressured = false,
                 () = self.udp.drain_notification(), if self.udp.has_pending_drains() => {},
                 command = receive_command(&mut self.commands) => {
@@ -2220,7 +2309,12 @@ impl SessionActor {
                             PathEvent::Failed { path_id, error } => {
                                 if self.remote_closing { return Ok(()); }
                                 self.log_path_error(path_id, "read", &error);
-                                let reason = if matches!(&error, SessionRuntimeError::Io(_)) { PathTerminationReason::ReadError } else { PathTerminationReason::ProtocolError };
+                                let reason = match &error {
+                                    SessionRuntimeError::Io(io) |
+                                    SessionRuntimeError::Tls(crate::TlsRecordStreamError::Io(io))
+                                        if io.kind() != std::io::ErrorKind::InvalidData => PathTerminationReason::ReadError,
+                                    _ => PathTerminationReason::ProtocolError,
+                                };
                                 if self.retire_path(path_id, false, reason, None).await? {
                                     return Err(error);
                                 }
@@ -2271,7 +2365,8 @@ impl SessionActor {
                     self.handle_runtime_error(error, None).await?;
                 }
             }
-            if self.released_session_credit
+            if !self.suspension.active()
+                && self.released_session_credit
                 && let Some(id) = self.streams.keys().next().copied()
                 && let Err(error) = self.send_window(id).await
             {
@@ -2332,12 +2427,15 @@ impl SessionActor {
         command: IngressCommand,
     ) -> Result<bool, SessionRuntimeError> {
         match command {
+            IngressCommand::RejectRecovery(true) => Err(SessionRuntimeError::SessionTrustFailure),
+            IngressCommand::RejectRecovery(false) => Ok(self.suspension.active()),
+            IngressCommand::Shutdown if self.suspension.active() => Ok(true),
             IngressCommand::JoinRetries(reply) => {
                 let _ = reply.send(self.join_retries());
                 Ok(false)
             }
             IngressCommand::RequestTickets => {
-                if !self.is_closing() {
+                if !self.is_closing() && !self.suspension.active() {
                     self.send_message(Message::TicketRefill).await?;
                 }
                 Ok(false)
@@ -2353,11 +2451,15 @@ impl SessionActor {
                 .await?;
                 Ok(false)
             }
-            IngressCommand::OpenTcp { reply, .. } if self.is_closing() => {
+            IngressCommand::OpenTcp { reply, .. }
+                if self.is_closing() || self.suspension.active() =>
+            {
                 let _ = reply.send(Err(OpenStreamError::SessionClosed));
                 Ok(false)
             }
-            IngressCommand::OpenUdp { reply, .. } if self.is_closing() => {
+            IngressCommand::OpenUdp { reply, .. }
+                if self.is_closing() || self.suspension.active() =>
+            {
                 let _ = reply.send(Err(OpenUdpError::SessionClosed));
                 Ok(false)
             }
@@ -2385,11 +2487,16 @@ impl SessionActor {
                 Ok(false)
             }
             IngressCommand::SendUdp {
+                queued,
                 association_id,
                 payload,
                 reply,
             } => {
-                self.send_ingress_datagram(association_id, payload, reply)?;
+                if self.suspension.drop_datagram(queued) {
+                    let _ = reply.send(Ok(()));
+                } else {
+                    self.send_ingress_datagram(association_id, payload, reply)?;
+                }
                 Ok(false)
             }
             IngressCommand::CloseUdp {
@@ -2694,6 +2801,13 @@ impl SessionActor {
             self.receive_limits.max_session_buffering(),
         )
         .map_err(|_| SessionRuntimeError::InvalidRuntimeLimit)?;
+        // Recheck after any synchronous authorization read and before publication.
+        if self.retired_path_states.contains_key(&path.path_id)
+            || path.commit_guard.as_ref().is_some_and(|guard| !guard())
+            || self.suspension.expired(Instant::now())
+        {
+            return Err(SessionRuntimeError::PathClosed);
+        }
         self.paths_changed = true;
         self.multipath.add_path_via(
             path.path_id,
@@ -2720,6 +2834,7 @@ impl SessionActor {
         health.incremental_capacity_bps = observation.incremental_capacity_bps;
         health.scheduling_overhead_bps = observation.scheduling_overhead_bps;
         self.path_health.insert(path_id, health);
+        self.suspension.finish("resumed");
         self.attached_paths.send_modify(|paths| {
             paths.insert(path_id);
         });
@@ -2827,6 +2942,7 @@ impl SessionActor {
             .get()
             .copied()
             .unwrap_or((reason, write_elapsed_ms));
+        let planned = self.closing_paths.contains_key(&path_id);
         if let Some(closing) = self.closing_paths.remove(&path_id) {
             let written = matches!(
                 reason,
@@ -2844,7 +2960,21 @@ impl SessionActor {
                 Err(SessionRuntimeError::PathClosed)
             });
         }
-        let outcome = if drained {
+        let suspend = !planned && !drained && self.can_suspend(reason);
+        let outcome = if suspend {
+            self.multipath.suspend_on_loss(path_id)?;
+            self.suspension.begin(Instant::now());
+            self.suspension.stats.udp_drops = self
+                .suspension
+                .stats
+                .udp_drops
+                .saturating_add(self.udp.discard_datagrams());
+            crate::PathFailureOutcome {
+                session_closed: false,
+                remaining_ready_paths: 0,
+                retransmissions: Vec::new(),
+            }
+        } else if drained {
             self.multipath.mark_path_closed(path_id)?
         } else {
             self.multipath.mark_path_failed(path_id)?
@@ -2868,7 +2998,7 @@ impl SessionActor {
                 self.retired_path_states.remove(&oldest);
             }
         }
-        if !outcome.session_closed {
+        if !outcome.session_closed && !suspend {
             self.cancel_unroutable_flows().await?;
             let retained: Vec<_> = self
                 .streams
@@ -3024,6 +3154,7 @@ impl SessionActor {
         let mut due = Vec::new();
         let mut exhausted = Vec::new();
         let multiple_paths = self.path_io.len() > 1;
+        let mut recovery = self.suspension.retry_batch();
         for (stream_id, stream) in &mut self.streams {
             // The deadline belongs to the oldest unresolved gap. Neither
             // local queue pressure nor speculative ACK hints can renew it.
@@ -3031,6 +3162,9 @@ impl SessionActor {
                 && now.duration_since(stream.ack_progress_at) >= STREAM_ACK_TIMEOUT
             {
                 exhausted.push((*stream_id, offset));
+                continue;
+            }
+            if self.suspension.active() {
                 continue;
             }
             let floor_ms = stream.ack_delay.floor_ms(now);
@@ -3054,6 +3188,7 @@ impl SessionActor {
                 )?;
                 if now.duration_since(retained.last_sent_at)
                     >= data_retry_delay(timeout_ms.max(floor_ms), retained.attempts, *offset)
+                    && recovery.admit(retained.last_sent_at)
                 {
                     due.push((
                         *stream_id,
@@ -4748,11 +4883,17 @@ impl SessionActor {
     }
 
     async fn retry_session_controls(&mut self) -> Result<(), SessionRuntimeError> {
+        if self.suspension.active() {
+            return Ok(());
+        }
         self.cancel_unroutable_flows().await?;
         let now = Instant::now();
         let mut retry = Vec::new();
+        let mut recovery = self.suspension.retry_batch();
         for (_, pending) in self.session_control_sender.pending_mut() {
-            if now.duration_since(pending.last_sent_at) >= MIN_RETRANSMISSION_TIMEOUT {
+            if now.duration_since(pending.last_sent_at) >= MIN_RETRANSMISSION_TIMEOUT
+                && recovery.admit(pending.last_sent_at)
+            {
                 pending.last_sent_at = now;
                 pending.retry_round = pending.retry_round.wrapping_add(1);
                 self.control_retransmissions = self.control_retransmissions.saturating_add(1);
@@ -4925,7 +5066,7 @@ impl SessionActor {
         !self.ready_business().is_empty()
     }
     async fn flush_business(&mut self) -> Result<(), SessionRuntimeError> {
-        if self.is_closing() {
+        if self.is_closing() || self.suspension.active() {
             return Ok(());
         }
         for _ in 0..8 {
@@ -5988,6 +6129,7 @@ impl SessionActor {
     }
 
     fn update_summary(&self, target: &mut SessionSnapshot, closed: bool) {
+        target.suspension = self.suspension.snapshot();
         target.active_streams = self.streams.len();
         target.active_udp_associations = self.udp.active_count(&self.role);
         target.pending_session_controls = self.session_control_sender.pending_len();
@@ -6931,6 +7073,7 @@ mod tests {
                 path_states: BTreeMap::from([(path_id, pathchord_core::PathState::Active)]),
                 path_lifecycles: BTreeMap::new(),
                 state: pathchord_core::SessionState::Active,
+                suspension: SuspensionStats::default(),
                 created_at_ms: None,
                 last_change_at_ms: None,
                 degraded_paths: 0,
@@ -9772,6 +9915,7 @@ mod tests {
                 path_states: BTreeMap::from([(path, pathchord_core::PathState::Active)]),
                 path_lifecycles: BTreeMap::new(),
                 state: pathchord_core::SessionState::Active,
+                suspension: SuspensionStats::default(),
                 created_at_ms: None,
                 last_change_at_ms: None,
                 degraded_paths: 0,

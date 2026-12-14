@@ -66,6 +66,8 @@ pub struct PathReady {
 
 pub const CAPABILITY_TCP_STREAM: u64 = 1;
 pub const CAPABILITY_UDP_SESSION: u64 = 1 << 1;
+/// Optional v2 session-suspend/1. Bit 3 belongs to independent Path usage negotiation.
+pub const CAPABILITY_SESSION_SUSPEND: u64 = 1 << 2;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrafficClassConfig {

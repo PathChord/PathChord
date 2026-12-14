@@ -606,6 +606,18 @@ impl MultipathSession {
         Ok(outcome)
     }
 
+    /// Only the actor may enter this state after checking negotiation and resources.
+    pub(crate) fn suspend_on_loss(&mut self, id: PathId) -> Result<(), MultipathError> {
+        self.transition_path_terminal(id, PathState::Failed)?;
+        self.lifecycle.transition_session(SessionState::Suspended)?;
+        Ok(())
+    }
+
+    pub(crate) fn retire_suspended(&mut self) -> Result<(), MultipathError> {
+        self.lifecycle.transition_session(SessionState::Closed)?;
+        Ok(())
+    }
+
     pub fn mark_path_failed(
         &mut self,
         path_id: PathId,

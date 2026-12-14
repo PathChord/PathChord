@@ -36,15 +36,17 @@ pub use runtime::{
     EgressSessionHandle, EgressStatusConfig, EgressStatusObservation, EgressStatusProvider,
     EgressStatusSample, EgressStreamFactory, EgressStreamOpenError, IngressSessionHandle,
     IngressUdpHandle, OpenStreamError, OpenUdpError, PathExclusionReason, PathQualitySnapshot,
-    SessionAdmissionSummary, SessionDiagnostics, SessionRuntimeError, SessionSnapshot,
-    SessionStream, StreamSnapshot, TlsPathAdmission,
+    SESSION_SUSPEND_GRACE, SessionAdmissionSummary, SessionDiagnostics, SessionRuntimeError,
+    SessionSnapshot, SessionStream, StreamSnapshot, SuspensionStats, TlsPathAdmission,
 };
 pub use tls_admission::TlsAttach;
 pub use tls_profile::{
     PathTlsCredentials, PathTlsMode, PathTlsPins, accept_path_tls, connect_path_tls,
 };
 pub use tls_records::{TlsRecordStream, TlsRecordStreamError};
-pub use tls_tickets::{MAX_TICKETS_PER_SESSION, SessionTicketStore};
+pub use tls_tickets::{
+    ClientTicketStore, MAX_TICKETS_PER_SESSION, SessionTicketStore, TicketClaim,
+};
 pub use udp::{
     BoxedUdpTargetSocket, SessionUdpError, SessionUdpHandle, UdpAssociationRuntime,
     UdpAssociationSnapshot, UdpRuntimeError, UdpTargetError, UdpTargetFactory, UdpTargetSocket,

@@ -232,6 +232,23 @@ impl UdpAssociations {
         }
     }
 
+    pub(super) fn has_work(&self) -> bool {
+        !self.active.is_empty() || !self.opening.is_empty() || !self.workers.is_empty()
+    }
+
+    pub(super) fn discard_datagrams(&mut self) -> u64 {
+        let mut dropped = 0;
+        for (_, queue) in self.outbound.drain() {
+            for item in queue {
+                dropped += 1;
+                if let Some(reply) = item.reply {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+        }
+        dropped
+    }
+
     pub(super) fn fail_pending_writes(&mut self) {
         self.outbound.clear();
         for (_, waiters) in self.closing.drain() {
@@ -606,6 +623,9 @@ impl SessionActor {
                 self.send_udp_message(id, message).await
             }
             UdpTargetOutcome::Datagram(datagram, permit) => {
+                if self.suspension.drop_datagram(event.queued) {
+                    return Ok(());
+                }
                 let queue = self.udp.outbound.entry(id).or_default();
                 if queue.len() < STREAM_COMMAND_QUEUE_CAPACITY {
                     queue.push_back(PendingUdpSend {

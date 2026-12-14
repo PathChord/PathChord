@@ -13,7 +13,7 @@ use rustls::{
 };
 use x509_parser::time::ASN1Time;
 
-use crate::SessionTicketStore;
+use crate::tls_tickets::{ClientTicketStore, SessionTicketStore};
 
 const ML_DSA_65: &str = "2.16.840.1.101.3.4.3.18";
 const PUBLIC_KEY_LEN: usize = 1952;
@@ -308,6 +308,15 @@ impl PathTlsCredentials {
         pins: Arc<PathTlsPins>,
         prefer_chacha: bool,
     ) -> Result<ClientConfig, Error> {
+        self.client_config_with_tickets(pins, prefer_chacha)
+            .map(|(config, _)| config)
+    }
+
+    pub fn client_config_with_tickets(
+        &self,
+        pins: Arc<PathTlsPins>,
+        prefer_chacha: bool,
+    ) -> Result<(ClientConfig, Arc<ClientTicketStore>), Error> {
         Self::public_key(&self.certificate)?;
         let mut config = ClientConfig::builder_with_provider(provider_with_suites(prefer_chacha))
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -315,9 +324,10 @@ impl PathTlsCredentials {
             .with_custom_certificate_verifier(pins)
             .with_client_auth_cert(vec![self.certificate.clone()], self.private_key.clone_key())?;
         config.enable_sni = false;
-        config.resumption = Resumption::in_memory_sessions(1);
+        let tickets = Arc::new(ClientTicketStore::default());
+        config.resumption = Resumption::store(tickets.clone());
         config.alpn_protocols = vec![PathTlsMode::Bootstrap.alpn().to_vec()];
-        Ok(config)
+        Ok((config, tickets))
     }
 
     pub fn server_config(
@@ -473,6 +483,72 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn recovery_claims_do_not_extend_ticket_lifetime_or_survive_retirement() {
+        use pathchord_core::SessionId;
+        use tokio::time::{Duration, advance};
+
+        let ingress = identity();
+        let egress = identity();
+        let (config, tickets) = ingress
+            .client_config_with_tickets(pins(&egress), false)
+            .unwrap();
+        let server_tickets = Arc::new(SessionTicketStore::new(1));
+        let mut server = ServerConnection::new(Arc::new(
+            egress
+                .server_config(
+                    pins(&ingress),
+                    server_tickets.clone(),
+                    false,
+                    PathTlsMode::Bootstrap,
+                )
+                .unwrap(),
+        ))
+        .unwrap();
+        let name = ServerName::try_from("pathchord.invalid").unwrap();
+        let mut client = ClientConnection::new(Arc::new(config.clone()), name.clone()).unwrap();
+        server.enable_tls13_ticket_refill().unwrap();
+        exchange(&mut client, &mut server).unwrap();
+        let session = SessionId::new(1);
+        assert!(server_tickets.open_session(session));
+        server.set_resumption_data(&session.to_be_bytes());
+        assert!(server.issue_tls13_ticket().unwrap());
+        exchange(&mut client, &mut server).unwrap();
+        assert!(tickets.has_ticket());
+        advance(Duration::from_secs(104)).await;
+        assert!(!tickets.needs_refill());
+        advance(Duration::from_secs(1)).await;
+        assert!(tickets.needs_refill());
+        assert!(!tickets.needs_refill());
+        let take = || {
+            let (mut join, claim) = tickets.track_join(&config);
+            join.alpn_protocols = vec![PathTlsMode::Join.alpn().to_vec()];
+            let _ = ClientConnection::new(Arc::new(join), name.clone()).unwrap();
+            assert!(claim.valid());
+            assert!(!tickets.has_ticket());
+            assert!(tickets.can_recover());
+            claim
+        };
+        let first = take();
+        advance(Duration::from_secs(5)).await;
+        assert!(tickets.needs_refill());
+        advance(Duration::from_secs(10)).await;
+        assert!(!first.valid());
+        assert!(!tickets.can_recover());
+        assert!(!server_tickets.has_ticket(session));
+
+        assert!(server.issue_tls13_ticket().unwrap());
+        exchange(&mut client, &mut server).unwrap();
+        assert!(!tickets.needs_refill());
+        let last = take();
+        tickets.retire();
+        assert!(!last.valid());
+        assert!(server.issue_tls13_ticket().unwrap());
+        exchange(&mut client, &mut server).unwrap();
+        assert!(!tickets.can_recover());
+        assert!(!tickets.needs_refill());
+    }
+
     #[tokio::test]
     async fn authenticates_and_resumes_with_each_v2_cipher() {
         use crate::{
@@ -508,7 +584,9 @@ mod tests {
             (false, CipherSuite::TLS13_AES_128_GCM_SHA256),
             (true, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256),
         ] {
-            let config = ingress.client_config(pins(&egress), prefer_chacha).unwrap();
+            let (config, client_tickets) = ingress
+                .client_config_with_tickets(pins(&egress), prefer_chacha)
+                .unwrap();
             let tickets = Arc::new(SessionTicketStore::new(1));
             let session = SessionId::new(7);
             let server_config = |mode| {
@@ -616,22 +694,29 @@ mod tests {
             .unwrap();
             let egress_owner = egress_handle.controller();
 
+            let (client_join, client_claim) = client_tickets.track_join(&config);
+            let (server_join, server_claim) = tickets.track_join(&join);
+            assert!(!server_claim.valid());
+            assert!(!client_claim.valid());
+
             let (left, right) = duplex(64 * 1024);
             let (client, server) = tokio::join!(
                 connect_path_tls(
                     Box::new(left) as BoxedSessionStream,
-                    &config,
+                    &client_join,
                     PathTlsMode::Join
                 ),
                 accept_path_tls(
                     Box::new(right) as BoxedSessionStream,
                     Arc::clone(&bootstrap),
-                    Arc::clone(&join)
+                    server_join
                 ),
             );
             let client = client.unwrap();
             let (mode, server) = server.unwrap();
             assert_eq!(mode, PathTlsMode::Join);
+            assert!(client_claim.valid());
+            assert!(server_claim.valid());
             let joined_export = client
                 .get_ref()
                 .1
@@ -692,6 +777,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            drop(client_claim);
+            drop(server_claim);
             let target = TargetEndpoint {
                 hostname: b"test.invalid".to_vec(),
                 port: 80,
@@ -720,6 +807,8 @@ mod tests {
                 )
                 .unwrap();
             }
+            assert!(!client_tickets.has_ticket());
+            assert!(!client_tickets.can_recover());
             ingress_handle.request_tls_tickets();
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 loop {

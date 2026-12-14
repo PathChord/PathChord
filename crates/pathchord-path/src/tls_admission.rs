@@ -258,3 +258,131 @@ impl TlsAttach {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pathchord_core::{CAPABILITY_SESSION_SUSPEND, CAPABILITY_TCP_STREAM, PathReady};
+    use tokio::io::duplex;
+
+    fn request(capabilities: u64) -> TlsAttach {
+        TlsAttach {
+            ingress_id: b"client".to_vec(),
+            egress_id: b"exit".to_vec(),
+            session_id: SessionId::new(1),
+            path_id: PathId::new(2),
+            capabilities,
+            replication_budget_bytes_per_second: 0,
+        }
+    }
+
+    fn admission(capabilities: u64) -> TlsPathAdmission {
+        TlsPathAdmission {
+            session_id: SessionId::new(1),
+            path_id: PathId::new(2),
+            ready: PathReady {
+                max_frame_payload: 1024,
+                max_control_payload: 512,
+                max_session_buffering: 4096,
+            },
+            capabilities,
+            replication_budget_bytes_per_second: 0,
+            limits: ProtocolLimits::default(),
+            next_frame_seq: 2,
+        }
+    }
+
+    #[test]
+    fn session_suspend_1_vectors_are_version_scoped() {
+        let limits = ProtocolLimits::default();
+        let supported = CAPABILITY_TCP_STREAM | CAPABILITY_SESSION_SUSPEND;
+        let hello = Message::PathHello(PathHello {
+            version: WIRE_PROFILE_V2_VERSION,
+            capabilities: supported,
+            path_id: PathId::new(2),
+            transport_metadata: vec![],
+        });
+        let mut bytes = [2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0];
+        assert_eq!(hello.encode(limits).unwrap(), bytes);
+        assert_eq!(
+            Message::decode(FrameType::PathHello, &bytes, limits).unwrap(),
+            hello
+        );
+        // The same bit in the retired v1 traffic-class registry must never
+        // authorize a zero-Path recovery on a v2 connection.
+        bytes[0] = 1;
+        assert!(Message::decode(FrameType::PathHello, &bytes, limits).is_err());
+
+        let ready = Message::PathReadyCapabilities(PathReadyCapabilities {
+            limits: admission(supported).ready,
+            capabilities: supported,
+        });
+        let bytes = [0x44, 0x00, 0x42, 0x00, 0x50, 0x00, 0x05];
+        assert_eq!(ready.encode(limits).unwrap(), bytes);
+        assert_eq!(
+            Message::decode(FrameType::PathReadyCapabilities, &bytes, limits).unwrap(),
+            ready
+        );
+    }
+
+    #[tokio::test]
+    async fn only_mutual_support_enables_session_suspension() {
+        let limits = ProtocolLimits::default();
+        let base = CAPABILITY_TCP_STREAM;
+        let both = base | CAPABILITY_SESSION_SUSPEND;
+        for (offer, support, expected) in [
+            (base, base, base),
+            (base, both, base),
+            (both, base, base),
+            (both, both, both),
+            (base | 8, both | 8, base),
+            (both | (1 << 40), both, both),
+        ] {
+            let (left, right) = duplex(4096);
+            let mut client = TlsRecordStream::new(left, limits);
+            let mut server = TlsRecordStream::new(right, limits);
+            let attach = request(offer);
+            attach.send(&mut client, limits).await.unwrap();
+            let received = TlsAttach::receive(&mut server, limits, None).await.unwrap();
+            let negotiated = received.capabilities & support;
+            assert_eq!(negotiated, expected);
+            received
+                .send_ready(&mut server, &admission(negotiated), 1)
+                .await
+                .unwrap();
+            let PathAdmissionOutcome::Ready(ready) = attach
+                .receive_ready(&mut client, limits, base, 2)
+                .await
+                .unwrap()
+            else {
+                panic!("optional capability caused a rejection")
+            };
+            assert_eq!(ready.capabilities, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn unsolicited_suspension_and_wrong_ticket_binding_fail_admission() {
+        let limits = ProtocolLimits::default();
+        let (left, right) = duplex(4096);
+        let mut client = TlsRecordStream::new(left, limits);
+        let mut server = TlsRecordStream::new(right, limits);
+        let attach = request(CAPABILITY_TCP_STREAM);
+        attach.send(&mut client, limits).await.unwrap();
+        assert!(matches!(
+            TlsAttach::receive(&mut server, limits, Some(SessionId::new(9))).await,
+            Err(PathAdmissionError::WrongPathIdentity)
+        ));
+        let unsupported = admission(CAPABILITY_TCP_STREAM | CAPABILITY_SESSION_SUSPEND);
+        attach
+            .send_ready(&mut server, &unsupported, 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            attach
+                .receive_ready(&mut client, limits, CAPABILITY_TCP_STREAM, 2)
+                .await,
+            Err(PathAdmissionError::InvalidCapabilities)
+        ));
+    }
+}
