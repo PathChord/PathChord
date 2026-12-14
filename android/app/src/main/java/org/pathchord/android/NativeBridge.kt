@@ -10,10 +10,14 @@ internal object NativeBridge {
     }
 
     external fun version(): Int
-    external fun preflight(root: String): Boolean
+    external fun generateIdentity(): ByteArray
+    external fun fingerprint(identity: ByteArray): String
+    external fun validateProfile(yaml: ByteArray): Boolean
+    external fun requiresIdentity(yaml: ByteArray): Boolean
+    external fun manage(request: String): String
 
     // The descriptor is borrowed for this call only. Rust owns its duplicate.
-    external fun start(root: String, fd: Int, service: Any, roots: Array<ByteArray>): Boolean
+    external fun start(root: String, fd: Int, service: Any, roots: Array<ByteArray>, yaml: ByteArray, identity: ByteArray): Boolean
     external fun stop()
     external fun running(): Boolean
 }

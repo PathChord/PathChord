@@ -51,11 +51,11 @@ class VpnSmokeTest {
                 example.replace("type: tun", "type: mixed")
             )) {
                 config.writeText(invalid)
-                assertFalse(NativeBridge.preflight(root.path))
+                assertFalse(NativeBridge.validateProfile(config.readBytes()))
             }
             config.writeText(example)
-            assertTrue(NativeBridge.preflight(root.path))
-            assertFalse(NativeBridge.start(root.path, -1, app, systemTrustRoots()))
+            assertTrue(NativeBridge.validateProfile(config.readBytes()))
+            assertFalse(NativeBridge.start(root.path, -1, app, systemTrustRoots(),config.readBytes(),byteArrayOf()))
             assertFalse(NativeBridge.running())
         } finally {
             root.deleteRecursively()
@@ -72,7 +72,7 @@ class VpnSmokeTest {
             ready.delete()
             stop.delete()
             try {
-                assertTrue(File(app.noBackupFilesDir, "config/ingress.yaml").isFile)
+                assertNotNull(ProfileStore(app).active())
                 assertNull(VpnService.prepare(app))
                 app.startForegroundService(Intent(app, IngressVpnService::class.java)
                     .setAction(IngressVpnService.START))

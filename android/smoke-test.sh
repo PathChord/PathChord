@@ -15,11 +15,14 @@ run_case() {
     adb -s "$serial" shell appops set "$package" ACTIVATE_VPN "$1"
     local output
     output=$(adb -s "$serial" shell am instrument -w -e class \
-        "org.pathchord.android.VpnSmokeTest#$2" \
+        "org.pathchord.android.$2" \
         "$package.test/androidx.test.runner.AndroidJUnitRunner")
     printf '%s\n' "$output"
-    grep -q 'OK (1 test)' <<<"$output"
+    grep -Eq 'OK \([1-9][0-9]* tests?\)' <<<"$output"
 }
 trap 'adb -s "$serial" shell appops set "$package" ACTIVATE_VPN default' EXIT
-run_case deny denied
-run_case allow lifecycle
+run_case deny 'VpnSmokeTest#denied'
+run_case allow 'VpnSmokeTest#lifecycle'
+run_case allow ProfileStoreTest
+run_case allow ClientUiTest
+run_case allow DeploymentTest

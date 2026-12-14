@@ -2,6 +2,8 @@
 #![cfg(any(target_os = "android", target_os = "linux"))]
 
 mod device;
+mod management;
+mod profile;
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -17,8 +19,11 @@ use jni::{
     sys::jint,
 };
 use pathchord_ingress::IngressPlatformFactories;
-use pathchord_ingress_service::{preflight_embedded, run_embedded};
+use pathchord_ingress_service::{
+    AndroidProfile, EmbeddedManagement, embedded_management, run_embedded_managed,
+};
 use tokio::sync::oneshot;
+use zeroize::Zeroizing;
 
 #[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
 const _: NativeMethod = native_method! {
@@ -28,12 +33,7 @@ const _: NativeMethod = native_method! {
 #[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
 const _: NativeMethod = native_method! {
     java_type = "org.pathchord.android.NativeBridge",
-    extern fn preflight(root: JString) -> jboolean,
-};
-#[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
-const _: NativeMethod = native_method! {
-    java_type = "org.pathchord.android.NativeBridge",
-    extern fn start(root: JString, fd: jint, service: JObject, roots: jbyte[][]) -> jboolean,
+    extern fn start(root: JString, fd: jint, service: JObject, roots: jbyte[][], yaml: jbyte[], identity: jbyte[]) -> jboolean,
 };
 #[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
 const _: NativeMethod = native_method! {
@@ -48,17 +48,6 @@ const _: NativeMethod = native_method! {
 
 fn version(_: &mut Env, _: JObject) -> Result<jint> {
     Ok(1)
-}
-
-fn preflight(env: &mut Env, _: JObject, root: JString) -> Result<bool> {
-    let config = PathBuf::from(root.try_to_string(env)?).join("config/ingress.yaml");
-    Ok(tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .is_ok_and(|rt| {
-            rt.block_on(preflight_embedded(config))
-                .is_ok_and(|c| device::compatible(&c))
-        }))
 }
 
 // The JVM retains ownership of its descriptor. Duplicate atomically, even if
@@ -76,6 +65,7 @@ fn duplicate(fd: i32) -> std::io::Result<OwnedFd> {
 }
 
 struct Owner {
+    management: EmbeddedManagement,
     stop: oneshot::Sender<()>,
     worker: JoinHandle<()>,
 }
@@ -91,6 +81,7 @@ impl Owner {
 // racing JNI callers cannot replace a still-running reactor or its protector.
 static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
 
+#[allow(clippy::too_many_arguments)]
 fn start(
     env: &mut Env,
     _: JObject,
@@ -98,6 +89,8 @@ fn start(
     fd: jint,
     service: JObject,
     roots: JObjectArray<JByteArray>,
+    yaml: JByteArray,
+    identity: JByteArray,
 ) -> Result<bool> {
     let mut owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
     if owner.as_ref().is_some_and(|o| !o.worker.is_finished()) {
@@ -110,6 +103,18 @@ fn start(
     let Ok(fd) = duplicate(fd) else {
         return Ok(false);
     };
+    let yaml = Zeroizing::new(env.convert_byte_array(yaml)?);
+    let identity = Zeroizing::new(env.convert_byte_array(identity)?);
+    let identity = if identity.is_empty() {
+        None
+    } else {
+        let Some(key) = profile::parse_identity(&identity) else {
+            return Ok(false);
+        };
+        Some(key)
+    };
+    let profile = AndroidProfile { yaml, identity };
+    let (management, control) = embedded_management();
     let vm = env.get_java_vm()?;
     let service = env.new_global_ref(service)?;
     let mut certificates = Vec::new();
@@ -151,12 +156,14 @@ fn start(
             };
             let (ready, readiness) = oneshot::channel();
             runtime.block_on(async {
-                let run = run_embedded(
+                let run = run_embedded_managed(
                     root.join("config/ingress.yaml"),
                     root.join("private"),
                     factories,
                     ready,
                     stopped,
+                    control,
+                    profile,
                 );
                 tokio::pin!(run);
                 tokio::select! {
@@ -170,7 +177,11 @@ fn start(
             });
         });
     let Ok(worker) = worker else { return Ok(false) };
-    let current = Owner { stop, worker };
+    let current = Owner {
+        stop,
+        worker,
+        management,
+    };
     if status.recv().is_err() {
         current.shutdown();
         return Ok(false);

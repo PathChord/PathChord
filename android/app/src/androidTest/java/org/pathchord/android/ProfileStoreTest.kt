@@ -1,0 +1,152 @@
+package org.pathchord.android
+
+import android.content.pm.ApplicationInfo
+import android.system.Os
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import java.security.KeyStore
+import java.util.UUID
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Test
+
+class ProfileStoreTest {
+    private val app = InstrumentationRegistry.getInstrumentation().targetContext
+    private val scope = "test-" + UUID.randomUUID()
+    private val directory = File(app.noBackupFilesDir, scope)
+    private val store = ProfileStore(app, scope)
+    private val builtin = ProfileSelection(ProfileStore.DEFAULT_ID)
+    private val example by lazy { store.read(builtin.id) }
+
+    private fun keys() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    @After fun cleanup() {
+        directory.deleteRecursively()
+        val keys = keys()
+        for (alias in listOf("$scope.identity", "$scope.storage")) {
+            if (keys.containsAlias(alias)) keys.deleteEntry(alias)
+        }
+    }
+
+    private fun rejected(block: () -> Unit) {
+        try {
+            block()
+            fail("Expected the operation to fail closed")
+        } catch (_: Exception) {
+            // Never add private data or native validation details to test output.
+        }
+    }
+
+    @Test fun rejectInvalidGraphsBeforePublication() {
+        val yaml = String(example)
+        for (invalid in listOf(
+            "$yaml\n---\n$yaml",
+            yaml.replace("type: tun", "type: tproxy"),
+            yaml.replace("198.18.0.1/30", "198.18.0.1/31"),
+            "$yaml\n---\napiVersion: pathchord.io/v1\nkind: IngressService\n" +
+                "metadata: {name: host}\nspec: {credentialsDir: ../outside}\n",
+            "$yaml\n---\napiVersion: pathchord.io/v1\nkind: GeoIpDatabase\n" +
+                "metadata: {name: ip}\nspec: {path: /etc/hosts}\n",
+        )) {
+            rejected { store.importProfile("invalid", invalid.toByteArray()) }
+        }
+        rejected { store.read("../identity") }
+        rejected { store.importProfile("large", ByteArray(4 * 1024 * 1024 + 1).inputStream()) }
+        assertEquals(listOf(builtin.id), store.profiles().map { it.id })
+        assertNull(store.active())
+    }
+
+    @Test fun importsStayEncryptedAndSelectionSurvivesReopen() {
+        assertEquals(0, app.applicationInfo.flags and ApplicationInfo.FLAG_ALLOW_BACKUP)
+        val profile = store.importProfile("Imported", example.inputStream())
+        val second = store.importProfile("Second", example)
+        assertNull(store.active())
+        val selected = ProfileSelection(profile.id, CaptureMode.ALLOW, setOf("com.android.settings"))
+        assertTrue(store.activate(selected, { true }))
+        val reopened = ProfileStore(app, scope)
+        assertEquals(selected, reopened.active())
+        assertEquals(profile, reopened.profiles().single { it.id == profile.id })
+        assertArrayEquals(example, reopened.read(profile.id))
+        for (entry in directory.listFiles()!!) {
+            val content = entry.readText(Charsets.ISO_8859_1)
+            assertFalse(content.contains("apiVersion"))
+            assertFalse(content.contains("com.android.settings"))
+            assertFalse(content.contains("Imported"))
+        }
+        File(directory, profile.id).writeBytes(File(directory, second.id).readBytes())
+        rejected { reopened.read(profile.id) }
+        assertFalse(reopened.activate(selected, { fail("must not start"); false }, { fail("must not stop") }))
+        assertEquals(selected, reopened.active())
+    }
+
+    @Test fun rejectedScopeAndFailedReplacementPreservePriorSelection() {
+        assertTrue(store.activate(builtin, { true }))
+        val next = ProfileSelection(store.importProfile("New", example).id)
+        for (invalid in listOf(
+            next.copy(mode = CaptureMode.ALLOW),
+            next.copy(packages = setOf("com.android.settings")),
+            next.copy(id = "../outside"),
+        )) {
+            assertFalse(store.activate(invalid, { fail("must not start"); false }, { fail("must not stop") }))
+        }
+        val attempts = mutableListOf<ProfileSelection>()
+        var running: ProfileSelection? = builtin
+        assertFalse(store.activate(next, {
+            attempts.add(it)
+            running = it
+            it == builtin
+        }, { running = null }))
+        assertEquals(listOf(next, builtin), attempts)
+        assertEquals(builtin, running)
+        assertEquals(builtin, store.active())
+        assertFalse(store.activate(next, { running = it; false }, { running = null }))
+        assertNull(running)
+        assertEquals(builtin, store.active())
+    }
+
+    @Test fun failedCommitStopsCandidateAndRestartsPrevious() {
+        assertTrue(store.activate(builtin, { true }))
+        val next = ProfileSelection(store.importProfile("New", example).id)
+        val attempts = mutableListOf<ProfileSelection>()
+        try {
+            assertFalse(store.activate(next, {
+                attempts.add(it)
+                if (it == next) Os.chmod(directory.path, 320) // 0500, no write access
+                true
+            }, { Os.chmod(directory.path, 448) })) // 0700
+        } finally {
+            Os.chmod(directory.path, 448)
+        }
+        assertEquals(listOf(next, builtin), attempts)
+        assertEquals(builtin, store.active())
+    }
+
+    @Test fun missingIdentityKeyDoesNotGenerateNewTrust() {
+        assertNull(store.identity())
+        assertNull(store.fingerprint())
+        val public = store.createIdentity()
+        assertTrue(public.isNotBlank())
+        assertEquals(public, ProfileStore(app, scope).fingerprint())
+        val file = File(directory, "identity")
+        val original = file.readBytes()
+        assertFalse(file.readText(Charsets.ISO_8859_1).contains("PRIVATE KEY"))
+        rejected { store.createIdentity() }
+        keys().deleteEntry("$scope.identity")
+        rejected { store.identity() }
+        rejected { store.fingerprint() }
+        rejected { store.createIdentity() }
+        assertFalse(keys().containsAlias("$scope.identity"))
+        assertArrayEquals(original, file.readBytes())
+    }
+
+    @Test fun missingProfileKeyCannotOverwriteStoredProfiles() {
+        val id = store.importProfile("Private", example).id
+        val encrypted = File(directory, id)
+        val original = encrypted.readBytes()
+        keys().deleteEntry("$scope.storage")
+        rejected { store.read(id) }
+        rejected { store.importProfile("Replacement", example) }
+        assertFalse(keys().containsAlias("$scope.storage"))
+        assertArrayEquals(original, encrypted.readBytes())
+    }
+}

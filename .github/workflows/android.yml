@@ -31,7 +31,7 @@ jobs:
       - name: Package and inspect both ABIs
         run: |
           scripts/build-android.sh
-          android/gradlew -p android :app:assembleDebug :app:assembleDebugAndroidTest :app:lintDebug
+          android/gradlew -p android :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest :app:lintDebug
           python3 android/check-apk.py
           for target in aarch64-linux-android x86_64-linux-android; do
             cargo tree --locked --target "$target" -p pathchord-android --edges normal > deps.txt

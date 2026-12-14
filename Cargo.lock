@@ -2114,12 +2114,17 @@ name = "pathchord-android"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "base64",
  "jni",
  "nix 0.32.0",
+ "pathchord-config",
  "pathchord-ingress",
  "pathchord-ingress-service",
+ "pathchord-path",
  "pathchord-transit",
+ "rcgen",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

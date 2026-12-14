@@ -12,6 +12,11 @@ crate-type = ["cdylib"]
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 async-trait.workspace = true
+base64.workspace = true
+pathchord-config = { path = "../pathchord-config" }
+pathchord-path = { path = "../pathchord-path" }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs_unstable", "pem", "zeroize"] }
+zeroize.workspace = true
 jni = "=0.22.4"
 nix = { workspace = true, features = ["fs"] }
 pathchord-ingress = { path = "../pathchord-ingress" }
