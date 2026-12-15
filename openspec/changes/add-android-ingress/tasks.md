@@ -4,13 +4,13 @@ Complete each phase before relying on its results in the next. Record build, emu
 
 ## 1. Prove the Android data plane
 
-- [ ] 1.1 Add a Gradle debug host, cargo-ndk bridge and reproducible toolchain pins. Load the library and round-trip a typed call on API 28 x86_64 and arm64-v8a targets without relaxing shared Rust safety lints.
+- [x] 1.1 Add a Gradle debug host, cargo-ndk bridge and reproducible toolchain pins. Load the library and round-trip a typed call on API 28 x86_64 and arm64-v8a targets without relaxing shared Rust safety lints.
 - [x] 1.2 Extract cancellable Ingress service orchestration with injected paths and factories. Run daemon process tests and independent role builds to verify unchanged CLI, reload and shutdown behavior.
 - [x] 1.3 Implement foreground VPN consent, notification and stop handling. Instrument denial, repeated start, activity recreation and revocation races and assert one active owner at most.
 - [x] 1.4 Implement Android TUN preflight and descriptor transfer. Test invalid listener sets, dual-stack plan validation, failed handoff and blocked reads with descriptor counts returning to baseline.
 - [x] 1.5 Connect the bounded TUN reactor and DNS policy. Exercise IPv4 and IPv6 TCP half-close, UDP boundaries, DNS blocking and queue limits with packet fixtures.
 - [x] 1.6 Add protected socket preparation to every outbound backend. Inject failures for direct, Path, Transit, DNS, subscription and probe attempts including retries and verify zero unprotected traffic.
-- [ ] 1.7 Build both ABIs in CI and run emulator VPN smoke tests. Inspect APK contents for ABI coverage, absence of Egress runtime and absence of private fixtures.
+- [x] 1.7 Build both ABIs in CI and run emulator VPN smoke tests. Inspect APK contents for ABI coverage, absence of Egress runtime and absence of private fixtures.
 - [ ] 1.8 On a non-root arm64 phone, verify TCP, UDP and DNS with a controlled enrolled Egress and direct routes. Capture redacted forwarding and no-recapture evidence across stop and restart.
 - [x] 1.9 Document service ownership and native build prerequisites in paired design and guide documents. Verify both language links and record the device model, API, ABI and test limits before phase 2.
 
@@ -40,3 +40,5 @@ Complete each phase before relying on its results in the next. Record build, emu
 - [ ] 3.9 Run matched idle and loaded comparisons across all four modes. Record per-network bytes, wakeups, energy, recovery time and flow failures before and after tuning probes, refresh, keepalives, idle Paths and statistics. Verify protocol timers and provider budgets.
 - [x] 3.10 Update paired design and usage guides with mode behavior, data charges, billing limits and device constraints. Sync the seven affected capabilities and reconcile the platform matrix, readiness counts, wire registries, both PATH_HELLO metadata descriptions and any merged suspension rules. Check reciprocal links, anchors, scenario parity and archive-relative links.
 - [ ] 3.11 Run Rust quality gates, Android CI, Markdown lint, both documentation checks, heading review, strict OpenSpec validation and whitespace checks. Record local, physical-device and deployed evidence separately before archive.
+  The [automated checks](../../implementation-status.md#android-automated-verification) passed for `a2ee270`.
+  Before archive, reconcile the outstanding device results from 1.8, 2.8, 3.8 and 3.9 with the emulator and deployed evidence.

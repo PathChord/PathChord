@@ -125,6 +125,39 @@ and host-specific service options. Physical network changes keep the VPN, TUN re
 Direct and ordinary Proxy sockets can still fail when their transport disappears. The standalone executables
 retain their own startup and management transports.
 
+### Android automated verification
+
+At commit `a2ee270` on 2026-12-15, the
+[Rust workspace job](https://github.com/PathChord/PathChord/actions/runs/49454698091/job/152236645340)
+passed formatting, strict Clippy, workspace binary builds, role isolation,
+HTTP and SOCKS5 UDP smoke tests and all-target tests (1,431 passed, 115 ignored).
+Local checks confirmed both Android dependency graphs exclude the Egress
+runtime. The existing local debug APK passed the native library, JNI export,
+public profile and private fixture checks.
+
+The [Android CI job](https://github.com/PathChord/PathChord/actions/runs/49454698160/job/152236644206)
+at the same commit built and inspected the debug APK for `arm64-v8a` and
+`x86_64`, checked both Cargo graphs, and passed JVM tests and Android lint.
+The API 28 x86_64 emulator passed the VPN smoke suite, including consent
+denial, lifecycle, profile storage, UI, deployment and network host tests.
+
+A separate local run on 2026-12-15 used Android Emulator 30.7.3 in software
+emulation on x86_64 with the API 28 default ARM64 system image revision 1
+(`PSR1.210301.009.B1`). The guest reported `ro.kernel.qemu=1`, API 28,
+`aarch64` and only `arm64-v8a`. A temporary Java probe running under
+`app_process64` loaded the debug APK's unmodified `classes3.dex` and
+`libpathchord_android.so`. Both guest SHA-256 hashes matched the extracted
+files and the process map showed the loaded library. Through the app's
+`NativeBridge`, `version()` returned 1, `validateProfile(ByteArray)` accepted
+the packaged `ingress-tun.yaml` and rejected malformed YAML, and `running()`
+returned false. This verifies the JNI boundary independently of VPN startup.
+
+Local documentation checks covered Markdown lint, bilingual contracts,
+configuration examples, heading structure, local links and anchors,
+strict OpenSpec validation and whitespace. The tablet and deployed Egress
+observations below are from earlier tests. This verification used no
+physical device or cellular plan.
+
 ### Android network modes and deployed evidence
 
 On 2026-12-15 the debug client built for both ABIs and passed APK inspection.
@@ -161,7 +194,7 @@ records the compatibility matrix, matched exchanges and capture boundaries.
   role builds and all-target tests (1,431 passed, 115 ignored). The Android
   build, nine JVM tests, lint and emulator smoke suite passed locally.
   Physical radio handoff, energy, wakeups and carrier accounting remain
-  unmeasured. No physical cellular traffic or remote CI run was requested.
+  unmeasured. The emulator tests used no physical cellular traffic.
 
 ### Default-network client evidence
 
@@ -197,7 +230,7 @@ Local verification on 2026-12-14 covered the following environments.
 - Both Android API 28 native targets built with NDK 28.2.13676358 and
   cargo-ndk 4.1.2. APK inspection checked the arm64-v8a and x86_64 ELF
   libraries, JNI exports and public example. Neither Cargo graph included
-  the Egress runtime. The GitHub Actions workflow has no remote run evidence.
+  the Egress runtime.
 - An Android 9 API 28 x86_64 emulator passed the JNI version check, invalid
   profile and descriptor cases, denied VPN consent, repeated start, activity
   recreation, stop, revocation and restart. Revocation used the service callback.
@@ -209,8 +242,8 @@ Local verification on 2026-12-14 covered the following environments.
   Queries to the virtual DNS endpoint retained ID `0x1234` and returned
   `REFUSED` under a blocked policy. The UDP clients were stopped after
   responses arrived. After cleanup no test package, VPN or test mapping
-  remained. This covers a tablet and a controlled peer. API 28 arm64 loading,
-  phone-specific operation and live upstream DNS remain unverified.
+  remained. This covers a tablet and a controlled peer. Phone-specific operation
+  and live upstream DNS remain unverified.
 - Host packet fixtures exercised dual-stack TCP half-close, UDP boundaries,
   DNS blocking and queue limits. Descriptor tests verified ownership and
   cancellation. Protection failure injection rejected 26 attempts before
