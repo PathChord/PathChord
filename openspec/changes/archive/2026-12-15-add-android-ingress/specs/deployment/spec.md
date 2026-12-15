@@ -4,7 +4,7 @@
 
 ### Requirement: Independent service processes and explicit proxy operation
 
-Standalone Ingress and Egress SHALL each run a dedicated role executable in its own process with its own local management endpoint. `pathchordctl` SHALL be the management client for both endpoints. Ordinary explicit HTTP/SOCKS proxy operation SHALL NOT require packet interception or TUN privileges. Listener protocol behavior SHALL follow the [platform contract](../../../../specs/platform-and-dns/spec.md#http-and-socks-listeners).
+Standalone Ingress and Egress SHALL each run a dedicated role executable in its own process with its own local management endpoint. `pathchordctl` SHALL be the management client for both endpoints. Ordinary explicit HTTP/SOCKS proxy operation SHALL NOT require packet interception or TUN privileges. Listener protocol behavior SHALL follow the [platform contract](../../../../../specs/platform-and-dns/spec.md#http-and-socks-listeners).
 
 #### Scenario: Dedicated service executable selection
 
@@ -52,7 +52,7 @@ Each standalone daemon package installation SHALL select exactly one service rol
 
 ### Requirement: Explicit configuration-source precedence
 
-Standalone Ingress SHALL follow the [configuration source contract](../../../../specs/configuration-schema/spec.md#configuration-sources), selecting command line before environment variables and account defaults. Recursive YAML/YML/JSON files SHALL form one validated resource graph; reload SHALL replace the complete valid graph atomically and retain the old graph on failure. Private credentials, key JSON, and service data SHALL remain outside that resource tree.
+Standalone Ingress SHALL follow the [configuration source contract](../../../../../specs/configuration-schema/spec.md#configuration-sources), selecting command line before environment variables and account defaults. Recursive YAML/YML/JSON files SHALL form one validated resource graph; reload SHALL replace the complete valid graph atomically and retain the old graph on failure. Private credentials, key JSON, and service data SHALL remain outside that resource tree.
 
 #### Scenario: Command line overrides the environment
 
@@ -76,7 +76,7 @@ Standalone Ingress SHALL follow the [configuration source contract](../../../../
 
 ### Requirement: Privileged setup preserves routing ownership
 
-Standalone transparent and TUN operation SHALL follow the [platform contract](../../../../specs/platform-and-dns/spec.md), requiring privileges to create sockets/devices and manage owned routes. Administrator packet-filter rules and host routes SHALL remain distinct from PathChord's journaled policy routes; cleanup SHALL remove only objects still matching the journal. Protected endpoints SHALL bypass interception, and FreeBSD SHALL reject transparent and TUN listeners.
+Standalone transparent and TUN operation SHALL follow the [platform contract](../../../../../specs/platform-and-dns/spec.md), requiring privileges to create sockets/devices and manage owned routes. Administrator packet-filter rules and host routes SHALL remain distinct from PathChord's journaled policy routes; cleanup SHALL remove only objects still matching the journal. Protected endpoints SHALL bypass interception, and FreeBSD SHALL reject transparent and TUN listeners.
 
 #### Scenario: Transparent route no longer matches its journal
 

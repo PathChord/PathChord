@@ -4,7 +4,7 @@
 
 ## Compatibility
 
-The [suspension experiment](../../archive/2026-12-15-add-session-suspension/research/window.md)
+The [suspension experiment](../../2026-12-15-add-session-suspension/research/window.md)
 compared 10, 15 and 30 seconds. Fifteen seconds retains work longer than the
 shortest option while bounding slot pressure. Multiple physical networks
 alone cannot restore a retired Session.

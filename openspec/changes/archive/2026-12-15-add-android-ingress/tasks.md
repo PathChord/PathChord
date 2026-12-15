@@ -42,5 +42,5 @@ Complete each phase before relying on its results in the next. Record build, emu
   The [supplementary runs](research/background-work.md) cover scheduled probes, refresh and per-tab reads. Wakeup indicators are device-wide.
 - [x] 3.10 Update paired design and usage guides with mode behavior, data charges, billing limits and device constraints. Sync the seven affected capabilities and reconcile the platform matrix, readiness counts, wire registries, both PATH_HELLO metadata descriptions and any merged suspension rules. Check reciprocal links, anchors, scenario parity and archive-relative links.
 - [x] 3.11 Run Rust quality gates, Android CI, Markdown lint, both documentation checks, heading review, strict OpenSpec validation and whitespace checks. Record local, physical-device and deployed evidence separately before archive.
-  The [automated checks](../../implementation-status.md#android-automated-verification) passed for `b777131`.
+  The [automated checks](../../../implementation-status.md#android-automated-verification) passed for `b777131`.
   The [physical runs](research/pixel-7.md) record the deployed JP and controlled legacy outcomes separately. The [follow-up comparison](research/background-work.md) records the remaining 3.9 checks.

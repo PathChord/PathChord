@@ -184,7 +184,7 @@ A record `192.0.2.99`. The servers observed exactly one request per case,
 including DNS, and the VPN was inactive after each stop. The two cycles
 had distinct SessionIDs.
 
-The [Pixel 7 comparison](changes/add-android-ingress/research/pixel-7.md)
+The [Pixel 7 comparison](changes/archive/2026-12-15-add-android-ingress/research/pixel-7.md)
 records both client builds, four network modes, 16 stationary windows
 and eight completed Wi-Fi to LTE and return trials against the deployed
 JP Egress. Each original TCP socket remained usable and retained one
@@ -203,7 +203,7 @@ a new SessionID appeared on reconnect. Direct and ordinary HTTP Proxy
 sockets also closed. The original mobile settings were restored and the
 temporary JP enrollment was revoked and removed.
 
-The [supplementary Pixel 7 runs](changes/add-android-ingress/research/background-work.md)
+The [supplementary Pixel 7 runs](changes/archive/2026-12-15-add-android-ingress/research/background-work.md)
 compared `650ac24` with `b777131` using an isolated Wi-Fi subscription,
 scheduled and manual probes, and per-tab statistics. All 64 echo blocks
 across the two builds and four modes matched, with zero metered application
@@ -221,7 +221,7 @@ aggregation require explicit cellular consent. Device-local settings cover
 roaming, optional copies and a shared metered limit. The cost ledger reserves
 up to 64 KiB ahead of ordinary writes and settles on orderly stop. Its counts
 are estimates at the outer socket boundary, separate from TUN payload.
-The [network comparison](changes/add-android-ingress/research/network-modes.md)
+The [network comparison](changes/archive/2026-12-15-add-android-ingress/research/network-modes.md)
 records the compatibility matrix, matched exchanges and capture boundaries.
 
 - API 28 x86_64 emulator tests retained the same TCP socket through simulated
