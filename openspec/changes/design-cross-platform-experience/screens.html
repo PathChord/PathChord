@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PathChord · 界面设计稿</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#e6eeed;color:#112e34;font:14px/1.55 Inter,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1200px;margin:auto}
+section{padding:30px 32px 48px}
+header,.row,.brand,.pair,footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{margin-bottom:20px;flex-wrap:wrap}
+header b{font-size:19px}
+small,.dim,header span{color:#536b71;font-size:13px}
+header span{letter-spacing:.04em}
+.frame,.phone{border-radius:22px;overflow:hidden;background:#f4f8f8;box-shadow:0 14px 38px #113f4314,0 0 0 1px #183d4212}
+.frame{display:grid;grid-template-columns:188px 1fr}
+aside{background:white;padding:26px 16px;display:flex;flex-direction:column}
+.brand{justify-content:flex-start;font-size:19px;font-weight:750;gap:9px;letter-spacing:-.6px}
+.brand svg{width:32px;height:32px;flex:none}
+aside .brand{margin:0 6px 32px}
+nav div{padding:11px 16px;margin:4px 0;border-radius:10px;font-weight:550}
+nav .on,.chip{background:#d6f6ec;color:#006354;font-weight:650}
+nav div span{display:inline-block;width:30px;font:19px/1.1 sans-serif;vertical-align:middle}
+aside small{margin:auto 12px 0;padding-top:30px}
+article{padding:28px;display:grid;align-content:start;gap:18px;min-width:0}
+h1,h2,h3,p{margin:0}
+h2{font-size:23px;line-height:1.3}h3{font-size:16px}
+.card,.hero{border-radius:17px;padding:22px;background:white;box-shadow:0 1px 3px #123b4508}
+.hero{position:relative;overflow:hidden;background:linear-gradient(116deg,#0e2935,#075b59);color:white;padding:26px}
+.hero>*{position:relative}
+.hero .art{position:absolute;width:55%;height:100%;right:0;top:0}
+.hero p{color:#cae4e4;margin:6px 0 20px}
+.hero h2{font-size:27px}
+.action,.chip{display:inline-block;border-radius:30px;padding:10px 18px;font-weight:650;background:#006b60;color:white}
+.hero .action{background:#92f8dd;color:#003d39}
+.chip{background:#d9f7ed;color:#00594e;padding:4px 10px;font-size:12px}
+a,.link{color:#00695e;font-weight:650;text-decoration:none}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.card strong{display:block;margin:5px 0;font-size:21px}
+.pair{align-items:stretch;gap:14px;display:grid;grid-template-columns:1.3fr 1fr}
+.line{padding:12px 0;border-bottom:1px solid #e8eeee}
+.line:last-child{border:0;padding-bottom:0}
+.chart{display:block;width:100%;height:92px;margin-top:10px}
+.legend{display:flex;gap:20px;margin-top:10px;font-weight:600;color:#007566}
+.blue{color:#315ec1}
+.phones{display:flex;gap:52px;justify-content:center;flex-wrap:wrap}
+.phone{width:368px;max-width:100%;border:7px solid #173037;border-radius:36px;display:flex;flex-direction:column}
+.phone article{padding:12px 15px 18px;gap:14px}
+.phone .hero,.phone .card{padding:17px}
+.phone .hero h2{font-size:21px}
+.phone .hero .art{width:60%;right:-36px}
+.phone .hero p{max-width:76%;font-size:13px}
+.status{padding:9px 22px 0;font-size:12px;font-weight:700}
+footer{background:white;margin-top:auto;padding:12px 16px 18px;gap:0;text-align:center;font-size:12px}
+footer span:before{display:block;content:attr(data-icon);font:20px/1.4 sans-serif;border-radius:30px;width:44px;margin-bottom:4px}
+footer span:first-child:before{background:#c2f6e7}
+.sheet{background:#fff;border-radius:25px 25px 0 0;margin-top:auto;padding:12px 20px 24px;box-shadow:0 -280px 0 120px #10293455;position:relative}
+.handle{width:36px;height:4px;background:#cfdbdc;border-radius:8px;margin:0 auto 20px}
+.sheet h2{margin-bottom:8px}
+.sheet .line{padding:17px 0}
+.sheet .row:last-child{margin-top:22px;justify-content:flex-end;gap:28px}
+.warn{background:#fff2d9;color:#804706;padding:12px 14px;border-radius:10px;margin-top:16px;font-size:13px}
+#web aside{background:#112e34;color:#dae8e9}
+#web aside small{color:#a1c5c6}
+#web nav .on{background:#21524f;color:#98f4da}
+#web .card{border-radius:10px;border:1px solid #dfe8e9;padding:18px}
+#web .card strong{font-size:26px}
+#web .row{flex-wrap:wrap}
+#web article{gap:14px}
+#web .warn{margin:0 0 14px}
+table{border-collapse:collapse;width:100%;text-align:left}
+td,th{padding:11px 0 9px;border-bottom:1px solid #eaf0f0}
+th{font-size:12px;color:#546d73}
+tr:last-child td{border:0}
+@media(max-width:850px){
+.frame,.pair,.grid{grid-template-columns:1fr}aside{padding:14px}aside .brand{margin:0 0 10px}
+nav{display:flex;flex-wrap:wrap}nav div{font-size:13px;padding:5px 9px}nav div span,aside small{display:none}
+section{padding:24px 12px}article{padding:12px}.hero .art{opacity:.4}.row{flex-wrap:wrap}.card{padding:14px}table{font-size:12px}
+}
+</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute" aria-hidden="true">
+<defs>
+<symbol id="mark" viewBox="0 0 36 36">
+<circle cx="18" cy="18" r="18" fill="#006b60"/>
+<path d="M4 12C12 12 20 32 27 22S21 5 15 16 7 27 7 18 14 10 19 17 26 24 32 24" stroke="#a8ffe9" stroke-width="2.7" stroke-linecap="round" fill="none"/>
+</symbol>
+<symbol id="orbit" viewBox="0 0 420 200">
+<g fill="none" stroke="#a2ffe8">
+<g opacity=".22">
+<circle cx="279" cy="93" r="31"/><circle cx="279" cy="93" r="56"/><circle cx="279" cy="93" r="82"/><circle cx="279" cy="93" r="108"/><circle cx="279" cy="93" r="135"/><circle cx="279" cy="93" r="164"/>
+</g>
+<path d="M0 179Q95 193 176 125T279 93Q349 138 450 11" opacity=".5"/>
+<path d="M0 190C154 210 198 103 279 93S379 135 440 149" stroke-width="2"/>
+<path d="M0 202C141 222 196 174 279 93S337 12 440 -5" opacity=".4"/>
+</g>
+<g fill="#abffe4"><circle cx="279" cy="93" r="16" opacity=".22"/><circle cx="279" cy="93" r="7"/><circle cx="176" cy="125" r="4"/><circle cx="383" cy="123" r="4"/></g>
+</symbol>
+<linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#38cba6" stop-opacity=".35"/><stop offset="1" stop-color="#38cba6" stop-opacity=".02"/></linearGradient>
+<symbol id="plot" viewBox="0 0 390 92" preserveAspectRatio="none">
+<path d="M0 13H390M0 47H390M0 81H390" stroke="#dfebeb" stroke-dasharray="4 4"/>
+<path d="M0 64L19 55 34 60 53 37 70 44 88 32 100 50 111 46 134 61 158 31 179 40 202 12 217 19 239 48 260 36 280 47 301 24 324 45 346 36 370 14 390 21V92H0" fill="url(#fade)"/>
+<g stroke-width="2" fill="none" stroke-linejoin="round">
+<path d="M0 64L19 55 34 60 53 37 70 44 88 32 100 50 111 46 134 61 158 31 179 40 202 12 217 19 239 48 260 36 280 47 301 24 324 45 346 36 370 14 390 21" stroke="#008272"/>
+<path d="M0 84L20 77 42 82 64 72 80 78 102 74 126 79 151 76 177 65 198 74 221 67 241 76 263 71 285 75 304 66 326 79 355 72 374 74 390 61" stroke="#476cd1"/>
+</g>
+</symbol>
+</defs>
+</svg>
+<main>
+<section id="desktop">
+<header><b>01　桌面客户端 · Ingress</b><span>Windows 示例　/　静态设计稿 · 模拟数据</span></header>
+<div class="frame">
+<aside>
+<div class="brand"><svg><use href="#mark"/></svg>PathChord</div>
+<nav><div class="on"><span>⌂</span>概览</div><div><span>▤</span>配置</div><div><span>◎</span>节点</div><div><span>⇄</span>路由</div><div><span>▥</span>流量</div><div><span>⚙</span>设置</div></nav>
+<small>本机服务 · 运行中</small>
+</aside>
+<article>
+<div class="row"><h2>概览</h2><span class="dim">当前配置　<b>工作网络　⌄</b></span></div>
+<div class="hero">
+<svg class="art"><use href="#orbit"/></svg>
+<h2>本地代理已就绪</h2><p>系统代理已关闭。仅手动配置的应用可使用此监听器。</p>
+<span class="action">启用系统代理</span>
+</div>
+<div class="grid">
+<div class="card"><small>本地监听 · HTTP</small><strong>127.0.0.1:7890</strong><span class="link">复制地址</span></div>
+<div class="card"><small>系统代理 · 当前登录用户</small><strong>已关闭</strong><small>已核对用户设置</small></div>
+<div class="card"><small>Egress · 东京 01</small><strong>2 / 3 条路径就绪</strong><span class="link">查看异常路径 →</span></div>
+</div>
+<div class="pair">
+<div class="card"><div class="row"><h3>实时流量</h3><small>近 60 秒</small></div><div class="legend">↓ 8.6 MB/s <span class="blue">↑ 1.2 MB/s</span></div><svg class="chart"><use href="#plot"/></svg></div>
+<div class="card"><h3>路径健康</h3>
+<div class="row line"><b>线路 A</b><span class="chip">就绪 · 42 ms</span></div>
+<div class="row line"><b>线路 B</b><span class="chip">就绪 · 56 ms</span></div>
+<div class="row line"><b>线路 C</b><span style="color:#8c4900">握手超时　›</span></div>
+</div>
+</div>
+</article>
+</div>
+</section>
+<section id="android">
+<header><b>02　Android · 概览与变更确认</b><span>应用前核对影响范围　/　静态设计稿 · 模拟数据</span></header>
+<div class="phones">
+<div class="phone">
+<div class="row status">9:41 <span>5G　▰</span></div>
+<article>
+<div class="row"><div class="brand"><svg><use href="#mark"/></svg>PathChord</div><span class="link">⇄ 系统默认</span></div>
+<div class="hero"><svg class="art"><use href="#orbit"/></svg><h2>VPN 已启动</h2><p>默认直连 · 未使用远端代理</p><span class="action">停止 VPN</span></div>
+<div class="card"><div class="row line"><b>配置</b><span>默认直连　›</span></div><div class="row line"><b>应用范围</b><span>全部应用　›</span></div></div>
+<div class="card"><div class="row"><h3>实时流量</h3><small>近 60 秒</small></div><div class="legend">↓ 8.6 MB/s <span class="blue">↑ 1.2 MB/s</span></div><svg class="chart"><use href="#plot"/></svg></div>
+</article>
+<footer><span data-icon="⌂">概览</span><span data-icon="◎">节点</span><span data-icon="⇄">路由</span><span data-icon="▥">流量</span><span data-icon="⚙">设置</span></footer>
+</div>
+<div class="phone">
+<div class="row status">9:41 <span>5G　▰</span></div>
+<article>
+<div class="brand"><svg><use href="#mark"/></svg>PathChord</div>
+<div class="hero"><svg class="art"><use href="#orbit"/></svg><h2>VPN 已启动</h2><p>默认直连 · 未使用远端代理</p><span class="action">停止 VPN</span></div>
+</article>
+<div class="sheet">
+<div class="handle"></div>
+<h2>确认 3 项变更</h2><small>当前仍使用「默认直连」。</small>
+<div class="row line"><b>配置</b>默认直连 → 工作网络</div>
+<div class="row line"><b>应用范围</b>全部 → 仅选定的 3 个应用</div>
+<div class="row line"><b>路由规则</b><span class="link">新增 2 条　›</span></div>
+<div class="warn">VPN 将短暂断开并重新启动。其余应用将不再由 PathChord 接管。</div>
+<div class="row"><span class="link">返回编辑</span><span class="action">应用并重启 VPN</span></div>
+</div>
+</div>
+</div>
+</section>
+<section id="web">
+<header><b>03　Web Console · Egress</b><span>按模块显示数据时效　/　静态设计稿 · 模拟数据</span></header>
+<div class="frame">
+<aside><div class="brand"><svg><use href="#mark"/></svg>PathChord</div>
+<nav><div class="on">概览</div><div>客户端授权</div><div>会话</div><div>路径</div><div>流量与容量</div><div>事件与诊断</div></nav>
+<small>Egress · 管理控制台</small></aside>
+<article>
+<div class="row"><h2>东京 01　<small>Egress</small></h2><div class="row"><span class="chip">控制面在线</span><small>14:32:05 更新</small><span class="link">↻ 刷新</span></div></div>
+<div class="grid">
+<div class="card"><small>活跃会话</small><strong>24</strong><small>12 个客户端</small></div>
+<div class="card"><small>就绪路径</small><strong>52</strong><small>共 54 条</small></div>
+<div class="card"><small>活跃数据流</small><strong>1,284</strong><small>实时快照</small></div>
+</div>
+<div class="card">
+<div class="row"><h3>会话</h3><span class="link">查看全部 →</span></div>
+<table><thead><tr><th>客户端</th><th>会话</th><th>就绪路径</th><th>数据流</th><th>状态</th></tr></thead>
+<tbody>
+<tr><td>office-01</td><td>session-a1</td><td>3 / 3</td><td>152</td><td><span class="chip">正常</span></td></tr>
+<tr><td>mobile-02</td><td>session-b2</td><td>2 / 3</td><td>67</td><td style="color:#864600">部分异常</td></tr>
+<tr><td>lab-03</td><td>session-c3</td><td>2 / 2</td><td>34</td><td><span class="chip">正常</span></td></tr>
+</tbody></table>
+</div>
+<div class="card">
+<div class="row" style="margin-bottom:12px"><h3>容量</h3><span class="link">重试</span></div>
+<div class="warn"><b>数据已过期</b>　请求超时，上次成功更新于 14:29:30。以下仅为历史快照。</div>
+<div class="row dim"><span>会话占用　22 / 100</span><span>数据流占用　1,140 / 8,000</span><span>拒绝接入　0 次</span></div>
+</div>
+</article>
+</div>
+</section>
+</main>
+</html>
