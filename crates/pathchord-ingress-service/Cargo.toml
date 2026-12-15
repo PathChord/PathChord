@@ -10,6 +10,9 @@ description = "Shared PathChord Ingress startup and supervision"
 [dependencies]
 async-trait.workspace = true
 getifaddrs.workspace = true
+noyalib = "=0.0.65"
+orion.workspace = true
+serde_yaml.workspace = true
 pathchord-config = { path = "../pathchord-config" }
 pathchord-control = { path = "../pathchord-control" }
 pathchord-core = { path = "../pathchord-core" }

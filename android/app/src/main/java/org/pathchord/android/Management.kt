@@ -20,6 +20,7 @@ internal data class Snapshot(
     val generation: Long, val sent: Long, val received: Long, val readyPaths: Long,
     val sessions: Long, val streams: Long, val nodes: List<Node>,
     val subscriptions: List<Provider>, val connections: List<Connection>,
+    val routeHits: Map<String, Long> = emptyMap(), val routeMisses: Long = 0,
 ) {
     companion object {
         fun decode(reply: String): Snapshot {
@@ -45,7 +46,11 @@ internal data class Snapshot(
                             getString("id"), getString("protocol"), getString("target"),
                             getString("state"), getLong("sentBytes"), getLong("receivedBytes"),
                         )
-                    }
+                    },
+                    optJSONObject("routeHits")?.let { hits ->
+                        hits.keys().asSequence().associateWith { hits.getLong(it) }
+                    }.orEmpty(),
+                    optLong("routeMisses"),
                 )
             }
         }

@@ -24,6 +24,7 @@
   <div class="workspace">
     <nav class="tabs" aria-label="Console sections">
       <button class="tab active" data-view="overview" type="button">Overview</button>
+      <button class="tab" data-view="rules" type="button">Rules</button>
       <button class="tab" data-view="nodes" type="button">Nodes</button>
       <button class="tab" data-view="sessions" type="button">Sessions</button>
       <button class="tab" data-view="connections" type="button">Connections</button>
@@ -48,6 +49,52 @@
         <div class="section-block">
           <h2>Recent events</h2>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Type</th><th>Resource</th><th>Generation</th></tr></thead><tbody id="events-body"></tbody></table></div>
+        </div>
+      </section>
+
+      <section id="view-rules" class="view" aria-labelledby="rules-title">
+        <div class="section-head">
+          <div>
+            <h1 id="rules-title">Routing rules</h1>
+            <p>Ingress evaluates Egress rules first, then ordinary proxies, then the fallback.</p>
+          </div>
+          <div class="rule-actions">
+            <button id="rules-reload" class="button secondary" type="button">Reload</button>
+            <button id="rules-validate" class="button secondary" type="button" disabled>Validate</button>
+            <button id="rules-save" class="button primary" type="button" disabled>Save rules</button>
+          </div>
+        </div>
+        <div class="rule-toolbar">
+          <div class="rule-modes" role="group" aria-label="Editor mode">
+            <button id="rules-visual" type="button" aria-pressed="true" disabled>Visual</button>
+            <button id="rules-yaml" type="button" aria-pressed="false" disabled>YAML</button>
+          </div>
+          <span id="rules-state" class="state">Not loaded</span>
+          <span id="rules-status" role="status" aria-live="polite"></span>
+        </div>
+        <div id="rules-visual-pane" hidden>
+          <div class="rule-heading">
+            <h2>Egress rules</h2>
+            <button id="add-egress-rule" class="button small secondary" type="button">+ Egress rule</button>
+          </div>
+          <div id="egress-rules" class="rule-list"></div>
+          <div class="rule-heading">
+            <h2>Ordinary proxy rules</h2>
+            <button id="add-proxy-rule" class="button small secondary" type="button">+ Proxy rule</button>
+          </div>
+          <div id="proxy-rules" class="rule-list"></div>
+          <div class="rule-fallback">
+            <div><h2><label for="rules-fallback">Fallback</label></h2><p>When no rule selects a route</p></div>
+            <select id="rules-fallback">
+              <option value="reject">Reject connection</option>
+              <option value="direct">Connect directly</option>
+            </select>
+          </div>
+        </div>
+        <div id="rules-yaml-pane" hidden>
+          <label for="rules-source">EgressRule, ProxyRule and FallbackPolicy documents</label>
+          <p id="yaml-note">Separate documents with ---. Conversion to visual mode validates the draft. Saving can normalize formatting and remove comments.</p>
+          <textarea id="rules-source" rows="24" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="yaml-note"></textarea>
         </div>
       </section>
 
@@ -90,6 +137,43 @@
       </section>
     </main>
   </div>
+
+  <dialog id="rule-dialog" aria-labelledby="rule-title">
+    <form id="rule-form" class="dialog-form">
+      <div class="dialog-head">
+        <h2 id="rule-title">Edit rule</h2>
+        <button id="rule-close" class="close" type="button">Close</button>
+      </div>
+      <div class="rule-identity">
+        <label>Name<input id="rule-name" required autocomplete="off" placeholder="work"></label>
+        <label>Namespace<input id="rule-namespace" autocomplete="off" placeholder="default"></label>
+        <label>Order<input id="rule-order" type="number" required min="0" max="4294967295"></label>
+      </div>
+      <fieldset>
+        <legend>Destination</legend>
+        <label>Action<select id="rule-action"></select></label>
+        <label id="rule-egress-field">Egress name<input id="rule-egress" list="rule-egresses" autocomplete="off"></label>
+        <datalist id="rule-egresses"></datalist>
+        <div id="rule-selector"></div>
+        <details id="rule-require"><summary>Require additional proxy properties</summary><div id="rule-required"></div></details>
+        <p id="rule-action-note"></p>
+      </fieldset>
+      <fieldset>
+        <legend>Match traffic</legend>
+        <label class="check"><input id="rule-all" type="checkbox"> Match all traffic</label>
+        <div id="rule-match">
+          <p>All populated conditions must match. Enter alternatives on separate lines.</p>
+          <div class="rule-fields" id="rule-common"></div>
+          <details id="rule-advanced"><summary>More conditions</summary><div class="rule-fields" id="rule-extra"></div></details>
+        </div>
+      </fieldset>
+      <div id="rule-error" class="state bad" role="alert"></div>
+      <div class="dialog-actions">
+        <button id="rule-cancel" type="button" class="button secondary">Cancel</button>
+        <button type="submit" class="button primary">Apply to draft</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="node-dialog">
     <form id="node-form" method="dialog" class="dialog-form">

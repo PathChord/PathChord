@@ -1404,7 +1404,18 @@ impl KubeConfig {
                     });
                 }
                 KubeResource::FallbackPolicy(value) => config.fallback = Some(value.spec.action),
-                KubeResource::IngressService(value) => config.ingress_service = Some(value.spec),
+                KubeResource::IngressService(value) => {
+                    if value.spec.web.as_ref().is_some_and(|web| {
+                        web.edit_rules && (web.bind.is_none() || web.token_file.is_none())
+                    }) {
+                        return Err(invalid_spec(
+                            &value.kind,
+                            &value.metadata.name,
+                            "web.editRules requires web.bind and web.tokenFile",
+                        ));
+                    }
+                    config.ingress_service = Some(value.spec);
+                }
                 KubeResource::EgressService(_) => {}
                 KubeResource::NodeProbePolicy(value) => config.node_probe = Some(value.spec),
             }

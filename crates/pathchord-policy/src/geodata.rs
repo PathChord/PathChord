@@ -218,7 +218,7 @@ fn name(value: &str) -> Result<String, GeodataError> {
     Ok(value.to_ascii_lowercase())
 }
 
-fn reference(value: &str) -> Result<(String, Option<String>), GeodataError> {
+pub(crate) fn reference(value: &str) -> Result<(String, Option<String>), GeodataError> {
     let (set, attribute) = value
         .split_once('@')
         .map_or((value, None), |(a, b)| (a, Some(b)));

@@ -1,0 +1,5 @@
+<resources>
+    <string name="routes_invalid">Invalid rule or unavailable private settings. Check names, addresses and selected exits.</string>
+    <string name="routes_saved">Saved on this device. Activate the profile to use the changes.</string>
+    <string name="routes_geo_invalid">Cannot import this database. Check its format, referenced sets and 16 MiB limit.</string>
+</resources>

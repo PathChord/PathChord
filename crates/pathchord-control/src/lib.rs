@@ -19,6 +19,7 @@ pub use runtime_resource::{RUNTIME_RESOURCES, RuntimeResource};
 pub use shutdown::{service_shutdown_signal, wait_for_shutdown};
 pub use web_gateway::{
     SharedManagementDispatcher, WebBearerToken, WebGateway, WebGatewayConfig, WebGatewayError,
+    WebRuleRequest, WebRuleStore,
 };
 
 use async_trait::async_trait;

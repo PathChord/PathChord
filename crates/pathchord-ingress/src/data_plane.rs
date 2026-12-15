@@ -595,6 +595,7 @@ pub struct IngressDataPlane {
     probes: Mutex<crate::node_probe::ProbeStore>,
     probe_running: Mutex<()>,
     preferred_proxy: std::sync::RwLock<Option<TransitProxyId>>,
+    device_routing: Option<crate::DeviceRouting>,
 }
 
 impl std::fmt::Debug for IngressDataPlane {
@@ -731,6 +732,7 @@ impl IngressDataPlane {
             probes: Mutex::new(probes),
             probe_running: Mutex::new(()),
             preferred_proxy: std::sync::RwLock::default(),
+            device_routing: None,
             diagnostics: Arc::new(
                 DiagnosticHistory::new(DiagnosticRole::Ingress)
                     .map_err(|_| DataPlaneError::IdentifierGeneration)?,
@@ -2524,6 +2526,30 @@ impl IngressDataPlane {
             .unwrap_or_else(|e| e.into_inner()) = id;
     }
 
+    pub fn set_device_routing(&mut self, routes: crate::DeviceRouting) {
+        self.device_routing = Some(routes);
+    }
+
+    pub fn device_routing(&self) -> Option<&crate::DeviceRouting> {
+        self.device_routing.as_ref()
+    }
+
+    async fn route_flow(&self, context: &PolicyContext) -> Evaluation {
+        let matched = match &self.device_routing {
+            Some(routes) => routes
+                .match_flow(context)
+                .await
+                .map(|i| routes.rules.rule(i)),
+            None => None,
+        };
+        let runtime = self.runtime.read().await;
+        let compiled = self.compiled.read().await;
+        match matched {
+            Some(rule) => compiled.evaluate_device(context, &runtime, rule),
+            None => self.prefer_proxy(compiled.evaluate(context, &runtime)),
+        }
+    }
+
     fn prefer_proxy(&self, mut evaluation: Evaluation) -> Evaluation {
         if let Evaluation::Route(RoutePlan::Proxy(plan)) = &mut evaluation
             && let Some(id) = self
@@ -2574,14 +2600,7 @@ impl IngressDataPlane {
         }
         self.refresh_runtime().await;
         let policy_context = context.policy_context();
-        let evaluation = {
-            let runtime = self.runtime.read().await;
-            self.compiled
-                .read()
-                .await
-                .evaluate(&policy_context, &runtime)
-        };
-        let evaluation = self.prefer_proxy(evaluation);
+        let evaluation = self.route_flow(&policy_context).await;
         self.log_policy("tcp", &evaluation);
         match evaluation {
             Evaluation::Direct { .. } => self.connect_direct(&policy_context).await,
@@ -2648,14 +2667,7 @@ impl IngressDataPlane {
         self.refresh_runtime().await;
         let mut policy_context = context.policy_context();
         policy_context.protocol = FlowProtocol::Udp;
-        let evaluation = {
-            let runtime = self.runtime.read().await;
-            self.compiled
-                .read()
-                .await
-                .evaluate(&policy_context, &runtime)
-        };
-        let evaluation = self.prefer_proxy(evaluation);
+        let evaluation = self.route_flow(&policy_context).await;
         self.log_policy("udp", &evaluation);
         let route = match evaluation {
             Evaluation::Reject {

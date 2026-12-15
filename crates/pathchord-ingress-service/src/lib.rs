@@ -48,6 +48,7 @@ use pathchord_transit::{
 use thiserror::Error;
 use tokio::sync::oneshot;
 mod android_profile;
+mod web_rules;
 pub use android_profile::AndroidProfile;
 mod management;
 pub use management::{EmbeddedManagement, EmbeddedReceiver, embedded_management};
@@ -301,7 +302,7 @@ async fn run(
     ready: impl FnOnce(),
     stop: impl Future<Output = std::io::Result<()>>,
 ) -> Result<(), ServiceError> {
-    let (reloader, reload_handle, management, embedded_identity) =
+    let (reloader, reload_handle, mut management, embedded_identity) =
         if let Some((receiver, profile)) = managed {
             (None, profile.handle()?, Some(receiver), profile.identity)
         } else {
@@ -381,10 +382,14 @@ async fn run(
         .and_then(|spec| spec.ingress_id.clone())
         .unwrap_or_else(|| "local-ingress".to_owned());
     let platform = SystemProxyPlatform::current();
-    let data_plane = Arc::new(IngressDataPlane::new_with_compiled(
+    let mut data_plane = IngressDataPlane::new_with_compiled(
         IngressDataPlaneConfig::new(ingress_id.clone(), identity, policy),
         (*initial_snapshot.compiled).clone(),
-    )?);
+    )?;
+    if let Some(routes) = management.as_mut().and_then(|m| m.1.take()) {
+        data_plane.set_device_routing(routes);
+    }
+    let data_plane = Arc::new(data_plane);
     std::fs::create_dir_all(&data_dir)?;
     let credentials = Arc::new(FileTransitCredentialProvider::new(&credentials_dir)?);
     let source_dir = base.to_owned();
@@ -539,10 +544,12 @@ async fn run(
         adapters = adapters
             .with_transit(Arc::clone(&remote))
             .with_egress(remote);
-        Some(Arc::new(
-            DnsRuntime::new(dns_policy, adapters)?
-                .with_diagnostics(data_plane.diagnostic_history()),
-        ))
+        let mut dns = DnsRuntime::new(dns_policy, adapters)?
+            .with_diagnostics(data_plane.diagnostic_history());
+        if let Some(hints) = data_plane.device_routing().and_then(|r| r.hints()) {
+            dns = dns.with_hints(hints);
+        }
+        Some(Arc::new(dns))
     } else {
         None
     };
@@ -642,13 +649,22 @@ async fn run(
         .unwrap_or(false);
     let web_gateway = if let Some(bind) = web_bind {
         let bearer_token = token_path.as_deref().map(load_web_token).transpose()?;
+        let mut gateway_config = WebGatewayConfig::default();
+        if bearer_token.is_some() && management.is_none() {
+            if web.is_some_and(|settings| settings.edit_rules) {
+                gateway_config
+                    .actor_capabilities
+                    .insert("rules:write".into());
+            }
+            gateway_config.rule_store = Some(Arc::new(web_rules::RuleStore::new(source)));
+        }
         let gateway = WebGateway::bind(
             WebGatewayConfig {
                 bind,
                 bearer_token,
                 allowed_origins: web_origins,
                 protected_transport: web_protected,
-                ..WebGatewayConfig::default()
+                ..gateway_config
             },
             Arc::clone(&control_dispatcher),
         )

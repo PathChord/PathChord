@@ -8,6 +8,26 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Ingress routing editors
+
+Standalone Ingress exposes authenticated persisted rule views in the Console.
+Visual and YAML drafts share graph validation. Writes require an explicit
+`spec.web.editRules` grant and a current revision. Local Chromium tests against
+a loopback daemon exercised both directions, all three resource kinds, save
+and readback, invalid input, a concurrent file change and read-only access.
+This verifies persisted state, without claiming a deployed routing change.
+
+Android supports ordered private profile rules with app, destination, port,
+protocol and geographic conditions. API 34 x86_64 emulator traffic from the
+shell UID used a locally enrolled Egress for TCP and UDP, an ordinary test
+proxy and a group, direct and reject actions, and a captured DNS answer.
+The controlled routes matched expected counts. Other flows can have unresolved
+owners. API 28 x86_64 emulator smoke tests covered VPN lifecycle, storage,
+editing and rejection of enabled app conditions. APK assembly, unit tests,
+lint and native library checks covered the debug build with both arm64-v8a
+and x86_64 libraries. These routing checks used no physical phone or remote
+Egress.
+
 ## Docker distribution
 
 Local Linux amd64 checks built separate Alpine images from the musl role

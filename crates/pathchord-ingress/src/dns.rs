@@ -142,6 +142,7 @@ pub struct DnsRuntime {
     adapters: DnsAdapters,
     inflight: Arc<Semaphore>,
     cache: Mutex<DnsCache>,
+    hints: Option<Arc<crate::DnsHints>>,
     diagnostics: Option<Arc<DiagnosticHistory>>,
 }
 
@@ -169,8 +170,15 @@ impl DnsRuntime {
             policy,
             adapters,
             diagnostics: None,
+            hints: None,
             inflight: Arc::new(Semaphore::new(max_inflight)),
         })
+    }
+
+    #[must_use]
+    pub fn with_hints(mut self, hints: Arc<crate::DnsHints>) -> Self {
+        self.hints = Some(hints);
+        self
     }
 
     pub fn with_diagnostics(mut self, diagnostics: Arc<DiagnosticHistory>) -> Self {
@@ -280,10 +288,18 @@ impl DnsRuntime {
         }
         let message = Message::from_vec(&response).map_err(|_| DnsError::MalformedResponse)?;
         validate_response(&query, &message).map_err(|_| DnsError::Protocol { route })?;
-        self.cache
-            .lock()
-            .await
-            .insert(cache_key, message, Instant::now());
+        // Learn only from fresh, validated exchanges. Replaying a cached
+        // response must never extend a hostname's classification lifetime.
+        let now = Instant::now();
+        if let Some(hints) = &self.hints {
+            hints.observe(
+                &message,
+                network.map(|plan| plan.generation),
+                self.policy.cache.max_ttl_seconds,
+                now,
+            );
+        }
+        self.cache.lock().await.insert(cache_key, message, now);
         Ok(response)
     }
 
@@ -939,6 +955,29 @@ mod tests {
                 DnsRouteSelection::Local => panic!("expected a routed DNS selection"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn only_fresh_validated_responses_populate_routing_hints() {
+        let adapter = Arc::new(AnswerAdapter::new(120));
+        let mut runtime = DnsRuntime::new(
+            policy(DnsRoute::Local),
+            DnsAdapters::default().with_local(adapter.clone()),
+        )
+        .unwrap();
+        runtime.resolve(&query(10, RecordType::A)).await.unwrap();
+        let hints = Arc::new(crate::DnsHints::default());
+        runtime = runtime.with_hints(hints.clone());
+        let cached = runtime.resolve(&query(11, RecordType::A)).await.unwrap();
+        assert_eq!(adapter.calls(), 1);
+        assert_eq!(Message::from_vec(&cached).unwrap().metadata.id, 11);
+        assert_eq!(hints.lookup(IpAddr::from([192, 0, 2, 1])), None);
+        runtime.resolve(&query(12, RecordType::AAAA)).await.unwrap();
+        assert_eq!(adapter.calls(), 2);
+        assert_eq!(
+            hints.lookup(IpAddr::V6(Ipv6Addr::LOCALHOST)).as_deref(),
+            Some("www.example.test")
+        );
     }
 
     #[tokio::test]

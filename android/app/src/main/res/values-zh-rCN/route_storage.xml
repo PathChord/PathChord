@@ -1,0 +1,5 @@
+<resources>
+    <string name="routes_invalid">规则无效或无法读取本机设置。请检查名称、地址和出口。</string>
+    <string name="routes_saved">已在本机保存，重新启用配置后生效。</string>
+    <string name="routes_geo_invalid">无法导入数据库，请检查格式、集合名称和 16 MiB 大小限制。</string>
+</resources>

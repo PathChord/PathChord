@@ -10,6 +10,8 @@ internal object NativeBridge {
     }
 
     external fun version(): Int
+    external fun validateRoutes(rules: ByteArray, geoIp: ByteArray, geoSite: ByteArray): Boolean
+    external fun routeInventory(yaml: ByteArray): String
     external fun generateIdentity(): ByteArray
     external fun fingerprint(identity: ByteArray): String
     external fun validateProfile(yaml: ByteArray): Boolean
@@ -19,7 +21,8 @@ internal object NativeBridge {
     external fun networkUsage(): String
 
     // The descriptor is borrowed for this call only. Rust owns its duplicate.
-    external fun start(root: String, fd: Int, service: Any, roots: Array<ByteArray>, yaml: ByteArray, identity: ByteArray): Boolean
+    external fun start(root: String, fd: Int, service: Any, roots: Array<ByteArray>, yaml: ByteArray, identity: ByteArray,
+        rules: ByteArray, geoIp: ByteArray, geoSite: ByteArray): Boolean
     external fun stop()
     external fun running(): Boolean
 }

@@ -139,16 +139,20 @@ internal class ProfileStore(
         checkNotNull(readRecord(id))
     }
 
-    fun importProfile(name: String, stream: InputStream): ProfileInfo {
+    private fun readLimited(stream: InputStream, limit: Int): ByteArray {
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {
             val size = stream.read(buffer)
             if (size == -1) break
-            require(size > 0 && size <= MAX_PROFILE - output.size())
+            require(size > 0 && size <= limit - output.size())
             output.write(buffer, 0, size)
         }
-        val bytes = output.toByteArray()
+        return output.toByteArray()
+    }
+
+    fun importProfile(name: String, stream: InputStream): ProfileInfo {
+        val bytes = readLimited(stream, MAX_PROFILE)
         return try {
             importProfile(name, bytes)
         } finally {
@@ -174,6 +178,63 @@ internal class ProfileStore(
             }
         }
         return profile
+    }
+
+    private fun routeKey(id: String): String {
+        require(id == DEFAULT_ID || (UUID.fromString(id).toString() == id && index().has(id)))
+        return "routes-$id"
+    }
+
+    fun routeSettings(id: String): RouteSettings = synchronized(files) {
+        readRecord(routeKey(id))?.let { RouteSettings.decode(it) } ?: RouteSettings()
+    }
+
+    fun routes(id: String): List<DeviceRule> = routeSettings(id).rules
+
+    private fun geoBytes(id: String, key: String): ByteArray {
+        if (key.isEmpty()) return byteArrayOf()
+        require(UUID.fromString(key).toString() == key)
+        return checkNotNull(readRecord("geo-$id-$key"))
+    }
+
+    fun routePayload(id: String): RoutePayload = synchronized(files) {
+        val settings = routeSettings(id)
+        RoutePayload(settings.revision, settings.nativeRules(),
+            if (settings.rules.any { it.enabled && it.geoIps.isNotEmpty() }) geoBytes(id, settings.ip) else byteArrayOf(),
+            if (settings.rules.any { it.enabled && it.geoSites.isNotEmpty() }) geoBytes(id, settings.site) else byteArrayOf())
+    }
+
+    fun saveRules(id: String, rules: List<DeviceRule>) = synchronized(files) {
+        val next = routeSettings(id).copy(revision = UUID.randomUUID().toString(), rules = rules)
+        RoutePayload(next.revision, next.nativeRules(), geoBytes(id, next.ip), geoBytes(id, next.site)).use {
+            require(it.validate())
+        }
+        write(routeKey(id), next.encode())
+    }
+
+    fun importGeo(id: String, site: Boolean, stream: InputStream) {
+        val bytes = readLimited(stream, 16 * 1024 * 1024)
+        require(bytes.isNotEmpty())
+        synchronized(files) {
+            val old = routeSettings(id)
+            val previous = if (site) old.site else old.ip
+            val key = UUID.randomUUID().toString()
+            val next = if (site) old.copy(site = key, revision = key) else old.copy(ip = key, revision = key)
+            val path = "geo-$id-$key"
+            RoutePayload(key, next.nativeRules(), if (site) geoBytes(id, next.ip) else bytes,
+                if (site) bytes else geoBytes(id, next.site)).use {
+                require(it.validate())
+                // Publish the encrypted index only once the new data is durable.
+                write(path, bytes)
+                try {
+                    write(routeKey(id), next.encode())
+                } catch (e: Exception) {
+                    record(path).delete()
+                    throw e
+                }
+                if (previous.isNotEmpty()) record("geo-$id-$previous").delete()
+            }
+        }
     }
 
     fun active(): ProfileSelection? = synchronized(files) {

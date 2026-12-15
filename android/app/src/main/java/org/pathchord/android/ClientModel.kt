@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.annotation.StringRes
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -14,6 +15,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -25,7 +27,7 @@ internal data class PageStatistics(val snapshot: Snapshot? = null, val usage: Us
 
 internal inline fun Page.readStatistics(snapshot: () -> Snapshot?, usage: () -> Usage?): PageStatistics? =
     when (this) {
-        Page.OVERVIEW, Page.NODES -> PageStatistics(snapshot = snapshot())
+        Page.OVERVIEW, Page.NODES, Page.ROUTES -> PageStatistics(snapshot = snapshot())
         Page.DATA -> PageStatistics(usage = usage())
         Page.APPS, Page.PROFILES -> null
     }
@@ -67,7 +69,68 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
         private set
     var message by mutableStateOf<Int?>(null)
 
+    private var routeProfile by mutableStateOf<String?>(null)
+    private var routeSettings by mutableStateOf(RouteSettings())
+    private var runtimeRevision by mutableStateOf("")
+    private var inventoryNodes by mutableStateOf<List<String>>(emptyList())
+    var routeEgresses by mutableStateOf<List<String>>(emptyList())
+        private set
+    val rules get() = routeSettings.rules
+    val routesReady get() = routeProfile != null && routeProfile == candidate?.id
+    val routesPending get() = routesReady && routeProfile == active?.id &&
+        runtimeRevision != routeSettings.revision
+    val geoIpReady get() = routeSettings.ip.isNotEmpty()
+    val geoSiteReady get() = routeSettings.site.isNotEmpty()
+    val routeHits get() = snapshot?.routeHits.orEmpty()
+    val routeMisses get() = snapshot?.routeMisses ?: 0L
+    val routeNodes: List<String> get() {
+        if (routeProfile != active?.id) return inventoryNodes
+        val live = snapshot?.nodes.orEmpty().filter { it.protocol != "direct" }.map { it.id }
+        return (inventoryNodes + live).distinct()
+    }
+
+    private suspend fun loadRoutes(id: String) {
+        if (id != routeProfile) routeProfile = null
+        val (stored, inventory) = withContext(Dispatchers.IO) {
+            val yaml = store.read(id)
+            try {
+                store.routeSettings(id) to JSONObject(NativeBridge.routeInventory(yaml))
+            } finally { yaml.fill(0) }
+        }
+        if (candidate?.id != id) return
+        inventoryNodes = inventory.strings("nodes")
+        routeEgresses = inventory.strings("egresses")
+        routeSettings = stored
+        routeProfile = id
+    }
+
+    fun saveRules(next: List<DeviceRule>) = action(R.string.routes_invalid) {
+        val id = checkNotNull(routeProfile)
+        check(id == candidate?.id)
+        withContext(Dispatchers.IO) { store.saveRules(id, next) }
+        loadRoutes(id)
+    }
+
+    fun importGeo(uri: Uri, site: Boolean) = action(R.string.routes_geo_invalid) {
+        val id = checkNotNull(routeProfile)
+        check(id == candidate?.id)
+        withContext(Dispatchers.IO) {
+            checkNotNull(app.contentResolver.openInputStream(uri)).use { store.importGeo(id, site, it) }
+        }
+        loadRoutes(id)
+        message = R.string.routes_saved
+    }
+
     init {
+        viewModelScope.launch {
+            snapshotFlow { candidate?.id }.collectLatest { id ->
+                if (id != null) {
+                    try { loadRoutes(id) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { message = R.string.routes_invalid }
+                }
+            }
+        }
         action(R.string.load_failed) {
             val networkSettings = withContext(Dispatchers.IO) { networkStore.read() }
             settings = networkSettings
@@ -99,6 +162,7 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
             network = IngressVpnService.networkAvailable
             activationError = IngressVpnService.lastError != null
             val owner = IngressVpnService.owner
+            runtimeRevision = owner?.routeRevision.orEmpty()
             val sample = if (status == Status.ACTIVE && owner != null) {
                 page.readStatistics(
                     snapshot = {

@@ -44,7 +44,7 @@ async function api(path, options = {}) {
   try { envelope = await response.json(); } catch { throw new Error(`HTTP ${response.status}`); }
   if (!response.ok || envelope.ok === false) {
     const error = envelope.error || {};
-    throw new Error(error.message || error.code || `HTTP ${response.status}`);
+    throw Object.assign(new Error(error.message || error.code || `HTTP ${response.status}`), { status: response.status });
   }
   const applied = envelope.result?.applied_generation?.value;
   if (Number.isInteger(applied)) state.generation = applied;
@@ -375,13 +375,402 @@ $("proxy-disable").addEventListener("click", async () => {
   } catch (error) { showNotice(error.message, "error"); }
 });
 
+// Rule drafts have their own revision. Runtime/SSE refreshes never replace a draft.
+const ruleEndpoint = "/api/v1/rules";
+const matchFields = {
+  targetHosts: ["Exact hosts or IP addresses", "example.org"],
+  targetPorts: ["Target ports", "443"],
+  protocols: ["Protocols", "tcp or udp"],
+  listenerRefs: ["Listeners", "local"],
+  sourceNetworks: ["Source networks", "192.0.2.0/24"],
+  flowTags: ["Flow tags", "work"],
+  authenticationIdentities: ["Authentication identities", "user"],
+  processExecutables: ["Process executables", "/usr/bin/example"],
+  targetGeoSites: ["GeoSite sets", "example@work"],
+  targetGeoIps: ["GeoIP sets", "private"],
+};
+const selectorFields = {
+  labels: ["Labels", "region=jp"],
+  tags: ["Tags", "work"],
+  capabilities: ["Capabilities", "tcp or udp"],
+};
+const actions = {
+  EgressRule: { egressRef: "Named Egress", egressSelector: "Egress selector", none: "Continue to ordinary proxies" },
+  ProxyRule: { any: "Any eligible proxy", select: "Proxy selector", direct: "Direct" },
+};
+let routing = {};
+let editing;
+
+function rulesMessage(message, type = "") {
+  $("rules-status").textContent = message;
+  $("rules-status").className = `state ${type}`;
+}
+
+function updateRulesControls() {
+  const { busy, revision, dirty, mode, editable } = routing;
+  const ready = !busy && !!revision;
+  $("rules-reload").disabled = !!busy;
+  $("rules-save").disabled = !ready || !editable || !dirty || routing.conflict;
+  $("rules-validate").disabled = !ready;
+  $("rules-state").textContent = !revision ? "Not loaded" : !editable ? "Read only" : dirty ? "Unsaved changes" : "Saved";
+  $("rules-state").className = dirty ? "state warn" : "state";
+  for (const name of ["visual", "yaml"]) {
+    $(`rules-${name}`).disabled = !ready;
+    $(`rules-${name}`).setAttribute("aria-pressed", String(mode === name));
+    $(`rules-${name}-pane`).hidden = !revision || mode !== name;
+  }
+  $("rules-source").readOnly = !ready || !editable;
+  $("rules-visual-pane").querySelectorAll("button, select").forEach((field) => {
+    field.disabled = !ready || !editable;
+  });
+}
+
+function changedRules() {
+  routing.dirty = true;
+  routing.convert = true;
+  if (routing.mode === "visual") renderRules();
+  if (!routing.conflict) rulesMessage("Validate this draft or save to apply changes.");
+  updateRulesControls();
+}
+
+function ruleAction(spec, kind) {
+  if (kind === "EgressRule") return spec.egressRef ? "egressRef" : spec.egressSelector ? "egressSelector" : "none";
+  return spec.proxy === "direct" ? "direct" : typeof spec.select === "object" && spec.select ? "select" : "any";
+}
+
+function summaryFields(spec, fields) {
+  return Object.entries(spec || {}).map(([key, values]) => {
+    const entries = Array.isArray(values) ? values : Object.entries(values).map(([k, v]) => `${k}=${v}`);
+    return `${fields[key]?.[0] || key} · ${entries.join(", ")}`;
+  }).join(" / ");
+}
+
+function renderRules() {
+  for (const [kind, id] of [["EgressRule", "egress-rules"], ["ProxyRule", "proxy-rules"]]) {
+    const list = $(id);
+    list.replaceChildren();
+    const rows = routing.rules.filter((rule) => rule.kind === kind).sort((a, b) => a.spec.order - b.spec.order);
+    if (!rows.length) list.append(ruleText("p", "empty", kind === "EgressRule" ? "No Egress rules" : "No ordinary proxy rules"));
+    rows.forEach((rule, i) => {
+      const { metadata, spec } = rule;
+      const action = ruleAction(spec, kind);
+      const row = ruleText("div", "rule-row");
+      const name = resourceName(metadata);
+      const conditions = ruleText("div", "rule-conditions");
+      conditions.append(ruleText("strong", "", name), ruleText("p", "", summaryFields(spec.match, matchFields) || "All traffic"));
+      const target = ruleText("div", "rule-target");
+      const destination = spec.egressRef || actions[kind][action];
+      target.append(ruleText("strong", "", destination));
+      if (action === "select" || action === "egressSelector") target.append(ruleText("p", "", summaryFields(spec[action], selectorFields)));
+      if (spec.require) target.append(ruleText("p", "", summaryFields(spec.require, selectorFields)));
+      row.append(ruleText("span", "rule-order mono", spec.order), conditions, target);
+      if (routing.editable) {
+        const buttons = ruleText("div", "row-actions");
+        function button(label, title, handler) {
+          const b = ruleText("button", `button small ${label === "Delete" ? "danger" : "secondary"}`, label);
+          b.type = "button";
+          b.title = title;
+          b.setAttribute("aria-label", `${title} ${name}`);
+          b.addEventListener("click", handler);
+          buttons.append(b);
+        }
+        function move(sibling) {
+          [spec.order, sibling.spec.order] = [sibling.spec.order, spec.order];
+          changedRules();
+        }
+        if (i) button("↑", "Move up", () => move(rows[i - 1]));
+        if (i + 1 < rows.length) button("↓", "Move down", () => move(rows[i + 1]));
+        button("Edit", "Edit", () => openRule(kind, rule));
+        button("Delete", "Delete", () => {
+          if (confirm(`Remove ${name} from the draft?`)) {
+            routing.rules.splice(routing.rules.indexOf(rule), 1);
+            changedRules();
+          }
+        });
+        row.append(buttons);
+      }
+      list.append(row);
+    });
+  }
+  const fallback = routing.rules.find((rule) => rule.kind === "FallbackPolicy");
+  $("rules-fallback").value = fallback?.spec.action || "";
+}
+
+function ruleText(type, className, value = "") {
+  const el = document.createElement(type);
+  el.className = className;
+  el.textContent = value;
+  return el;
+}
+
+async function rulesRequest(operation, switchTo) {
+  const draft = routing;
+  if (draft.busy) return;
+  const read = operation === "load";
+  const save = operation === "save";
+  if (read && draft.dirty && !confirm("Discard unsaved rule changes and reload from the service?")) return;
+  draft.busy = true;
+  updateRulesControls();
+  rulesMessage(read ? "Loading rules…" : save ? "Saving…" : "Validating…");
+  try {
+    const content = draft.mode === "yaml" ? { yaml: $("rules-source").value } : { rules: draft.rules };
+    const body = read ? undefined : JSON.stringify(save ? { ...content, revision: draft.revision } : content);
+    if (body && new TextEncoder().encode(body).length > 65536) throw new Error("The JSON request exceeds 64 KiB.");
+    const result = await api(read || save ? ruleEndpoint : `${ruleEndpoint}/preview`, {
+      method: read ? "GET" : save ? "PUT" : "POST", body,
+    });
+    if (routing !== draft) return;
+    if (read || save) {
+      draft.revision = result.revision;
+      draft.dirty = false;
+      draft.conflict = false;
+      draft.mode ||= "visual";
+      draft.editable = result.editable;
+      draft.egresses = result.egresses;
+    }
+    // Preview never replaces the optimistic revision or the user's YAML text.
+    if (read || save || draft.mode === "yaml") draft.rules = result.rules;
+    if (read || save || draft.mode === "visual") $("rules-source").value = result.yaml;
+    draft.convert = false;
+    if (switchTo) draft.mode = switchTo;
+    renderRules();
+    if (draft.conflict) rulesMessage("The service changed. Copy your draft before reloading.", "bad");
+    else if (!draft.editable) rulesMessage("Enable spec.web.editRules with tokenFile, restart Ingress and use rules:write on a supported source to edit.");
+    else rulesMessage(read ? "Rules loaded." : save ? "Rules persisted. Check reload diagnostics for the active state." : "Valid draft. No changes saved.", "good");
+  } catch (error) {
+    if (routing !== draft) return;
+    if (error.status === 409) draft.conflict = true;
+    const reason = error.status === 401 || error.status === 403 || error.status === 404
+      ? "Rules require an Ingress Web Gateway with spec.web.tokenFile and an authorized bearer token."
+      : draft.conflict ? "Rules changed on the service. Copy your draft before reloading." : error.message;
+    rulesMessage(reason, "bad");
+  } finally {
+    if (routing === draft) {
+      draft.busy = false;
+      updateRulesControls();
+    }
+  }
+}
+
+function switchRules(mode) {
+  if (routing.mode === mode) return;
+  if (routing.convert) return rulesRequest("preview", mode);
+  routing.mode = mode;
+  updateRulesControls();
+}
+
+function buildFields(container, prefix, fields) {
+  for (const [key, [title, hint]] of Object.entries(fields)) {
+    const label = ruleText("label", "", title);
+    const input = document.createElement("textarea");
+    input.rows = 2;
+    input.id = `rule-${prefix}-${key}`;
+    input.placeholder = hint;
+    input.spellcheck = false;
+    label.append(input);
+    container.append(label);
+  }
+}
+
+function showFields(prefix, fields, values) {
+  for (const key of Object.keys(fields)) {
+    const input = $(`rule-${prefix}-${key}`);
+    const items = values?.[key] || [];
+    input.defaultValue = key === "labels"
+      ? Object.entries(items).map(([k, v]) => `${k}=${v}`).join("\n")
+      : items.join("\n");
+    input.value = input.defaultValue;
+  }
+}
+
+// Modify only changed keys, keeping fields that the form does not model intact.
+function readFields(prefix, fields, previous) {
+  const result = { ...previous };
+  for (const [key, [title]] of Object.entries(fields)) {
+    const input = $(`rule-${prefix}-${key}`);
+    if (input.value === input.defaultValue) continue;
+    const parts = input.value.split(key === "targetPorts" ? /[,\n]/ : "\n").map((v) => v.trim()).filter(Boolean);
+    if (!parts.length) {
+      delete result[key];
+    } else if (key === "labels") {
+      const labels = Object.create(null);
+      for (const part of parts) {
+        const eq = part.indexOf("=");
+        const name = part.slice(0, eq).trim();
+        if (eq < 1 || !name || Object.hasOwn(labels, name)) throw new Error("Use one unique label key=value per line.");
+        labels[name] = part.slice(eq + 1).trim();
+      }
+      result[key] = labels;
+    } else if (key === "targetPorts") {
+      if (parts.some((v) => !/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 65535)) throw new Error("Use target ports from 1 to 65535.");
+      result[key] = parts.map(Number);
+    } else {
+      if (["protocols", "capabilities"].includes(key) && parts.some((v) => !["tcp", "udp"].includes(v))) {
+        throw new Error(`${title} support tcp and udp. Enter one per line.`);
+      }
+      result[key] = parts;
+    }
+  }
+  return result;
+}
+
+function updateRuleForm() {
+  const action = $("rule-action").value;
+  $("rule-egress-field").hidden = action !== "egressRef";
+  $("rule-egress").required = action === "egressRef";
+  $("rule-selector").hidden = !["select", "egressSelector"].includes(action);
+  $("rule-require").hidden = !["select", "any"].includes(action);
+  $("rule-match").hidden = $("rule-all").checked;
+  $("rule-action-note").textContent = {
+    egressRef: "Use an Egress name from this namespace. Transit paths are selected automatically.",
+    egressSelector: "Match Egress resources by labels, tags or capabilities. Enter one value per line.",
+    none: "Stop Egress evaluation and continue with ordinary proxy rules.",
+    select: "Use a unique proxy tag to restrict this route to a single node. Enter one value per line.",
+    any: "Choose among eligible proxies. Optional required properties restrict the pool.",
+    direct: "Connect directly to the destination.",
+  }[action];
+}
+
+function openRule(kind, current) {
+  const spec = current?.spec || {};
+  const metadata = current?.metadata || {};
+  const orders = routing.rules.map((r) => r.spec.order).filter(Number.isInteger);
+  editing = { current, kind, changed: false };
+  $("rule-title").textContent = `${current ? "Edit" : "New"} ${kind === "EgressRule" ? "Egress" : "proxy"} rule`;
+  $("rule-name").value = metadata.name || "";
+  $("rule-namespace").value = metadata.namespace || "";
+  $("rule-order").value = spec.order ?? Math.max(0, ...orders) + 10;
+  $("rule-action").replaceChildren(...Object.entries(actions[kind]).map(([value, label]) => new Option(label, value)));
+  if (current) $("rule-action").value = ruleAction(spec, kind);
+  $("rule-egress").value = spec.egressRef || "";
+  const egresses = $("rule-egresses");
+  const suggest = () => {
+    const namespace = $("rule-namespace").value.trim() || "default";
+    const names = (routing.egresses || []).filter((id) =>
+      id.includes("/") ? id.startsWith(namespace + "/") : namespace === "default");
+    egresses.replaceChildren(...names.map((id) => new Option(id.split("/").pop())));
+  };
+  $("rule-namespace").oninput = suggest;
+  suggest();
+  $("rule-all").checked = !!current && !spec.match;
+  showFields("match", matchFields, spec.match);
+  showFields("selector", selectorFields, kind === "EgressRule" ? spec.egressSelector : spec.select);
+  showFields("require", selectorFields, spec.require);
+  $("rule-advanced").open = Object.keys(spec.match || {}).some((key) => Object.hasOwn(extraMatchFields, key));
+  $("rule-require").open = !!spec.require;
+  $("rule-error").textContent = "";
+  updateRuleForm();
+  $("rule-dialog").showModal();
+}
+
+function applyRule(event) {
+  event.preventDefault();
+  try {
+    const { current, kind } = editing;
+    const metadata = { ...current?.metadata, name: $("rule-name").value.trim() };
+    const namespace = $("rule-namespace").value.trim();
+    if (namespace) metadata.namespace = namespace; else delete metadata.namespace;
+    const spec = { ...current?.spec, order: $("rule-order").valueAsNumber };
+    if (!metadata.name) throw new Error("A rule name is required.");
+    if (routing.rules.some((item) => item !== current && item.spec.order === spec.order)) {
+      throw new Error("Use a unique order across all Egress and proxy rules.");
+    }
+    if ($("rule-all").checked) {
+      delete spec.match;
+      spec.catchAll = true;
+    } else {
+      delete spec.catchAll;
+      spec.match = readFields("match", matchFields, spec.match);
+      if (!Object.keys(spec.match).length) throw new Error("Add a condition or choose Match all traffic.");
+    }
+    for (const key of ["egressRef", "egressSelector", "mode", "select", "proxy", "require"]) delete spec[key];
+    const action = $("rule-action").value;
+    if (action === "egressRef") {
+      spec.egressRef = $("rule-egress").value.trim();
+      if (!spec.egressRef) throw new Error("An Egress name is required.");
+    } else if (action === "none") spec.mode = "none";
+    else if (action === "direct") spec.proxy = "direct";
+    else if (action === "any") spec.select = "any";
+    else {
+      const previous = current?.spec[action];
+      spec[action] = readFields("selector", selectorFields, typeof previous === "object" ? previous : null);
+      if (!Object.keys(spec[action]).length) throw new Error("Provide at least one selector property.");
+    }
+    if (action === "select" || action === "any") {
+      const required = readFields("require", selectorFields, current?.spec.require);
+      if (Object.keys(required).length) spec.require = required;
+    }
+    const row = { apiVersion: "pathchord.io/v1", ...current, kind, metadata, spec };
+    if (current) routing.rules[routing.rules.indexOf(current)] = row;
+    else routing.rules.push(row);
+    $("rule-dialog").close();
+    changedRules();
+  } catch (error) {
+    $("rule-error").textContent = error.message;
+  }
+}
+
+const extraMatchFields = Object.fromEntries(Object.entries(matchFields).slice(4));
+buildFields($("rule-common"), "match", Object.fromEntries(Object.entries(matchFields).slice(0, 4)));
+buildFields($("rule-extra"), "match", extraMatchFields);
+for (const [id, prefix] of [["rule-selector", "selector"], ["rule-required", "require"]]) {
+  $(id).className = "rule-fields";
+  buildFields($(id), prefix, selectorFields);
+}
+$("rule-action").onchange = updateRuleForm;
+$("rule-all").onchange = updateRuleForm;
+$("rule-form").oninput = () => { editing.changed = true; };
+$("rule-form").onsubmit = applyRule;
+function discardRule() {
+  return !editing?.changed || confirm("Discard this rule edit?");
+}
+$("rule-close").onclick = $("rule-cancel").onclick = () => {
+  if (discardRule()) $("rule-dialog").close();
+};
+$("rule-dialog").oncancel = (event) => {
+  if (!discardRule()) event.preventDefault();
+};
+$("rule-dialog").onclose = () => { editing = undefined; };
+$("add-egress-rule").onclick = () => openRule("EgressRule");
+$("add-proxy-rule").onclick = () => openRule("ProxyRule");
+$("rules-fallback").onchange = (event) => {
+  const fallback = routing.rules.find((rule) => rule.kind === "FallbackPolicy");
+  if (fallback) fallback.spec.action = event.target.value;
+  else routing.rules.push({ apiVersion: "pathchord.io/v1", kind: "FallbackPolicy", metadata: { name: "fallback" }, spec: { action: event.target.value } });
+  changedRules();
+};
+$("rules-source").oninput = changedRules;
+$("rules-reload").onclick = () => rulesRequest("load");
+$("rules-validate").onclick = () => rulesRequest("preview");
+$("rules-save").onclick = () => rulesRequest("save");
+$("rules-visual").onclick = () => switchRules("visual");
+$("rules-yaml").onclick = () => switchRules("yaml");
+window.addEventListener("beforeunload", (event) => {
+  if (routing.dirty || editing?.changed) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+});
+
 document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => {
   document.querySelectorAll(".tab").forEach((candidate) => candidate.classList.toggle("active", candidate === tab));
+  if (tab.dataset.view === "rules" && !routing.revision) rulesRequest("load");
   document.querySelectorAll(".view").forEach((view) => view.classList.toggle("active", view.id === `view-${tab.dataset.view}`));
 }));
 
 $("refresh").addEventListener("click", () => refreshAll());
 tokenInput.addEventListener("change", () => {
+  if (routing.dirty && !confirm("Changing credentials will discard the rule draft. Continue?")) {
+    tokenInput.value = sessionStorage.getItem("pathchord-token") || "";
+    return;
+  }
+  routing = {};
+  $("rules-source").value = "";
+  $("egress-rules").replaceChildren();
+  $("proxy-rules").replaceChildren();
+  rulesMessage("");
+  updateRulesControls();
+  if ($("view-rules").classList.contains("active")) rulesRequest("load");
   sessionStorage.setItem("pathchord-token", tokenInput.value.trim());
   refreshAll();
   connectEvents();

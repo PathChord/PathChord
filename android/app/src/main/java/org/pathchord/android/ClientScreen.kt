@@ -35,6 +35,7 @@ internal enum class Page(val title: Int, val icon: Glyph) {
     OVERVIEW(R.string.overview, Glyph.Home),
     PROFILES(R.string.profiles, Glyph.Profile),
     NODES(R.string.nodes, Glyph.Nodes),
+    ROUTES(R.string.routes_title, Glyph.Route),
     APPS(R.string.apps, Glyph.Apps),
     DATA(R.string.data_tab, Glyph.Data),
 }
@@ -98,12 +99,18 @@ internal fun ClientScreen(
                                 Text(stringResource(R.string.activation_failed), color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
                             }
+                            if (page == Page.ROUTES && model.routesPending) {
+                                Box(Modifier.padding(horizontal = 18.dp, vertical = 4.dp)) {
+                                    Activate(model, onStart)
+                                }
+                            }
                             pages.SaveableStateProvider(page.name) {
                                 when (page) {
                                     Page.OVERVIEW -> Overview(model, onStart, onStop, compact, expanded) { page = it }
                                     Page.PROFILES -> Profiles(model, onImport, onStart)
                                     Page.NODES -> Nodes(model, onStart)
                                     Page.APPS -> Apps(model, onStart)
+                                    Page.ROUTES -> RoutesScreen(model)
                                     Page.DATA -> DataScreen(model)
                                 }
                             }
@@ -199,7 +206,7 @@ internal val Teal = androidx.compose.ui.graphics.Color(0xFF006B60)
 @Composable
 internal fun Activate(model: ClientModel, onStart: (ProfileSelection) -> Unit, highlighted: Boolean = false) {
     val plan = model.candidate
-    val enabled = plan != null && !model.busy && plan != model.active &&
+    val enabled = plan != null && !model.busy && (plan != model.active || model.routesPending) &&
         model.status != Status.STARTING && model.status != Status.STOPPING &&
         (plan.mode != CaptureMode.ALLOW || plan.packages.isNotEmpty())
     Button(

@@ -21,7 +21,7 @@ with ZipFile(root / "app/build/outputs/apk/debug/app-debug.apk") as apk:
             raise SystemExit(f"Expected 64-bit Android ELF in {path}")
         if path in graphics:
             continue
-        for method in ("version", "validateProfile", "requiresIdentity", "generateIdentity", "fingerprint", "manage", "networkChanged", "networkUsage", "start", "stop", "running"):
+        for method in ("version", "validateProfile", "routeInventory", "validateRoutes", "requiresIdentity", "generateIdentity", "fingerprint", "manage", "networkChanged", "networkUsage", "start", "stop", "running"):
             if f"Java_org_pathchord_android_NativeBridge_{method}".encode() not in data:
                 raise SystemExit(f"Missing JNI export {method} in {path}")
         # Shared control code contains pathchord_egress_* metric names.

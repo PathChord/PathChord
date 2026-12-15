@@ -31,6 +31,9 @@ use crate::{
     Actor, ErrorCode, GenerationExpectation, LOCAL_API_VERSION, RequestEnvelope, ResponseEnvelope,
 };
 
+mod rules;
+pub use rules::{WebRuleRequest, WebRuleStore};
+
 const INDEX_HTML: &str = include_str!("../web-assets/index.html");
 const APP_CSS: &str = include_str!("../web-assets/app.css");
 const APP_JS: &str = include_str!("../web-assets/app.js");
@@ -69,6 +72,8 @@ pub struct WebGatewayConfig {
     /// authorization store. Ingress dispatchers leave this disabled.
     pub authorizations_enabled: bool,
     pub bearer_token: Option<WebBearerToken>,
+    /// Only a standalone Ingress supplies a persisted rule store.
+    pub rule_store: Option<Arc<dyn WebRuleStore>>,
     pub allowed_origins: BTreeSet<String>,
     /// Confirms that an external TLS or equivalent protected channel terminates before this bind.
     pub protected_transport: bool,
@@ -107,6 +112,7 @@ impl Default for WebGatewayConfig {
             bind: "127.0.0.1:0".parse().expect("literal loopback address"),
             authorizations_enabled: false,
             bearer_token: None,
+            rule_store: None,
             allowed_origins: BTreeSet::new(),
             protected_transport: false,
             actor_id: "web-admin".to_owned(),
@@ -116,6 +122,7 @@ impl Default for WebGatewayConfig {
                 "metrics:read".to_owned(),
                 "nodes:read".to_owned(),
                 "nodes:write".to_owned(),
+                "rules:read".to_owned(),
                 "status:read".to_owned(),
                 "subscriptions:write".to_owned(),
                 "system_proxy:write".to_owned(),
@@ -350,6 +357,14 @@ where
         .route("/api/v1/events", get(events::<D>))
         .route("/api/v1/{*rest}", options(preflight));
 
+    if !state.config.authorizations_enabled
+        && state.config.bearer_token.is_some()
+        && state.config.rule_store.is_some()
+    {
+        api = api
+            .route("/api/v1/rules", get(rules::get::<D>).put(rules::put::<D>))
+            .route("/api/v1/rules/preview", post(rules::preview::<D>));
+    }
     if state.config.authorizations_enabled {
         api = api
             .route(
@@ -1615,6 +1630,111 @@ mod tests {
             address,
             shutdown: Some(shutdown),
             task,
+        }
+    }
+
+    struct FakeRuleStore;
+
+    #[async_trait::async_trait]
+    impl WebRuleStore for FakeRuleStore {
+        async fn handle(
+            &self,
+            request: WebRuleRequest,
+        ) -> Result<Value, (ErrorCode, &'static str)> {
+            Ok(json!({"editable": true, "saved": matches!(request, WebRuleRequest::Replace(_))}))
+        }
+    }
+
+    #[tokio::test]
+    async fn web_rules_require_ingress_bearer_and_explicit_write_capability() {
+        let token = "0123456789abcdef";
+        let client = Client::new();
+        for (bearer, egress, write) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            let mut config = WebGatewayConfig {
+                bearer_token: bearer.then(|| WebBearerToken::new(token)),
+                authorizations_enabled: egress,
+                rule_store: Some(Arc::new(FakeRuleStore)),
+                ..WebGatewayConfig::default()
+            };
+            if write {
+                config.actor_capabilities.insert("rules:write".into());
+            }
+            let gateway = start(config).await;
+            let url = gateway.url("/api/v1/rules");
+            let response = client.get(&url).bearer_auth(token).send().await.unwrap();
+            if !bearer || egress {
+                assert!(matches!(
+                    response.status(),
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ));
+                gateway.stop().await;
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["result"]["editable"],
+                write
+            );
+            assert_eq!(
+                client.get(&url).send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                client
+                    .get(&url)
+                    .bearer_auth(token)
+                    .header(ORIGIN, "https://bad.example")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            let preview = format!("{url}/preview");
+            assert_eq!(
+                client
+                    .post(&preview)
+                    .bearer_auth(token)
+                    .json(&json!({}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                client
+                    .post(&preview)
+                    .bearer_auth(token)
+                    .json(&json!({"yaml":"x".repeat(65536)}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+            let response = client
+                .put(&url)
+                .bearer_auth(token)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if write {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+            gateway.stop().await;
         }
     }
 

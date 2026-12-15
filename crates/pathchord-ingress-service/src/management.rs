@@ -34,11 +34,14 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct EmbeddedManagement(tokio::sync::mpsc::Sender<Call>);
-pub struct EmbeddedReceiver(tokio::sync::mpsc::Receiver<Call>);
+pub struct EmbeddedReceiver(
+    tokio::sync::mpsc::Receiver<Call>,
+    pub(crate) Option<pathchord_ingress::DeviceRouting>,
+);
 
 pub fn embedded_management() -> (EmbeddedManagement, EmbeddedReceiver) {
     let (tx, rx) = tokio::sync::mpsc::channel(MAX_PENDING);
-    (EmbeddedManagement(tx), EmbeddedReceiver(rx))
+    (EmbeddedManagement(tx), EmbeddedReceiver(rx, None))
 }
 
 struct Call {
@@ -119,6 +122,12 @@ struct State {
 }
 
 impl EmbeddedReceiver {
+    #[must_use]
+    pub fn with_routes(mut self, routes: pathchord_ingress::DeviceRouting) -> Self {
+        self.1 = Some(routes);
+        self
+    }
+
     pub(super) async fn run(
         mut self,
         control: Arc<Mutex<LocalControlDispatcher>>,
@@ -323,6 +332,10 @@ impl State {
             })
         }).collect();
         let (sent, received, active) = traffic.snapshot(MAX_ROWS);
+        let (hits, unresolved) = plane
+            .device_routing()
+            .map(|r| r.counts())
+            .unwrap_or_default();
         let connections: Vec<_> = active
             .into_iter()
             .map(|c| {
@@ -350,6 +363,7 @@ impl State {
             "sessions":observations.runtime.sessions,"streams":observations.runtime.streams,
             "readyPaths":observations.runtime.ready_paths,"egresses":egresses,
             "sentBytes":sent,"receivedBytes":received,"nodes":nodes,
+            "routeHits":hits,"routeMisses":unresolved,
             "subscriptions":subscriptions,"connections":connections
         })
     }

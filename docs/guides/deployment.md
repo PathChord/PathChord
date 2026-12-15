@@ -224,6 +224,14 @@ sampling. Configured subscription refreshes still run while the VPN is
 active. If no eligible network is available, scheduled probes pause and
 resume without replaying missed batches.
 
+### Choose Android exits by app and destination
+
+Select the profile and open **Routes**. VPN application lists decide which apps are captured. For captured traffic, add up to 128 local rules per profile. Put specific rules first. For example, select an app and TCP port 443 and choose an Egress. Its Session still selects Paths automatically. Selecting an ordinary proxy node or group uses that proxy as the exit. Direct and Reject are also available.
+
+Enabled rules match in order. Conditions across fields must all match and alternatives within a field are interchangeable. The first match wins even if its exit fails. Unmatched flows use the profile. On Android 10 or newer an app condition needs a known owner and must include every visible package sharing that UID. Android 9 supports destination rules only. Hostname and GeoSite matching require an unambiguous live DNS observation in this VPN. Cached or encrypted DNS can leave the name unknown. Import GeoIP and GeoSite files locally before using their sets. Add a final Reject rule if unknown traffic must be blocked.
+
+Restart the VPN to activate saved changes. Match counters cover this run and include failed attempts. Device rules and imported databases stay outside the portable YAML.
+
 ### Choose an Android network mode
 
 Open **Data**. The requested mode is saved on this device for all profiles.

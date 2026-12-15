@@ -27,6 +27,48 @@ class DeploymentTest {
         }
     }
 
+    // A host supplies the test graph and its device-local list through run-as,
+    // then drives TCP/UDP from the shell UID. No rules or endpoints are baked in.
+    @Test fun routeFixture() {
+        assumeTrue(arguments.getString("routing") == "true")
+        val profile = store.importProfile("Routing check", File(app.cacheDir, "fixture.yaml").readBytes())
+        val rules = org.json.JSONArray(File(app.cacheDir, "fixture.json").readText())
+        store.saveRules(profile.id, List(rules.length()) { DeviceRule.decode(rules.getJSONObject(it)) })
+        val ready = File(app.cacheDir, "routes-ready")
+        val stop = File(app.cacheDir, "routes-stop")
+        val report = File(app.cacheDir, "routes-report")
+        stop.delete()
+        report.delete()
+        assertNull(VpnService.prepare(app))
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val selection = ProfileSelection(profile.id, CaptureMode.ALLOW, setOf("com.android.shell"))
+            try {
+                IngressVpnService.start(app, selection)
+                await { IngressVpnService.activeSelection == selection }
+                val deadline = SystemClock.elapsedRealtime() + 120_000
+                while (!stop.exists() && SystemClock.elapsedRealtime() < deadline) {
+                    val snapshot = JSONObject(NativeBridge.manage("""{"op":"snapshot"}"""))
+                    if (snapshot.optBoolean("ok")) {
+                        val counts = JSONObject()
+                        for (key in listOf("routeHits", "routeMisses", "readyPaths", "sessions")) {
+                            counts.put(key, snapshot.get(key))
+                        }
+                        val temp = File(app.cacheDir, "routes-report.tmp")
+                        temp.writeText(counts.toString())
+                        check(temp.renameTo(report))
+                        ready.writeText("ready")
+                    }
+                    SystemClock.sleep(500)
+                }
+                assertTrue(stop.exists())
+            } finally {
+                ready.delete()
+                IngressVpnService.stop(app)
+                await { IngressVpnService.owner == null && !NativeBridge.running() }
+            }
+        }
+    }
+
     @Test fun prepareIdentity() {
         assumeTrue(arguments.getString("deployment") == "true")
         val fingerprint = store.fingerprint() ?: store.createIdentity()

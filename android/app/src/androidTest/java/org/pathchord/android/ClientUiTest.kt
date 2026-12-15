@@ -11,6 +11,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.lifecycle.ViewModelProvider
+import org.junit.Assume.assumeTrue
 import androidx.compose.ui.test.performScrollTo
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
@@ -57,6 +60,65 @@ class ClientUiTest {
         ui.onNodeWithTag("confirm-reset").assertDoesNotExist()
         assertEquals(original, store.read())
         assertFalse(NativeBridge.running())
+    }
+
+    @Test fun ruleEditsAreOrderedPersistedAndNeverStartTheVpn() {
+        val store = ProfileStore(ui.activity)
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[ClientModel::class.java] }
+        assertFalse(NativeBridge.running())
+        ui.onNodeWithTag("ROUTES").performClick()
+        ui.waitUntil(10_000) { model.routesReady && !model.busy && model.candidate != null }
+        val profile = checkNotNull(model.candidate).id
+        // Never modify existing user rules if this runs outside the clean CI emulator.
+        assumeTrue(store.routes(profile).isEmpty() && model.rules.isEmpty())
+        fun click(tag: String) {
+            ui.onNodeWithTag("routes-list").performScrollToNode(hasTestTag(tag))
+            ui.onNodeWithTag(tag).performScrollTo().performClick()
+        }
+        fun editor(tag: String) {
+            ui.onNodeWithTag("route-editor").performScrollToNode(hasTestTag(tag))
+            ui.onNodeWithTag(tag).performScrollTo()
+        }
+        fun persisted(condition: (List<DeviceRule>) -> Boolean) {
+            ui.waitUntil(10_000) { !model.busy && condition(model.rules) }
+            ui.waitForIdle()
+            assertTrue(condition(store.routes(profile)))
+            assertFalse(NativeBridge.running())
+        }
+        try {
+            click("route-add")
+            ui.onNodeWithTag("route-save").assertIsNotEnabled()
+            editor("route-action-direct")
+            ui.onNodeWithTag("route-action-direct").performClick()
+            editor("route-ports")
+            ui.onNodeWithTag("route-ports").performTextInput("65536")
+            ui.onNodeWithTag("route-save").assertIsNotEnabled()
+            ui.onNodeWithTag("route-ports").performTextReplacement("443")
+            ui.onNodeWithTag("route-save").assertIsEnabled().performClick()
+            persisted { it.size == 1 && it.single().action == "direct" && it.single().ports == listOf(443) }
+            click("route-enable-0")
+            persisted { it.singleOrNull()?.enabled == false }
+            click("route-edit-0")
+            editor("route-action-reject")
+            ui.onNodeWithTag("route-action-reject").performClick()
+            ui.onNodeWithTag("route-save").performClick()
+            persisted { it.singleOrNull()?.action == "reject" && !it.single().enabled }
+
+            click("route-add")
+            editor("route-protocol-udp")
+            ui.onNodeWithTag("route-protocol-udp").performClick()
+            ui.onNodeWithTag("route-save").performClick()
+            persisted { it.size == 2 && it.last().protocol == "udp" }
+            click("route-up-1")
+            persisted { it.size == 2 && it.first().protocol == "udp" && it.last().ports == listOf(443) }
+            for (index in 1 downTo 0) {
+                click("route-delete-$index")
+                ui.onNodeWithTag("route-confirm-delete").performClick()
+                persisted { it.size == index }
+            }
+        } finally {
+            if (store.routes(profile).isNotEmpty()) store.saveRules(profile, emptyList())
+        }
     }
 
     @Test fun optionalModeRequiresExplicitConsentAndDoesNotPersistTheDraft() {

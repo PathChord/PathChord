@@ -10,6 +10,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.VpnService
+import android.os.Build
+import java.net.InetAddress
+import java.net.InetSocketAddress
 import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.Executors
@@ -88,6 +91,20 @@ class IngressVpnService : VpnService() {
     }
 
     enum class Status { STOPPED, STARTING, ACTIVE, STOPPING, DENIED, FAILED }
+
+    @Volatile internal var routeRevision = ""
+        private set
+
+    // Rust passes only literal TUN addresses. Never resolve a name or log a tuple here.
+    fun flowPackages(protocol: Int, source: String, sourcePort: Int, target: String, targetPort: Int): String {
+        if (Build.VERSION.SDK_INT < 29 || closing || owner !== this) return ""
+        return try {
+            val uid = connectivity.getConnectionOwnerUid(protocol,
+                InetSocketAddress(InetAddress.getByName(source), sourcePort),
+                InetSocketAddress(InetAddress.getByName(target), targetPort))
+            if (uid < 0) "" else packageManager.getPackagesForUid(uid)?.joinToString("\n").orEmpty()
+        } catch (_: Exception) { "" }
+    }
 
     private val main = Handler(Looper.getMainLooper())
     private val store by lazy { ProfileStore(this) }
@@ -215,7 +232,8 @@ class IngressVpnService : VpnService() {
                 candidate.validate()
                 require(packageName !in candidate.packages)
                 candidate.packages.forEach { packageManager.getApplicationInfo(it, 0) }
-                if (candidate == live && NativeBridge.running()) true
+                if (candidate == live && NativeBridge.running() &&
+                    store.routeSettings(candidate.id).revision == routeRevision) true
                 else store.activate(candidate, { next ->
                     startIngress(next).also { if (it) live = next }
                 }, {
@@ -273,9 +291,13 @@ class IngressVpnService : VpnService() {
                 }
             }
             if (closing) return false
-            return builder.establish()?.use {
-                !closing && NativeBridge.start(noBackupFilesDir.path, it.fd, this, roots, yaml, identity)
-            } ?: false
+            return store.routePayload(selection.id).use { routes ->
+                if (!routes.validate()) return false
+                builder.establish()?.use {
+                    !closing && NativeBridge.start(noBackupFilesDir.path, it.fd, this, roots, yaml,
+                        identity, routes.rules, routes.ip, routes.site)
+                }?.also { started -> if (started) routeRevision = routes.revision } ?: false
+            }
         } finally {
             yaml.fill(0)
             identity.fill(0)

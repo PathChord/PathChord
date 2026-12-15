@@ -7,13 +7,13 @@ import org.junit.Test
 class ManagementTest {
     @Test fun tabsRequestOnlyTheStatisticsTheyDisplay() {
         val calls = mutableListOf<String>()
-        for (tab in listOf(Page.OVERVIEW, Page.PROFILES, Page.NODES, Page.APPS, Page.DATA)) {
+        for (tab in listOf(Page.OVERVIEW, Page.PROFILES, Page.NODES, Page.ROUTES, Page.APPS, Page.DATA)) {
             tab.readStatistics(
                 snapshot = { calls.add("$tab snapshot"); null },
                 usage = { calls.add("$tab usage"); null },
             )
         }
-        assertEquals(listOf("OVERVIEW snapshot", "NODES snapshot", "DATA usage"), calls)
+        assertEquals(listOf("OVERVIEW snapshot", "NODES snapshot", "ROUTES snapshot", "DATA usage"), calls)
     }
 
     @Test fun snapshotKeepsOnlyDisplayFieldsIncludingLargeCounters() {

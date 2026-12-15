@@ -24,7 +24,10 @@ mod control;
 mod control_views;
 mod credentials;
 mod data_plane;
+mod device_routing;
+pub use device_routing::DeviceRouting;
 mod dns;
+mod dns_hints;
 mod dns_udp_opener;
 mod flow;
 mod http_connect;
@@ -90,6 +93,7 @@ pub use dns::{
     DnsAdapterError, DnsAdapters, DnsError, DnsRouteAdapter, DnsRouteRequest, DnsRouteSelection,
     DnsRuntime, LocalDnsAdapter, MAX_DNS_MESSAGE_BYTES, SessionUdpDnsAdapter,
 };
+pub use dns_hints::DnsHints;
 pub use dns_udp_opener::DnsAwareUdpFlowOpener;
 pub use flow::{
     FixedTargetDialer, FlowBridgeError, FlowBridgeStats, IngressTargetDialer, ListenerFailure,

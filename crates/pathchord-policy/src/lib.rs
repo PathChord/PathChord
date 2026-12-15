@@ -17,7 +17,8 @@ mod resource;
 mod service_config;
 mod transit_options;
 pub use service_config::{
-    EgressServiceSpec, EgressWebSettings, IngressServiceSpec, NodeProbePolicySpec,
+    EgressServiceSpec, EgressWebSettings, IngressServiceSpec, IngressWebSettings,
+    NodeProbePolicySpec,
 };
 
 pub use transit_options::{
@@ -26,9 +27,9 @@ pub use transit_options::{
 };
 
 pub use compiled::{
-    CompileError, CompiledPolicy, EgressRouteCandidate, EgressRoutePlan, EgressRuntimeStatus,
-    Evaluation, ProxyRoutePlan, RejectReason, RoutePlan, RuntimeCatalog, RuntimeNodeState,
-    TransitCandidate, TransitProxyRuntimeStatus,
+    CompileError, CompiledPolicy, DeviceRouteError, DeviceRoutes, DeviceRule, EgressRouteCandidate,
+    EgressRoutePlan, EgressRuntimeStatus, Evaluation, ProxyRoutePlan, RejectReason, RoutePlan,
+    RuntimeCatalog, RuntimeNodeState, TransitCandidate, TransitProxyRuntimeStatus,
 };
 pub use config::{
     ConfigError, KubeConfig, KubeResource, ObjectMeta, decode_resource_yaml, resource_objects,

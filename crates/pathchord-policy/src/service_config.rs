@@ -18,7 +18,21 @@ pub struct IngressServiceSpec {
     pub data_dir: Option<PathBuf>,
     pub credentials_dir: Option<PathBuf>,
     pub control_socket: Option<PathBuf>,
-    pub web: Option<EgressWebSettings>,
+    pub web: Option<IngressWebSettings>,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IngressWebSettings {
+    pub bind: Option<SocketAddr>,
+    pub token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub allowed_origins: BTreeSet<String>,
+    pub protected_transport: Option<bool>,
+    /// Allow a bearer-authenticated web operator to change persisted routing rules.
+    #[serde(default)]
+    pub edit_rules: bool,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

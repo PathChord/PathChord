@@ -9,7 +9,11 @@ use jni::{
     refs::Global,
 };
 use pathchord_transit::outbound::{self, NetworkHost, NetworkId};
-use std::{io, net::IpAddr, sync::Arc};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 const _: NativeMethod = native_method! {
     java_type="org.pathchord.android.NativeBridge",
@@ -38,6 +42,42 @@ impl AndroidNetwork {
             vm: env.get_java_vm()?,
             service: env.new_global_ref(service)?,
         }))
+    }
+
+    pub(super) fn flow_packages(
+        &self,
+        protocol: pathchord_policy::FlowProtocol,
+        source: SocketAddr,
+        target: SocketAddr,
+    ) -> Vec<String> {
+        let protocol = match protocol {
+            pathchord_policy::FlowProtocol::Tcp => 6,
+            pathchord_policy::FlowProtocol::Udp => 17,
+        };
+        self.vm
+            .attach_current_thread(|env| -> Result<String> {
+                let src = env.new_string(source.ip().to_string())?;
+                let dst = env.new_string(target.ip().to_string())?;
+                let value = env
+                    .call_method(
+                        &self.service,
+                        jni_str!("flowPackages"),
+                        jni_sig!("(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;"),
+                        &[
+                            JValue::Int(protocol),
+                            JValue::Object(&src),
+                            JValue::Int(source.port().into()),
+                            JValue::Object(&dst),
+                            JValue::Int(target.port().into()),
+                        ],
+                    )?
+                    .l()?;
+                env.cast_local::<JString>(value)?.try_to_string(env)
+            })
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     pub(super) fn protect(&self, fd: i32) -> bool {

@@ -55,7 +55,8 @@ class VpnSmokeTest {
             }
             config.writeText(example)
             assertTrue(NativeBridge.validateProfile(config.readBytes()))
-            assertFalse(NativeBridge.start(root.path, -1, app, systemTrustRoots(),config.readBytes(),byteArrayOf()))
+            assertFalse(NativeBridge.start(root.path, -1, app, systemTrustRoots(), config.readBytes(),
+                byteArrayOf(), "[]".toByteArray(), byteArrayOf(), byteArrayOf()))
             assertFalse(NativeBridge.running())
         } finally {
             root.deleteRecursively()

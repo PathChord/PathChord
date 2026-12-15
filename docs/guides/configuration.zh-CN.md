@@ -96,6 +96,14 @@ pathchord-egressd --config examples/egress-service.yaml
 
 资源通过所属 namespace 内的 `metadata.name` 相互引用。名称和显式规则顺序决定资源图；文件名不提供覆写层。重复资源身份或无法解析的引用会使候选配置被拒绝。完整资源图中保留恰好一个 `DNSPolicy` 和一个 `FallbackPolicy`。
 
+## 在 Console 中编辑 Ingress 规则
+
+为独立运行的 IngressService 设置 `spec.web.bind`（例如 `127.0.0.1:8090`），将 `spec.web.tokenFile` 指向配置目录外的私有 bearer 令牌文件。重启 Ingress 并在 PathChord Console 中认证。进入 **Rules**，通过 **Visual** 或 **YAML** 查看已持久化的配置。默认关闭编辑。要允许保存，请设置 `spec.web.editRules: true`，允许服务写入配置和事务文件，再重启。此时持有该令牌的人均可修改路由。
+
+在可视化表单中添加或编辑 EgressRule 或 ProxyRule 并应用到草稿。各阶段内可用箭头或显式顺序调整优先级，先匹配 Egress 规则，再匹配普通代理规则。保留一个 FallbackPolicy。YAML 将同一批规则按文档分隔，只显示资源标识和 spec。资源标识不变时保留磁盘上的标签和注解。重写的文档可能丢失注释和排版。规则文档应避免使用别名。
+
+点击 **Validate** 可以校验整个资源图而不保存。点击 **Save rules** 后，请查看重载诊断以确认生效。单次请求上限为 64 KiB，一次保存最多修改两个文件。遇到冲突时，先复制草稿，重新加载后再基于最新规则修改。
+
 ## 使用 geosite 和 geoip 集合路由
 
 Geosite 和 geoip 使用由运维人员提供的 V2Fly 数据库。从固定版本的

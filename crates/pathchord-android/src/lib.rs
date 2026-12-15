@@ -5,6 +5,7 @@ mod device;
 mod management;
 mod network;
 mod profile;
+mod routes;
 
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
@@ -34,7 +35,7 @@ const _: NativeMethod = native_method! {
 #[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
 const _: NativeMethod = native_method! {
     java_type = "org.pathchord.android.NativeBridge",
-    extern fn start(root: JString, fd: jint, service: JObject, roots: jbyte[][], yaml: jbyte[], identity: jbyte[]) -> jboolean,
+    extern fn start(root: JString, fd: jint, service: JObject, roots: jbyte[][], yaml: jbyte[], identity: jbyte[], rules: jbyte[], geo_ip: jbyte[], geo_site: jbyte[]) -> jboolean,
 };
 #[allow(deprecated)] // jni 0.22 generates AtomicBool::fetch_update for ABI checks.
 const _: NativeMethod = native_method! {
@@ -92,6 +93,9 @@ fn start(
     roots: JObjectArray<JByteArray>,
     yaml: JByteArray,
     identity: JByteArray,
+    rules: JByteArray,
+    geo_ip: JByteArray,
+    geo_site: JByteArray,
 ) -> Result<bool> {
     let mut owner = OWNER.lock().unwrap_or_else(|e| e.into_inner());
     if owner.as_ref().is_some_and(|o| !o.worker.is_finished()) {
@@ -117,6 +121,18 @@ fn start(
     let profile = AndroidProfile { yaml, identity };
     let (management, control) = embedded_management();
     let network = network::AndroidNetwork::new(env, service)?;
+    let Some(rules) = routes::compile(env, rules, geo_ip, geo_site)? else {
+        return Ok(false);
+    };
+    let control = if rules.is_empty() {
+        control
+    } else {
+        let host = Arc::clone(&network);
+        control.with_routes(pathchord_ingress::DeviceRouting::new(
+            rules,
+            move |proto, src, dst| host.flow_packages(proto, src, dst),
+        ))
+    };
     let plan = network.plan(env)?;
     let mut certificates = Vec::new();
     for index in 0..roots.len(env)? {

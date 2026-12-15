@@ -17,6 +17,9 @@ use crate::{
     TransitProxyId, TransitRule, ValidatedPolicySnapshot,
 };
 
+mod device;
+pub use device::{DeviceRouteError, DeviceRoutes, DeviceRule};
+
 /// Runtime state that controls whether a configured node can admit new work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RuntimeNodeState {
@@ -143,6 +146,8 @@ pub enum RoutePlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
     GlobalFallback,
+    DeviceRule,
+    DeviceExitUnavailable,
     /// An ordinary ProxyRule matched, but every matching ready node lacks the
     /// requested native capability. The rule must not fall through to Direct.
     OrdinaryProxyCapability,
@@ -725,7 +730,7 @@ impl CompiledPolicy {
                     generation: self.generation,
                 };
             }
-            match self.ordinary_proxy_candidate(&compiled.rule, context, runtime) {
+            match self.ordinary_proxy_candidate(&compiled.rule, context, runtime, |_| true) {
                 Ok(Some(route)) => return Evaluation::Route(RoutePlan::Proxy(route)),
                 Ok(None) => {}
                 Err(reason) => {
@@ -837,6 +842,7 @@ impl CompiledPolicy {
         rule: &ProxyRule,
         context: &PolicyContext,
         runtime: &RuntimeCatalog,
+        admitted: impl Fn(&TransitProxyConfig) -> bool,
     ) -> Result<Option<ProxyRoutePlan>, RejectReason> {
         let selected = match &rule.select {
             ProxySelection::Any => None,
@@ -847,7 +853,7 @@ impl CompiledPolicy {
         let mut candidates: Vec<_> = self
             .transit_proxy_configs(runtime)
             .filter_map(|proxy| {
-                if proxy.id.namespace() != rule.id.namespace() {
+                if proxy.id.namespace() != rule.id.namespace() || !admitted(proxy) {
                     return None;
                 }
                 let status = runtime.transit_proxy(&proxy.id)?;
@@ -1233,6 +1239,195 @@ mod tests {
     }
 
     #[test]
+    fn device_rules_use_first_enabled_match_and_require_all_observed_apps() {
+        let rules = serde_yaml::from_str(
+            r#"
+            - {id: disabled, enabled: false, action: direct}
+            - id: mobile
+              apps: [org.example.one, org.example.two]
+              hosts: ['*.Example.NET', exact.test]
+              networks: [192.0.2.0/24, '2001:db8::/48', '203.0.113.9']
+              ports: [80, 443]
+              protocol: tcp
+              action: proxy
+              targets: [selected]
+            - {id: deny, action: reject}
+            "#,
+        )
+        .unwrap();
+        let routes = DeviceRoutes::compile(rules, None, None).unwrap();
+        assert!(routes.needs_apps() && routes.needs_domains());
+        assert_eq!(routes.len(), 3);
+        let apps = ["org.example.one".into(), "org.example.two".into()];
+        let mut ctx = context();
+        for address in ["192.0.2.42", "2001:db8::1", "203.0.113.9"] {
+            ctx.target.host = TargetHost::Ip(address.parse().unwrap());
+            assert_eq!(
+                routes.first_match(&ctx, &apps, Some("cdn.a.example.net.")),
+                Some(1)
+            );
+            assert_eq!(
+                routes.first_match(&ctx, &apps[..1], Some("EXACT.TEST")),
+                Some(1)
+            );
+            assert_eq!(routes.first_match(&ctx, &[], Some("exact.test")), Some(2));
+            let mixed = ["org.example.one".into(), "org.unlisted".into()];
+            assert_eq!(
+                routes.first_match(&ctx, &mixed, Some("exact.test")),
+                Some(2)
+            );
+            for name in [
+                None,
+                Some("example.net"),
+                Some("badexample.net"),
+                Some("child.exact.test"),
+            ] {
+                assert_eq!(routes.first_match(&ctx, &apps, name), Some(2));
+            }
+        }
+        for address in ["192.0.3.42", "2001:db8:1::1", "203.0.113.10"] {
+            ctx.target.host = TargetHost::Ip(address.parse().unwrap());
+            assert_eq!(routes.first_match(&ctx, &apps, Some("exact.test")), Some(2));
+        }
+        ctx.target.host = TargetHost::Ip("192.0.2.42".parse().unwrap());
+        ctx.protocol = FlowProtocol::Udp;
+        assert_eq!(routes.first_match(&ctx, &apps, Some("exact.test")), Some(2));
+        ctx.protocol = FlowProtocol::Tcp;
+        ctx.target.port = 444;
+        assert_eq!(routes.first_match(&ctx, &apps, Some("exact.test")), Some(2));
+        assert_eq!(DeviceRoutes::default().first_match(&ctx, &[], None), None);
+    }
+
+    #[test]
+    fn device_rules_reject_invalid_syntax_and_excessive_lists() {
+        for invalid in [
+            "{id: a, action: reject, unknown: true}",
+            "{id: a, action: direct, targets: [edge]}",
+            "{id: a, action: proxy, targets: [a,b]}",
+            "{id: a, action: group}",
+            "{id: a, action: egress}",
+            "{id: a, action: bypass}",
+            "{id: a, action: direct, networks: ['::/129']}",
+            "{id: a, action: direct, networks: [192.0.2.0/33]}",
+            "{id: a, action: direct, hosts: ['*bad.test']}",
+            "{id: a, action: direct, hosts: [bad..test]}",
+            "{id: a, action: direct, apps: [com..example]}",
+            "{id: a, action: direct, ports: [0]}",
+            "{id: a, action: direct, protocol: icmp}",
+            "{id: a, action: direct, geoIps: [set@attr]}",
+        ] {
+            if let Ok(rule) = serde_yaml::from_str::<DeviceRule>(invalid) {
+                assert!(
+                    DeviceRoutes::compile(vec![rule], None, None).is_err(),
+                    "{invalid}"
+                );
+            }
+        }
+        let mut a: DeviceRule = serde_yaml::from_str("{id: a, action: direct}").unwrap();
+        assert!(DeviceRoutes::compile(vec![a.clone(), a.clone()], None, None).is_err());
+        assert_eq!(
+            DeviceRoutes::compile(vec![a.clone(); 129], None, None).unwrap_err(),
+            DeviceRouteError::TooManyRules
+        );
+        a.ports = (1..=65).collect();
+        assert!(DeviceRoutes::compile(vec![a], None, None).is_err());
+    }
+
+    #[test]
+    fn device_exit_reuses_the_pool_and_strictly_scopes_proxy_candidates() {
+        let mut node = proxy("node", &[], &[], 100);
+        node.protocol = "socks5".into();
+        let mut unrelated = node.clone();
+        unrelated.id = TransitProxyId::new("unrelated");
+        let policy = compile(PolicyConfig {
+            egresses: vec![egress("jp", &[], true, true)],
+            transit_proxies: vec![node.clone(), unrelated, proxy("direct", &[], &[], 1)],
+            traffic_policies: vec![traffic_policy("default")],
+            fallback: Some(FallbackAction::Direct),
+            ..PolicyConfig::default()
+        });
+        let mut runtime = RuntimeCatalog::default();
+        runtime.set_egress(EgressId::new("jp"), ready_egress(2));
+        for id in ["direct", "node", "unrelated"] {
+            runtime.set_transit_proxy(
+                TransitProxyId::new(id),
+                ready_proxy(
+                    &[FlowProtocol::Tcp],
+                    if id == "unrelated" { 100 } else { 2 },
+                ),
+            );
+        }
+        let mut dynamic = node;
+        dynamic.id = TransitProxyId::new("imported");
+        runtime.set_dynamic_transit_proxy(
+            dynamic,
+            ready_proxy(&[FlowProtocol::Tcp, FlowProtocol::Udp], 4),
+        );
+        let evaluate = |text: &str, protocol| {
+            let rule = serde_yaml::from_str(text).unwrap();
+            policy.evaluate_device(
+                &PolicyContext {
+                    protocol,
+                    ..context()
+                },
+                &runtime,
+                &rule,
+            )
+        };
+        let Evaluation::Route(RoutePlan::Egress(eg)) =
+            evaluate("{id: a, action: egress, targets: [jp]}", FlowProtocol::Udp)
+        else {
+            panic!("expected shared Egress pool")
+        };
+        assert_eq!(eg.candidates[0].egress_id.as_str(), "jp");
+        assert_eq!(eg.candidates[0].transit_proxies.len(), 4);
+        let group = "{id: a, action: group, targets: [node, imported, direct]}";
+        let Evaluation::Route(RoutePlan::Proxy(plan)) = evaluate(group, FlowProtocol::Tcp) else {
+            panic!("expected group")
+        };
+        assert_eq!(
+            plan.candidates,
+            [TransitProxyId::new("imported"), TransitProxyId::new("node")]
+        );
+        let Evaluation::Route(RoutePlan::Proxy(plan)) = evaluate(group, FlowProtocol::Udp) else {
+            panic!("expected UDP group")
+        };
+        assert_eq!(plan.candidates, [TransitProxyId::new("imported")]);
+        let selected = "{id: a, action: proxy, targets: [node]}";
+        let Evaluation::Route(RoutePlan::Proxy(plan)) = evaluate(selected, FlowProtocol::Tcp)
+        else {
+            panic!("expected node")
+        };
+        assert_eq!(plan.candidates, [TransitProxyId::new("node")]);
+        assert!(matches!(
+            evaluate(selected, FlowProtocol::Udp),
+            Evaluation::Reject {
+                reason: RejectReason::OrdinaryProxyCapability,
+                ..
+            }
+        ));
+        for text in [
+            "{id: a, action: reject}",
+            "{id: a, action: egress, targets: [missing]}",
+            "{id: a, action: proxy, targets: [missing]}",
+            "{id: a, action: proxy, targets: [direct]}",
+        ] {
+            assert!(matches!(
+                evaluate(text, FlowProtocol::Tcp),
+                Evaluation::Reject { .. }
+            ));
+        }
+        assert!(matches!(
+            evaluate("{id: a, action: direct}", FlowProtocol::Udp),
+            Evaluation::Direct { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate(&context(), &runtime),
+            Evaluation::Direct { .. }
+        ));
+    }
+
+    #[test]
     fn geodata_predicates_apply_to_all_rule_kinds_without_resolving_hosts() {
         fn field(tag: u8, bytes: &[u8]) -> Vec<u8> {
             assert!(bytes.len() < 128);
@@ -1250,6 +1445,21 @@ mod tests {
         let mut ip = field(10, b"example");
         ip.extend(field(18, &cidr));
         let ip_db = GeoIpDatabase::decode(&field(10, &ip)).unwrap();
+        let rule: DeviceRule = serde_yaml::from_str(
+            "{id: geo, action: reject, geoIps: [EXAMPLE], geoSites: [HuggingFace]}",
+        )
+        .unwrap();
+        let mut ctx = context();
+        ctx.target.host = TargetHost::Ip("192.0.2.42".parse().unwrap());
+        assert!(DeviceRoutes::compile(vec![rule.clone()], None, None).is_err());
+        let routes =
+            DeviceRoutes::compile(vec![rule], Some(&field(10, &ip)), Some(&field(10, &site)))
+                .unwrap();
+        assert_eq!(routes.first_match(&ctx, &[], Some("CDN.HF.CO")), Some(0));
+        assert_eq!(routes.first_match(&ctx, &[], None), None);
+        ctx.target.host = TargetHost::Ip("192.0.3.42".parse().unwrap());
+        assert_eq!(routes.first_match(&ctx, &[], Some("CDN.HF.CO")), None);
+
         let mut geodata = CompiledGeodata::default();
         geodata.sites.insert(
             ("default".into(), "huggingface".into()),

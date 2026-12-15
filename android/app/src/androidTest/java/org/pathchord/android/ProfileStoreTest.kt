@@ -37,6 +37,31 @@ class ProfileStoreTest {
         }
     }
 
+    @Test fun routeRulesArePrivateValidatedAndIsolatedPerProfile() {
+        val second = store.importProfile("Separate", example)
+        val rule = DeviceRule(ports = listOf(443), networks = listOf("192.0.2.0/24"),
+            hosts = listOf("*.private-fixture.test"), action = "proxy", targets = listOf("node-a"))
+        store.saveRules(builtin.id, listOf(rule))
+        assertEquals(listOf(rule), ProfileStore(app, scope).routes(builtin.id))
+        assertTrue(store.routes(second.id).isEmpty())
+        assertFalse(File(directory, "routes-default").readBytes().decodeToString().contains("private-fixture"))
+        val saved = store.routeSettings(builtin.id)
+        rejected { store.saveRules(builtin.id, listOf(rule.copy(ports = listOf(0)))) }
+        rejected { store.saveRules(builtin.id, listOf(rule, rule)) }
+        rejected { store.importGeo(builtin.id, false, "broken".byteInputStream()) }
+        rejected { store.saveRules("../other", listOf(rule)) }
+        assertEquals(saved, store.routeSettings(builtin.id))
+        store.routePayload(builtin.id).use { assertTrue(it.validate()) }
+        val appRule = rule.copy(apps = listOf("com.android.shell"))
+        if (android.os.Build.VERSION.SDK_INT < 29) {
+            rejected { store.saveRules(second.id, listOf(appRule)) }
+        } else {
+            store.saveRules(second.id, listOf(appRule))
+            assertEquals(listOf(appRule), store.routes(second.id))
+        }
+        assertArrayEquals(example, store.read(builtin.id))
+    }
+
     @Test fun rejectInvalidGraphsBeforePublication() {
         val yaml = String(example)
         for (invalid in listOf(
