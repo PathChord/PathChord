@@ -560,3 +560,18 @@ jobs:
           fi
           gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" \
             -f "sha=$GITHUB_SHA" -F force=true >/dev/null
+
+  containers:
+    needs: publish
+    if: >-
+      github.repository == 'PathChord/PathChord' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        !inputs.verify_only && !inputs.release_tag))
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    uses: ./.github/workflows/containers.yml
+    with:
+      channel: ${{ github.event.release.tag_name || 'edge' }}

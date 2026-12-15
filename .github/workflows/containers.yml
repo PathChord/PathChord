@@ -1,0 +1,216 @@
+---
+name: Container distribution
+
+"on":
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Successful main Release packages run ID for candidate verification only
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      channel:
+        description: Stable release tag or edge from the release workflow
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  REGISTRY: ghcr.io/pathchord/pathchord
+  CANDIDATE: candidate-${{ github.run_id }}
+
+jobs:
+  source:
+    if: >-
+      github.repository == 'PathChord/PathChord' &&
+      (github.ref == 'refs/heads/main' || github.event_name == 'release')
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+      revision: ${{ steps.check.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check promotion policy
+        run: python3 scripts/test-container-registry.py
+      - name: Require trusted role archives
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.source_run }}
+        run: |
+          if [[ -n "$SOURCE_RUN" ]]; then
+            [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN")
+            jq -e --arg repo "$GITHUB_REPOSITORY" '
+              .path == ".github/workflows/release.yml" and
+              .head_repository.full_name == $repo and .head_branch == "main" and
+              .event == "workflow_dispatch" and .conclusion == "success"' <<< "$run"
+            echo "revision=$(jq -r .head_sha <<< "$run")" >> "$GITHUB_OUTPUT"
+            echo "run=$SOURCE_RUN" >> "$GITHUB_OUTPUT"
+          else
+            echo "revision=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            echo "run=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          fi
+
+  stage:
+    needs: source
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - arch: arm64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.source.outputs.run }}
+          name: pathchord-${{ matrix.target }}
+          path: dist
+      - name: Verify role payloads before registry login
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          (cd dist && sha256sum -c "SHA256SUMS-$TARGET")
+          for role in ingress egress; do
+            archive="dist/pathchord-$role-$TARGET.tar.gz"
+            scripts/build-container.sh "$role" "$archive" "dist/SHA256SUMS-$TARGET"
+            python3 scripts/test-container-image.py "$role" "$archive" "pathchord-$role:local"
+          done
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Stage single-platform candidates
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          for role in ingress egress; do
+            ref="$REGISTRY-$role:$CANDIDATE-$ARCH"
+            docker tag "pathchord-$role:local" "$ref"
+            docker push --platform "linux/$ARCH" "$ref"
+          done
+
+  index:
+    needs: [source, stage]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ingress: ${{ steps.index.outputs.ingress }}
+      egress: ${{ steps.index.outputs.egress }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Assemble both platform indexes
+        id: index
+        env:
+          REVISION: ${{ needs.source.outputs.revision }}
+          CHANNEL: ${{ inputs.channel || 'candidate' }}
+        run: python3 scripts/container_registry.py stage
+
+  verify:
+    needs: [source, index]
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - arch: arm64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      INGRESS: ${{ needs.index.outputs.ingress }}
+      EGRESS: ${{ needs.index.outputs.egress }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.source.outputs.run }}
+          name: pathchord-${{ matrix.target }}
+          path: dist
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Pull verified digests and exercise enrolled forwarding
+        run: |
+          python3 scripts/container_registry.py pull
+          (cd dist && sha256sum -c "SHA256SUMS-$TARGET")
+          tar -C dist -xzf "dist/pathchord-ingress-$TARGET.tar.gz"
+          export PATHCHORD_BIN_DIR="$PWD/dist/pathchord-ingress-$TARGET"
+          export PATHCHORD_INGRESS_IMAGE="$REGISTRY-ingress@$INGRESS"
+          export PATHCHORD_EGRESS_IMAGE="$REGISTRY-egress@$EGRESS"
+          python3 scripts/test-container-egress.py
+          python3 scripts/test-container-ingress-paths.py
+
+  promote:
+    if: >-
+      !inputs.source_run && inputs.channel &&
+      ((github.event_name == 'release' && !github.event.release.prerelease &&
+        github.event.release.tag_name == inputs.channel && inputs.channel != 'edge') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        inputs.channel == 'edge'))
+    needs: [index, verify]
+    concurrency: pathchord-ghcr-promotion
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    env:
+      CHANNEL: ${{ inputs.channel }}
+      INGRESS: ${{ needs.index.outputs.ingress }}
+      EGRESS: ${{ needs.index.outputs.egress }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Refuse stale edge promotion
+        if: inputs.channel == 'edge'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - name: Install registry client
+        run: GOBIN="$RUNNER_TEMP" go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Promote verified indexes without rebuilding
+        run: PATH="$RUNNER_TEMP:$PATH" python3 scripts/container_registry.py promote
