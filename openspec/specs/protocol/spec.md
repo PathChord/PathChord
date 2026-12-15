@@ -286,6 +286,25 @@ An owner SHALL preserve an unexpired UDP Association and its existing target soc
 - **WHEN** a packet arrives during suspension and the Association later recovers
 - **THEN** only new datagrams can use the surviving socket and the outage drop is counted.
 
+### Requirement: Bilateral standby and copy restrictions
+
+Both senders SHALL filter the common Path pool by authenticated Path usage before scheduling primary traffic, retries or optional copies. A standby Path SHALL carry only bounded authentication, liveness, essential Path maintenance, promotion and closure traffic. Neither sender SHALL place Stream or UDP payload, retransmissions, application control or speculative copies on an unpromoted reserve.
+
+#### Scenario: A faster standby has spare capacity
+
+- **WHEN** Egress has a large download and the cellular reserve has the lowest RTT
+- **THEN** Egress sends no business bytes there until explicit promotion, regardless of scheduler weight or congestion elsewhere.
+
+#### Scenario: Optional copies are prohibited on one active Path
+
+- **WHEN** the Session has a positive replication allowance but a Path forbids optional copies
+- **THEN** neither sender uses it for copies, while ordinary primary traffic and necessary retransmission on the active Path remain subject to physical-network limits.
+
+#### Scenario: A legacy peer cannot enforce the requested policy
+
+- **WHEN** the peer cannot confirm standby restrictions or copy suppression
+- **THEN** Ingress does not open an unrestricted reserve. For copy suppression it may use a confirmed zero Session replication cap, otherwise it excludes the affected Path.
+
 ## Detailed contract
 
 The [wire profile](../wire-profile/spec.md) defines framing, admission and interoperability for TLS 1.3 over reliable ordered carriers.
@@ -387,6 +406,8 @@ SESSION_CONTROL
 SESSION_CONTROL_ACK
 SESSION_CONTROL_CANCEL
 TICKET_REFILL
+PATH_PROMOTE
+PATH_PROMOTE_ACK
 SESSION_CLOSE
 ```
 
@@ -491,7 +512,7 @@ Admission continues to count usable Paths.
 ### 8. Versioning
 
 Session creation negotiates `wire-profile-v2` and its registered capabilities,
-including optional `session-suspend/1`. REQUIRED capability mismatch rejects the Egress from the
+including independently optional `session-suspend/1` and `path-usage/1`. REQUIRED capability mismatch rejects the Egress from the
 effective rule set. All Paths in one Session use the same Session semantics.
 Version, capability IDs, and rejection behavior are defined in
 [wire-profile-v2](../wire-profile/spec.md).
@@ -554,11 +575,12 @@ Flow-control frames report independent limits for Stream, Session, and Path scop
 ### 10. Control message sequence
 
 After the TLS handshake, Ingress sends PATH_HELLO with version 2, capabilities,
-PathID and empty transport metadata. SESSION_ATTACH follows with both peer IDs,
+PathID and transport metadata. Bootstrap and unnegotiated joins use empty
+metadata. A bit 3 join carries one usage byte. SESSION_ATTACH follows with both peer IDs,
 the SessionID, initial control sequence zero and requested replication cap.
 Egress either rejects the request with SESSION_ATTACH_REJECT or commits the Path
 and sends SESSION_ATTACH_OK followed by PATH_READY_CAPABILITIES. Outside local
-suspension a join may pipeline reliable retries. Egress MUST defer dispatch
+suspension only unrestricted joins may pipeline reliable retries. Egress MUST defer dispatch
 until admission even when only Egress observed the outage.
 Joining requires no replay of existing Stream state.
 
@@ -580,12 +602,32 @@ SESSION_CONTROL  Session-scoped control operation and sequence
 SESSION_CONTROL_ACK  highest contiguous applied Session control sequence
 SESSION_CONTROL_CANCEL  opaque cancellation of a flow's control sequence
 TICKET_REFILL    replenishment request on a surviving Path
+PATH_PROMOTE     activate the carrying reserve
+PATH_PROMOTE_ACK confirm promotion on that same Path
 ```
 
 `PATH_DRAIN` is advisory and MAY be interrupted by an urgent failure. `PATH_CLOSE`
 is final for that Path. `SESSION_CLOSE` is final for the Session; a new Session
 is REQUIRED after terminal Path loss, suspension expiry or endpoint restart. Payload
 layouts and drain reasons are defined by [wire-profile-v2](../wire-profile/spec.md#path-and-session-control).
+
+#### Bilateral usage restrictions
+
+Both senders MUST independently apply the authenticated usage filter before
+selecting a carrier. An unpromoted reserve may carry only authentication and
+join traffic, HEARTBEAT, CONTROL_ACK, STATUS_REPORT, TICKET_REFILL,
+PATH_PROMOTE, PATH_PROMOTE_ACK, PATH_DRAIN and PATH_CLOSE. Receivers MUST
+reject dispatch of business, Session control or its acknowledgements on a
+reserve and close the offending Path. Status reports cannot confer business
+capacity on a reserve. Peers exchange only usage permissions. Underlying
+network identity and routing policy remain local.
+
+Egress can schedule business only after queuing the acknowledgement on the
+same ordered encrypted Path. Ingress can schedule business only after
+authenticating that acknowledgement. Copy suppression excludes optional
+copies, including control copies, even after promotion. Primary transmissions
+and necessary retries follow ordinary rules. These restrictions are
+independent of the Session replication allowance.
 
 #### Suspension after final ready Path loss
 

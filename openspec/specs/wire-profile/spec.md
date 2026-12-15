@@ -14,8 +14,8 @@ A v2 implementation SHALL satisfy every layout, registry, limit, failure rule, a
 
 #### Scenario: Provisional frame is presented
 
-- **WHEN** a peer presents a frame code reserved for the removed `PathRebind`, `PathRebindAck`, `STREAM_OPEN_CLASS`, or `UDP_OPEN_CLASS` extensions
-- **THEN** the receiver treats the code as unassigned v2 input and closes only the carrying Path according to malformed-frame rules
+- **WHEN** a peer presents a provisional encoding from the removed `PathRebind`, `PathRebindAck`, `STREAM_OPEN_CLASS`, or `UDP_OPEN_CLASS` extensions
+- **THEN** the receiver applies no retired semantics and closes only the Path carrying invalid input. Reassigned codes have only their current v2 layouts and negotiation rules.
 
 #### Scenario: Deterministic vector round trip
 
@@ -231,7 +231,7 @@ Ingress SHALL send TICKET_REFILL as v2 frame type 16 with an empty payload. Egre
 
 ### Requirement: Protected attach layout
 
-Use the existing payload field orders. PATH_HELLO SHALL use sequence 0, payload version 2, a matching PathID and empty metadata. SESSION_ATTACH SHALL use sequence 1, matching frame IDs and control sequence zero. Egress SHALL verify the identity and ticket scope before admission.
+Use the existing payload field orders. PATH_HELLO SHALL use sequence 0, payload version 2, a matching PathID and empty metadata except for the one-byte usage field on joins negotiated under `path-usage/1`. SESSION_ATTACH SHALL use sequence 1, matching frame IDs and control sequence zero. Egress SHALL verify the identity and ticket scope before admission.
 
 #### Scenario: Candidate commits
 
@@ -283,6 +283,34 @@ Suspension SHALL preserve only unexpired Session tickets under the existing inve
 
 - **WHEN** the other endpoint has retired the Session or restarted
 - **THEN** the join fails, any definitive retirement triggers cleanup and no retained bytes enter a new Session.
+
+### Requirement: Optional v2 Path usage negotiation
+
+The versioned v2 extension profile `path-usage/1` SHALL assign optional bit 3 and frame types 17 and 18. Peers SHALL negotiate `PATH_USAGE` independently of suspension. Bootstrap SHALL retain its ordinary active layout. Negotiated joins SHALL use one authenticated PATH_HELLO transport_metadata byte. Otherwise metadata SHALL stay empty. Both peers SHALL apply restrictions before dispatch, including pipelined frames.
+
+#### Scenario: Restricted join is attempted
+
+- **WHEN** an authenticated join in a supporting Session requests a standby Path
+- **THEN** both endpoints apply standby before readiness and reject pipelined business on that Path. No OS network handle, carrier or route identity is transmitted.
+
+#### Scenario: A peer sends malformed usage metadata
+
+- **WHEN** usage is missing on a negotiated join, unnegotiated, has reserved bits or has the wrong length
+- **THEN** the receiver rejects that Path before business dispatch and leaves unrelated Paths unchanged.
+
+### Requirement: Path-local promotion handshake
+
+With bit 3 negotiated, Ingress SHALL request promotion on the reserve itself. Egress SHALL acknowledge only a valid authenticated promotion and queue the acknowledgement before business traffic. Ingress SHALL wait for the acknowledgement before scheduling business. Retries SHALL be bounded and idempotent within the same live SessionID and PathID. Closing the Path SHALL cancel promotion.
+
+#### Scenario: A promotion acknowledgement is lost
+
+- **WHEN** the same request is repeated on the same eligible Path
+- **THEN** Egress repeats the acknowledgement without creating new state or relaxing the original copy restriction.
+
+#### Scenario: A promotion names a different Path
+
+- **WHEN** the encrypted frame binding disagrees with the carrying Path
+- **THEN** the receiver rejects the invalid promotion and no other Path changes eligibility.
 
 ## Detailed contract
 
@@ -381,6 +409,8 @@ The frame type registry is:
 | 14 | SESSION_CONTROL_ACK | control |
 | 15 | SESSION_CONTROL_CANCEL | control |
 | 16 | TICKET_REFILL | control |
+| 17 | PATH_PROMOTE | control |
+| 18 | PATH_PROMOTE_ACK | control |
 | 32 | STREAM_OPEN | control |
 | 33 | STREAM_OPEN_OK | control |
 | 34 | STREAM_OPEN_ERR | control |
@@ -402,6 +432,7 @@ The v2 capability bitset carried by PATH_HELLO assigns bits as follows:
 | 0 | TCP_STREAM |
 | 1 | UDP_SESSION |
 | 2 | SESSION_SUSPEND |
+| 3 | PATH_USAGE |
 
 Unknown capability bits are ignored. A configured REQUIRED capability that is
 absent causes SESSION_ATTACH_REJECT with EGRESS_FAILURE; OPTIONAL capabilities
@@ -427,6 +458,23 @@ no authority to join by SessionID, extend ticket validity, replay early data
 or restore a retired Session. The local deadline is 15 seconds from observing
 final loss, measured independently at each endpoint. No clock or deadline
 field is exchanged.
+
+#### Optional extension profile `path-usage/1`
+
+The protected v2 bootstrap negotiates bit 3 (`PATH_USAGE`, mask `0x08`).
+Peers MUST use the intersection independently of bit 2 and keep that result
+immutable for the Session. Frame version 2, TLS and ALPN are unchanged.
+The retired v1 meaning of code 17 (`PathRebindAck`) has no effect in v2.
+Without confirmed bit 3, both 17 and 18 MUST fail the carrying Path.
+
+Bootstrap is an ordinary business Path. Its PATH_HELLO `transport_metadata`
+MUST be empty. A bootstrap requiring copy suppression MUST confirm a zero
+Session replication cap before business. Subsequent joins MUST carry one byte
+when bit 3 was negotiated and zero bytes otherwise. Inconsistent Session
+capabilities, incorrect length or reserved bits reject admission before dispatch.
+The unsigned byte uses bit 0 for standby and bit 1 to forbid optional copies
+for this Path's lifetime. Bits 2 through 7 MUST be zero. Zero means an ordinary
+active Path. A sender MUST NOT pipeline speculative copies on restricted joins.
 
 ### Profile limits
 
@@ -488,7 +536,7 @@ PATH_HELLO:
 version              varint, exactly 2
 capabilities         varint bitset
 path_id              id128; MUST equal the frame header PathID
-transport_metadata   bytes(0)
+transport_metadata   bytes(1)
 ~~~
 
 SESSION_ATTACH:
@@ -521,6 +569,16 @@ reason               bytes(max_control_payload), diagnostic only
 ~~~
 
 TICKET_REFILL has an empty payload. Code 5 is unassigned.
+
+PATH_PROMOTE (17) and PATH_PROMOTE_ACK (18) use the v2 frame envelope,
+an empty payload and a fresh Path-local sequence per transmission.
+Ingress sends PATH_PROMOTE over the reserve to promote. Egress answers
+with PATH_PROMOTE_ACK on that same Path. The SessionID and PathID MUST
+match the encrypted carrier binding. Wrong direction, a nonempty payload,
+absent negotiation, an unsolicited ACK or promotion of an originally
+non-standby Path fails the carrying Path. Repeated requests on that live
+Path are acknowledged again. Duplicate ACKs after promotion are harmless.
+Promotion is one-way. Returning to standby requires a fresh restricted join.
 
 PATH_READY_CAPABILITIES carries the negotiated limits and capability bitset.
 Each limit MUST be positive and at most the profile limit. The Session owner
@@ -599,7 +657,8 @@ an operation is not applied before its dependency. The sender retains and
 retransmits the operation until acknowledged. Copies on other eligible Paths
 use new Path frame sequences and independent TLS records, preserving the control
 sequence and payload. PATH_HELLO, attachment and readiness frames, PATH_DRAIN,
-PATH_CLOSE, STATUS_REPORT, HEARTBEAT, CONTROL_ACK and TICKET_REFILL remain
+PATH_CLOSE, STATUS_REPORT, HEARTBEAT, CONTROL_ACK, TICKET_REFILL,
+PATH_PROMOTE and PATH_PROMOTE_ACK remain
 Path-local and are never wrapped.
 
 SESSION_CONTROL_ACK uses the CONTROL_ACK layout for the peer's Session control
@@ -791,8 +850,32 @@ For TCP alone, replace the second PATH_HELLO byte and the last
 PATH_READY_CAPABILITIES byte with `01`. A peer that omits suspension
 answers an offer of `05` with `01`. An offer of `01` followed by `05` is
 invalid. Changing the first PATH_HELLO byte to `01` MUST fail version
-validation. A receiver implementing only the capabilities in this registry
-ignores unknown bit 3, so offer `09` still yields `01` when TCP is supported.
+validation. A TCP-only receiver answers `09` with `01`. With mutual bit 3
+support the same offer yields `09`. TCP and both mutually offered and
+supported extensions yield `0d`.
+
+This join uses PathID 2, TCP and bit 3 with metadata `03` for standby
+without copies. The first two vectors are payloads. The two complete
+length-prefixed frames use SessionID 1, PathID 2 and sequence 2 in each
+direction. Replacing `03` with `04` or omitting the negotiated join byte
+MUST fail validation.
+
+~~~text
+PATH_HELLO              02 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 01 03
+PATH_READY_CAPABILITIES 44 00 42 00 50 00 09
+
+PATH_PROMOTE
+00 25 02 11 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02
+02 00
+
+PATH_PROMOTE_ACK
+00 25 02 12 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02
+02 00
+~~~
 
 ### Security considerations
 
@@ -827,8 +910,9 @@ length and the per-type limit. Partial prefixes and partial frames at EOF
 fail the Path. The TLS record layer owns per-Path record sequencing and
 authentication.
 
-PATH_HELLO is the first Ingress frame, uses payload version 2 and empty
-transport metadata, and binds the same PathID as its frame. SESSION_ATTACH
+PATH_HELLO is the first Ingress frame, uses payload version 2 and binds the
+same PathID as its frame. Only a negotiated `path-usage/1` join includes the
+single metadata byte. All other cases carry empty metadata. SESSION_ATTACH
 is the second frame. It binds both peer IDs, the SessionID and the same
 PathID and precedes any eligible reliable retry. Its control sequence is
 zero. Egress commits the Path before dispatch and sends SESSION_ATTACH_OK

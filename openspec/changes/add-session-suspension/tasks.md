@@ -17,7 +17,7 @@
 ## 3. Prove interoperability and reconcile contracts
 
 - [x] 3.1 Run cross-role process tests during active transfers with zero ready Paths and no standby. Verify same SessionID, fresh PathID and independent keys on success, versus immediate retirement on legacy peers. Repeat with one peer losing state.
-- [ ] 3.2 Record separate controlled and deployed two-role results. With the Android integration available, compare cold standby against hot standby under identical loss and verify policy never authorizes a forbidden network during recovery.
-  The controlled and deployed runs are recorded in the [status snapshot](../../implementation-status.md#bounded-session-suspension). The mode comparison depends on phase 3 of `add-android-ingress`.
+- [x] 3.2 Record separate controlled and deployed two-role results. With the Android integration available, compare cold standby against hot standby under identical loss and verify policy never authorizes a forbidden network during recovery.
+  The controlled and deployed runs are recorded in the [status snapshot](../../implementation-status.md#bounded-session-suspension). The [Android comparison](../add-android-ingress/research/network-modes.md) covers the virtual network gap and forbidden fallback.
 - [x] 3.3 Reconcile the main lifecycle tables, all final-Path rules, ticket invalidation text, capability registry and configuration baseline with both languages. Preserve other independently merged changes and repair relative links. Check scenario parity and local anchors.
 - [x] 3.4 Run independent role builds, workspace Rust checks, Markdown lint, documentation contract and example checks, strict OpenSpec validation, heading review and whitespace checks. Record evidence and explicit gaps in the status snapshot before archive.

@@ -384,9 +384,77 @@ v2 身份文件 SHALL 以 ASCII 行 `PATHCHORD-IDENTITY-V2` 开头，后接一�
 - **WHEN** Egress 使用替换后的 TLS 身份启动，且显式提供的旧指纹与数据库中的记录匹配
 - **THEN** Egress 将数据库重新绑定到替换指纹，同时保留已登记的 Ingress 记录
 
+### Requirement: Private Android profile selection
+
+Android Ingress SHALL 在显式指定的应用私有根目录内，按已有 schema 规则校验完整的导入 YAML 资源图。它 SHALL 拒绝越界路径和不支持的宿主设置。只有成功激活后才能替换所选配置。身份、凭据和运行时数据 SHALL 位于资源图之外。机密数据 SHALL 使用由 Keystore 保护的密钥加密，并从备份中排除。应用列表和网络偏好 SHALL 仅保存在本机，不写入可移植资源。
+
+#### Scenario: A replacement profile cannot start
+
+- **WHEN** 候选配置校验或 VPN 建立失败
+- **THEN** 保留原选定配置，不发布部分候选状态，并报告原 VPN 实际是否仍然运行。
+
+#### Scenario: Identity cannot be decrypted
+
+- **WHEN** 所选身份的密钥不可访问
+- **THEN** 需要该身份的激活操作明确失败，不生成替代身份，不接受未经核验的对端。
+
+#### Scenario: Import contains an external credential path
+
+- **WHEN** 资源引用解析到允许的私有存储以外
+- **THEN** 应用在读取该目标前拒绝导入，诊断信息不包含机密值。
+
+### Requirement: Device-local mobile data policy
+
+Android SHALL 从系统默认、冷备用、热备用和双网聚合中选择且仅持久化一种模式。可选模式使用蜂窝回退或并行传输前 SHALL 取得显式同意。策略 SHALL 提供禁止漫游、默认开启的蜂窝额外复制抑制，以及可选的共享计费字节上限与显式重置操作。无需增加可移植 YAML 字段。
+
+#### Scenario: Upgrade an existing installation
+
+- **WHEN** 没有显式保存的模式
+- **THEN** 客户端跟随策略允许的系统默认网络，不自动启动额外的蜂窝 Path。
+
+#### Scenario: Revoke consent while connected
+
+- **WHEN** 用户撤销对可选蜂窝网络用法的同意
+- **THEN** 立即释放额外蜂窝请求和 Path，系统默认模式继续遵守其余费用限制。
+
+### Requirement: Shared metered allowance
+
+额度 SHALL 覆盖所有计费网络、Session 和后台工作的可观测收发流量。Ingress SHALL 在提交前预留发送字节，接收时立即扣减额度，拒绝超出余额的发送并在额度耗尽时退役计费传输。无法进行必要的计量时 SHALL 拒绝相关流量。切换网络、配置或进程 SHALL NOT 重置用量。
+
+#### Scenario: Two Sessions compete for remaining bytes
+
+- **WHEN** 两个 Session 计划发送的字节总和超过剩余额度
+- **THEN** 原子预留防止发送超支，已在途的接收流量即使跨过上限也会继续归入原网络。
+
 ## Detailed contract
 
 本文档说明 Kubernetes 风格配置对象和求值顺序。规范性的字段、类型、默认值和验证契约见[版本化配置 schema](../configuration-schema/spec.zh-CN.md)；平台监听器和独立 DNS 见[平台与 DNS 规范](../platform-and-dns/spec.zh-CN.md)。配置使用 `apiVersion: pathchord.io/v1`、`kind`、`metadata` 和 `spec` 对象；多资源通常使用 `kind: List`。下文片段会明确标注是完整对象还是 `spec` 片段。配置适配器必须验证完整对象图，并在发布前将其转换为不可变类型化快照。运行时观测以只读 `status` 视图暴露，不能混入期望的 `spec`。管理操作使用[协议规范](../protocol/spec.zh-CN.md)定义的 JSON 封装；配置 YAML 不作为管理消息或 data Path 的线编码。
+
+### Android 私有配置与费用策略
+
+每份导入配置 MUST 为一个不超过 4 MiB 的自包含 UTF-8 YAML 文件，可以包含多个文档。
+配置只允许使用[Android TUN](../platform-and-dns/spec.zh-CN.md#android-vpn-与物理网络)
+和一份 DNS 策略。外部凭据引用、订阅磁盘缓存、地理数据库、Web Gateway、
+宿主身份文件、数据目录、凭据目录及控制套接字路径均不允许。
+在打开引用的文件前必须拒绝不支持的资源。私有配置和身份分别由 Keystore 密钥保护。
+登记只使用公钥指纹。导入成功不会自动激活。替换失败时，宿主 MUST 先停止候选实例，
+再尝试恢复原选择。恢复失败时保留选择并报告实际未接管状态。
+
+本机网络策略应用于所有配置。其取值不扩展可移植 YAML schema。
+
+| 设置 | 默认值 | 约束 |
+|---|---|---|
+| `mode` | `system` | 只能选择 `system`、`cold`、`hot`、`aggregate` 之一 |
+| `consent` | `false` | 只有显式同意才能使用任一可选模式。系统默认模式不申请额外蜂窝网络 |
+| `allowRoaming` | `false` | 关闭时排除所有被标记为漫游的网络 |
+| `suppressCopies` | `true` | 禁止在蜂窝 Path 上额外复制。对端不支持时，协商 Session 复制上限为零或排除该 Path |
+| `limit` | `null` | 不设上限或设置一个正的 64 位有符号整数，单位为字节 |
+
+计费属性与是否为蜂窝网络相互独立。上限同时覆盖收发两个方向和所有计费网络。
+原子预留必须先于发送，收包立即计费。在途接收可能使已用字节数超过上限。
+正常停止时可返还未使用的预留额度，崩溃不能导致额度虚增。显式重置 MUST
+启动新的计量代次并拒绝旧代次的持久化更新。修改模式、上限、配置或网络均不能清零。
+缺失或损坏的既有计量状态不能当作首次启动。
 
 ### 规范对象集合
 
@@ -631,7 +699,7 @@ SOCKS4/4a/5 CONNECT 和 SOCKS5 UDP ASSOCIATE、Linux 透明模式和可选 TUN�
 及 Windows 控制面的 system-proxy 开关、认证引用、来源限制
 以及环路防护）见[平台与 DNS 规范](../platform-and-dns/spec.zh-CN.md)。
 `spec.platform` 接受 `linux`、`windows`、`freebsd` 和 `any`；`any` 使用实际主机的平台矩阵。
-FreeBSD 拒绝 `tproxy`、`redirect` 和 `tun`。
+FreeBSD 拒绝 `tproxy`、`redirect` 和 `tun`。Android 只允许 `any` 下的 `tun`。
 `spec.type: socks` 是规范名称 `socks5` 的输入别名；规范化输出使用 `socks5`，两个名称都接受
 SOCKS4/4a/5。客户端持久连接上的 HTTP 请求分别独立认证和路由。完整的请求 framing、头字段过滤、
 升级和版本专用认证契约见链接的平台规范。
@@ -721,6 +789,13 @@ Ingress 管理员 label/tag 编辑属于控制面动态 mutation，只能更新 
 订阅是控制面资源，支持创建、删除、启用/禁用和手动刷新。刷新基于当前订阅 revision 执行；成功时发布一个新的动态代次，失败时保留最近一次成功的节点快照。删除会将订阅从后续刷新中移除，并排空仅由该来源导入的节点。每个 mutation 按 actor 和 request ID 幂等，并产生审计事件。
 
 控制面为节点、Path、Session、Stream、目标连接、订阅和策略代次提供结构化快照及有界变更事件。这些视图是前端和 metrics endpoint 的数据源；日志不是权威状态存储。
+
+### 物理网络和业务准入
+
+物理网络选择在 Egress 的 Transit 资格和策略约束内生效，不改变流的路由规则。
+经认证但尚未提升的备用 Path 占用 Path 资源上限并可维持 Session 存活。
+它对业务容量的贡献为零，不计入 `minUsablePaths` 或 `targetUsablePaths`。
+禁止为了建立备用 Path 而驱逐必需的业务 Path。网络模式变更不能放宽已经协商的复制上限。
 
 ### Session 维护
 

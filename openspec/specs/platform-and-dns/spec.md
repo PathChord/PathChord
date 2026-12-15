@@ -81,6 +81,63 @@ DNS SHALL apply its configured `local`, `transit`, `egress`, or `blocked` route 
 - **WHEN** the local DNS adapter receives a valid UDP response with `TC=1`
 - **THEN** it retries the same upstream using DNS TCP without changing the configured route
 
+### Requirement: Android VPN admission and DNS
+
+Android SHALL admit exactly one system-provided TUN listener per active VPN and reject other listener types or multiple TUN listeners before activation. It SHALL apply validated addresses, MTU, IPv4 and IPv6 routes and DNS settings, process TCP and UDP through bounded TUN flows, and apply existing DNS policy to captured DNS. It SHALL support all apps, an allowlist or a denylist as mutually exclusive capture modes.
+
+#### Scenario: Invalid capture scope
+
+- **WHEN** both lists are supplied, a selected package cannot be resolved or an allowlist is empty
+- **THEN** activation fails without widening capture to all applications.
+
+#### Scenario: Dual-stack application traffic
+
+- **WHEN** included and excluded applications send IPv4 and IPv6 TCP, UDP and DNS traffic
+- **THEN** only included traffic enters Ingress and blocked DNS receives the configured policy result without a fallback lookup.
+
+### Requirement: Protected Android outbound traffic
+
+Ingress SHALL prevent VPN recapture of every outbound connection and datagram, including direct forwarding, Path and Transit transports, bootstrap and upstream DNS, probes, subscriptions and retries. It SHALL require successful VPN exclusion and any required network binding before first use. Failure SHALL abort the affected attempt without an unprotected retry or implicit direct fallback.
+
+#### Scenario: Protection fails on a retry
+
+- **WHEN** socket protection fails on a replacement transport
+- **THEN** the socket is closed before any connection or datagram and a redacted failure is observable.
+
+### Requirement: Physical network selection for Android Paths
+
+Android SHALL default to system selection and offer cold standby, hot standby and aggregation independently of Transit selection. It SHALL preserve the VPN and TUN reactor on physical handoff, bind new sockets and DNS to eligible networks before use and retire stale bindings. It SHALL NOT reassign a live socket or restart the entire Ingress solely because the default network changed.
+
+#### Scenario: System default moves to cellular
+
+- **WHEN** Android chooses cellular as its default and policy permits it
+- **THEN** new traffic may use cellular without a second network request and the client reports that usage.
+
+#### Scenario: Cold standby loses Wi-Fi
+
+- **WHEN** Wi-Fi was usable and then disappears
+- **THEN** no cellular traffic was initiated by the client while Wi-Fi was eligible and only then may an opted-in, permitted cellular fallback be requested.
+
+#### Scenario: No ready Path survives
+
+- **WHEN** the final Path fails before a replacement is ready
+- **THEN** only a separately negotiated and eligible suspension permits same-Session recovery, otherwise the Session closes and any replacement has a fresh SessionID.
+
+#### Scenario: Concurrent networks lose Wi-Fi
+
+- **WHEN** an aggregated Session has a surviving permitted cellular Path
+- **THEN** it can carry existing work while the lost Path is retired and Wi-Fi recovery uses a fresh socket.
+
+#### Scenario: Wi-Fi returns during standby failover
+
+- **WHEN** the preferred network is stable and its replacement Path is ready
+- **THEN** both directions return to Wi-Fi, the temporary cellular data Path retires and only hot standby may retain a restricted reserve.
+
+#### Scenario: An outdated callback races a prohibited network
+
+- **WHEN** roaming becomes forbidden or the network disappears during resolution or binding
+- **THEN** Ingress discards stale results, closes affected sockets and issues no new traffic on that network, including background probes and DNS.
+
 ## Detailed contract
 
 This document defines the platform-specific `Listener` and `DNSPolicy` object
@@ -88,24 +145,25 @@ contracts referenced by the [configuration schema](../configuration-schema/spec.
 Each object uses `apiVersion: pathchord.io/v1`, `kind`, `metadata.name`, and
 `spec`; runtime health is a read-only `status` field.
 Platform adapters expose the same policy context and failure classes on Linux,
-Windows, and FreeBSD; they do not change the PathChord Session or wire protocol.
+Windows, FreeBSD and Android. Physical network choice is independent of Transit Proxy
+selection. Path usage and Session recovery each require their own negotiated capability.
 
 ### Platform matrix
 
-| Listener type | Linux | Windows | FreeBSD | Address semantics |
-|---|---|---|---|---|
-| `http` | MUST | MUST | MUST | explicit HTTP host or address |
-| `socks5` | MUST | MUST | MUST | explicit SOCKS4/4a/5 host or address |
-| `mixed` | MUST | MUST | MUST | HTTP and SOCKS on one TCP listener |
-| `tproxy` | MUST | MUST NOT | MUST NOT | transparent TCP/UDP IP flow |
-| `redirect` | MUST | MUST NOT | MUST NOT | transparent TCP flow |
-| `tun` | MAY | MUST | MUST NOT | IP packets through a TUN adapter |
+| Listener type | Linux | Windows | FreeBSD | Android | Address semantics |
+|---|---|---|---|---|---|
+| `http` | MUST | MUST | MUST | MUST NOT | explicit HTTP host or address |
+| `socks5` | MUST | MUST | MUST | MUST NOT | explicit SOCKS4/4a/5 host or address |
+| `mixed` | MUST | MUST | MUST | MUST NOT | HTTP and SOCKS on one TCP listener |
+| `tproxy` | MUST | MUST NOT | MUST NOT | MUST NOT | transparent TCP/UDP IP flow |
+| `redirect` | MUST | MUST NOT | MUST NOT | MUST NOT | transparent TCP flow |
+| `tun` | MAY | MUST | MUST NOT | MUST | IP packets through a TUN adapter |
 
 An unsupported type/platform combination is a configuration error. A platform
 adapter MUST report an unavailable listener as a typed local failure and MUST
 NOT silently replace it with another listener type.
 The HTTP/SOCKS requirements include ordinary HTTP forwarding, HTTP CONNECT,
-SOCKS4/4a/5 CONNECT, and SOCKS5 UDP ASSOCIATE on all three platforms. FreeBSD v1
+SOCKS4/4a/5 CONNECT, and SOCKS5 UDP ASSOCIATE on all three standalone platforms. FreeBSD v1
 supports the explicit `http`, `socks5`, and `mixed` listener types. `socks` is an
 input alias for `socks5`; normalized configuration and serialization use
 `socks5`. This name does not restrict the accepted SOCKS protocol version.
@@ -496,6 +554,39 @@ channels and joins every supervised task.
 
 Failure to restore Windows proxy settings is reported as a typed platform health
 error and MUST be visible in structured status. It MUST NOT be hidden in logs.
+
+### Android VPN and physical networks
+
+Android selects the Android matrix column using `spec.platform: any`. The app
+requires one `tun` listener with both `tcp` and `udp` in `protocols`. The interface
+name is a logical identifier. The required `address` is `198.18.0.1/30` and
+`mtu` is `1500`. The host also installs `fd00:7063::1/126`, both default routes
+and the virtual DNS addresses `198.18.0.2` and `fd00:7063::2`. Captured UDP port
+53 traffic follows the DNS policy below. The host remains excluded in every
+capture mode. A change to the application list requires VPN replacement.
+Physical handoff alone MUST preserve the VPN, TUN and Session owners.
+Android exposes no system-proxy switch.
+
+Network requests select only permitted non-VPN networks. Every outbound socket
+MUST pass `VpnService.protect` and bind to the selected `Network` before connect
+or the first datagram. System resolution MUST use that network. Loss, return
+or cost classification changes invalidate obsolete network generations.
+Delayed callbacks, bind operations and resolution results MUST recheck the
+generation. Live sockets cannot be rebound to a different network. The host
+MUST report the set of underlying networks to Android.
+
+| Mode | Eligible Wi-Fi | Wi-Fi lost |
+|---|---|---|
+| `system` | Only the permitted Android default | Follow the new permitted default, possibly cellular |
+| `cold` | No additional cellular request, dial, DNS, probe or keepalive | Only now request a permitted cellular fallback |
+| `hot` | At most one restricted cellular reserve per Egress Session by default, essential maintenance only | Explicit promotion required before carrying business |
+| `aggregate` | Schedule business over permitted Wi-Fi and cellular Paths | Continue over surviving eligible Paths |
+
+Both standby modes prefer Wi-Fi again once stable. When possible, establish a
+ready replacement before retiring temporary cellular business Paths. Withdrawn
+consent or exhausted credit takes precedence over continuity. With no eligible
+network the client waits without implicit Direct fallback. Direct and ordinary
+Proxy sockets have no continuity guarantee.
 
 ### Loop prevention and protected destinations
 

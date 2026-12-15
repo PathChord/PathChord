@@ -8,11 +8,14 @@
 
 设置命令和示例见[部署使用指南](../../../docs/guides/deployment.zh-CN.md)。
 
+下文中的守护进程包、文件系统布局、服务账号、独立管理端点和 CLI 启动规则适用于独立部署。
+Android 应用使用前台 VPN 服务的所有权规则，并遵守相同的显式信任和登记要求。
+
 ## Requirements
 
 ### Requirement: Independent service processes and explicit proxy operation
 
-Ingress 和 Egress SHALL 通过独立服务调用运行，各自使用角色专用可执行文件，拥有独立进程和本地管理端点。`pathchordctl` SHALL 是两者的管理客户端。普通显式 HTTP/SOCKS 代理操作 SHALL NOT 要求流量拦截或 TUN 权限。监听器协议行为 SHALL 遵循[平台契约](../platform-and-dns/spec.zh-CN.md#http-和-socks-监听器)。
+独立部署的 Ingress 和 Egress SHALL 通过独立服务调用运行，各自使用角色专用可执行文件，拥有独立进程和本地管理端点。`pathchordctl` SHALL 是两者的管理客户端。普通显式 HTTP/SOCKS 代理操作 SHALL NOT 要求流量拦截或 TUN 权限。监听器协议行为 SHALL 遵循[平台契约](../platform-and-dns/spec.zh-CN.md#http-和-socks-监听器)。
 
 #### Scenario: Dedicated service executable selection
 
@@ -50,7 +53,7 @@ Ingress 服务可执行文件 SHALL 包含其声明的本地监听器、Transit 
 
 ### Requirement: Single-role package deployment
 
-每次软件包安装 SHALL 选择且仅选择一个服务角色，只安装该角色的 daemon、`pathchordctl`、配置和服务定义。Unix 软件包 SHALL 使用本机不可登录的 `pathchord` 账号。相反角色的软件包 SHALL 互斥。角色替换 SHALL 显式执行，软件包生命周期操作 SHALL 保留操作者的配置、身份和授权数据。
+每次独立守护进程软件包安装 SHALL 选择且仅选择一个服务角色，只安装该角色的 daemon、`pathchordctl`、配置和服务定义。Unix 软件包 SHALL 使用本机不可登录的 `pathchord` 账号。相反角色的软件包 SHALL 互斥。角色替换 SHALL 显式执行，软件包生命周期操作 SHALL 保留操作者的配置、身份和授权数据。
 
 #### Scenario: Selected role package payload
 
@@ -74,7 +77,7 @@ Ingress 服务可执行文件 SHALL 包含其声明的本地监听器、Transit 
 
 ### Requirement: Explicit configuration-source precedence
 
-Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#配置来源)，优先选择命令行，其次环境变量，最后账号默认值。递归载入的 YAML/YML/JSON 文件 SHALL 组成一张资源图统一验证；重载 SHALL 原子替换完整有效资源图，并在失败时保留旧图。私有凭据、密钥 JSON 和服务数据 SHALL 保持在该资源树之外。
+独立部署的 Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#配置来源)，优先选择命令行，其次环境变量，最后账号默认值。递归载入的 YAML/YML/JSON 文件 SHALL 组成一张资源图统一验证；重载 SHALL 原子替换完整有效资源图，并在失败时保留旧图。私有凭据、密钥 JSON 和服务数据 SHALL 保持在该资源树之外。
 
 #### Scenario: Command line overrides the environment
 
@@ -98,7 +101,7 @@ Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#�
 
 ### Requirement: Privileged setup preserves routing ownership
 
-透明和 TUN 操作 SHALL 遵循[平台契约](../platform-and-dns/spec.zh-CN.md)，要求创建 socket/设备及管理自身路由所需的权限。管理员的 packet-filter 规则和主机路由 SHALL 与 PathChord 记录在 journal 中的策略路由区分；清理 SHALL 仅删除仍与 journal 匹配的对象。受保护端点 SHALL 旁路接管，FreeBSD SHALL 拒绝透明和 TUN 监听器。
+独立部署的透明和 TUN 操作 SHALL 遵循[平台契约](../platform-and-dns/spec.zh-CN.md)，要求创建 socket/设备及管理自身路由所需的权限。管理员的 packet-filter 规则和主机路由 SHALL 与 PathChord 记录在 journal 中的策略路由区分；清理 SHALL 仅删除仍与 journal 匹配的对象。受保护端点 SHALL 旁路接管，FreeBSD SHALL 拒绝透明和 TUN 监听器。
 
 #### Scenario: Transparent route no longer matches its journal
 
@@ -564,3 +567,36 @@ Egress 配置编辑必须只操作唯一的 `EgressService`。Egress 授权由�
 
 - **WHEN** 配置的身份缺少规定的 v2 标记
 - **THEN** 启动失败，不生成或信任替代身份
+
+### Requirement: Android foreground VPN ownership
+
+Android 应用 SHALL 支持 Android API 28 及以上版本的 arm64-v8a 和 x86_64。前台 VPN 服务 SHALL 仅托管 Ingress，使用应用私有的进程内管理接口，无需 root、单独安装守护进程、CLI 或手动修改主机路由。只有获得系统授权的服务才能建立流量接管。应用 SHALL 在界面生命周期之外提供活动状态和停止操作。
+
+#### Scenario: Consent is unavailable
+
+- **WHEN** 未获得 VPN 授权或无法建立 VPN
+- **THEN** 应用报告未接管流量，释放已申请的资源，不启动替代监听器。
+
+#### Scenario: Activity recreation during forwarding
+
+- **WHEN** 转发期间 Activity 被重新创建
+- **THEN** 它重新连接已有服务，不启动第二个 reactor，也不替换 Session。
+
+#### Scenario: Revocation races with stop
+
+- **WHEN** 用户停止服务的同时 Android 撤销 VPN 授权
+- **THEN** 服务停止准入、取消待处理 I/O、对每个自有描述符只关闭一次并终止工作任务。过期回调不能重新开启接管。
+
+## Detailed contract
+
+### Android 服务所有权
+
+Android 的 `VpnService` MUST 在获得系统授权并校验资源图后再建立系统接口。
+每代服务仅拥有一个 TUN reactor。存在活动代时，重复启动相同配置不能创建第二个所有者。
+系统描述符在交接期间由宿主持有，由原生运行时拥有独立的非阻塞副本。
+交接返回后宿主关闭原件。只有运行时就绪才能发布接管成功。
+任何失败路径都 MUST 关闭本次尝试获得的描述符并结束其工作任务。
+
+停止或撤销授权优先于待处理的启动和切网回调。接管状态由服务维护，
+Activity 重建时读取活动代。进程死亡后，仅凭持久化的配置选择不能报告 VPN 已激活。
+物理网络切换遵循[平台规则](../platform-and-dns/spec.zh-CN.md#android-vpn-与物理网络)。

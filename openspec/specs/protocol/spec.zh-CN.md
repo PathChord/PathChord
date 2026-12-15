@@ -277,6 +277,25 @@ Ingress 探测未知或质量接近的来源时 SHALL 遵守现有的单条备�
 - **WHEN** 挂起期间收到数据包，随后该 Association 恢复
 - **THEN** 只有新数据报可以使用保留的套接字，且计入中断期间的丢包数。
 
+### Requirement: Bilateral standby and copy restrictions
+
+双方发送方 SHALL 在调度主流量、重试或可选副本前，按已认证的 Path 使用限制筛选公共 Path 池。备用 Path SHALL 仅承载有界的认证、存活检测、必要的 Path 维护、启用及关闭流量。双方均 SHALL NOT 在尚未启用的备用 Path 上发送 Stream 或 UDP 载荷、重传、应用控制或推测性副本。
+
+#### Scenario: A faster standby has spare capacity
+
+- **WHEN** Egress 正在传输大文件，且蜂窝备用 Path 的 RTT 最低
+- **THEN** 无论调度权重如何或其他 Path 是否拥塞，显式启用前 Egress 都不会在该 Path 上发送业务字节。
+
+#### Scenario: Optional copies are prohibited on one active Path
+
+- **WHEN** Session 有正的复制额度，但某条 Path 禁止可选副本
+- **THEN** 双方都不通过该 Path 发送副本，活跃 Path 的正常主流量和必要重传仍受物理网络限制。
+
+#### Scenario: A legacy peer cannot enforce the requested policy
+
+- **WHEN** 对端无法确认备用限制或禁止复制
+- **THEN** Ingress 不建立不受限制的备用 Path。需要禁止复制时，可以使用已确认的零 Session 复制上限，否则排除受影响的 Path。
+
 ## Detailed contract
 
 [线协议](../wire-profile/spec.zh-CN.md)定义可靠有序载体上 TLS 1.3 的成帧、准入与互操作规则。
@@ -370,6 +389,8 @@ SESSION_CONTROL
 SESSION_CONTROL_ACK
 SESSION_CONTROL_CANCEL
 TICKET_REFILL
+PATH_PROMOTE
+PATH_PROMOTE_ACK
 SESSION_CLOSE
 ```
 
@@ -443,7 +464,7 @@ Ingress 在同一关系的可用 Path 之间分摊权重，成员或资格变化
 
 ### 8. 版本控制
 
-创建 Session 时协商 `wire-profile-v2` 及其注册能力，包括可选的 `session-suspend/1`。如果 REQUIRED 能力不匹配，则从有效规则集中排除该 Egress。 OPTIONAL 能力取交集。一个 Session 中的所有 Path 使用相同的 Session 语义。版本、能力 ID 以及拒绝行为由 [wire-profile-v2](../wire-profile/spec.zh-CN.md) 定义。
+创建 Session 时协商 `wire-profile-v2` 及其注册能力，包括独立可选的 `session-suspend/1` 和 `path-usage/1`。如果 REQUIRED 能力不匹配，则从有效规则集中排除该 Egress。 OPTIONAL 能力取交集。一个 Session 中的所有 Path 使用相同的 Session 语义。版本、能力 ID 以及拒绝行为由 [wire-profile-v2](../wire-profile/spec.zh-CN.md) 定义。
 
 ### 9. 帧格式与编号
 
@@ -496,10 +517,11 @@ Path 管理帧使用 Path 本地管理序列号，并且仅对承载它们的 Pa
 
 ### 10. 控制消息序列
 
-TLS 握手后，Ingress 发送包含版本 2、能力、PathID 和空传输元数据的 PATH_HELLO。
+TLS 握手后，Ingress 发送包含版本 2、能力、PathID 和传输元数据的 PATH_HELLO。
+首次建立及未协商位 3 的加入使用空元数据。协商位 3 的加入使用一个限制字节。
 随后发送 SESSION_ATTACH，包含双方身份、SessionID、值为零的初始控制序号和请求的复制上限。
 Egress 以 SESSION_ATTACH_REJECT 拒绝请求，或提交 Path 并依次发送 SESSION_ATTACH_OK
-和 PATH_READY_CAPABILITIES。本地未挂起时，加入可流水发送可靠重试。
+和 PATH_READY_CAPABILITIES。本地未挂起时，仅无限制的加入可流水发送可靠重试。
 即使只有 Egress 观察到中断，Egress 也 MUST 在准入后才分发。
 加入无需重放现有 Stream 状态。
 
@@ -521,9 +543,23 @@ SESSION_CONTROL  Session-scoped control operation and sequence
 SESSION_CONTROL_ACK  highest contiguous applied Session control sequence
 SESSION_CONTROL_CANCEL  opaque cancellation of a flow's control sequence
 TICKET_REFILL    replenishment request on a surviving Path
+PATH_PROMOTE     activate the carrying reserve
+PATH_PROMOTE_ACK confirm promotion on that same Path
 ```
 
 `PATH_DRAIN` 是建议性的，可能被紧急故障中断。`PATH_CLOSE` 对该 Path 而言是最终状态。`SESSION_CLOSE` 对该 Session 而言是最终状态；Path 丢失导致 Session 终止、挂起期满或任一端点重启后，MUST 建立新 Session。载荷布局和排空原因由 [wire-profile-v2](../wire-profile/spec.zh-CN.md#path-和-session-控制) 定义。
+
+#### 双向使用限制
+
+双方 MUST 在选择承载 Path 前独立执行已认证的使用限制。未启用的备用 Path 仅可承载
+认证与加入、HEARTBEAT、CONTROL_ACK、STATUS_REPORT、TICKET_REFILL、
+PATH_PROMOTE、PATH_PROMOTE_ACK、PATH_DRAIN 和 PATH_CLOSE。收到任何业务数据、
+Session 控制或其确认时，接收方 MUST 拒绝分发并关闭违规 Path。备用 Path 的状态报告
+不能增加其业务容量。双方只交换使用许可，不传送底层网络身份或路由策略。
+
+Egress 将确认排入同一条有序加密 Path 后才可调度业务。Ingress 收到并验证该确认后
+才可调度业务。禁止复制的 Path 启用后仍然不承载任何可选副本，包括控制副本；
+主发送及必要重传遵循普通规则。所有限制均独立于 Session 的复制额度。
 
 #### 最后一条就绪 Path 丢失后的挂起
 

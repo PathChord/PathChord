@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-14.
+Status snapshot: 2026-12-15.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -51,7 +51,7 @@ Both test authorizations were revoked and deleted. These are single runs, not
 latency bounds. The initial JP IPv4 test timed out during admission. No claim
 is made for that route, Android physical handoff or cellular savings.
 The installed Ingress and the previous Android APK were not upgraded.
-The Android client still tears down its owner when the physical network changes.
+The Android handoff behavior below supersedes the original restart-based client.
 
 ## Android Ingress client
 
@@ -61,9 +61,47 @@ settings, subscription refresh, eligible node preferences, probe requests,
 connections and traffic counters. Android Keystore protects private profiles,
 identity and selection records. The validated graph and managed control database
 remain in memory. The fixed dual-stack VPN rejects external files, disk caches
-and host-specific service options. Changes to the default physical network
-restart the runtime and interrupt existing flows. The standalone executables
+and host-specific service options. Physical network changes keep the VPN, TUN reactor and Session owners alive.
+Direct and ordinary Proxy sockets can still fail when their transport disappears. The standalone executables
 retain their own startup and management transports.
+
+### Android network modes and deployed evidence
+
+On 2026-12-15 the debug client built for both ABIs and passed APK inspection.
+The Data tab defaults to system selection. Cold standby, hot standby and
+aggregation require explicit cellular consent. Device-local settings cover
+roaming, optional copies and a shared metered limit. The cost ledger reserves
+up to 64 KiB ahead of ordinary writes and settles on orderly stop. Its counts
+are estimates at the outer socket boundary, separate from TUN payload.
+The [network comparison](changes/add-android-ingress/research/network-modes.md)
+records the compatibility matrix, matched exchanges and capture boundaries.
+
+- API 28 x86_64 emulator tests retained the same TCP socket through simulated
+  Wi-Fi loss and return in every mode. System and cold modes suspended twice.
+  Hot and aggregate modes did not suspend. Metered usage stayed constant during
+  a prohibited fallback. A separate two-role TLS fixture preserved the SessionID
+  across promotion, failback, aggregation and cold recovery. Stale generation,
+  late ACK, quota races, protection failure and cancellation tests passed.
+- The JP and CA processes were updated sequentially to the static musl build
+  with SHA-256 `c17fc0ca9cd3995b44bd7700cee4d0e314c9d88fd2aee4c225c85acbb90323c9`.
+  Version output remains 0.2.0. Both running hashes and listener readiness
+  were verified. Independent single-Path relay cuts recovered the same
+  Session and original target for 65,536-byte echoes after 7,825 ms and
+  7,603 ms respectively.
+- The emulator imported 64 and 32 eligible nodes from two live providers.
+  That run did not confirm both reserves before the Wi-Fi cut and did not
+  obtain both application replies. A separate controlled test used fixed
+  TCP relays to the deployed IPv6 listeners. Both Egress Sessions confirmed
+  standby, promoted after the cut, returned responses on sockets opened before
+  the cut and returned to standby after Wi-Fi recovered. The port 80 probe
+  returned HTTP 301 and the plaintext port 443 probe returned HTTP 400.
+  This demonstrates transport response only. All temporary authorizations
+  were revoked and removed.
+- The locked Rust workspace passed formatting, strict Clippy, independent
+  role builds and all-target tests (1,431 passed, 115 ignored). The Android
+  build, nine JVM tests, lint and emulator smoke suite passed locally.
+  Physical radio handoff, energy, wakeups and carrier accounting remain
+  unmeasured. No physical cellular traffic or remote CI run was requested.
 
 ### Default-network client evidence
 

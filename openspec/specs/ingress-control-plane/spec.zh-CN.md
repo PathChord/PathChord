@@ -233,16 +233,75 @@ Ingress SHALL 保留订阅原始配置，并在 `subscriptions.list` 中为每�
 - **THEN** 服务独立于分页位置解析该资源，从同一快照返回观测值，保留未知和已过期的测量状态。
 - **AND** 监听器认证与订阅详情不得暴露凭据、原始提供方 URL 或私有引擎文档。
 
+### Requirement: Private Android management
+
+Android 管理 SHALL 通过共享类型化服务执行 actor、能力、代次、幂等和脱敏检查。它 SHALL 向宿主应用提供配置激活、身份公钥指纹、订阅刷新、合规节点选择、延迟检查、连接摘要与流量计数，不开放管理端口。观测队列 SHALL 有界。使用 Egress 仍 SHALL 显式核验并登记对端。
+
+#### Scenario: Stale selection after subscription refresh
+
+- **WHEN** 刷新删除了节点，待执行选择仍使用先前代次
+- **THEN** 选择失败且路由不变，界面可以获取新的合规节点集合。
+
+#### Scenario: Observe an active connection
+
+- **WHEN** 用户查看连接、流量和探测结果
+- **THEN** 可获取当前摘要，其中不含私钥、提供方凭据或完整引擎文档。
+
+#### Scenario: Operate without Egress
+
+- **WHEN** 有效配置只使用直连和普通 Transit Proxy 路由
+- **THEN** 用户无需登记 Egress 即可开始接管流量和管理订阅。
+
+### Requirement: Android physical network usage and policy feedback
+
+应用 SHALL 展示请求模式和实际模式、各网络传输层收发字节、计费与漫游状态、剩余额度、备用和提升状态以及受限原因。应用 SHALL 区分这些计数、TUN 载荷和运营商计费。用户同意前，控件 SHALL 提醒蜂窝费用，并允许切回系统默认。
+
+#### Scenario: An idle reserve uses maintenance traffic
+
+- **WHEN** 蜂窝备用 Path 上只有心跳和必要的控制字节
+- **THEN** 蜂窝用量增加，应用载荷保持不变，界面将该 Path 标为备用。
+
+#### Scenario: A peer or device lacks required support
+
+- **WHEN** 无法同时使用多个网络或不能落实双向限制
+- **THEN** 客户端报告哪些保护不可用并展示实际模式，不静默开启聚合或打开被禁止的路由。
+
 ## Detailed contract
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
 PathChord 数据 Path。所有适配器都调用同一个类型化 command/query service；不得直接编辑
 配置文件、订阅缓存或数据库。
 
+### Android 进程内适配器
+
+Android 使用宿主进程内的受限适配器。它不得开放本地 socket、Named Pipe 或 Web Gateway，
+也不对外部调用方注册额外的操作。下文的传输封装和 REST/SSE 映射只约束对应的外部适配器。
+服务分配 `android-app` actor。应用不能提供任意 actor、权限集或通用控制封装。
+身份、配置选择、应用范围和网络偏好由宿主管理。每个运行代次的订阅和节点状态保存在内存中。
+
+| 操作 | 输入 | 行为 |
+|---|---|---|
+| `snapshot` | 无 | 仅返回经授权和脱敏的运行状态、Session、Path 计数、连接、节点与订阅摘要 |
+| `refresh` | 订阅 ID | 按当前来源版本请求刷新，保留凭据来源和下载预算边界 |
+| `select` | 节点 ID | 为合规的新建普通 Proxy 流切换偏好，不更改直连或 Egress 路由 |
+| `probe` | 无 | 请求有界的已配置探测。未启用时返回 `PROBE_UNAVAILABLE` |
+
+后三项还需请求标识和期望代次。最多排队 8 个请求，每个请求最多 2048 字节，
+每类摘要最多 256 行，每个运行代次最多保留 256 份重放结果。
+队列满时返回 `RESOURCE_LIMIT`，服务不可用或等待超过 4 秒时返回 `UNAVAILABLE`。
+丢失响应不能使同一请求重复执行变更。
+
+网络策略视图 MUST 区分请求模式和有效模式，展示各网络代次的传输类型、计费属性、
+漫游状态及实际观测到的外层收发字节。套接字关闭后不得把流量归入新的网络代次。
+状态还须包括共享用量、余额、限制原因和各 Egress 的备用或提升状态。
+只有成功进入外层传输的流量才计入对应的传输字节。必要控制、心跳、重试和复制均适用。
+计量缺失时必须明确报告，禁止用 TUN 载荷替代或将结果作为运营商账单。
+
 ### 架构和封装
 
 ```text
 pathchord CLI --------------------+
+Android in-process adapter --------+
                                    |
 optional authenticated web gateway +--> typed Ingress command/query service
                                    |             |
@@ -260,7 +319,7 @@ Transit Proxy 或 Egress 数据 Path 访问。非 loopback 绑定还必须显式
 至少 32 字节的 bearer token 和非空的精确 origin allowlist。静态控制台资源不授予 API 访问；
 每个 REST 和 SSE 请求都经过与本地 adapter 相同的 actor/capability 检查。
 
-本地协议使用带长度前缀的 UTF-8 JSON 封装。长度是一个规范的 QUIC 风格无符号变长整数，
+本地 socket 和管道协议使用带长度前缀的 UTF-8 JSON 封装。长度是一个规范的 QUIC 风格无符号变长整数，
 表示恰好一个 JSON 对象的 UTF-8 字节数。封装上限为 1 MiB；零长度、截断前缀、非规范变长
 整数、尾随字节或超限对象必须在 JSON 分配前拒绝。
 

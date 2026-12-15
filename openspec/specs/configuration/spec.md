@@ -401,6 +401,48 @@ Ingress MAY configure one distinct `nextPublicKey` alongside an Egress `publicKe
 - **WHEN** Egress starts with a replacement TLS identity and the explicitly supplied previous fingerprint matches its database
 - **THEN** Egress rebinds the database to the replacement fingerprint while preserving enrolled Ingress records
 
+### Requirement: Private Android profile selection
+
+Android Ingress SHALL validate the entire imported YAML graph in an explicit app-private root under existing schema rules. It SHALL reject escaping paths and unsupported host settings. Only successful activation SHALL replace the selected profile. Identity, credentials and runtime data SHALL stay outside the graph. Secrets SHALL use Keystore-backed encryption and be excluded from backup. App lists and network preferences SHALL remain device-local outside portable resources.
+
+#### Scenario: A replacement profile cannot start
+
+- **WHEN** a candidate fails validation or VPN establishment
+- **THEN** the previous profile remains selected, no partial candidate is published and the app reports whether the previous VPN is actually active.
+
+#### Scenario: Identity cannot be decrypted
+
+- **WHEN** the selected identity key becomes inaccessible
+- **THEN** activation requiring that identity fails explicitly without generating a replacement identity or accepting an unverified peer.
+
+#### Scenario: Import contains an external credential path
+
+- **WHEN** a resource reference resolves outside allowed private storage
+- **THEN** import fails before reading that target and diagnostics omit secret values.
+
+### Requirement: Device-local mobile data policy
+
+Android SHALL persist exactly one mode from system default, cold standby, hot standby and aggregation. Optional modes SHALL require explicit consent for cellular fallback or parallel use. The policy SHALL offer roaming denial, optional cellular copy suppression enabled by default and an optional shared metered byte limit with explicit reset. No new portable YAML fields SHALL be required.
+
+#### Scenario: Upgrade an existing installation
+
+- **WHEN** no explicit mode is saved
+- **THEN** the client follows the permitted system default and never starts additional cellular Paths automatically.
+
+#### Scenario: Revoke consent while connected
+
+- **WHEN** the user withdraws optional cellular consent
+- **THEN** additional cellular requests and Paths are released immediately and system default observes all remaining cost restrictions.
+
+### Requirement: Shared metered allowance
+
+The limit SHALL cover observed send and receive traffic across all metered networks, Sessions and background work. Ingress SHALL reserve outbound bytes before submission, debit inbound bytes on receipt, refuse unaffordable sends and retire metered transports at exhaustion. Missing required accounting SHALL fail closed. Switching networks, profiles or processes SHALL NOT reset usage.
+
+#### Scenario: Two Sessions compete for remaining bytes
+
+- **WHEN** their combined proposed sends exceed the remaining allowance
+- **THEN** atomic reservations prevent overspending it on sends and outstanding receives remain attributable even if they cross the threshold.
+
 ## Detailed contract
 
 This document explains the Kubernetes-style configuration objects and evaluation order. The
@@ -415,6 +457,38 @@ typed immutable snapshots before publication. Runtime observations are exposed
 as read-only `status` views and are never mixed into desired `spec`. Management
 operations use the JSON envelopes defined in the [protocol specification](../protocol/spec.md);
 configuration YAML is not a management-message or data-Path wire encoding.
+
+### Android private profiles and cost policy
+
+An import MUST be a single self-contained UTF-8 YAML file of at most 4 MiB.
+It may contain multiple documents and requires [Android TUN](../platform-and-dns/spec.md#android-vpn-and-physical-networks)
+and one DNS policy. External credential references, subscription disk caches,
+geodata files, Web Gateway settings and host identity, data, credential or
+control socket paths are forbidden. Reject unsupported sources before opening
+any referenced file. Separate Keystore keys protect private profiles and
+identity. Enrollment uses only the public fingerprint. Import does not activate
+a profile. On failed replacement the host MUST stop the candidate and attempt
+restoration of the previous selection. Failed restoration retains that
+selection and reports inactive capture.
+
+The device policy applies across all profiles and is outside the portable YAML
+schema.
+
+| Setting | Default | Constraint |
+|---|---|---|
+| `mode` | `system` | Exactly one of `system`, `cold`, `hot`, `aggregate` |
+| `consent` | `false` | Each optional mode requires explicit consent. System default requests no extra cellular network |
+| `allowRoaming` | `false` | Exclude all networks reported as roaming when disabled |
+| `suppressCopies` | `true` | Forbid optional copies on cellular Paths. If unsupported, negotiate zero Session replication or exclude the Path |
+| `limit` | `null` | Unlimited or a positive signed 64-bit integer in bytes |
+
+Metered status is independent of cellular transport. The limit covers both
+directions across all metered networks. Atomic reservation precedes sending.
+Charge receives immediately, including in-flight bytes that can take usage over
+the limit. Clean shutdown may return unused credit. A crash cannot replenish
+it. Explicit reset MUST advance an accounting epoch and reject persistence from
+an older epoch. Mode, limit, profile and network changes cannot reset usage.
+Missing or corrupt prior accounting state cannot count as a first launch.
 
 ### Canonical object set
 
@@ -689,7 +763,7 @@ modes and optional TUN, Windows TUN and the control-plane system-proxy switch,
 authentication references, source restrictions, and loop prevention is defined in
 [the platform and DNS specification](../platform-and-dns/spec.md).
 `spec.platform` accepts `linux`, `windows`, `freebsd`, and `any`; `any` uses the
-actual host's platform matrix. FreeBSD rejects `tproxy`, `redirect`, and `tun`.
+actual host's platform matrix. FreeBSD rejects `tproxy`, `redirect`, and `tun`. Android accepts only `tun` under `any`.
 `spec.type: socks` is an input alias for canonical `socks5`; normalized output
 uses `socks5`, and either spelling accepts SOCKS4/4a/5. HTTP requests on a
 persistent client connection are authenticated and routed independently. Full
@@ -800,6 +874,15 @@ The control plane exposes structured snapshots and bounded change events for
 nodes, Paths, Sessions, Streams, target connections, subscriptions, and policy
 generations. These views are the source for the frontend and metrics endpoint;
 logs are not the authoritative state store.
+
+### Physical networks and admission
+
+Physical network choice respects the Egress Transit binding and policy without
+changing flow routing rules. An authenticated, unpromoted standby occupies
+a Path slot and can preserve Session liveness. It contributes zero business
+capacity and cannot count toward `minUsablePaths` or `targetUsablePaths`.
+Establishing a reserve MUST NOT evict a required business Path. Changing the
+network mode cannot relax a previously negotiated replication cap.
 
 ### Session maintenance
 

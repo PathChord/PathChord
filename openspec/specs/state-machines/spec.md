@@ -299,6 +299,25 @@ Suspended Sessions SHALL continue to consume all applicable Session, socket, buf
 - **WHEN** a suspended Session cannot retain required state under its limits
 - **THEN** the owner closes it, releases the charges exactly once and permits only fresh authenticated bootstrap if policy allows.
 
+### Requirement: Authenticated reserve lifecycle
+
+A negotiated standby SHALL count against Path and resource ceilings and remain ready for Session liveness. It SHALL contribute zero business capacity and SHALL NOT satisfy the usable minimum or target before promotion. In hot standby Ingress SHALL maintain at most one cellular reserve per Session by default. A reserve SHALL NOT cause scale-in of the last business Path.
+
+#### Scenario: Only the reserve remains
+
+- **WHEN** the last business Path fails while the reserve remains authenticated
+- **THEN** the Session stays live, new opens wait for ordinary admission conditions and only explicit permitted promotion enables data transfer. If promotion fails, close the reserve after bounded retries and apply normal final-Path rules.
+
+#### Scenario: Metered permission disappears during promotion
+
+- **WHEN** the user withdraws permission while a promotion acknowledgement is pending
+- **THEN** Ingress stops using the affected socket immediately and retires it. A late acknowledgement cannot restore eligibility.
+
+#### Scenario: No spare capacity for a reserve
+
+- **WHEN** the hard Path ceiling leaves no slot after satisfying required active capacity
+- **THEN** Ingress reports hot standby unavailable without evicting required active Paths or exceeding the ceiling.
+
 ## Detailed contract
 
 This document defines externally observable lifecycle states and the guards and
@@ -322,7 +341,7 @@ but it is not eligible for new business work.
 
 Except during bounded `SUSPENDED` retention, a protocol-live Session MUST contain
 at least one ready Path, including a draining Path. A Session MAY admit a new Stream or UDP Association only when it
-contains at least one `ACTIVE` or `DEGRADED` Path. A Session with only draining
+contains at least one business-eligible `ACTIVE` or `DEGRADED` Path. A Session with only draining
 Paths is a closing Session and MUST reject new business operations.
 
 Every transition has one owner. The Ingress Session manager owns Session and
@@ -407,7 +426,7 @@ CONFIGURED → CLOSED
 ACTIVE/DEGRADED/DRAINING → CLOSED
 ```
 
-`ACTIVE` requires at least one `ACTIVE` or `DEGRADED` Path and permits new
+`ACTIVE` requires at least one business-eligible `ACTIVE` or `DEGRADED` Path and permits new
 business operations. `DEGRADED` has at least one ready Path but fails a current
 capacity, common-minimum, or capability requirement. Falling below the
 requested baseline alone does not make the Session degraded. `DRAINING` rejects new
@@ -415,6 +434,26 @@ Streams and associations and waits for existing work; it MAY contain ready
 draining Paths. On final ready Path loss the owner MUST apply the suspension
 guards below. If any guard fails, it closes all business resources, retires
 the SessionID and permits a new `CONFIGURED` record with a fresh SessionID.
+
+#### Reserve promotion
+
+The `path-usage/1` reserve flag is independent of Path health. Authenticated
+reserves count toward total readiness and hard ceilings. Exclude them from
+usable counts, baselines, demand targets, Transit weight divisors, capacity
+and scale-in headroom. A reserve-only Session stays live, denies new business
+and does not enter `SUSPENDED` solely because the usable count is zero.
+Retain TCP work within ordinary deadlines and buffer limits. Discard ordinary
+UDP datagrams during the pause. Last ready Path loss independently invokes
+the suspension guards.
+
+Ingress can request promotion only on an authorized non-draining reserve.
+Each Path permits one outstanding promotion. Retry at one-second intervals
+for at most three total sends and retire the Path one second after the final
+send without an ACK. Closure, timeout, withdrawal of permission or cancellation
+prevents late ACKs from reactivating it. Egress re-acknowledges duplicates
+on the same Path without a second transition. On promotion both sides
+recompute usable capacity and still check minimum admission and health.
+Returning to standby requires a new independent restricted join.
 
 #### Suspension guards and recovery
 
@@ -629,7 +668,7 @@ separate non-zero low-utilization window, stabilized recovery, and cooldown.
 It MUST remove at most one Path per decision, enter `DRAINING` first, and
 verify that all selected capacity drains leave the effective baseline, common
 admission minimum, and enough usable Path capacity for current directional
-demand. Draining Paths do not count toward these thresholds. Mandatory hard
+demand. Draining Paths and unpromoted reserves do not count toward these thresholds. Mandatory hard
 failure, authorization, trust, administrative, or resource-limit transitions
 retain their existing priority and may reduce the pool below its requested
 baseline.

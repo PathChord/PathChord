@@ -57,7 +57,8 @@ Egress tunnel. Stop from the notification. Uninstalling
    traffic and active connections. **Nodes** refreshes configured subscriptions.
    A preference affects eligible new ordinary Proxy flows. Latency checks
    require an enabled node probe policy. Preferences and fetched nodes reset
-   when the service restarts, including after a change of default network.
+   when the service restarts. A change of physical network keeps the VPN
+   and TUN running.
 
 If activation fails, check the running profile on **Overview**. A previous
 selection can remain saved even if the VPN could not be restored. Resolve
@@ -65,6 +66,54 @@ missing apps before retrying. Loss of a Keystore key requires explicit
 recovery or re-enrollment. Uninstalling clears the app identity and profiles.
 Stop the VPN before replacing an installation. A signed in-place upgrade with
 the same app ID and key preserves private data.
+
+### Choose an Android network mode
+
+Open **Data**. The requested mode is saved on this device for all profiles.
+Choose a mode, review the cost warning and switch on **I allow cellular use
+for this mode** for any optional mode. Select **Apply network settings**.
+With the VPN running, compare **Requested** and **Effective** and check the
+state of each Egress. **Return to system default** releases additional cellular
+requests. Android can still select cellular as its default network.
+
+| Mode | When to use it | Cellular cost |
+|---|---|---|
+| System default | Follow Android and avoid a second network request. This is the initial setting. | Android can route all traffic over cellular. |
+| Cold standby | Prefer Wi-Fi and request cellular after Wi-Fi becomes unavailable. | No proactive cellular maintenance while Wi-Fi is eligible. An outage can move the rest of a transfer to cellular. |
+| Hot standby | Keep a restricted cellular reserve for compatible Egress Sessions. | Authentication and liveness consume data and power even when idle. Promotion enables payload in both directions. |
+| Aggregation | Let eligible Paths use both networks for ordinary traffic. | Cellular may carry substantial uploads and downloads even with Wi-Fi available. |
+
+Both standby modes prefer stable Wi-Fi again on its return. Android or the
+carrier may deny simultaneous connectivity. An unsupported peer, a Path ceiling
+or a network restriction can prevent creation of a reserve. Check **Data**
+before relying on standby. A surviving Path, promoted reserve or timely
+[Session recovery](observability.md#diagnose-a-temporary-transport-gap) can
+preserve existing Egress Streams. Applications can time out sooner. Direct and
+ordinary Proxy connections may require a retry after handoff.
+
+### Control Android data charges
+
+Leave **Allow roaming** off to exclude networks reported as roaming.
+**Suppress optional copies on cellular** is on by default. Primary traffic,
+ordinary retransmissions and necessary control still consume data. When a
+peer cannot enforce a per-Path restriction, the Session may have to disable
+copies entirely or exclude that Path.
+
+Enter a positive whole number under **Metered allowance in bytes** and apply
+the settings. For example, `1000000000` sets a decimal 1 GB limit. An empty
+field removes the limit. The allowance includes observed uploads, downloads,
+retries and background traffic on all networks Android marks metered,
+including metered Wi-Fi. It survives a restart and profile change. When the
+allowance runs out, choose an eligible unmetered network, increase the limit
+or confirm **Reset metered usage**. A reset affects every profile and can
+resume metered traffic immediately.
+
+**Overview** shows application payload. **Data** shows transport traffic by
+network generation. These values measure different layers. Bytes already in
+flight can cross the threshold, a crash can leave reserved bytes charged, and
+radio overhead or system traffic can change your bill. Check your carrier's
+usage records before relying on the remaining balance. If accounting is
+unavailable, check device storage and recheck **Data** before retrying.
 
 ## Migrate daemon startup arguments
 

@@ -81,26 +81,83 @@ DNS 必须（SHALL）在普通 flow 规则之前应用配置的 `local`、`trans
 - **WHEN** local DNS adapter 收到带 `TC=1` 的有效 UDP 响应
 - **THEN** 使用 DNS TCP 对同一个 upstream 重试，不得改变配置的路由
 
+### Requirement: Android VPN admission and DNS
+
+每个活动 VPN 中 Android SHALL 仅准入一个由系统提供设备的 TUN 监听器，并在激活前拒绝其他监听器类型或多个 TUN 监听器。Android SHALL 应用已校验的地址、MTU、IPv4 和 IPv6 路由以及 DNS 设置，通过有界 TUN 数据流处理 TCP 和 UDP，按现有 DNS 策略处理接管的 DNS。接管所有应用、允许列表和排除列表 SHALL 互斥。
+
+#### Scenario: Invalid capture scope
+
+- **WHEN** 同时提供两种列表、无法解析所选应用包或允许列表为空
+- **THEN** 激活失败，不扩大为接管所有应用。
+
+#### Scenario: Dual-stack application traffic
+
+- **WHEN** 纳入与排除的应用发送 IPv4 和 IPv6 的 TCP、UDP 和 DNS 流量
+- **THEN** 只有纳入范围的流量进入 Ingress。被阻止的 DNS 请求获得策略规定的结果，不发起回退查询。
+
+### Requirement: Protected Android outbound traffic
+
+Ingress SHALL 防止任何出站连接或数据报被 VPN 再次接管，包括直连转发、Path、Transit 传输、引导解析和上游 DNS、探测、订阅与重试。首次使用前 SHALL 确保成功排除 VPN 并完成必要的网络绑定。失败时 SHALL 中止该次尝试，不进行未受保护的重试或隐式直连回退。
+
+#### Scenario: Protection fails on a retry
+
+- **WHEN** 替换传输时套接字保护失败
+- **THEN** 连接或发送任何数据报前关闭该套接字，并提供脱敏的失败诊断。
+
+### Requirement: Physical network selection for Android Paths
+
+Android SHALL 默认跟随系统选择，并提供独立于 Transit 选择的冷备用、热备用和双网聚合。物理网络切换时 SHALL 保留 VPN 和 TUN reactor，使用新套接字和 DNS 前绑定到合规网络，并退役过期绑定。Android SHALL NOT 重新分配已连接的套接字，也不得仅因默认网络改变就重启整个 Ingress。
+
+#### Scenario: System default moves to cellular
+
+- **WHEN** Android 选择蜂窝网络作为默认网络且策略允许使用
+- **THEN** 新流量可以使用蜂窝网络，无需申请第二个网络，客户端报告相应用量。
+
+#### Scenario: Cold standby loses Wi-Fi
+
+- **WHEN** 原本可用的 Wi-Fi 消失
+- **THEN** 在 Wi-Fi 合规可用期间客户端没有发起蜂窝流量，只有此时才可请求已获同意且策略允许的蜂窝回退。
+
+#### Scenario: No ready Path survives
+
+- **WHEN** 替换 Path 就绪前最后一条 Path 失效
+- **THEN** 只有另行协商且满足条件的挂起才允许恢复原 Session，否则关闭该 Session，替代 Session 使用新的 SessionID。
+
+#### Scenario: Concurrent networks lose Wi-Fi
+
+- **WHEN** 聚合模式中的 Session 仍有合规蜂窝 Path 存活
+- **THEN** 存活的 Path 可继续承载已有业务，失效的 Path 被退役，恢复 Wi-Fi 时使用新的套接字。
+
+#### Scenario: Wi-Fi returns during standby failover
+
+- **WHEN** 首选网络恢复稳定并且其替换 Path 已就绪
+- **THEN** 两个方向都切回 Wi-Fi，临时蜂窝数据 Path 被退役，只有热备用模式可以保留受限的备用 Path。
+
+#### Scenario: An outdated callback races a prohibited network
+
+- **WHEN** 解析或绑定过程中策略禁止漫游或网络消失
+- **THEN** Ingress 丢弃过期结果，关闭受影响的套接字，在该网络上不再发起新流量，包括后台探测和 DNS。
+
 ## Detailed contract
 
 本文档定义平台专用监听器契约以及[配置 schema](../configuration-schema/spec.zh-CN.md)引用的独立 DNS
-策略。平台适配器在 Linux、Windows 和 FreeBSD 上暴露相同的策略上下文和失败类别，不改变 PathChord
-Session 或线协议。
+策略。平台适配器在 Linux、Windows、FreeBSD 和 Android 上提供相同的策略上下文和失败类别。
+物理网络的选择独立于 Transit Proxy。Path 用途和 Session 恢复各自依赖对应的协商能力。
 
 ### 平台矩阵
 
-| 监听器类型 | Linux | Windows | FreeBSD | 地址语义 |
-|---|---|---|---|---|
-| `http` | 必须支持 | 必须支持 | 必须支持 | 显式 HTTP 主机名或地址 |
-| `socks5` | 必须支持 | 必须支持 | 必须支持 | 显式 SOCKS4/4a/5 主机名或地址 |
-| `mixed` | 必须支持 | 必须支持 | 必须支持 | 在一个 TCP 监听器上接收 HTTP 和 SOCKS |
-| `tproxy` | 必须支持 | 必须不支持 | 必须不支持 | 透明 TCP/UDP IP 流 |
-| `redirect` | 必须支持 | 必须不支持 | 必须不支持 | 透明 TCP 流 |
-| `tun` | 可以支持 | 必须支持 | 必须不支持 | 通过 TUN 适配器传输的 IP 包 |
+| 监听器类型 | Linux | Windows | FreeBSD | Android | 地址语义 |
+|---|---|---|---|---|---|
+| `http` | 必须支持 | 必须支持 | 必须支持 | 必须不支持 | 显式 HTTP 主机名或地址 |
+| `socks5` | 必须支持 | 必须支持 | 必须支持 | 必须不支持 | 显式 SOCKS4/4a/5 主机名或地址 |
+| `mixed` | 必须支持 | 必须支持 | 必须支持 | 必须不支持 | 在一个 TCP 监听器上接收 HTTP 和 SOCKS |
+| `tproxy` | 必须支持 | 必须不支持 | 必须不支持 | 必须不支持 | 透明 TCP/UDP IP 流 |
+| `redirect` | 必须支持 | 必须不支持 | 必须不支持 | 必须不支持 | 透明 TCP 流 |
+| `tun` | 可以支持 | 必须支持 | 必须不支持 | 必须支持 | 通过 TUN 适配器传输的 IP 包 |
 
 不支持的类型/平台组合属于配置错误。平台适配器必须将不可用监听器报告为类型化本地失败，
 不得静默替换为另一种监听器类型。
-HTTP/SOCKS 要求包括三个平台上的普通 HTTP 转发、HTTP CONNECT、SOCKS4/4a/5 CONNECT 和 SOCKS5
+HTTP/SOCKS 要求包括三个独立部署平台上的普通 HTTP 转发、HTTP CONNECT、SOCKS4/4a/5 CONNECT 和 SOCKS5
 UDP ASSOCIATE。FreeBSD v1 支持显式 `http`、`socks5` 和 `mixed` 监听器类型。`socks` 是 `socks5` 的输入别名；
 规范化配置和序列化均使用 `socks5`。该名称不限制可接受的 SOCKS 协议版本。
 
@@ -392,6 +449,33 @@ socket 缓冲、flow 数量和 Association 数量均有界。受保护目标在�
 flow channel 并 join 所有受监督任务。
 
 Windows 代理设置恢复失败必须作为类型化平台健康错误出现在结构化状态中，不得只写入日志。
+
+### Android VPN 与物理网络
+
+Android 选择矩阵中的 Android 列，使用 `spec.platform: any`。应用要求一个
+`tun` 监听器，`protocols` 包含 `tcp` 和 `udp`。接口名仅为逻辑标识。
+`address` 必须为 `198.18.0.1/30`，`mtu` 为 `1500`。
+宿主同时配置 `fd00:7063::1/126`、两族默认路由以及虚拟 DNS 地址
+`198.18.0.2` 和 `fd00:7063::2`。接管的 UDP 53 流量适用下文的 DNS 策略。
+宿主自身始终排除，其他应用仅按一种接管范围接入。应用列表变更需要替换 VPN，
+仅切换物理网络时 MUST 保留 VPN、TUN 和 Session 所有者。Android 不提供系统代理开关。
+
+网络请求只接受符合策略的非 VPN 网络。出站套接字在连接或发送首个数据报前
+MUST 成功调用 `VpnService.protect` 并绑定所选 `Network`。系统解析必须限定到同一网络。
+网络丢失、重新出现或计费属性变化时，必须废弃无效的网络代次。
+延迟到达的回调、绑定操作和解析结果 MUST 重新检查代次。
+禁止把存活的套接字改绑到另一网络。宿主 MUST 将所用的底层网络集合通知系统。
+
+| 模式 | 有合规 Wi-Fi 时 | Wi-Fi 丢失时 |
+|---|---|---|
+| `system` | 仅跟随系统选出的合规默认网络 | 跟随合规的新默认网络，可能是蜂窝网络 |
+| `cold` | 不为蜂窝网络发起额外请求、连接、DNS、探测或保活 | 此时才可请求允许的蜂窝回退 |
+| `hot` | 默认每个 Egress Session 最多一条受限的蜂窝备用 Path，仅承载必要维护 | 须显式提升备用 Path 才可承载业务 |
+| `aggregate` | 在策略允许的 Wi-Fi 和蜂窝 Path 间调度业务 | 经仍合规的存活 Path 继续业务 |
+
+两种备用模式都须在 Wi-Fi 恢复稳定后回切。条件允许时先建立就绪替换 Path，
+再退役临时蜂窝业务 Path。已撤销的权限或已耗尽的额度优先于连接连续性。
+若无合规网络则等待，不进行隐式直连回退。禁止对直连或普通 Proxy 保证原套接字连续性。
 
 ### 环路防护和受保护目标
 

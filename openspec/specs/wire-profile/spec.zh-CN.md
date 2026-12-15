@@ -14,8 +14,8 @@ v2 实现 SHALL 遵循详细契约中的每一项布局、注册表、限额、�
 
 #### Scenario: Provisional frame is presented
 
-- **WHEN** 对端发送为已移除的 `PathRebind`、`PathRebindAck`、`STREAM_OPEN_CLASS` 或 `UDP_OPEN_CLASS` 扩展预留的帧代码
-- **THEN** 接收端将该代码视为 v2 中未分配的输入，并按畸形帧规则仅关闭承载该帧的 Path
+- **WHEN** 对端发送旧版 `PathRebind`、`PathRebindAck`、`STREAM_OPEN_CLASS` 或 `UDP_OPEN_CLASS` 的临时编码
+- **THEN** 接收端不解释任何旧版语义，仅关闭承载无效输入的 Path。v2 重新分配的编号只按其现行布局和协商规则解释。
 
 #### Scenario: Deterministic vector round trip
 
@@ -231,7 +231,7 @@ Ingress SHALL 以 v2 帧类型 16 发送空载荷的 TICKET_REFILL。Egress SHAL
 
 ### Requirement: Protected attach layout
 
-沿用现有的载荷字段顺序。PATH_HELLO SHALL 使用序号 0、载荷版本 2、匹配的 PathID 和空元数据。SESSION_ATTACH SHALL 使用序号 1、匹配的帧标识和控制序号零。Egress SHALL 在准入前验证身份和票据的适用范围。
+沿用现有的载荷字段顺序。PATH_HELLO SHALL 使用序号 0、载荷版本 2 和匹配的 PathID。除协商 `path-usage/1` 后在加入时使用单字节限制字段外，元数据 SHALL 为空。SESSION_ATTACH SHALL 使用序号 1、匹配的帧标识和控制序号零。Egress SHALL 在准入前验证身份和票据的适用范围。
 
 #### Scenario: Candidate commits
 
@@ -283,6 +283,34 @@ Ingress SHALL 以 v2 帧类型 16 发送空载荷的 TICKET_REFILL。Egress SHAL
 
 - **WHEN** 另一端已退役 Session 或已经重启
 - **THEN** 加入失败，已确认的退役触发清理，保留的字节不会进入新 Session。
+
+### Requirement: Optional v2 Path usage negotiation
+
+版本化的 v2 扩展 profile `path-usage/1` SHALL 分配可选位 3 和帧类型 17、18。双方 SHALL 独立于挂起能力协商 `PATH_USAGE`。首次建立 Session 时 SHALL 沿用普通活跃 Path 的布局。协商后，后续加入 SHALL 在 PATH_HELLO 的 transport_metadata 中携带一个经过认证的字节。其他情况下，元数据 SHALL 保持为空。双方 SHALL 在分发前应用限制，包括流水发送的帧。
+
+#### Scenario: Restricted join is attempted
+
+- **WHEN** 支持此扩展的 Session 收到已认证的备用 Path 加入请求
+- **THEN** 双方在就绪前应用备用限制，并拒绝在该 Path 上流水发送的业务帧。双方均不传输操作系统网络句柄、运营商或路由身份。
+
+#### Scenario: A peer sends malformed usage metadata
+
+- **WHEN** 已协商的加入缺少使用限制、未协商时携带元数据、使用保留位或长度不正确
+- **THEN** 接收方在业务分发之前拒绝该 Path，不更改其他 Path。
+
+### Requirement: Path-local promotion handshake
+
+协商位 3 后，Ingress SHALL 通过备用 Path 自身请求启用。Egress SHALL 仅确认有效且经过认证的启用请求，并在业务流量之前将确认入队。Ingress SHALL 等待确认后才调度业务。重试 SHALL 有界，且在相同的存活 SessionID 和 PathID 内幂等。关闭 Path SHALL 取消启用。
+
+#### Scenario: A promotion acknowledgement is lost
+
+- **WHEN** 在同一条仍符合条件的 Path 上重复发送相同的请求
+- **THEN** Egress 再次确认，不创建新状态，也不放宽原有的复制限制。
+
+#### Scenario: A promotion names a different Path
+
+- **WHEN** 加密帧绑定与承载它的 Path 不一致
+- **THEN** 接收方拒绝无效的启用操作，其他 Path 的资格保持不变。
 
 ## Detailed contract
 
@@ -369,6 +397,8 @@ payload           exactly payload_len bytes
 | 14 | SESSION_CONTROL_ACK | control |
 | 15 | SESSION_CONTROL_CANCEL | control |
 | 16 | TICKET_REFILL | control |
+| 17 | PATH_PROMOTE | control |
+| 18 | PATH_PROMOTE_ACK | control |
 | 32 | STREAM_OPEN | control |
 | 33 | STREAM_OPEN_OK | control |
 | 34 | STREAM_OPEN_ERR | control |
@@ -390,6 +420,7 @@ PATH_HELLO 携带的 v2 capability 位集合如下：
 | 0 | TCP_STREAM |
 | 1 | UDP_SESSION |
 | 2 | SESSION_SUSPEND |
+| 3 | PATH_USAGE |
 
 未知 capability 位 MUST 忽略。若配置要求的 capability 缺失，则使用
 EGRESS_FAILURE 拒绝 SESSION_ATTACH；OPTIONAL capability 取双方交集。一个
@@ -410,6 +441,20 @@ PATH_READY_CAPABILITIES 中确认它。若未提供此已知位却收到确认�
 [有界挂起](../protocol/spec.zh-CN.md#最后一条就绪-path-丢失后的挂起)。
 它不赋予仅凭 SessionID 加入、延长票据有效期、重放早期数据或恢复已退役 Session 的权限。
 两端分别从本地观察到最后一条就绪 Path 丢失时起计时 15 秒，双方不交换时钟或截止时间字段。
+
+#### 可选扩展 profile `path-usage/1`
+
+v2 在受保护的首次建立过程中协商能力位 3（`PATH_USAGE`，掩码 `0x08`）。
+双方 MUST 使用与位 2 独立的交集结果，并在整个 Session 生命周期内保持该结果。
+帧头仍为版本 2，TLS 和 ALPN 不变。类型 17 在 v1 中已退役的含义
+`PathRebindAck` 不适用于 v2。未确认位 3 时，17 和 18 均 MUST 使承载 Path 失败。
+
+首次建立的 Path 为普通业务 Path，PATH_HELLO 的 `transport_metadata` 长度 MUST
+为零。此 Path 若需禁止复制，MUST 在发送业务前确认 Session 复制上限为零。
+后续加入仅在已协商位 3 时 MUST 携带一个字节，否则 MUST 为空。
+能力在 Session 内不一致、长度错误或设置保留位均须在分发业务前拒绝。
+该无符号字节的位 0 表示备用，位 1 表示此 Path 终身禁止可选副本，位 2 至 7
+MUST 为零。零值表示普通活跃 Path。发送方不得在受限制的加入上流水发送推测性副本。
 
 ### Profile 限制
 
@@ -466,7 +511,7 @@ PATH_HELLO：
 version              varint, exactly 2
 capabilities         varint bitset
 path_id              id128; MUST equal the frame header PathID
-transport_metadata   bytes(0)
+transport_metadata   bytes(1)
 ~~~
 
 SESSION_ATTACH：
@@ -497,6 +542,13 @@ reason               bytes(max_control_payload), diagnostic only
 ~~~
 
 TICKET_REFILL 的载荷为空。编码 5 未分配。
+
+PATH_PROMOTE（17）和 PATH_PROMOTE_ACK（18）使用现有 v2 帧封装、空载荷及每次发送时
+全新的 Path 本地序号。Ingress 从要启用的备用 Path 发送 PATH_PROMOTE，Egress 在同一条
+Path 上回复 PATH_PROMOTE_ACK。SessionID 和 PathID MUST 与承载 Path 的加密绑定一致。
+方向错误、非空载荷、未经协商、未请求的确认或在原本不是备用的 Path 上启用均使该
+Path 失败。对同一存活 Path 的重复请求再次确认，成功启用后的重复确认无副作用。
+启用是单向的。返回备用状态必须重新受限加入。
 
 PATH_READY_CAPABILITIES 携带协商限制和 capability 位集合。每项限制 MUST
 为正数且不超过 profile 限制。Session 所有者 MUST 先准入 Path 才能分发业务帧。
@@ -567,7 +619,7 @@ UDP_OPEN_OK、UDP_OPEN_ERR 或 UDP_CLOSE。
 丢弃重复项；应用操作前必须先应用其依赖。发送方保留并重传操作直到收到确认。
 在其他符合条件的 Path 上发送副本时，使用新的 Path 帧序号和独立 TLS 记录，同时保留
 控制序号和 payload。PATH_HELLO、附加和就绪帧、PATH_DRAIN、PATH_CLOSE、STATUS_REPORT、
-HEARTBEAT、CONTROL_ACK 和 TICKET_REFILL 仍属于 Path 本地消息，不进行此封装。
+HEARTBEAT、CONTROL_ACK、TICKET_REFILL、PATH_PROMOTE 和 PATH_PROMOTE_ACK 仍属于 Path 本地消息，不进行此封装。
 
 SESSION_CONTROL_ACK 对对端的 Session 控制序号空间使用 CONTROL_ACK 布局。
 `highest_contiguous` 确认已经应用的连续前缀。范围数量 MUST 为零，非零值属于格式错误。
@@ -736,7 +788,29 @@ PATH_READY_CAPABILITIES 44 00 42 00 50 00 05
 仅使用 TCP 时，将 PATH_HELLO 的第二个字节及 PATH_READY_CAPABILITIES 的最后一个字节
 替换为 `01`。未启用挂起的对端收到 `05` 提议时以 `01` 回复。提议 `01` 后收到 `05` 无效。
 将 PATH_HELLO 的第一个字节改为 `01` 时版本校验 MUST 失败。
-只实现本注册表能力的接收端忽略未知位 3，因此支持 TCP 时，提议 `09` 仍得到 `01`。
+只支持 TCP 的接收端对 `09` 回复 `01`。两端均支持位 3 且提供该位时，结果为 `09`。
+双方同时提供并支持 TCP 和两个扩展时，结果为 `0d`。
+
+以下加入向量使用 PathID 2、TCP 和位 3，元数据 `03` 表示禁止复制的备用 Path。
+前两个向量为载荷。后两个为含长度前缀的完整帧，SessionID 1、PathID 2，
+每个方向的帧序号均为 2。将 `03` 换为 `04` 或将加入元数据长度改为零均 MUST 被拒绝。
+
+~~~text
+PATH_HELLO              02 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02 01 03
+PATH_READY_CAPABILITIES 44 00 42 00 50 00 09
+
+PATH_PROMOTE
+00 25 02 11 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02
+02 00
+
+PATH_PROMOTE_ACK
+00 25 02 12 00
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 02
+02 00
+~~~
 
 ### 安全考虑
 
@@ -763,7 +837,8 @@ TLS 明文流使用上文的帧封装和载荷注册表，帧头版本为 2。�
 并校验规范帧头、精确载荷长度和类型上限。EOF 时长度前缀或帧不完整都会使 Path 失败。TLS
 记录层负责每条 Path 的记录序号和认证。
 
-PATH_HELLO 是 Ingress 首帧，载荷版本为 2，传输元数据为空，绑定与帧头相同的 PathID。
+PATH_HELLO 是 Ingress 首帧，载荷版本为 2，绑定与帧头相同的 PathID。
+仅协商 `path-usage/1` 后的加入携带一个元数据字节，其他情况均为空。
 SESSION_ATTACH 是第二帧，绑定双方 ID、SessionID 和相同的 PathID，控制序号为零，并位于任何
 符合条件的可靠重试前。Egress 必须先提交 Path 才分发，并将 SESSION_ATTACH_OK 和
 PATH_READY_CAPABILITIES 作为首批两帧发送。两者继续使用现有的载荷字段编码。普通 UDP 数据报

@@ -253,6 +253,39 @@ observability views, retaining snapshot freshness and scope.
 - **AND** listener authentication and subscription details expose no credentials,
   raw provider URLs or private engine documents.
 
+### Requirement: Private Android management
+
+Android management SHALL use the shared typed service with actor, capability, generation, idempotency and redaction checks. It SHALL expose profile activation, public identity fingerprint, subscription refresh, eligible node selection, latency checks, connection summaries and traffic counters to the hosting app without opening a management port. Observation queues SHALL be bounded. Explicit peer verification and enrollment SHALL remain mandatory for Egress use.
+
+#### Scenario: Stale selection after subscription refresh
+
+- **WHEN** a refresh removes a node before a pending selection using the old generation
+- **THEN** selection fails without changing routing and the UI can retrieve the new eligible set.
+
+#### Scenario: Observe an active connection
+
+- **WHEN** the user views connections, traffic and probe outcomes
+- **THEN** current summaries are available without private keys, provider credentials or complete engine documents.
+
+#### Scenario: Operate without Egress
+
+- **WHEN** a valid profile uses only direct and ordinary Transit Proxy routes
+- **THEN** the user can start capture and manage subscriptions without enrolling an Egress.
+
+### Requirement: Android physical network usage and policy feedback
+
+The app SHALL expose requested and effective mode, per-network sent and received transport bytes, metering and roaming status, remaining allowance, standby and promotion state, and reasons for restrictions. It SHALL distinguish these counters from TUN payload and carrier billing. Controls SHALL disclose cellular charges before opt-in and permit returning to system default.
+
+#### Scenario: An idle reserve uses maintenance traffic
+
+- **WHEN** only heartbeat and required control bytes cross the cellular reserve
+- **THEN** cellular usage increases while application payload remains unchanged and the UI reports the reserve as standby.
+
+#### Scenario: A peer or device lacks required support
+
+- **WHEN** simultaneous networks or bilateral restrictions cannot be provided
+- **THEN** the client reports unavailable protection and the effective mode without silently enabling aggregation or opening a forbidden route.
+
 ## Detailed contract
 
 This document defines the local control plane used to operate Ingress and the
@@ -260,10 +293,44 @@ optional web gateway used by a frontend. It is separate from the PathChord data
 Path. All adapters call the same typed command/query service; they MUST NOT edit
 configuration files, subscription caches, or databases directly.
 
+### Android in-process adapter
+
+Android uses a restricted adapter inside the hosting process. It MUST NOT expose
+a local socket, Named Pipe, Web Gateway or new public operations. Transport
+framing and REST/SSE mappings below govern their respective external adapters.
+The service assigns the `android-app` actor. The client cannot supply arbitrary
+actors, grants or control envelopes. Identity, profile selection, application
+scope and network preferences belong to the host. Subscription and node state
+remains in memory for one service generation.
+
+| Operation | Input | Behavior |
+|---|---|---|
+| `snapshot` | None | Return only authorized redacted runtime, Session, Path count, connection, node and subscription summaries |
+| `refresh` | Subscription ID | Request a refresh for the current revision, retaining credential origin and download budget rules |
+| `select` | Node ID | Toggle preference for eligible new ordinary Proxy flows without changing Direct or Egress routes |
+| `probe` | None | Request a bounded configured probe batch or return `PROBE_UNAVAILABLE` when disabled |
+
+The final three operations also require a request ID and expected generation.
+Limit queued requests to eight, input to 2048 bytes, summaries to 256 rows
+per resource and replay receipts to 256 per service generation. Return
+`RESOURCE_LIMIT` for a full queue and `UNAVAILABLE` when the service is absent
+or a response exceeds four seconds. Response loss must not repeat a mutation
+for the same retained request.
+
+The network policy view MUST distinguish requested and effective modes and
+report transport kind, metering, roaming and observed outer send and receive
+bytes for each network generation. A closed socket cannot transfer its usage
+to a replacement generation. Include shared usage, remaining allowance,
+restriction reasons and per-Egress standby or promotion state. Count observed
+outer traffic once, including necessary control, heartbeat, retries and copies.
+Report unavailable accounting explicitly. TUN payload cannot substitute for
+these counters, which provide no guarantee of the carrier bill.
+
 ### Architecture and envelope
 
 ```text
 pathchord CLI --------------------+
+Android in-process adapter --------+
                                    |
 optional authenticated web gateway +--> typed Ingress command/query service
                                    |             |
@@ -286,7 +353,7 @@ and a non-empty exact origin allowlist. Static console assets do not grant API
 access; every REST and SSE request passes the same actor/capability checks as the
 local adapter.
 
-The local protocol is a length-prefixed UTF-8 JSON envelope. The length is one
+The local socket and pipe protocol uses a length-prefixed UTF-8 JSON envelope. The length is one
 canonical unsigned QUIC-style varint and counts the UTF-8 bytes of exactly one
 JSON object. The maximum envelope is 1 MiB; a zero length, truncated prefix,
 non-canonical varint, trailing bytes, or a larger object is rejected before

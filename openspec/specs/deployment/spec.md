@@ -8,11 +8,15 @@ Define service startup, configuration selection, platform prerequisites, explici
 
 For setup commands and examples, see the [deployment usage guide](../../../docs/guides/deployment.md).
 
+The daemon package, filesystem layout, service account, management endpoint and CLI
+startup rules below govern standalone deployments. The Android application uses
+foreground VPN ownership with the same explicit trust and enrollment requirements.
+
 ## Requirements
 
 ### Requirement: Independent service processes and explicit proxy operation
 
-Ingress and Egress SHALL run as separate service invocations, each using its dedicated role executable, owning its process, and exposing its local management endpoint. `pathchordctl` SHALL be the management client for both endpoints. Ordinary explicit HTTP/SOCKS proxy operation SHALL NOT require packet interception or TUN privileges. Listener protocol behavior SHALL follow the [platform contract](../platform-and-dns/spec.md#http-and-socks-listeners).
+Standalone Ingress and Egress SHALL each run a dedicated role executable in its own process with its own local management endpoint. `pathchordctl` SHALL be the management client for both endpoints. Ordinary explicit HTTP/SOCKS proxy operation SHALL NOT require packet interception or TUN privileges. Listener protocol behavior SHALL follow the [platform contract](../platform-and-dns/spec.md#http-and-socks-listeners).
 
 #### Scenario: Dedicated service executable selection
 
@@ -60,7 +64,7 @@ runtime components.
 
 ### Requirement: Single-role package deployment
 
-Each packaged installation SHALL select exactly one service role and install only its daemon, `pathchordctl`, configuration, and service definitions. Unix packages SHALL use the local non-login `pathchord` account. Opposite-role packages SHALL be mutually exclusive. Role replacement SHALL be explicit, and package lifecycle operations SHALL preserve operator-owned configuration, identities, and authorization data.
+Each standalone daemon package installation SHALL select exactly one service role and install only its daemon, `pathchordctl`, configuration, and service definitions. Unix packages SHALL use the local non-login `pathchord` account. Opposite-role packages SHALL be mutually exclusive. Role replacement SHALL be explicit, and package lifecycle operations SHALL preserve operator-owned configuration, identities, and authorization data.
 
 #### Scenario: Selected role package payload
 
@@ -84,7 +88,7 @@ Each packaged installation SHALL select exactly one service role and install onl
 
 ### Requirement: Explicit configuration-source precedence
 
-Ingress SHALL follow the [configuration source contract](../configuration-schema/spec.md#configuration-sources), selecting command line before environment variables and account defaults. Recursive YAML/YML/JSON files SHALL form one validated resource graph; reload SHALL replace the complete valid graph atomically and retain the old graph on failure. Private credentials, key JSON, and service data SHALL remain outside that resource tree.
+Standalone Ingress SHALL follow the [configuration source contract](../configuration-schema/spec.md#configuration-sources), selecting command line before environment variables and account defaults. Recursive YAML/YML/JSON files SHALL form one validated resource graph; reload SHALL replace the complete valid graph atomically and retain the old graph on failure. Private credentials, key JSON, and service data SHALL remain outside that resource tree.
 
 #### Scenario: Command line overrides the environment
 
@@ -108,7 +112,7 @@ Ingress SHALL follow the [configuration source contract](../configuration-schema
 
 ### Requirement: Privileged setup preserves routing ownership
 
-Transparent and TUN operation SHALL follow the [platform contract](../platform-and-dns/spec.md), requiring privileges to create sockets/devices and manage owned routes. Administrator packet-filter rules and host routes SHALL remain distinct from PathChord's journaled policy routes; cleanup SHALL remove only objects still matching the journal. Protected endpoints SHALL bypass interception, and FreeBSD SHALL reject transparent and TUN listeners.
+Standalone transparent and TUN operation SHALL follow the [platform contract](../platform-and-dns/spec.md), requiring privileges to create sockets/devices and manage owned routes. Administrator packet-filter rules and host routes SHALL remain distinct from PathChord's journaled policy routes; cleanup SHALL remove only objects still matching the journal. Protected endpoints SHALL bypass interception, and FreeBSD SHALL reject transparent and TUN listeners.
 
 #### Scenario: Transparent route no longer matches its journal
 
@@ -698,3 +702,40 @@ Key generation SHALL create a private PATHCHORD-IDENTITY-V2 file containing an M
 
 - **WHEN** the configured identity lacks the required v2 tag
 - **THEN** startup fails without generating or trusting a replacement
+
+### Requirement: Android foreground VPN ownership
+
+The Android application SHALL support Android API 28 and later on arm64-v8a and x86_64. It SHALL host only Ingress in a foreground VPN service with private in-process management, without root, separate daemon installation, CLI or host route manipulation. Only the system-authorized service SHALL establish capture. It SHALL expose active status and a stop action independently of UI lifetime.
+
+#### Scenario: Consent is unavailable
+
+- **WHEN** VPN preparation is denied or establishment fails
+- **THEN** the app reports inactive capture, releases partial resources and starts no substitute listener.
+
+#### Scenario: Activity recreation during forwarding
+
+- **WHEN** the activity is recreated during forwarding
+- **THEN** it reconnects to the existing service without starting another reactor or replacing the Session.
+
+#### Scenario: Revocation races with stop
+
+- **WHEN** Android revokes VPN access while the user stops the service
+- **THEN** admission stops, pending I/O is cancelled, owned descriptors are closed once, workers terminate and stale callbacks cannot reactivate capture.
+
+## Detailed contract
+
+### Android service ownership
+
+Android `VpnService` MUST obtain system authorization and validate the resource
+graph before establishing the system interface. One service generation owns
+one TUN reactor. A repeated start for the current selection cannot create a
+second owner. The host retains the system descriptor during handoff and the
+native runtime owns an independent nonblocking duplicate. The host closes the
+original when handoff returns. Only a ready runtime can publish active capture.
+Every failure path MUST close the descriptors acquired by that attempt and
+terminate its workers.
+
+Stop and revocation take precedence over pending startup and handoff callbacks.
+The service owns capture state. A recreated activity reads the live generation.
+A persisted selection alone cannot report an active VPN after process death.
+Physical handoffs follow the [platform rules](../platform-and-dns/spec.md#android-vpn-and-physical-networks).

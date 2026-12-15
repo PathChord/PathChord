@@ -31,6 +31,30 @@ in-process channel with generation checks and redacted observations. Network
 callbacks follow the best eligible non-VPN network and discard stale losses.
 A replacement runtime opens fresh Sessions under the existing trust rules.
 
+### Physical network ownership
+
+The VPN and the bounded TUN reactor live across physical network changes.
+The host chooses eligible non-VPN networks and gives each binding a local
+generation ID. The runtime selects that ID independently of the Transit Proxy.
+A socket is protected, bound and checked again before use. DNS follows the
+same network, and reusable carriers cannot cross network generations. Lost
+bindings are retired. Direct and ordinary Proxy sockets can still fail.
+
+System default follows Android. Cold standby requests cellular only after
+eligible Wi-Fi disappears. Hot standby keeps a restricted Path that both
+senders exclude from business until promotion. Aggregation may use both
+networks for ordinary traffic. The standbys prefer stable Wi-Fi again on
+return. A surviving reserve is eligible for promotion even if the Session
+would otherwise have no business capacity. Without a surviving ready Path,
+only independently negotiated suspension can retain a qualifying Session.
+
+The device charges each outer socket once across all profiles and Sessions.
+A durable metered high-water mark precedes sends. Graceful stop settles
+unused reservations. In-flight receives can exceed the threshold, while
+device and operator accounting can include additional overhead. The
+[Android guide](../guides/deployment.md#choose-an-android-network-mode)
+describes controls and limitations.
+
 ## 2. Topology
 
 ```text

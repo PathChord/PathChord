@@ -299,6 +299,25 @@ Session 所有者 SHALL 仅在最后一条就绪 Path 因传输故障意外丢�
 - **WHEN** 挂起中的 Session 无法在限制内保留必要状态
 - **THEN** 所有者关闭 Session，恰好释放一次所占配额，并且仅在策略允许时才可重新认证并引导新 Session。
 
+### Requirement: Authenticated reserve lifecycle
+
+协商的备用 Path SHALL 计入 Path 和资源硬上限，并为维持 Session 存活保持就绪。启用前其业务容量 SHALL 为零，且 SHALL NOT 计入可用 Path 最小值或目标值。在热备用模式下，Ingress 默认 SHALL 为每个 Session 至多维持一条蜂窝备用 Path。备用 Path SHALL NOT 造成最后一条业务 Path 因缩容被移除。
+
+#### Scenario: Only the reserve remains
+
+- **WHEN** 最后一条业务 Path 失败，备用 Path 仍通过认证
+- **THEN** Session 保持存活，新建请求等待普通准入条件满足，仅显式获准的启用操作允许传输数据。若有界重试后仍未启用，则关闭备用 Path 并适用通常的最后一条 Path 丢失规则。
+
+#### Scenario: Metered permission disappears during promotion
+
+- **WHEN** 等待启用确认时用户撤回许可
+- **THEN** Ingress 立即停用并退役受影响的套接字。迟到的确认不能使其重新获得资格。
+
+#### Scenario: No spare capacity for a reserve
+
+- **WHEN** 满足活跃容量要求后，Path 硬上限内没有空余槽位
+- **THEN** Ingress 报告热备用不可用，不驱逐所需的活跃 Path，也不超出上限。
+
 ## Detailed contract
 
 本文档定义可观察的生命周期状态，以及使状态转换有效的守卫和动作。管理器MAY 在内部
@@ -317,7 +336,7 @@ Association。
 `DRAINING` 仍经过认证，MAY 完成已有工作，但不能准入新的业务工作。
 
 除有界的 `SUSPENDED` 保留期外，协议层面的存活 Session MUST 至少包含一条 ready Path，包括 draining Path。只有包含至少一条
-`ACTIVE` 或 `DEGRADED` Path 的 Session 才能准入新的 Stream 或 UDP Association。仅有 draining
+可用于业务的 `ACTIVE` 或 `DEGRADED` Path 的 Session 才能准入新的 Stream 或 UDP Association。仅有 draining
 Path 的 Session 属于关闭中的 Session，MUST 拒绝新的业务操作。
 
 每个转换只有一个拥有者：Ingress Session manager 拥有 Session 和 Path 的准入；Egress 拥有
@@ -390,11 +409,25 @@ CONFIGURED → CLOSED
 ACTIVE/DEGRADED/DRAINING → CLOSED
 ```
 
-`ACTIVE` 要求至少一条 `ACTIVE` 或 `DEGRADED` Path，并允许新的业务操作。`DEGRADED` 至少有
+`ACTIVE` 要求至少一条可用于业务的 `ACTIVE` 或 `DEGRADED` Path，并允许新的业务操作。`DEGRADED` 至少有
 一条 ready Path，但当前容量、Path 数量或能力要求未满足。`DRAINING` 拒绝新的 Stream 和
 Association，并等待已有工作，MAY 包含 ready 的 draining Path。最后一条 ready Path 丢失时，
 所有者 MUST 检查下列挂起守卫。任一条件不满足时，关闭所有业务资源并退役 SessionID。
 管理器可以使用新的 SessionID 创建新的 `CONFIGURED` 记录。
+
+#### 备用 Path 的启用
+
+`path-usage/1` 的备用标志与 Path 健康状态独立。已认证的备用 Path 计入就绪总数及硬上限，
+但不计入可用数量、基线、需求目标、Transit 权重分母、容量或缩容后余量。
+只有备用 Path 时，Session 保持存活并拒绝新业务，不因可用数量为零而进入 `SUSPENDED`。
+在普通截止时间和缓冲区上限内保留 TCP 工作，丢弃暂停期间的普通 UDP 数据报。
+丢失最后一条就绪 Path 时，独立应用挂起守卫。
+
+Ingress 只可请求启用已授权且非排空的备用 Path。每条 Path 同时只允许一次启用过程。
+首次发送后按一秒间隔重试，最多发送三次，最后一次发送一秒后仍无确认则退役该 Path。
+关闭、超时、权限撤回或取消后，迟到的确认不能重新启用它。Egress 对同一 Path
+重复确认时不再更改状态。启用后双方重新计算可用容量，仍须检查准入最小值和健康状态。
+返回备用必须通过独立的新受限加入。
 
 #### 挂起守卫与恢复
 
@@ -552,7 +585,7 @@ Path 硬上限，则有效基线为 `B = min(R, H)`。当前需求目标为
 授权、准入、候选资格及排除规则、正在进行的 attach 和硬上限。仅凭空闲需求为零，不得排除符合条件的基线 Path 或生成容量测量值。
 
 容量富余持续达到独立的非零低利用率窗口、恢复已稳定且冷却结束后，才可以缩容。
-每次决策最多移除一条 Path，且 MUST 先进入 `DRAINING`。排除所有选定排空的 Path 后，
+每次决策最多移除一条 Path，且 MUST 先进入 `DRAINING`。排除未启用的备用 Path 和所有选定排空的 Path 后，
 剩余可用 Path 必须满足有效基线和公共准入最小值，并有足够容量承载当前各方向的需求。
 硬故障、授权、信任、管理或资源限制要求的状态转换保留原有优先级，可使 Path 池低于请求的基线。
 
