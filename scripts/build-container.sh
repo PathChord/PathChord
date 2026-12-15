@@ -18,5 +18,11 @@ context=$(mktemp -d)
 trap 'rm -rf "$context"' EXIT
 cp "$2" "$context/package.tar.gz"
 printf '%s  package.tar.gz\n' "$digest" > "$context/SHA256SUMS"
-docker build --platform "linux/$arch" --build-arg "ROLE=$role" --target "$role" \
+labels=()
+if [[ -n ${PATHCHORD_IMAGE_REVISION:-} ]]; then
+    labels+=(--label "org.opencontainers.image.source=https://github.com/PathChord/PathChord"
+             --label "org.opencontainers.image.revision=$PATHCHORD_IMAGE_REVISION"
+             --label "org.opencontainers.image.version=${PATHCHORD_IMAGE_VERSION:?}")
+fi
+docker build "${labels[@]}" --platform "linux/$arch" --build-arg "ROLE=$role" --target "$role" \
     --tag "${4:-pathchord-$role:local}" --file "$(dirname "$0")/../packaging/docker/Dockerfile" "$context"

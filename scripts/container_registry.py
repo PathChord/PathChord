@@ -47,8 +47,6 @@ def stage():
             metadata = Path(tmp, "index.json")
             subprocess.run([
                 "docker", "buildx", "imagetools", "create", "--metadata-file", metadata,
-                "--annotation", "index:org.opencontainers.image.revision=" + os.environ["REVISION"],
-                "--annotation", "index:org.opencontainers.image.version=" + os.environ["CHANNEL"],
                 "--tag", tag, *(f"{tag}-{arch}" for arch in ARCHES),
             ], check=True)
             digest = json.loads(metadata.read_text())["containerimage.descriptor"]["digest"]
@@ -78,6 +76,10 @@ def pull():
         actual = run("docker", "image", "inspect", "-f", "{{.Architecture}} {{.Id}}", ref)
         if actual != f"{arch} {config}":
             raise ValueError(f"{ref} expected {arch} {config}, pulled {actual}")
+        labels = json.loads(run("docker", "image", "inspect", "-f", "{{json .Config.Labels}}", ref))
+        if (labels["org.opencontainers.image.revision"] != os.environ["REVISION"]
+                or labels["org.opencontainers.image.version"] != os.environ["CHANNEL"]):
+            raise ValueError("candidate revision or channel mismatch")
         print(f"Verified {ref} linux/{arch} {child}", flush=True)
 
 
@@ -119,8 +121,6 @@ def promote():
         base = repository(role)
         index = inspect(f"{base}@{digest}")
         platforms(index)
-        if index["annotations"]["org.opencontainers.image.version"] != channel:
-            raise ValueError("candidate channel mismatch")
         # Listing failures must never be mistaken for an absent exact version.
         names = run("crane", "ls", base).splitlines()
         tracked = {"edge"} if channel == "edge" else {

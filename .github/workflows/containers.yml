@@ -88,6 +88,8 @@ jobs:
       - name: Verify role payloads before registry login
         env:
           TARGET: ${{ matrix.target }}
+          PATHCHORD_IMAGE_REVISION: ${{ needs.source.outputs.revision }}
+          PATHCHORD_IMAGE_VERSION: ${{ inputs.channel || 'candidate' }}
         run: |
           (cd dist && sha256sum -c "SHA256SUMS-$TARGET")
           for role in ingress egress; do
@@ -128,9 +130,6 @@ jobs:
         run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Assemble both platform indexes
         id: index
-        env:
-          REVISION: ${{ needs.source.outputs.revision }}
-          CHANNEL: ${{ inputs.channel || 'candidate' }}
         run: python3 scripts/container_registry.py stage
 
   verify:
@@ -153,6 +152,8 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       ARCH: ${{ matrix.arch }}
+      REVISION: ${{ needs.source.outputs.revision }}
+      CHANNEL: ${{ inputs.channel || 'candidate' }}
       INGRESS: ${{ needs.index.outputs.ingress }}
       EGRESS: ${{ needs.index.outputs.egress }}
     steps:
