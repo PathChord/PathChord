@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use pathchord_core::{
-    EgressServiceState, LifecycleTransitionEvent, PathId, PathState, SessionId,
+    EgressServiceState, LifecycleTransitionEvent, PathId, PathState, PathUsage, SessionId,
     SessionPathLifecycle, SessionState, StateTransitionError, StatusReport,
     StatusReportDisposition, StatusReportTracker, StreamAck, StreamData, StreamId,
 };
@@ -140,6 +140,7 @@ pub struct PathSchedule {
 enum SchedulePurpose {
     Admission,
     Existing,
+    Copy,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -192,6 +193,8 @@ struct PathService {
 }
 
 struct ManagedPath {
+    usage: PathUsage,
+    promoted: bool,
     transit_id: Option<Arc<str>>,
     transit_width: usize,
     observation: MultipathPathObservation,
@@ -201,6 +204,10 @@ struct ManagedPath {
 }
 
 impl ManagedPath {
+    fn standby(&self) -> bool {
+        self.usage.standby && !self.promoted
+    }
+
     fn distinct_from(&self, primary: Option<&str>) -> bool {
         matches!((primary, self.transit_id.as_deref()), (Some(a), Some(b)) if a != b)
     }
@@ -217,7 +224,7 @@ impl SchedulePurpose {
     fn allows(self, state: Option<PathState>) -> bool {
         match self {
             Self::Admission => state.is_some_and(PathState::can_admit_business),
-            Self::Existing => matches!(
+            Self::Existing | Self::Copy => matches!(
                 state,
                 Some(PathState::Active | PathState::Degraded | PathState::Draining)
             ),
@@ -335,7 +342,60 @@ impl MultipathSession {
 
     #[must_use]
     pub fn ready_path_count(&self) -> usize {
-        self.lifecycle.schedulable_path_count()
+        self.paths
+            .iter()
+            .filter(|(id, path)| {
+                !path.standby()
+                    && self
+                        .lifecycle
+                        .path_state(**id)
+                        .is_some_and(PathState::can_admit_business)
+            })
+            .count()
+    }
+
+    pub(crate) fn standby_path_ids(&self) -> Vec<PathId> {
+        self.paths
+            .iter()
+            .filter_map(|(&id, path)| {
+                (path.standby()
+                    && self
+                        .lifecycle
+                        .path_state(id)
+                        .is_some_and(PathState::can_admit_business))
+                .then_some(id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn is_standby(&self, id: PathId) -> bool {
+        self.paths.get(&id).is_some_and(ManagedPath::standby)
+    }
+
+    pub(crate) fn can_promote(&self, id: PathId) -> bool {
+        self.paths
+            .get(&id)
+            .is_some_and(|p| p.usage.standby && p.economics.hard_available)
+            && self
+                .lifecycle
+                .path_state(id)
+                .is_some_and(PathState::can_admit_business)
+    }
+
+    pub(crate) fn promote(&mut self, id: PathId) -> Result<(), MultipathError> {
+        if !self.can_promote(id) {
+            return Err(MultipathError::UnknownPath(id));
+        }
+        let path = self.paths.get_mut(&id).expect("checked Path");
+        path.promoted = true;
+        self.refresh_transit_width(self.paths[&id].transit_id.clone());
+        Ok(())
+    }
+
+    pub(crate) fn copy_allowed(&self, id: PathId) -> bool {
+        self.paths
+            .get(&id)
+            .is_some_and(|p| !p.standby() && !p.usage.no_copies)
     }
 
     #[must_use]
@@ -461,6 +521,16 @@ impl MultipathSession {
         observation: MultipathPathObservation,
         transit_id: Option<&str>,
     ) -> Result<(), MultipathError> {
+        self.add_path_with_usage(path_id, observation, transit_id, PathUsage::default())
+    }
+
+    pub(crate) fn add_path_with_usage(
+        &mut self,
+        path_id: PathId,
+        observation: MultipathPathObservation,
+        transit_id: Option<&str>,
+        usage: PathUsage,
+    ) -> Result<(), MultipathError> {
         if matches!(
             self.lifecycle.session_state(),
             SessionState::Draining | SessionState::Closed
@@ -478,6 +548,8 @@ impl MultipathSession {
         self.paths.insert(
             path_id,
             ManagedPath {
+                usage,
+                promoted: false,
                 transit_id: transit_id.map(Arc::from),
                 transit_width: 1,
                 observation,
@@ -499,7 +571,8 @@ impl MultipathSession {
             .paths
             .iter()
             .filter(|(path_id, path)| {
-                path.transit_id.as_ref() == Some(&id)
+                !path.standby()
+                    && path.transit_id.as_ref() == Some(&id)
                     && self
                         .lifecycle
                         .path_state(**path_id)
@@ -556,7 +629,7 @@ impl MultipathSession {
                 .transition_path(path_id, PathState::Draining)?;
             self.refresh_transit_width(self.paths[&path_id].transit_id.clone());
         }
-        if self.ready_path_count() == 0 {
+        if self.lifecycle.schedulable_path_count() == 0 {
             self.lifecycle.transition_session(SessionState::Draining)?;
         }
         Ok(())
@@ -571,14 +644,14 @@ impl MultipathSession {
         self.refresh_transit_width(removed.transit_id);
         let remaining_ready_paths = self.lifecycle.ready_path_count();
         let session_closed = remaining_ready_paths == 0;
-        let retransmissions = if session_closed {
+        let retransmissions = if session_closed || self.existing_path_ids().is_empty() {
             Vec::new()
         } else {
             self.plan_retransmissions(path_id, ScheduleDirection::Upstream)?
         };
         if session_closed {
             self.lifecycle.transition_session(SessionState::Closed)?;
-        } else if self.ready_path_count() == 0 {
+        } else if self.lifecycle.schedulable_path_count() == 0 {
             self.lifecycle.transition_session(SessionState::Draining)?;
         } else if self.lifecycle.session_state() != SessionState::Draining {
             self.lifecycle.transition_session(SessionState::Degraded)?;
@@ -600,7 +673,7 @@ impl MultipathSession {
         direction: ScheduleDirection,
     ) -> Result<PathFailureOutcome, MultipathError> {
         let mut outcome = self.mark_path_failed(path_id)?;
-        if !outcome.session_closed {
+        if !outcome.session_closed && !self.existing_path_ids().is_empty() {
             outcome.retransmissions = self.plan_retransmissions(path_id, direction)?;
         }
         Ok(outcome)
@@ -645,7 +718,7 @@ impl MultipathSession {
         let session_closed = remaining_ready_paths == 0;
         if session_closed {
             self.lifecycle.transition_session(SessionState::Closed)?;
-        } else if self.ready_path_count() == 0 {
+        } else if self.lifecycle.schedulable_path_count() == 0 {
             self.lifecycle.transition_session(SessionState::Draining)?;
         } else if self.lifecycle.session_state() != SessionState::Draining {
             self.lifecycle.transition_session(SessionState::Degraded)?;
@@ -1090,7 +1163,7 @@ impl MultipathSession {
             data.data.len(),
             excluded_path,
             eligible,
-            SchedulePurpose::Existing,
+            SchedulePurpose::Copy,
         )?;
         self.session_replication_used = session_next;
         self.stream_replication_used.insert(stream_id, stream_next);
@@ -1280,7 +1353,9 @@ impl MultipathSession {
             .and_then(|path| path.transit_id.clone());
         for (&id, path) in &mut self.paths {
             let state = self.lifecycle.path_state(id);
-            if Some(id) == excluded
+            if path.standby()
+                || (matches!(purpose, SchedulePurpose::Copy) && path.usage.no_copies)
+                || Some(id) == excluded
                 || eligible.is_some_and(|set| !set.contains_key(&id))
                 || !purpose.allows(state)
                 || !path.economics.hard_available
@@ -1343,13 +1418,15 @@ impl MultipathSession {
     }
 
     fn path_is_schedulable_by_id(&self, path_id: PathId, path: &ManagedPath) -> bool {
-        path.economics.hard_available
+        !path.standby()
+            && path.economics.hard_available
             && SchedulePurpose::Admission.allows(self.lifecycle.path_state(path_id))
             && self.status_allows(SchedulePurpose::Admission)
     }
 
     fn path_can_carry_existing(&self, path_id: PathId, path: &ManagedPath) -> bool {
-        path.economics.hard_available
+        !path.standby()
+            && path.economics.hard_available
             && SchedulePurpose::Existing.allows(self.lifecycle.path_state(path_id))
             && self.status_allows(SchedulePurpose::Existing)
     }
@@ -1366,7 +1443,7 @@ impl MultipathSession {
         }) {
             return false;
         }
-        if matches!(purpose, SchedulePurpose::Existing) {
+        if matches!(purpose, SchedulePurpose::Existing | SchedulePurpose::Copy) {
             return true;
         }
         let Some((status, age_ms)) = self.status_observation() else {
@@ -1486,6 +1563,80 @@ mod tests {
             jitter_ms: 1,
             loss_basis_points: loss,
             ..MultipathPathObservation::default()
+        }
+    }
+
+    #[test]
+    fn reserve_carries_no_payload_and_copy_restriction_survives_promotion() {
+        let first = PathId::new(1);
+        let reserve = PathId::new(2);
+        for dir in [ScheduleDirection::Upstream, ScheduleDirection::Downstream] {
+            let mut pool = MultipathSession::new(
+                SessionId::new(1),
+                MultipathConfig {
+                    max_paths: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            pool.add_path_via(first, observation(1024, 100, 0), Some("one"))
+                .unwrap();
+            let capacity = pool.directional_effective_capacity_bps(dir);
+            pool.add_path_with_usage(
+                reserve,
+                observation(100_000_000, 1, 0),
+                Some("one"),
+                PathUsage {
+                    standby: true,
+                    no_copies: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(pool.lifecycle.ready_path_count(), 2);
+            assert_eq!(pool.ready_path_count(), 1);
+            assert_eq!(pool.ready_path_ids(), [first]);
+            assert_eq!(pool.existing_path_ids(), [first]);
+            assert_eq!(pool.standby_path_ids(), [reserve]);
+            assert_eq!(pool.paths[&first].transit_width, 1);
+            assert_eq!(capacity, pool.directional_effective_capacity_bps(dir));
+            assert_eq!(
+                pool.add_path(PathId::new(3), Default::default()),
+                Err(MultipathError::PathLimit)
+            );
+            pool.retain_stream_data(
+                StreamData {
+                    stream_id: stream_id(),
+                    offset: 0,
+                    flags: 0,
+                    data: b"hold".to_vec(),
+                },
+                "default",
+                first,
+            )
+            .unwrap();
+            for _ in 0..32 {
+                assert_eq!(pool.schedule(dir, 1024).unwrap().path_id, first);
+                assert_eq!(pool.schedule_existing(dir, 1024).unwrap().path_id, first);
+            }
+            let loss = pool.fail_path_in_direction(first, dir).unwrap();
+            assert!(!loss.session_closed && loss.retransmissions.is_empty());
+            assert_eq!(pool.state(), SessionState::Degraded);
+            assert_eq!(pool.ready_path_count(), 0);
+            assert_eq!(pool.effective_capacity_bps(), 0);
+            assert!(pool.schedule_existing(dir, 1).is_err());
+            pool.promote(reserve).unwrap();
+            assert_eq!(pool.schedule_existing(dir, 1024).unwrap().path_id, reserve);
+            assert_eq!(
+                pool.plan_retransmit_range(stream_id(), 0, Some(first), dir, None)
+                    .unwrap()
+                    .path_id,
+                reserve
+            );
+            assert_eq!(
+                pool.replicate_range(stream_id(), 0, Some(first), dir, None),
+                Err(MultipathError::NoSchedulablePath)
+            );
+            assert_eq!(pool.replication_used(), 0);
         }
     }
 

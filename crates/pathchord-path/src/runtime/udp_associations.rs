@@ -601,6 +601,7 @@ impl SessionActor {
         event: UdpTargetEvent,
     ) -> Result<(), SessionRuntimeError> {
         let id = event.association_id;
+        let reserve_only = self.reserve_only();
         let Some(worker) = self.udp.workers.get_mut(&id) else {
             return Ok(());
         };
@@ -623,7 +624,7 @@ impl SessionActor {
                 self.send_udp_message(id, message).await
             }
             UdpTargetOutcome::Datagram(datagram, permit) => {
-                if self.suspension.drop_datagram(event.queued) {
+                if reserve_only || self.suspension.drop_datagram(event.queued) {
                     return Ok(());
                 }
                 let queue = self.udp.outbound.entry(id).or_default();

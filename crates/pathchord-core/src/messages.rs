@@ -68,6 +68,47 @@ pub const CAPABILITY_TCP_STREAM: u64 = 1;
 pub const CAPABILITY_UDP_SESSION: u64 = 1 << 1;
 /// Optional v2 session-suspend/1. Bit 3 belongs to independent Path usage negotiation.
 pub const CAPABILITY_SESSION_SUSPEND: u64 = 1 << 2;
+/// Optional v2 path-usage/1. Only joins in a negotiated Session carry a byte.
+pub const CAPABILITY_PATH_USAGE: u64 = 1 << 3;
+
+/// The only network policy visible to the peer. The routing decision, cost and
+/// OS network handle never cross this boundary.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PathUsage {
+    pub standby: bool,
+    pub no_copies: bool,
+}
+
+impl PathUsage {
+    pub const fn byte(self) -> u8 {
+        (self.standby as u8) | ((self.no_copies as u8) << 1)
+    }
+
+    pub const fn from_byte(byte: u8) -> Option<Self> {
+        if byte & !3 != 0 {
+            return None;
+        }
+        Some(Self {
+            standby: byte & 1 != 0,
+            no_copies: byte & 2 != 0,
+        })
+    }
+
+    fn validate_metadata(capabilities: u64, bytes: &[u8]) -> Result<(), MessageCodecError> {
+        match bytes {
+            [] => Ok(()),
+            [byte]
+                if capabilities & CAPABILITY_PATH_USAGE != 0
+                    && Self::from_byte(*byte).is_some() =>
+            {
+                Ok(())
+            }
+            _ => Err(MessageCodecError::InvalidField {
+                field: "transport_metadata",
+            }),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TrafficClassConfig {
@@ -359,6 +400,8 @@ pub enum Message {
     StatusReport(StatusReport),
     Heartbeat(Heartbeat),
     TicketRefill,
+    PathPromote,
+    PathPromoteAck,
     ControlAck(ControlAck),
     SessionClose(SessionClose),
     StreamOpen(StreamOpen),
@@ -393,6 +436,8 @@ impl Message {
             Self::StatusReport(_) => FrameType::StatusReport,
             Self::Heartbeat(_) => FrameType::Heartbeat,
             Self::TicketRefill => FrameType::TicketRefill,
+            Self::PathPromote => FrameType::PathPromote,
+            Self::PathPromoteAck => FrameType::PathPromoteAck,
             Self::ControlAck(_) => FrameType::ControlAck,
             Self::SessionClose(_) => FrameType::SessionClose,
             Self::StreamOpen(_) => FrameType::StreamOpen,
@@ -477,6 +522,8 @@ impl Message {
             FrameType::StatusReport => Self::StatusReport(StatusReport::decode(&mut reader)?),
             FrameType::Heartbeat => Self::Heartbeat(Heartbeat::decode(&mut reader)?),
             FrameType::TicketRefill => Self::TicketRefill,
+            FrameType::PathPromote => Self::PathPromote,
+            FrameType::PathPromoteAck => Self::PathPromoteAck,
             FrameType::ControlAck => Self::ControlAck(ControlAck::decode(&mut reader)?),
             FrameType::SessionClose => {
                 Self::SessionClose(SessionClose::decode(&mut reader, limits)?)
@@ -524,7 +571,7 @@ impl Message {
             Self::PathClose(value) => value.encode(output, limits),
             Self::StatusReport(value) => value.encode(output),
             Self::Heartbeat(value) => value.encode(output),
-            Self::TicketRefill => Ok(()),
+            Self::TicketRefill | Self::PathPromote | Self::PathPromoteAck => Ok(()),
             Self::ControlAck(value) => value.encode(output),
             Self::SessionClose(value) => value.encode(output, limits),
             Self::StreamOpen(value) => value.encode(output, limits),
@@ -1003,7 +1050,8 @@ impl PathHello {
         put_varint(self.version.get(), output)?;
         put_varint(self.capabilities, output)?;
         put_id128(self.path_id.to_be_bytes(), output);
-        put_bytes(&self.transport_metadata, 0, "transport_metadata", output)
+        PathUsage::validate_metadata(self.capabilities, &self.transport_metadata)?;
+        put_bytes(&self.transport_metadata, 1, "transport_metadata", output)
     }
 
     fn decode(reader: &mut Reader<'_>) -> Result<Self, MessageCodecError> {
@@ -1014,7 +1062,8 @@ impl PathHello {
         }
         let capabilities = reader.varint("capabilities")?;
         let path_id = PathId::from_be_bytes(reader.id128("path_id")?);
-        let transport_metadata = reader.bytes(0, "transport_metadata")?;
+        let transport_metadata = reader.bytes(1, "transport_metadata")?;
+        PathUsage::validate_metadata(capabilities, &transport_metadata)?;
         Ok(Self {
             version,
             capabilities,
@@ -2210,7 +2259,7 @@ mod tests {
     }
 
     #[test]
-    fn path_hello_requires_empty_transport_metadata() {
+    fn legacy_path_hello_requires_empty_transport_metadata() {
         let limits = ProtocolLimits::default();
         let mut hello = PathHello {
             version: crate::WIRE_PROFILE_V2_VERSION,
@@ -2224,6 +2273,39 @@ mod tests {
         assert!(Message::decode(FrameType::PathHello, &encoded, limits).is_err());
         hello.transport_metadata.push(42);
         assert!(Message::PathHello(hello).encode(limits).is_err());
+    }
+
+    #[test]
+    fn path_usage_v1_vectors_reject_reserved_bits_and_nonempty_promotion_payloads() {
+        let limits = ProtocolLimits::default();
+        // Version 2, TCP + PATH_USAGE, PathID 2 and one metadata byte.
+        let mut bytes = [2, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 3];
+        for flags in 0..=255 {
+            bytes[19] = flags;
+            let result = Message::decode(FrameType::PathHello, &bytes, limits);
+            if flags <= 3 {
+                let value = result.unwrap();
+                assert_eq!(value.encode(limits).unwrap(), bytes);
+                assert_eq!(PathUsage::from_byte(flags).unwrap().byte(), flags);
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        bytes[1] = 1;
+        bytes[19] = 0;
+        assert!(Message::decode(FrameType::PathHello, &bytes, limits).is_err());
+        bytes[1] = 9;
+        bytes[18] = 2;
+        assert!(Message::decode(FrameType::PathHello, &bytes, limits).is_err());
+        for (ty, code) in [
+            (FrameType::PathPromote, 17),
+            (FrameType::PathPromoteAck, 18),
+        ] {
+            assert_eq!(ty.code(), code);
+            assert_eq!(FrameType::try_from(code), Ok(ty));
+            assert_eq!(Message::decode(ty, &[], limits).unwrap().frame_type(), ty);
+            assert!(Message::decode(ty, &[0], limits).is_err());
+        }
     }
 
     #[test]
@@ -2252,6 +2334,8 @@ mod tests {
                 reason: b"denied".to_vec(),
             }),
             Message::TicketRefill,
+            Message::PathPromote,
+            Message::PathPromoteAck,
             Message::SessionControlAck(ControlAck {
                 highest_contiguous: 42,
                 ranges: vec![],

@@ -139,7 +139,7 @@ impl SessionActor {
                 SessionState::Active | SessionState::Degraded
             )
             && self.multipath.lifecycle().ready_path_count() == 1
-            && self.multipath.ready_path_count() == 1
+            && self.multipath.lifecycle().schedulable_path_count() == 1
             && self.retained_work()
             && self.recovery_viable()
     }

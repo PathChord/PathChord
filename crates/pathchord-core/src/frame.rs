@@ -66,6 +66,8 @@ pub enum FrameType {
     SessionControlAck = 14,
     SessionControlCancel = 15,
     TicketRefill = 16,
+    PathPromote = 17,
+    PathPromoteAck = 18,
 
     StreamOpen = 32,
     StreamOpenOk = 33,
@@ -104,7 +106,7 @@ impl FrameType {
         )
     }
 
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::PathHello,
         Self::SessionAttach,
         Self::SessionAttachOk,
@@ -120,6 +122,8 @@ impl FrameType {
         Self::SessionControlAck,
         Self::SessionControlCancel,
         Self::TicketRefill,
+        Self::PathPromote,
+        Self::PathPromoteAck,
         Self::StreamOpen,
         Self::StreamOpenOk,
         Self::StreamOpenErr,
@@ -172,6 +176,8 @@ impl TryFrom<u64> for FrameType {
             14 => Self::SessionControlAck,
             15 => Self::SessionControlCancel,
             16 => Self::TicketRefill,
+            17 => Self::PathPromote,
+            18 => Self::PathPromoteAck,
             32 => Self::StreamOpen,
             33 => Self::StreamOpenOk,
             34 => Self::StreamOpenErr,

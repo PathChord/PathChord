@@ -1,6 +1,6 @@
 use pathchord_core::{
-    FrameType, Message, PathHello, PathId, PathReadyCapabilities, ProtocolLimits, SessionAttach,
-    SessionAttachOk, SessionId, WIRE_PROFILE_V2_VERSION,
+    CAPABILITY_PATH_USAGE, FrameType, Message, PathHello, PathId, PathReadyCapabilities, PathUsage,
+    ProtocolLimits, SessionAttach, SessionAttachOk, SessionId, WIRE_PROFILE_V2_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -38,6 +38,33 @@ impl TlsAttach {
         limits: ProtocolLimits,
         retries: Vec<Message>,
     ) -> Result<u64, PathAdmissionError> {
+        self.send_flight(records, limits, retries, None).await
+    }
+
+    /// Send a join without permitting a downgrade to unrestricted use.
+    pub async fn send_join_with_usage<S: AsyncRead + AsyncWrite + Send + Unpin>(
+        &self,
+        records: &mut TlsRecordStream<S>,
+        limits: ProtocolLimits,
+        retries: Vec<Message>,
+        usage: PathUsage,
+    ) -> Result<u64, PathAdmissionError> {
+        if usage != PathUsage::default()
+            && (self.capabilities & CAPABILITY_PATH_USAGE == 0 || !retries.is_empty())
+        {
+            return Err(PathAdmissionError::InvalidCapabilities);
+        }
+        self.send_flight(records, limits, retries, Some(usage))
+            .await
+    }
+
+    async fn send_flight<S: AsyncRead + AsyncWrite + Send + Unpin>(
+        &self,
+        records: &mut TlsRecordStream<S>,
+        limits: ProtocolLimits,
+        retries: Vec<Message>,
+        usage: Option<PathUsage>,
+    ) -> Result<u64, PathAdmissionError> {
         if !valid_identifier(&self.ingress_id) || !valid_identifier(&self.egress_id) {
             return Err(PathAdmissionError::InvalidIdentity);
         }
@@ -46,7 +73,12 @@ impl TlsAttach {
                 version: WIRE_PROFILE_V2_VERSION,
                 capabilities: self.capabilities,
                 path_id: self.path_id,
-                transport_metadata: Vec::new(),
+                transport_metadata: match usage {
+                    Some(flags) if self.capabilities & CAPABILITY_PATH_USAGE != 0 => {
+                        vec![flags.byte()]
+                    }
+                    _ => Vec::new(),
+                },
             }),
             Message::SessionAttach(SessionAttach {
                 ingress_id: self.ingress_id.clone(),
@@ -93,6 +125,18 @@ impl TlsAttach {
         limits: ProtocolLimits,
         ticket_session: Option<SessionId>,
     ) -> Result<Self, PathAdmissionError> {
+        let (request, usage) = Self::receive_with_usage(records, limits, ticket_session).await?;
+        if usage != PathUsage::default() {
+            return Err(PathAdmissionError::InvalidCapabilities);
+        }
+        Ok(request)
+    }
+
+    pub async fn receive_with_usage<S: AsyncRead + AsyncWrite + Send + Unpin>(
+        records: &mut TlsRecordStream<S>,
+        limits: ProtocolLimits,
+        ticket_session: Option<SessionId>,
+    ) -> Result<(Self, PathUsage), PathAdmissionError> {
         let frame = receive_required(records, "PATH_HELLO").await?;
         let path_id = frame.header().path_id();
         let session_id = frame.header().session_id();
@@ -105,10 +149,19 @@ impl TlsAttach {
         if frame.header().frame_seq() != 0
             || hello.path_id != path_id
             || hello.version != WIRE_PROFILE_V2_VERSION
-            || !hello.transport_metadata.is_empty()
         {
             return Err(PathAdmissionError::InvalidPathHello);
         }
+        let usage = match (
+            ticket_session.is_some() && hello.capabilities & CAPABILITY_PATH_USAGE != 0,
+            hello.transport_metadata.as_slice(),
+        ) {
+            (false, []) => PathUsage::default(),
+            (true, [byte]) => {
+                PathUsage::from_byte(*byte).ok_or(PathAdmissionError::InvalidPathHello)?
+            }
+            _ => return Err(PathAdmissionError::InvalidPathHello),
+        };
         let frame = receive_required(records, "SESSION_ATTACH").await?;
         validate_frame_ids(&frame, session_id, path_id)?;
         let Message::SessionAttach(attach) = decode_message(&frame, limits)? else {
@@ -122,14 +175,17 @@ impl TlsAttach {
         {
             return Err(PathAdmissionError::InvalidSessionAttach);
         }
-        Ok(Self {
-            ingress_id: attach.ingress_id,
-            egress_id: attach.egress_id,
-            session_id,
-            path_id,
-            capabilities: hello.capabilities & REGISTERED_CAPABILITIES,
-            replication_budget_bytes_per_second: attach.replication_budget_bytes_per_second,
-        })
+        Ok((
+            Self {
+                ingress_id: attach.ingress_id,
+                egress_id: attach.egress_id,
+                session_id,
+                path_id,
+                capabilities: hello.capabilities & REGISTERED_CAPABILITIES,
+                replication_budget_bytes_per_second: attach.replication_budget_bytes_per_second,
+            },
+            usage,
+        ))
     }
 
     /// Reject a valid protected request before committing its Path.
@@ -335,7 +391,9 @@ mod tests {
             (base, both, base),
             (both, base, base),
             (both, both, both),
-            (base | 8, both | 8, base),
+            (base | 8, both | 8, base | 8),
+            (base | 8, both, base),
+            (both | 8, both | 8, both | 8),
             (both | (1 << 40), both, both),
         ] {
             let (left, right) = duplex(4096);
@@ -358,6 +416,87 @@ mod tests {
                 panic!("optional capability caused a rejection")
             };
             assert_eq!(ready.capabilities, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn joins_require_usage_exactly_when_negotiated() {
+        let limits = ProtocolLimits::default();
+        let restricted = PathUsage {
+            standby: true,
+            no_copies: true,
+        };
+        for bit in [0, CAPABILITY_PATH_USAGE] {
+            let attach = request(CAPABILITY_TCP_STREAM | bit);
+            let (left, right) = duplex(4096);
+            let mut client = TlsRecordStream::new(left, limits);
+            let mut server = TlsRecordStream::new(right, limits);
+            // Bootstrap always has empty metadata, even when offering bit 3.
+            attach.send(&mut client, limits).await.unwrap();
+            let (_, usage) = TlsAttach::receive_with_usage(&mut server, limits, None)
+                .await
+                .unwrap();
+            assert_eq!(usage, PathUsage::default());
+            if bit == 0 {
+                assert!(
+                    attach
+                        .send_join_with_usage(&mut client, limits, vec![], restricted)
+                        .await
+                        .is_err()
+                );
+            } else {
+                assert!(
+                    attach
+                        .send_join_with_usage(
+                            &mut client,
+                            limits,
+                            vec![Message::PathClose(pathchord_core::PathClose {
+                                error: pathchord_core::ErrorClass::PathFailure,
+                                reason: vec![]
+                            })],
+                            restricted
+                        )
+                        .await
+                        .is_err()
+                );
+            }
+            let requested = if bit == 0 {
+                PathUsage::default()
+            } else {
+                restricted
+            };
+            attach
+                .send_join_with_usage(&mut client, limits, vec![], requested)
+                .await
+                .unwrap();
+            let (_, usage) =
+                TlsAttach::receive_with_usage(&mut server, limits, Some(attach.session_id))
+                    .await
+                    .unwrap();
+            assert_eq!(usage, requested);
+        }
+        let attach = request(CAPABILITY_TCP_STREAM | CAPABILITY_PATH_USAGE);
+        for bootstrap in [false, true] {
+            let (left, right) = duplex(4096);
+            let mut client = TlsRecordStream::new(left, limits);
+            let mut server = TlsRecordStream::new(right, limits);
+            if bootstrap {
+                attach
+                    .send_join_with_usage(&mut client, limits, vec![], restricted)
+                    .await
+                    .unwrap();
+            } else {
+                attach.send(&mut client, limits).await.unwrap();
+            }
+            assert!(
+                TlsAttach::receive_with_usage(
+                    &mut server,
+                    limits,
+                    (!bootstrap).then_some(attach.session_id)
+                )
+                .await
+                .is_err()
+            );
         }
     }
 

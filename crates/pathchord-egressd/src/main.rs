@@ -188,7 +188,8 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                 required_capabilities: 1,
                 supported_capabilities: pathchord_core::CAPABILITY_TCP_STREAM
                     | pathchord_core::CAPABILITY_UDP_SESSION
-                    | pathchord_core::CAPABILITY_SESSION_SUSPEND,
+                    | pathchord_core::CAPABILITY_SESSION_SUSPEND
+                    | pathchord_core::CAPABILITY_PATH_USAGE,
                 max_concurrent_paths: args.max_concurrent_paths,
                 capacity_bps: args.max_wire_bandwidth_bps,
                 max_inbound_target_connections: args.max_inbound_target_connections,

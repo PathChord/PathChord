@@ -23,13 +23,13 @@ pub use frame::{
 pub use id::{IdError, PathId, RequestId, SessionId, StreamId};
 pub use limits::{LimitsError, ProtocolLimits};
 pub use messages::{
-    AdmissionReason, CAPABILITY_SESSION_SUSPEND, CAPABILITY_TCP_STREAM, CAPABILITY_UDP_SESSION,
-    CapacityState, ControlAck, Heartbeat, Message, MessageCodecError, PathClose, PathDrain,
-    PathHello, PathReady, PathReadyCapabilities, SessionAttach, SessionAttachOk,
-    SessionAttachReject, SessionClose, SessionControl, SessionControlCancel, SessionControlFlow,
-    StatusReport, StatusReportDisposition, StatusReportTracker, StreamAck, StreamData, StreamFin,
-    StreamOpen, StreamOpenErr, StreamOpenOk, StreamRst, StreamWindow, TargetEndpoint,
-    TrafficClassConfig, UdpClose, UdpDatagram, UdpOpen, UdpOpenErr, UdpOpenOk,
+    AdmissionReason, CAPABILITY_PATH_USAGE, CAPABILITY_SESSION_SUSPEND, CAPABILITY_TCP_STREAM,
+    CAPABILITY_UDP_SESSION, CapacityState, ControlAck, Heartbeat, Message, MessageCodecError,
+    PathClose, PathDrain, PathHello, PathReady, PathReadyCapabilities, PathUsage, SessionAttach,
+    SessionAttachOk, SessionAttachReject, SessionClose, SessionControl, SessionControlCancel,
+    SessionControlFlow, StatusReport, StatusReportDisposition, StatusReportTracker, StreamAck,
+    StreamData, StreamFin, StreamOpen, StreamOpenErr, StreamOpenOk, StreamRst, StreamWindow,
+    TargetEndpoint, TrafficClassConfig, UdpClose, UdpDatagram, UdpOpen, UdpOpenErr, UdpOpenOk,
 };
 pub use reliability::{
     AckRange, ControlReceiver, ControlSender, ReliabilityError, StreamInsertResult,

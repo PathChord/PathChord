@@ -1,14 +1,16 @@
 //! Shared admission checks for bootstrap and resumed TLS Paths.
 use crate::CompleteFrameTransport;
 use pathchord_core::{
-    CAPABILITY_SESSION_SUSPEND, CAPABILITY_TCP_STREAM, CAPABILITY_UDP_SESSION, ErrorClass,
-    FrameCodecError, FrameFlags, FrameType, Message, MessageCodecError, PathFrame, PathId,
-    PathReady, ProtocolLimits, SessionId,
+    CAPABILITY_PATH_USAGE, CAPABILITY_SESSION_SUSPEND, CAPABILITY_TCP_STREAM,
+    CAPABILITY_UDP_SESSION, ErrorClass, FrameCodecError, FrameFlags, FrameType, Message,
+    MessageCodecError, PathFrame, PathId, PathReady, ProtocolLimits, SessionId,
 };
 use thiserror::Error;
 
-pub(crate) const REGISTERED_CAPABILITIES: u64 =
-    CAPABILITY_TCP_STREAM | CAPABILITY_UDP_SESSION | CAPABILITY_SESSION_SUSPEND;
+pub(crate) const REGISTERED_CAPABILITIES: u64 = CAPABILITY_TCP_STREAM
+    | CAPABILITY_UDP_SESSION
+    | CAPABILITY_SESSION_SUSPEND
+    | CAPABILITY_PATH_USAGE;
 
 /// Protocol outcome for either side of Path admission.
 #[derive(Debug)]

@@ -1490,6 +1490,7 @@ impl Drop for RunGuard<'_> {
 type EgressTlsStream = tokio_rustls::server::TlsStream<BoxedSessionStream>;
 
 struct TlsCandidate {
+    usage: pathchord_core::PathUsage,
     claim: TicketClaim,
     records: TlsRecordStream<EgressTlsStream>,
     request: TlsAttach,
@@ -1587,7 +1588,16 @@ async fn accept_tls_candidate(
         None
     };
     let mut records = TlsRecordStream::new(stream, config.protocol_limits);
-    let request = TlsAttach::receive(&mut records, config.protocol_limits, ticket_session).await?;
+    let (request, usage) =
+        TlsAttach::receive_with_usage(&mut records, config.protocol_limits, ticket_session).await?;
+    if ticket_session.is_some()
+        && request.capabilities
+            & pathchord_core::CAPABILITY_PATH_USAGE
+            & !config.supported_capabilities
+            != 0
+    {
+        return Err(PathAdmissionError::InvalidCapabilities);
+    }
     let capabilities = request.capabilities & config.supported_capabilities;
     if request.egress_id != config.egress_id.as_bytes() {
         return Err(PathAdmissionError::InvalidSessionAttach);
@@ -1610,6 +1620,7 @@ async fn accept_tls_candidate(
         next_frame_seq: 2,
     };
     Ok(Some(TlsCandidate {
+        usage,
         claim,
         records,
         request,
@@ -1804,13 +1815,14 @@ async fn run_path_task<C>(
             let generation = path.generation;
             let authorizations = Arc::clone(&config.authorizations);
             let attached = controller
-                .add_checked_tls_path(
+                .add_checked_tls_path_with_usage(
                     path.records.into_inner(),
                     path.admission,
                     confirmation,
                     Arc::clone(&tickets),
                     MultipathPathObservation::default(),
                     Some(attribution),
+                    path.usage,
                     move || {
                         // The Claim was authorized after loading the TLS
                         // config. Re-read the enrollment only on a mutation.
