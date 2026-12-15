@@ -266,6 +266,43 @@ Android 管理 SHALL 通过共享类型化服务执行 actor、能力、代次�
 - **WHEN** 无法同时使用多个网络或不能落实双向限制
 - **THEN** 客户端报告哪些保护不可用并展示实际模式，不静默开启聚合或打开被禁止的路由。
 
+### Requirement: Private Android routing editor
+
+Android 客户端 SHALL 支持添加、编辑、启用、排序和删除规则，并区分已保存的规则与当前 VPN 规则。诊断 SHALL 提供有界的逐规则命中次数和归属无法解析的次数，不记录包名或目的地。
+
+#### Scenario: Editing a running profile
+
+- **WHEN** 操作员在接管流量期间保存有效规则集
+- **THEN** 变更在下次激活时生效，运行中的策略保持不变
+
+#### Scenario: Invalid rules
+
+- **WHEN** 新规则集未通过校验
+- **THEN** 原有已保存策略仍可用
+
+### Requirement: Authenticated web routing editor
+
+独立 Ingress Console SHALL 提供已持久化 EgressRule、ProxyRule 和 FallbackPolicy 资源的可视化和多文档 YAML 视图。编辑器 SHALL 只公开规则标识和 spec、目标名称及编辑器状态。预览和保存 SHALL 校验完整资源图。保存 SHALL 保留其他资源并使用现有配置事务和重载机制。
+
+#### Scenario: Concurrent edit
+
+- **WHEN** 加载草稿后其他操作者更改任意源文件
+- **THEN** 旧版本保存失败，Console 保留草稿
+
+#### Scenario: Invalid YAML
+
+- **WHEN** 转换为可视化模式时草稿校验失败
+- **THEN** 保留 YAML 供修正，存储内容不变
+
+### Requirement: Rule endpoint permissions
+
+GET /api/v1/rules 和 POST /api/v1/rules/preview SHALL 要求 bearer 认证和 rules:read。PUT /api/v1/rules SHALL 额外要求 rules:write、已启用的 editRules 和当前配置来源版本。
+
+#### Scenario: Viewing without write permission
+
+- **WHEN** 通过 bearer 认证的读者打开未启用编辑的 Console
+- **THEN** 可查看两种形式，替换请求被拒绝
+
 ## Detailed contract
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
@@ -459,6 +496,7 @@ GET /api/v1/system-proxy
 GET /api/v1/metrics/snapshot
 GET /api/v1/metrics/paths
 GET /api/v1/metrics/streams
+GET /api/v1/rules
 GET /api/v1/events (SSE)
 ```
 
@@ -645,7 +683,7 @@ REST 按情况映射为 `400`、`401/403`、`404`、`409`、`429` 和 `500/503`�
 
 本地 socket/pipe 使用操作系统所有权和 ACL 作为主要边界。服务为每个请求分配 actor 和
 capability。标准 capability 为 `status:read`、`metrics:read`、`nodes:read`、`nodes:write`、
-`listeners:read`、`subscriptions:write`、`authorization:write` 和 `system_proxy:write`。
+`listeners:read`、`subscriptions:write`、`authorization:write`、`rules:read`、`rules:write` 和 `system_proxy:write`。
 显式授予的 `force` capability 可以在调用方无法提供期望代次时满足 mutation 的代次前置条件；
 默认 Web actor 不会获得它。
 
@@ -711,3 +749,7 @@ SSE 连接使用独立的有界 client 预算。producer MUST 施加背压，不
 状态和指标是控制服务拥有的结构化视图。客户端绝不直接编辑数据库、配置文件或订阅缓存。
 
 本文档中的操作注册表是权威管理操作集合。协议规范只定义传输边界和封装，不定义第二套更小的操作集合。
+
+### 独立服务规则事务
+
+独立 Ingress 规则 API 的预览和替换请求使用 JSON，必须在 `rules`（资源数组）和 `yaml`（多文档字符串）中提供且仅提供一个。替换还要求 `revision`，在事务锁内对照完整持久化来源校验。版本过期时写入返回 HTTP 409。请求上限为 64 KiB，一次保存最多修改两个文件。规则文档禁止使用别名。标识不变时保留标签和注解。持久化后异步激活。

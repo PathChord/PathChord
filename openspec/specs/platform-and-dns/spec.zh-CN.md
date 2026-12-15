@@ -138,6 +138,20 @@ Android SHALL 默认跟随系统选择，并提供独立于 Transit 选择的冷
 - **WHEN** 解析或绑定过程中策略禁止漫游或网络消失
 - **THEN** Ingress 丢弃过期结果，关闭受影响的套接字，在该网络上不再发起新流量，包括后台探测和 DNS。
 
+### Requirement: Android flow ownership and DNS evidence
+
+在支持的系统上，Android 设备分流 SHALL 使用原始套接字元组查询 TCP 和 UDP 连接归属。身份不可用时 SHALL NOT 匹配应用条件。接管的 DNS SHALL 保持独立的 DNS 策略处理。域名提示 SHALL 受当前运行实例、容量和记录有效期限制。
+
+#### Scenario: Shared or unknown owner
+
+- **WHEN** 无法确定归属或识别出的 UID 包含规则外的可见包
+- **THEN** 应用条件不匹配
+
+#### Scenario: DNS evidence is ambiguous or absent
+
+- **WHEN** 目标 IP 没有唯一且仍有效的关联主机名
+- **THEN** 域名条件不匹配，不虚构名称
+
 ## Detailed contract
 
 本文档定义平台专用监听器契约以及[配置 schema](../configuration-schema/spec.zh-CN.md)引用的独立 DNS
@@ -572,3 +586,7 @@ IPv4/IPv6 选择考虑能力：选定监听器、Transit Proxy 或 Egress 不支
 
 应用到 `HTTP_PROXY`、`HTTPS_PROXY` 和 `ALL_PROXY` 环境变量（在支持时也设置对应的小写别名）以及 Windows
 操作系统代理配置，并在关闭或退出时恢复之前的精确值。
+
+### Android 归属识别限制
+
+应用归属条件要求 Android API 29 或更高版本。DNS 证据最多保留 4096 个 IP 地址，每个地址最多四个名称，有效期不超过 DNS TTL 和 300 秒。

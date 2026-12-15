@@ -552,6 +552,15 @@ Egress publicKey and nextPublicKey SHALL contain unpadded base64url SHA-256 fing
 - **WHEN** both distinct pins are configured
 - **THEN** only a peer proving possession of one of the corresponding private keys can authenticate
 
+### Requirement: Explicit web rule editing
+
+IngressService.spec.web.editRules SHALL be an optional boolean defaulting to false. Enabling it SHALL require both bind and tokenFile. EgressService SHALL NOT enable Ingress rule editing.
+
+#### Scenario: No token configured
+
+- **WHEN** an operator enables editRules without tokenFile
+- **THEN** configuration validation rejects the candidate
+
 ## Detailed contract
 
 This document is the normative versioned schema for the human-authored YAML
@@ -705,7 +714,7 @@ defaulting to 30 seconds for the independent listener and data-plane observation
 An Ingress bundle accepts one optional `IngressService`. Its `spec` accepts
 `ingressId`, `identity`, `dataDir`, `credentialsDir`, `controlSocket`, and
 `web`. The default Ingress ID is `local-ingress`. The `web` mapping uses
-`bind`, `tokenFile`, `allowedOrigins`, and `protectedTransport`. Resolve
+`bind`, `tokenFile`, `allowedOrigins`, `protectedTransport` and `editRules`. Resolve
 relative paths against the selected configuration source and keep private
 files and state outside a scanned resource directory. These settings require
 restart.

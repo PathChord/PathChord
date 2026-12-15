@@ -426,6 +426,25 @@ Android SHALL 从系统默认、冷备用、热备用和双网聚合中选择且
 - **WHEN** 两个 Session 计划发送的字节总和超过剩余额度
 - **THEN** 原子预留防止发送超支，已在途的接收流量即使跨过上限也会继续归入原网络。
 
+### Requirement: Ordered device-local flow overrides
+
+Android Ingress SHALL 在可移植 YAML 之外按配置保存覆盖规则。常规流路由之前 SHALL 按列表顺序评估已启用的规则，不同条件按 AND 组合，同一条件的备选项按 OR 组合。动作 SHALL 支持 Direct、Reject、单个 Egress、单个普通代理和普通代理组。Egress 动作 MUST 保留已有自动 Path 池。命中的出口不可用时 MUST NOT 回退到直连或其他无关出口。
+
+#### Scenario: A selected exit is not usable
+
+- **WHEN** 规则命中但没有符合该协议要求的候选出口
+- **THEN** 该流失败，不再尝试后续规则
+
+#### Scenario: No override matches
+
+- **WHEN** 新流未命中已启用的覆盖规则
+- **THEN** 沿用原有 Egress、Proxy 和回退评估
+
+#### Scenario: Target facts
+
+- **WHEN** 规则指定 IP 地址或 CIDR、精确域名或域名后缀、协议、端口或导入的地理集合
+- **THEN** 条件使用原始目的地及可用的域名证据，不改变拨号目标
+
 ## Detailed contract
 
 本文档说明 Kubernetes 风格配置对象和求值顺序。规范性的字段、类型、默认值和验证契约见[版本化配置 schema](../configuration-schema/spec.zh-CN.md)；平台监听器和独立 DNS 见[平台与 DNS 规范](../platform-and-dns/spec.zh-CN.md)。配置使用 `apiVersion: pathchord.io/v1`、`kind`、`metadata` 和 `spec` 对象；多资源通常使用 `kind: List`。下文片段会明确标注是完整对象还是 `spec` 片段。配置适配器必须验证完整对象图，并在发布前将其转换为不可变类型化快照。运行时观测以只读 `status` 视图暴露，不能混入期望的 `spec`。管理操作使用[协议规范](../protocol/spec.zh-CN.md)定义的 JSON 封装；配置 YAML 不作为管理消息或 data Path 的线编码。
@@ -822,3 +841,7 @@ v2 身份以 `PATHCHORD-IDENTITY-V2` 行起始，其后为单个自签名 ML-DSA
 Egress 每个已登记逻辑 ID 可暂存一个替换 Ingress 指纹。提升保留登记记录状态，退役旧指纹并关闭
 用其认证的 Session。以新 TLS 凭据和显式匹配的旧指纹启动 Egress 时，重新绑定授权数据库并保留
 已登记的对端。
+
+### Android 覆盖规则限制
+
+Android 每份配置最多接受 128 条规则，每个列表字段最多 64 项。当前规则集在 VPN 重新激活前保持不变。

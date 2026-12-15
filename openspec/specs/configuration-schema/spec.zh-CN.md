@@ -516,6 +516,15 @@ Egress 的 publicKey 和 nextPublicKey SHALL 为 ML-DSA-65 原始公钥的 SHA-2
 - **WHEN** 配置了两个不同的指纹
 - **THEN** 只有证明持有其中一个对应私钥的对端才能通过认证
 
+### Requirement: Explicit web rule editing
+
+IngressService.spec.web.editRules SHALL 为可选布尔值，默认为 false。启用时 SHALL 同时设置 bind 和 tokenFile。EgressService SHALL NOT 启用 Ingress 规则编辑。
+
+#### Scenario: No token configured
+
+- **WHEN** 操作员启用 editRules 但未设置 tokenFile
+- **THEN** 配置校验拒绝候选配置
+
 ## Detailed contract
 
 本文档是人工编写 YAML 配置的规范性版本化 schema。[配置规范](../configuration/spec.zh-CN.md)
@@ -632,7 +641,7 @@ mutation 写入。导入的 source、observed、quota 和 billing 值均由运�
 每个 Ingress 资源包最多可声明一个 `IngressService`，其 `spec` 接受
 `ingressId`、`identity`、`dataDir`、`credentialsDir`、`controlSocket` 和 `web`。
 默认 Ingress ID 为 `local-ingress`。`web` 接受 `bind`、`tokenFile`、
-`allowedOrigins` 和 `protectedTransport`。相对路径以所选配置来源为基准解析。
+`allowedOrigins`、`protectedTransport` 和 `editRules`。相对路径以所选配置来源为基准解析。
 私有文件和状态保存在扫描目录之外。这些设置变更后需重启。
 
 ### EgressService 和 NodeProbePolicy

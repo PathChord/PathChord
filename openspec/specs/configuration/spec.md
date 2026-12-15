@@ -443,6 +443,25 @@ The limit SHALL cover observed send and receive traffic across all metered netwo
 - **WHEN** their combined proposed sends exceed the remaining allowance
 - **THEN** atomic reservations prevent overspending it on sends and outstanding receives remain attributable even if they cross the threshold.
 
+### Requirement: Ordered device-local flow overrides
+
+Android Ingress SHALL store overrides per profile outside portable YAML. It SHALL evaluate enabled rules in list order before normal flow routing, combining distinct conditions by AND and alternatives within a condition by OR. Actions SHALL support Direct, Reject, one Egress, one ordinary proxy and a group of ordinary proxies. An Egress action MUST preserve its existing automatic Path pool. An unavailable matched exit MUST NOT cause direct or unrelated fallback.
+
+#### Scenario: A selected exit is not usable
+
+- **WHEN** a rule matches but no selected candidate is eligible for this protocol
+- **THEN** the flow fails without trying a later rule
+
+#### Scenario: No override matches
+
+- **WHEN** no enabled rule matches a new flow
+- **THEN** existing Egress, Proxy and fallback evaluation applies unchanged
+
+#### Scenario: Target facts
+
+- **WHEN** a rule specifies IP addresses or CIDR, exact names or domain suffixes, protocol, port or imported geographic sets
+- **THEN** its conditions use the original destination and available name evidence without changing the dial target
+
 ## Detailed contract
 
 This document explains the Kubernetes-style configuration objects and evaluation order. The
@@ -935,3 +954,7 @@ Promoting it preserves the record state, retires the superseded fingerprint
 and closes its Sessions. Starting Egress with a new TLS credential and an
 explicit matching previous fingerprint rebinds the authorization database
 while preserving its enrolled peers.
+
+### Android override limits
+
+Android accepts up to 128 rules per profile and 64 entries per list field. The active set is immutable until VPN reactivation.

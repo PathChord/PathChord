@@ -102,6 +102,8 @@ healthy endpoint-backed Path remains available.
 
 ## 4. Rule phases
 
+Android evaluates profile-local overrides before the portable rule phases. The first match fixes the exit for the flow. A selected Egress retains its shared Session and automatic Path selection. The standalone Console edits the portable rules through an authenticated, revision-checked configuration transaction. Device overrides remain private to Android.
+
 ### Egress phase
 
 Rules are ordered. For a new flow, the first rule whose conditions match and whose Egress is currently usable wins. Usability is a continuously maintained runtime state, not a probe performed during rule matching.
