@@ -25,9 +25,9 @@
 
 ## 4. Multi-platform release and operator documentation
 
-- [ ] 4.1 Integrate both role targets with the release archives for linux/amd64 and linux/arm64. Check platform selection, runtime dependencies and CLI probes on each, recording native and emulated results separately.
-- [ ] 4.2 Add restricted GHCR publication jobs. Exercise exact version, minor, latest and edge selection with stable, prerelease, maintenance, failed and retried builds. Verify existing version digests cannot be overwritten.
-- [ ] 4.3 Pull staged manifests from GHCR on both architectures, verify digests and repeat enrolled forwarding checks. Confirm incomplete platform sets block promotion and rehearse interrupted alias recovery.
-- [ ] 4.4 Rehearse migration from native packages, container upgrade and rollback with consistent backups. Verify retained identities, authorization, subscription state and fresh Session establishment.
-- [ ] 4.5 Publish paired English and Simplified Chinese guides covering initialization, profiles, privileges, UDP limitations, failure boundaries and rollback. Validate Compose examples and follow the documented commands on a clean host.
-- [ ] 4.6 Record local, native Linux and registry evidence separately in the implementation snapshot. Merge the deployment delta with its Chinese counterpart, reconcile affected design pairs and check links, anchors, bilingual structure, Markdown, documentation contracts and examples, strict OpenSpec validation and whitespace before archival.
+- [x] 4.1 Integrate both role targets with the release archives for linux/amd64 and linux/arm64. Check platform selection, runtime dependencies and CLI probes on each, recording native and emulated results separately.
+- [x] 4.2 Add restricted GHCR publication jobs. Exercise exact version, minor, latest and edge selection with stable, prerelease, maintenance, failed and retried builds. Verify existing version digests cannot be overwritten.
+- [x] 4.3 Pull staged manifests from GHCR on both architectures, verify digests and repeat enrolled forwarding checks. Confirm incomplete platform sets block promotion and rehearse interrupted alias recovery.
+- [x] 4.4 Rehearse migration from native packages, container upgrade and rollback with consistent backups. Verify retained identities, authorization, subscription state and fresh Session establishment.
+- [x] 4.5 Publish paired English and Simplified Chinese guides covering initialization, profiles, privileges, UDP limitations, failure boundaries and rollback. Validate Compose examples and follow the documented commands on a clean host.
+- [x] 4.6 Record local, native Linux and registry evidence separately in the implementation snapshot. Merge the deployment delta with its Chinese counterpart, reconcile affected design pairs and check links, anchors, bilingual structure, Markdown, documentation contracts and examples, strict OpenSpec validation and whitespace before archival.

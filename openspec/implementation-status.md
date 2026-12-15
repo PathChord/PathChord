@@ -32,8 +32,41 @@ traffic during an outage.
 
 A disposable Linux VM exercised administrator-directed TPROXY and REDIRECT
 with Docker host networking, including route rollback and recovery after
-forced termination. This evidence applies to the guest kernel. The local
-image checks do not establish arm64 execution or GHCR publication.
+forced termination. This evidence applies to the guest kernel. A clean offline
+amd64 QEMU guest loaded local images, checked all six Compose profiles and
+exercised initialization, switching explicit proxy profiles and enrollment.
+
+### Container upgrade and release evidence
+
+The Linux amd64 migration rehearsal installed signed v0.2.0 Alpine role
+packages inside isolated containers. It migrated their configuration and
+state to images assembled from the corresponding release archives, upgraded
+to local images built from commit `2ae7bc4` and restored the previous images
+and stopped-state backups after revocation. Each cycle checked identity and
+credential hashes, retained authorization, a fresh Session and the HTTPS
+subscription fixture. The final three cycles used offline cache recovery.
+The rehearsal did not start OpenRC or migrate a deployed server.
+
+[Release package verification](https://github.com/PathChord/PathChord/actions/runs/49448119144)
+tested the musl archives from `2ae7bc4` on native Linux amd64 and arm64
+runners. Local disposable registries exercised interrupted tag promotion,
+idempotent retries and refusal to overwrite immutable versions for both
+Docker and OCI manifests. These synthetic checks did not move GHCR aliases.
+
+[GHCR candidate verification](https://github.com/PathChord/PathChord/actions/runs/49452235701)
+used packaging revision `527d1ab` and the verified role archives above.
+Both native runners pulled each index by digest and matched the platform
+configuration digest and build labels. They repeated native Ingress to
+container Egress enrollment, TCP and UDP forwarding, revocation and
+recreation, then exercised container Ingress against two isolated Egress
+instances with DNS policy and Path loss. No emulation was used for the
+registry checks. Promotion was skipped. This run establishes authenticated
+candidate pulls only. No public access or stable release was tested.
+
+| GHCR candidate | Multi-platform digest |
+| --- | --- |
+| `ghcr.io/pathchord/pathchord-egress:candidate-49452235701` | `sha256:d49d5667e47e246a7db17dcfa8a6c1eed471b342b2c1c3de1353573c297729b2` |
+| `ghcr.io/pathchord/pathchord-ingress:candidate-49452235701` | `sha256:f53a6493aab8455eb04913758939982dbb599224a24cf58d569e8395c9388672` |
 
 ## Bounded Session suspension
 

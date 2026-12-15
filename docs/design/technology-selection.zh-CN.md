@@ -19,6 +19,7 @@
 | 规则 | 启动时编译的专用受限规则语言 | 求值具有确定性且输出模型狭窄；不能任意访问主机 |
 | Linux 拦截 | `nix`/`socket2` 加平台专用的 netlink 和 TPROXY 代码 | 能够访问套接字选项和路由原语，同时不隐藏内核行为 |
 | Linux TUN | 通过 `PacketDevice` 封装 `tun-rs` 异步包设备，并使用直接的 `smoltcp` reactor | 安全、可替换的设备生命周期以及维护中的 TCP/UDP 状态机 |
+| Linux 容器分发 | 使用已校验的 musl 角色归档分别组装 Alpine 镜像并发布到 GHCR | 复用发布的二进制文件，保持各守护进程的运行时依赖相互独立 |
 | Windows TUN | 通过同一接口封装 `tun-rs` Wintun 包设备，并使用直接的 `smoltcp` reactor | 无需平台专用 TCP 重建的标准 Windows 驱动集成方式 |
 | HTTP/SOCKS | Hyper HTTP/1 消息 codec，配合内部 HTTP 路由和 SOCKS4/4a/5 adapter | 维护中的 HTTP 解析、消息 framing、流式背压，以及显式的策略和认证边界 |
 | Transit 协议 | 原生 direct/HTTP/SOCKS/SS/VLESS/Trojan、VMess TCP/TLS/WebSocket/UDP、AnyTLS、Hysteria2、TUIC 和 VLESS REALITY adapter，并提供类型化 rustls/QUIC TLS 选项 | 复用聚焦的协议实现，同时保留节点参数、进程所有权和明确的不支持错误 |

@@ -19,6 +19,7 @@ This document defines the selected technologies and implementation boundaries. P
 | Rules | Dedicated restricted rule language compiled at startup | Deterministic evaluation and a narrow output model; no arbitrary host access |
 | Linux interception | `nix`/`socket2` plus platform-specific netlink and TPROXY code | Access to socket options and routing primitives without hiding kernel behavior |
 | Linux TUN | `tun-rs` async packet device behind `PacketDevice`, with a direct `smoltcp` reactor | Safe replaceable device lifecycle and a maintained TCP/UDP state machine |
+| Linux container distribution | Separate Alpine images on GHCR assembled from verified musl role archives | Reuses the released binaries and keeps each daemon's runtime dependencies independent |
 | Windows TUN | `tun-rs` Wintun packet device behind the same interface and direct `smoltcp` reactor | Standard Windows driver integration without platform-specific TCP reconstruction |
 | HTTP/SOCKS | Hyper HTTP/1 message codec with internal HTTP routing and SOCKS4/4a/5 adapters | Maintained HTTP parsing, message framing, streaming backpressure, and explicit policy/authentication boundaries |
 | Transit protocols | Native direct/HTTP/SOCKS/SS/VLESS/Trojan, VMess TCP/TLS/WebSocket/UDP, AnyTLS, Hysteria2, TUIC, and VLESS REALITY adapters, with typed rustls/QUIC TLS options | Reuses focused protocol implementations while preserving node parameters, process ownership, and explicit unsupported errors |

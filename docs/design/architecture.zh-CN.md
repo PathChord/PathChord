@@ -247,9 +247,9 @@ CLI 资源编辑更新所选目录中的声明式资源图。资源迁移事务�
 
 ## 12. 服务 artifact
 
-PathChord 在同一个版本化 release bundle 中发布三个可执行文件：
-`pathchord-ingressd` 负责本地监听器、Transit Proxy 适配器、订阅、DNS、策略以及透明/TUN 平台集成；
-`pathchord-egressd` 负责认证的 Path 准入、TCP/UDP 目标转发、授权和全局资源上限；
+PathChord 每个版本的各角色产物合计提供三个可执行文件。
+`pathchord-ingressd` 负责本地监听器、Transit Proxy 适配器、订阅、DNS、策略以及透明/TUN 平台集成。
+`pathchord-egressd` 负责认证的 Path 准入、TCP/UDP 目标转发、授权和全局资源上限。
 `pathchordctl` 是角色无关的本地管理客户端。两个服务以独立进程运行，使用独立的控制 socket、身份、凭据和状态目录。管理客户端不会启动服务。
 
 管理客户端通过各角色的本地控制服务读取已授权的快照。Ingress 负责 Session、Path、
@@ -257,10 +257,19 @@ Stream、监听器和订阅的运行时视图，Egress 负责登记记录。客�
 监听器就绪和数据通路连通状态，保留观测数据的新鲜度信息。等待和持续观察固定使用
 选定的端点，按顺序读取有界快照，不改变准入决策。
 
-受支持的软件包部署在每台设备上选择一个角色：客户端运行 Ingress，落地主机运行 Egress。
+安装原生软件包时，每台设备选择一个角色。客户端运行 Ingress，落地主机运行 Egress。
 互斥的角色软件包只包含所选 daemon 和 `pathchordctl`，以及该角色的服务与配置。
 Unix 使用本机不可登录的 `pathchord` 账号。该部署模式不要求两个默认服务账号，也不要求
 在同一系统同时运行两个服务；切换角色需要显式替换软件包，并保留操作者的私有状态。
+
+Linux 容器隔离各角色的文件系统和控制 socket。使用独立存储且端口互不冲突时，
+Ingress 和 Egress 容器可共享宿主机。只读资源描述服务配置。每个私有状态卷只有一个写入者，
+在替换容器时保留身份、授权或订阅数据。新容器重新创建管理 socket 并建立新的 Session。
+
+网络命名空间决定监听器的可达性和路由归属。桥接网络可以发布显式 TCP 代理。
+SOCKS5 UDP 客户端需要可达的中继地址和动态端口，Linux 宿主机网络模式可满足本地客户端的这一需求。
+TUN 的接管范围限于与选定应用共享的网络命名空间。宿主机网关依赖管理员配置的数据包投递规则。
+隔离和清理规则见[部署契约](../../openspec/specs/deployment/spec.zh-CN.md#requirement-container-network-profiles)。
 
 Ingress 从 Ingress 配置根读取完整策略资源图。Egress 从 Egress 配置根读取恰好一个
 `EgressService`，不会加载 listener、Transit Proxy、subscription、routing、DNS、fallback 或 geodata 资源。

@@ -75,6 +75,72 @@ Ingress 服务可执行文件 SHALL 包含其声明的本地监听器、Transit 
 - **WHEN** 所选角色软件包升级、回滚或移除
 - **THEN** 保留操作者配置、身份和授权数据，不隐式启用另一个角色，也不把保留的身份数据自动用作另一个角色的身份。
 
+### Requirement: Single-role container operation
+
+每个官方 Linux 镜像 SHALL 提供所选角色的守护进程和 `pathchordctl`，默认启动该守护进程，且不包含另一角色的守护进程或操作者的机密信息。标准 Egress 配置和显式代理 Ingress 配置 SHALL 使用不可登录的 `pathchord` 账号运行，移除全部 Linux capabilities，不挂载宿主机设备，也不启用特权模式。
+
+#### Scenario: Separate roles share a Docker host
+
+- **WHEN** 两个角色使用各自独立的存储，在同一宿主机上按标准配置运行
+- **THEN** 这两个角色分别通过 `/run/pathchord` 下各自的 Unix socket 接受本地管理，默认均不对外发布管理端点。
+
+#### Scenario: Egress serves both target transports
+
+- **WHEN** 已登记的 Ingress 通过已发布的 TCP Path 监听器连接
+- **THEN** Egress 无需发布 UDP Path 端口即可转发面向目标的 TCP 和 UDP 流量。
+
+### Requirement: Persistent container identity and state
+
+官方配置 SHALL 支持从 `/etc/pathchord/<role>` 读取只读资源，将角色的私有状态持久化到 `/var/lib/pathchord/<role>`，并在启动时重新创建临时控制 socket。创建身份 SHALL 要求操作者显式执行操作。私密材料 SHALL 保存在资源图之外。
+
+#### Scenario: Replace a container with retained mounts
+
+- **WHEN** 操作者使用兼容的资源和保留的状态重建任一角色的容器
+- **THEN** 该角色的身份指纹保持不变，Egress 保留授权和撤销记录，Ingress 能复用凭据和已持久化的订阅数据。
+
+#### Scenario: Required key is unavailable
+
+- **WHEN** 配置的身份缺失、不可读或无效
+- **THEN** 启动失败并给出不含私密材料的诊断信息，守护进程既不生成替代密钥，也不信任未知对端。
+
+### Requirement: Container network profiles
+
+官方 Ingress 配置 SHALL 区分桥接网络的 TCP 端口发布、用于 SOCKS5 UDP 的 Linux 宿主机网络和显式启用的透明接管。各配置 SHALL 保留监听器访问控制和受保护端点绕行机制，包过滤规则仍由管理员管理。
+
+#### Scenario: Explicit proxy over a bridge
+
+- **WHEN** 客户端使用默认发布的 HTTP、SOCKS5 或 mixed TCP 监听器
+- **THEN** 宿主机只绑定回环地址，容器内的监听器限制允许的来源或要求认证。
+
+#### Scenario: Reachable SOCKS5 datagram relay
+
+- **WHEN** 获准的本地客户端在 Linux 宿主机网络模式下协商 UDP ASSOCIATE
+- **THEN** 返回的中继端点在关联存续期间接受该客户端的数据报，无需固定的 UDP 端口映射。
+
+#### Scenario: Selected application shares the Ingress network namespace
+
+- **WHEN** 选定的应用使用 TUN 配置
+- **THEN** 接管范围仅限于该网络命名空间，受保护的连接绕过拦截，其他容器和宿主机的路由保持不变。
+
+#### Scenario: Gateway setup or cleanup
+
+- **WHEN** 宿主机网关配置缺少必要权限，或网关安装自有路由后停止
+- **THEN** 缺少前提条件时初始化明确失败，清理时仅移除仍与所有权日志匹配的对象，保留管理员的规则和路由。
+
+### Requirement: Multi-platform image release channels
+
+每个角色 SHALL 有可独立拉取的 GHCR 镜像，支持 `linux/amd64` 和 `linux/arm64`。已发布的精确版本标签 SHALL 始终指向原始内容。滚动标签 SHALL 仅指向通过验证的构建。
+
+#### Scenario: Stable release promotion
+
+- **WHEN** 稳定版本的两个角色在两个平台上均通过发布检查
+- **THEN** 各精确版本标签指向对应的多平台镜像，次版本标签指向该系列最新的稳定补丁版本，`latest` 指向所有系列中最新的稳定版本。
+
+#### Scenario: Development or failed build
+
+- **WHEN** 发布流程处理主分支构建、预发布版本或不完整的发布
+- **THEN** 稳定版别名保持不变，只有成功的主分支构建才能推进 `edge`。
+
 ### Requirement: Explicit configuration-source precedence
 
 独立部署的 Ingress SHALL 遵循[配置来源契约](../configuration-schema/spec.zh-CN.md#配置来源)，优先选择命令行，其次环境变量，最后账号默认值。递归载入的 YAML/YML/JSON 文件 SHALL 组成一张资源图统一验证；重载 SHALL 原子替换完整有效资源图，并在失败时保留旧图。私有凭据、密钥 JSON 和服务数据 SHALL 保持在该资源树之外。

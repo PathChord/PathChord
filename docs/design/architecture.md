@@ -323,11 +323,11 @@ follow stable provider ownership. Only local policy may choose direct routing.
 
 ## 12. Service artifacts
 
-PathChord publishes three executables in one versioned release bundle:
+Each PathChord release provides three executables across its role artifacts.
 `pathchord-ingressd` owns local listeners, Transit Proxy adapters,
-subscriptions, DNS, policy, and transparent/TUN platform integration;
+subscriptions, DNS, policy, and transparent/TUN platform integration.
 `pathchord-egressd` owns authenticated Path admission, target TCP/UDP
-forwarding, authorization, and global resource limits; `pathchordctl` is the
+forwarding, authorization, and global resource limits. `pathchordctl` is the
 role-neutral local management client. The service binaries run as separate
 processes and use separate control sockets, identities, credentials, and state
 roots. The management client never starts a service.
@@ -339,13 +339,28 @@ evaluates process activity, listener readiness and data connectivity separately
 and preserves observation freshness. Waits and watches keep the selected
 endpoint and read bounded snapshots serially without changing admission decisions.
 
-The supported packaged deployment selects one role per device: Ingress on the
-client or Egress on the exit host. Each mutually exclusive role package contains
+Native package installations select one role per device. Ingress runs on the
+client and Egress on the exit host. Each mutually exclusive role package contains
 its selected daemon and `pathchordctl`, with only that role's service and
 configuration. Unix uses the local non-login `pathchord` account. The deployment
 does not require two default service accounts or simultaneous services on one
 system; selecting another role requires explicit package replacement while
 retaining operator-owned private state.
+
+Linux containers isolate each role's filesystem and control socket. Separate
+Ingress and Egress containers can share a host when they use distinct storage
+and nonconflicting ports. Read-only resources describe the service. Each
+private state volume has one writer and retains identity, authorization or
+subscription data across replacements. A replacement recreates its management
+socket and establishes fresh Sessions.
+
+Network namespaces determine listener reachability and routing ownership.
+A bridge can publish explicit TCP proxies. SOCKS5 UDP clients need a reachable
+relay address and dynamic port, which the Linux host profile provides for
+local clients. TUN capture applies in the namespace shared with selected
+applications. Host gateways rely on administrator-owned packet delivery.
+The [deployment contract](../../openspec/specs/deployment/spec.md#requirement-container-network-profiles)
+defines the isolation and cleanup rules.
 
 Ingress reads its complete policy resource graph from the Ingress source root.
 Egress reads exactly one `EgressService` from its Egress source root and does

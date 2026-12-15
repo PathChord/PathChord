@@ -1,6 +1,6 @@
 # PathChord packages
 
-Install one role per machine: `pathchord-ingressd` on an Ingress client or
+For native packages install one role per machine, `pathchord-ingressd` on an Ingress client or
 `pathchord-egressd` on an Egress target host. Each package contains its daemon,
 `pathchordctl`, `pathchord(1)`, its own configuration template and matching
 service definition. The packages conflict with one another and with the former
@@ -99,6 +99,34 @@ PATHCHORD_ROLE=egress PATHCHORD_DAEMON_BINARY=target/x86_64-unknown-linux-musl/r
 The assembler preserves the supplied binary bytes. The source APKBUILD builds
 only the selected daemon and client. The role service account remains after
 uninstall so retained private files do not become owned by a reused UID.
+
+## Docker image verification and promotion
+
+The [deployment guide](../docs/guides/deployment.md#docker-on-linux) covers
+image selection, state and networking. The [release workflow](../.github/workflows/release.yml)
+tests both role archives on native amd64 and arm64 runners. Its verification
+mode skips publication. To verify GHCR candidates, run
+[Container distribution](../.github/workflows/containers.yml) on main with
+the successful main release verification run ID as `source_run`. This writes
+`candidate-<run-id>` indexes and architecture tags only. The binary revision
+comes from the source run. The packaging code comes from the dispatch commit.
+
+A published stable release promotes `X.Y.Z` and eligible aliases after both
+roles pass on both architectures. A successful nightly package dispatch on
+main may advance `edge`. Prereleases skip promotion. After an interruption,
+rerun the failed promotion job with the original index outputs. A rebuilt
+index with a different digest cannot replace an existing exact version
+through this workflow. Restrict other registry writers separately.
+
+Exercise the policy and recovery path locally with Python 3, Docker Buildx
+and `crane` v0.20.6 on PATH. The latter two commands start disposable
+loopback registries and use synthetic manifests.
+
+```sh
+python3 scripts/test-container-registry.py
+scripts/test-container-promotion.sh docker
+scripts/test-container-promotion.sh oci
+```
 
 ## Service isolation and optional Ingress privileges
 
