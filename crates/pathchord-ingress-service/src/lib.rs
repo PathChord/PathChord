@@ -1236,27 +1236,42 @@ async fn commit_subscription_refresh(
     Ok(outcome)
 }
 
+// Unmanaged hosts have no network watch and continue using the usual timer.
+async fn network_change(
+    networks: &mut Option<tokio::sync::watch::Receiver<pathchord_transit::outbound::NetworkPlan>>,
+) {
+    if let Some(changes) = networks {
+        if changes.changed().await.is_ok() {
+            return;
+        }
+        *networks = None;
+    }
+    std::future::pending().await
+}
+
 async fn run_data_plane_maintenance(
     data_plane: Arc<IngressDataPlane>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ServiceError> {
-    // Path replacement is a transport-recovery action rather than a slow
-    // capacity adjustment. Poll the Session snapshot at one-second cadence so
-    // a reserved Path is attached promptly after a disconnect.
+    // Network changes need immediate action even when maintenance is in
+    // baseline backoff. Keep the interval for health and ordinary Path loss.
+    let mut networks = pathchord_transit::outbound::network_changes();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return Ok(());
-                }
+                if changed.is_err() || *shutdown.borrow() {return Ok(());}
+                continue;
             }
-            _ = interval.tick() => {
-                if cancellable_ingress_work(shutdown.clone(), data_plane.warmup()).await.is_none() {
-                    return Ok(());
-                }
-            },
+            _ = network_change(&mut networks) => (),
+            _ = interval.tick() => (),
+        }
+        if cancellable_ingress_work(shutdown.clone(), data_plane.warmup())
+            .await
+            .is_none()
+        {
+            return Ok(());
         }
     }
 }

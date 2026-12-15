@@ -11,11 +11,11 @@ use hickory_proto::rr::RData;
 use pathchord_core::TargetEndpoint as WireTargetEndpoint;
 use pathchord_path::{SessionUdpError, SessionUdpHandle};
 use pathchord_policy::{DnsBlockedResponse, DnsPolicyConfig, DnsRoute, Endpoint, Selector};
+use pathchord_transit::outbound::{self, lookup_host};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(test)]
 use tokio::net::UdpSocket;
-use tokio::net::lookup_host;
 use tokio::sync::{Mutex, Semaphore};
 
 pub const MAX_DNS_MESSAGE_BYTES: usize = u16::MAX as usize;
@@ -208,7 +208,18 @@ impl DnsRuntime {
         let permit = Arc::clone(&self.inflight)
             .try_acquire_owned()
             .map_err(|_| DnsError::InflightLimit)?;
-        let cache_key = canonical_query_key(&query)?;
+        // DNS answers can depend on a physical network (e.g. a split-horizon
+        // Wi-Fi resolver). Never publish a stale lookup on another generation.
+        let network = outbound::network_plan();
+        let mut cache_key = canonical_query_key(&query)?;
+        if let Some(plan) = network {
+            if plan.primary.is_none() {
+                return Err(DnsError::Unavailable {
+                    route: self.policy.default_route,
+                });
+            }
+            cache_key.extend_from_slice(&plan.generation.to_be_bytes());
+        }
         if let Some(response) =
             self.cache
                 .lock()
@@ -223,6 +234,11 @@ impl DnsRuntime {
                 );
             }
             drop(permit);
+            if network != outbound::network_plan() {
+                return Err(DnsError::Unavailable {
+                    route: self.policy.default_route,
+                });
+            }
             return Ok(response);
         }
 
@@ -243,14 +259,22 @@ impl DnsRuntime {
             selection,
             wire_query: wire_query.to_vec(),
         };
-        let response = tokio::time::timeout(
-            Duration::from_secs(self.policy.timeout_seconds),
-            adapter.exchange(request),
-        )
-        .await
-        .map_err(|_| DnsError::Timeout { route })?
-        .map_err(|error| map_adapter_error(route, error))?;
+        let exchange = async {
+            if let Some(id) = network.and_then(|plan| plan.primary) {
+                outbound::with_network(id, adapter.exchange(request)).await
+            } else {
+                adapter.exchange(request).await
+            }
+        };
+        let response =
+            tokio::time::timeout(Duration::from_secs(self.policy.timeout_seconds), exchange)
+                .await
+                .map_err(|_| DnsError::Timeout { route })?
+                .map_err(|error| map_adapter_error(route, error))?;
         drop(permit);
+        if network != outbound::network_plan() {
+            return Err(DnsError::Unavailable { route });
+        }
         if response.len() > MAX_DNS_MESSAGE_BYTES {
             return Err(DnsError::Protocol { route });
         }

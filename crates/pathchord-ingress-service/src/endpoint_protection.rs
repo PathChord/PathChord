@@ -211,8 +211,22 @@ impl EndpointProtection {
             return;
         }
         let mut changed = self.changed.subscribe();
+        let mut networks = pathchord_transit::outbound::network_changes();
+        let mut previous = pathchord_transit::outbound::network_plan();
         loop {
             changed.borrow_and_update();
+            let current = networks.as_mut().map(|watch| *watch.borrow_and_update());
+            if current != previous {
+                // A hostname can resolve to a different address after a handoff.
+                // Block capture until we have a complete, current protection set.
+                previous = current;
+                let mut registry = self
+                    .registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                registry.resolved.clear();
+                registry.publish(&self.endpoints);
+            }
             let hosts: BTreeSet<_> = self
                 .registry
                 .lock()
@@ -226,6 +240,7 @@ impl EndpointProtection {
             let results = tokio::select! {
                 _ = shutdown.changed() => return,
                 _ = changed.changed() => continue,
+                _ = super::network_change(&mut networks) => continue,
                 result = resolve(hosts) => result,
             };
             let pending = {
@@ -233,7 +248,9 @@ impl EndpointProtection {
                     .registry
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if changed.has_changed().unwrap_or(true) {
+                if changed.has_changed().unwrap_or(true)
+                    || current != pathchord_transit::outbound::network_plan()
+                {
                     continue;
                 }
                 registry.resolved = results;
@@ -248,6 +265,7 @@ impl EndpointProtection {
             tokio::select! {
                 _ = shutdown.changed() => return,
                 _ = changed.changed() => (),
+                _ = super::network_change(&mut networks) => (),
                 () = tokio::time::sleep(interval) => (),
             }
         }
@@ -267,7 +285,7 @@ async fn resolve(hosts: BTreeSet<Destination>) -> BTreeMap<Destination, BTreeSet
                 let addresses = match &destination {
                     Destination::Hostname(host, port) => tokio::time::timeout(
                         Duration::from_secs(5),
-                        tokio::net::lookup_host((host.as_str(), *port)),
+                        pathchord_transit::outbound::lookup_host((host.as_str(), *port)),
                     )
                     .await
                     .ok()?
