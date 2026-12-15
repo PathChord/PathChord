@@ -1,0 +1,36 @@
+apiVersion: pathchord.io/v1
+kind: IngressService
+metadata:
+  name: local
+spec:
+  dataDir: /var/lib/pathchord/ingress
+  credentialsDir: /var/lib/pathchord/ingress/credentials
+  controlSocket: /run/pathchord/ingress.sock
+---
+apiVersion: pathchord.io/v1
+kind: Listener
+metadata:
+  name: linux-tun
+spec:
+  type: tun
+  platform: linux
+  protocols: [tcp, udp]
+  interface: pctun0
+  address: 198.18.0.1/30
+  mtu: 1500
+---
+apiVersion: pathchord.io/v1
+kind: DNSPolicy
+metadata:
+  name: dns
+spec:
+  defaultRoute: local
+  local:
+    servers: [127.0.0.11:53]
+---
+apiVersion: pathchord.io/v1
+kind: FallbackPolicy
+metadata:
+  name: fallback
+spec:
+  action: direct

@@ -124,6 +124,8 @@ async fn main() -> std::process::ExitCode {
                 }
                 ServiceError::DiagnosticLogging(_) => "log_initialization_failed",
                 ServiceError::InvalidIdentity => "invalid_identity",
+                ServiceError::InsecureIdentityPermissions => "insecure_identity_permissions",
+                ServiceError::IdentityIo(_) => "private_file_io_failed",
                 ServiceError::Configuration(_) | ServiceError::ConfigurationSource(_) => {
                     "configuration_failed"
                 }

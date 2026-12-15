@@ -1,0 +1,32 @@
+# Linux gateway only. Supply administrator-owned packet delivery rules.
+services:
+  ingress:
+    image: ${PATHCHORD_INGRESS_IMAGE:-pathchord-ingress:local}
+    network_mode: host
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        grep -qx 'CapEff:[[:space:]]*0*1000' /proc/self/status || {
+          echo 'Ingress requires exactly CAP_NET_ADMIN in this profile' >&2
+          exit 1
+        }
+        umask 077
+        chmod 0700 /var/lib/pathchord/ingress
+        exec pathchord-ingressd
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /run/pathchord:mode=0700
+    volumes:
+      - ./tproxy:/etc/pathchord/ingress:ro
+      - type: volume
+        source: tproxy-state
+        target: /var/lib/pathchord/ingress
+        volume:
+          nocopy: true
+volumes:
+  tproxy-state:

@@ -1,0 +1,18 @@
+name: pathchord-ingress
+# Linux only. SOCKS5 UDP ASSOCIATE returns a dynamic relay address and port.
+# Publishing a fixed UDP port on a bridge cannot make that endpoint reachable.
+services:
+  ingress:
+    image: ${PATHCHORD_INGRESS_IMAGE:-pathchord-ingress:local}
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${PATHCHORD_INGRESS_CONFIG:-./ingress-host}:/etc/pathchord/ingress:ro
+      - ingress-state:/var/lib/pathchord/ingress
+    tmpfs:
+      - /run/pathchord:uid=10001,gid=10001,mode=0700
+volumes:
+  ingress-state:

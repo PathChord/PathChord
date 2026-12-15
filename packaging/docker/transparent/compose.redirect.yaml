@@ -1,0 +1,15 @@
+# Linux gateway only. TCP REDIRECT delivery belongs to the administrator.
+services:
+  ingress:
+    image: ${PATHCHORD_INGRESS_IMAGE:-pathchord-ingress:local}
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /run/pathchord:uid=10001,gid=10001,mode=0700
+    volumes:
+      - ./redirect:/etc/pathchord/ingress:ro
+      - redirect-state:/var/lib/pathchord/ingress
+volumes:
+  redirect-state:

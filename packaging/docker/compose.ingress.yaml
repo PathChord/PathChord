@@ -1,0 +1,24 @@
+name: pathchord-ingress
+services:
+  ingress:
+    image: ${PATHCHORD_INGRESS_IMAGE:-pathchord-ingress:local}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:${PATHCHORD_INGRESS_PORT:-7890}:7890/tcp"
+    volumes:
+      - ${PATHCHORD_INGRESS_CONFIG:-./ingress}:/etc/pathchord/ingress:ro
+      - ingress-state:/var/lib/pathchord/ingress
+    tmpfs:
+      - /run/pathchord:uid=10001,gid=10001,mode=0700
+volumes:
+  ingress-state:
+networks:
+  default:
+    ipam:
+      config:
+        # Keep the gateway in sync with allowedSources in ingress/service.yaml.
+        - subnet: 172.30.253.0/28
+          gateway: 172.30.253.1

@@ -8,6 +8,33 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Docker distribution
+
+Local Linux amd64 checks built separate Alpine images from the musl role
+archives, matched both installed binaries to each archive and rejected
+incorrect checksums. Standard Compose profiles ran as UID 10001 with all
+capabilities dropped, read-only resources and private runtime sockets.
+
+A native Ingress exercised Egress over Docker TCP publication. Enrollment
+enabled TCP and UDP forwarding. Recreating the container preserved the
+pinned identity, grants and revocations. Isolated Docker fixtures exercised
+HTTP, CONNECT, SOCKS5, bridge source restrictions, Linux host UDP relay
+cleanup and authenticated HTTPS subscription refresh with offline cache
+recovery. Existing Streams survived loss of one of two Paths to one of two
+local Egress instances. These checks used controlled local services.
+
+An internal Docker bridge exercised TUN capture for non-local IPv4 traffic
+from application UID 10002. TCP, UDP and policy DNS passed before and after
+recreating the shared namespace. Host and control-container route snapshots
+were unchanged. Immediately after killing Ingress the application received
+ENETUNREACH for the fixture TCP target. Other topologies can allow direct
+traffic during an outage.
+
+A disposable Linux VM exercised administrator-directed TPROXY and REDIRECT
+with Docker host networking, including route rollback and recovery after
+forced termination. This evidence applies to the guest kernel. The local
+image checks do not establish arm64 execution or GHCR publication.
+
 ## Bounded Session suspension
 
 The optional v2 `session-suspend/1` profile uses bit 2. On involuntary final

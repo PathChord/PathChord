@@ -1,0 +1,13 @@
+apiVersion: pathchord.io/v1
+kind: EgressService
+metadata:
+  name: exit
+spec:
+  binds:
+    - 0.0.0.0:7443
+  egressId: exit
+  identity: /var/lib/pathchord/egress/identity.json
+  authorizationDb: /var/lib/pathchord/egress/authorizations.db
+  controlSocket: /run/pathchord/egress.sock
+  maxWireBandwidthBps: 1000000000
+  maxInboundTargetConnections: 4096

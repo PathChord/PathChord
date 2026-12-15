@@ -1,0 +1,17 @@
+name: pathchord-egress
+services:
+  egress:
+    image: ${PATHCHORD_EGRESS_IMAGE:-pathchord-egress:local}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "${PATHCHORD_EGRESS_BIND:-127.0.0.1}:${PATHCHORD_EGRESS_PORT:-7443}:7443/tcp"
+    volumes:
+      - ./egress:/etc/pathchord/egress:ro
+      - egress-state:/var/lib/pathchord/egress
+    tmpfs:
+      - /run/pathchord:uid=10001,gid=10001,mode=0700
+volumes:
+  egress-state:

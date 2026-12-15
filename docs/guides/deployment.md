@@ -11,6 +11,71 @@ packet interception or TUN privileges. Linux transparent and TUN examples are
 provided separately and require the platform privileges and routing setup
 described below.
 
+## Docker on Linux
+
+Run the following commands from the repository root with Docker Compose v2 or later. Use matching role archives and a trusted SHA256SUMS file in dist/ from the same build. Set target to aarch64-unknown-linux-musl for arm64.
+
+```sh
+target=x86_64-unknown-linux-musl
+for role in egress ingress; do
+  scripts/build-container.sh "$role" "dist/pathchord-$role-$target.tar.gz" dist/SHA256SUMS
+done
+```
+
+### Initialize Egress
+
+Generate the private identity once on a new volume. Record the public fingerprint and verify it independently on Ingress. When restoring a volume, skip key generation.
+
+```sh
+export COMPOSE_FILE=packaging/docker/compose.egress.yaml
+docker compose run --rm --entrypoint pathchordctl egress keygen \
+  --identity-file /var/lib/pathchord/egress/identity.json
+docker compose up -d --wait
+docker compose exec egress pathchordctl --role egress status
+```
+
+The default publishes TCP on host loopback port 7443. Set PATHCHORD_EGRESS_BIND and PATHCHORD_EGRESS_PORT before startup for a reachable interface. Restrict access at the host firewall. Replace both enrollment values with the configured Ingress ID and independently verified fingerprint.
+
+```sh
+docker compose exec egress pathchordctl enroll add \
+  --ingress-id local-ingress --public-key INGRESS_FINGERPRINT
+unset COMPOSE_FILE
+```
+
+### Run an explicit Ingress proxy
+
+Both examples use direct fallback. To use an Egress, provide a complete resource directory through PATHCHORD_INGRESS_CONFIG, including a reachable address, verified fingerprint and routing rules. Generate the Ingress identity separately and enroll its fingerprint on Egress.
+
+```sh
+docker compose -f packaging/docker/compose.ingress.yaml up -d --wait
+docker compose -f packaging/docker/compose.ingress.yaml exec ingress pathchordctl status
+```
+
+Use HTTP or SOCKS5 TCP on 127.0.0.1 port 7890. If the bridge subnet conflicts with existing routes, adjust the subnet, gateway and allowedSources together. For SOCKS5 UDP stop the bridge profile and use compose.ingress-host.yaml on Linux. The relay returns a dynamic port. Publishing UDP 7890 alone cannot expose it.
+
+### Opt in to Linux transparent capture
+
+Review the [transparent profiles](../../packaging/docker/transparent/) before use.
+They default to direct forwarding. Choose one profile per Compose project.
+
+- `compose.tun.yaml` shares the Ingress network namespace with an application.
+  Replace the placeholder command and image together. Keep the application at
+  UID 10002. The example captures its non-local IPv4 traffic only. Local DNS
+  stubs and IPv6 can bypass that route. Ingress needs `/dev/net/tun` and both
+  the route setup helper and Ingress use root with only `NET_ADMIN`.
+  Stop the application before planned maintenance and recreate the whole
+  project after namespace loss. Traffic can go direct if the TUN disappears.
+- `compose.tproxy.yaml` uses host networking and root with `NET_ADMIN`.
+  `compose.redirect.yaml` handles TCP only and runs without added capabilities.
+  Replace the example client CIDR and DNS address. Arrange administrator-owned
+  packet delivery and upstream bypass on the gateway before directing clients
+  to it. Match the configured listener, mark and table for TPROXY.
+  Keep the gateway state volume for route journal recovery.
+
+### Preserve state across upgrades
+
+Keep the Compose project name stable. Stop the service, back up its read-only resources and complete named volume, including the identity, credentials and authorization database. Keep state private to UID/GID 10001. Avoid down -v on retained deployments. Set PATHCHORD_EGRESS_IMAGE or PATHCHORD_INGRESS_IMAGE to the replacement image and recreate the service. Check readiness, fingerprints and a new Session. For rollback stop the writer and restore the matching backup and previous image digest.
+
 ## Build the Android debug host
 
 Use JDK 21, the repository Rust toolchain and an Android SDK with command-line

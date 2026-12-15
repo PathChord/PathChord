@@ -1,0 +1,34 @@
+apiVersion: pathchord.io/v1
+kind: IngressService
+metadata:
+  name: local
+spec:
+  dataDir: /var/lib/pathchord/ingress
+  credentialsDir: /var/lib/pathchord/ingress/credentials
+  controlSocket: /run/pathchord/ingress.sock
+---
+apiVersion: pathchord.io/v1
+kind: Listener
+metadata:
+  name: local-mixed
+spec:
+  type: mixed
+  bind: 127.0.0.1:7890
+  protocols: [tcp, udp]
+  authentication: disabled
+---
+apiVersion: pathchord.io/v1
+kind: DNSPolicy
+metadata:
+  name: dns
+spec:
+  defaultRoute: local
+  local:
+    servers: [9.9.9.9:53]
+---
+apiVersion: pathchord.io/v1
+kind: FallbackPolicy
+metadata:
+  name: fallback
+spec:
+  action: direct

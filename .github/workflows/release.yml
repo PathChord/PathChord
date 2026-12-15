@@ -167,7 +167,7 @@ jobs:
           }
 
       - name: Assemble role packages
-        if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
+        if: github.event_name != 'workflow_dispatch' || !inputs.verify_only || endsWith(matrix.target, '-linux-musl')
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -188,16 +188,63 @@ jobs:
             fi
           done
 
+      - name: Record Docker input checksums
+        if: endsWith(matrix.target, '-linux-musl')
+        working-directory: dist
+        env:
+          TARGET: ${{ matrix.target }}
+        run: sha256sum pathchord-*.tar.gz > "SHA256SUMS-$TARGET"
+
       - name: Upload role packages
-        if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
+        if: github.event_name != 'workflow_dispatch' || !inputs.verify_only || endsWith(matrix.target, '-linux-musl')
         uses: actions/upload-artifact@v7
         with:
           name: pathchord-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/SHA256SUMS-*
           if-no-files-found: error
           retention-days: 14
+
+  container-check:
+    name: Docker profiles (${{ matrix.target }})
+    needs: [source, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: pathchord-${{ matrix.target }}
+          path: dist
+      - name: Verify images and exercise local role profiles
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          (cd dist && sha256sum -c "SHA256SUMS-$TARGET")
+          for role in egress ingress; do
+            archive="dist/pathchord-$role-$TARGET.tar.gz"
+            scripts/build-container.sh "$role" "$archive" "dist/SHA256SUMS-$TARGET"
+            python3 scripts/test-container-image.py "$role" "$archive" "pathchord-$role:local"
+          done
+          tar -C dist -xzf "dist/pathchord-ingress-$TARGET.tar.gz"
+          export PATHCHORD_BIN_DIR="$PWD/dist/pathchord-ingress-$TARGET"
+          scripts/test-container-egress-profile.sh
+          python3 scripts/test-container-egress.py
+          python3 scripts/test-container-ingress.py
+          python3 scripts/test-container-ingress-subscription.py
+          python3 scripts/test-container-ingress-paths.py
 
   package-debian:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
@@ -473,7 +520,7 @@ jobs:
   publish:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Publish release assets
-    needs: [build, package-debian, package-alpine, package-arch, package-freebsd, package-windows]
+    needs: [build, container-check, package-debian, package-alpine, package-arch, package-freebsd, package-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -490,7 +537,9 @@ jobs:
 
       - name: Generate SHA-256 checksums
         working-directory: dist
-        run: sha256sum pathchord-* > SHA256SUMS
+        run: |
+          rm -f SHA256SUMS-*-linux-musl
+          sha256sum pathchord-* > SHA256SUMS
 
       - name: Attach packages to published release
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')

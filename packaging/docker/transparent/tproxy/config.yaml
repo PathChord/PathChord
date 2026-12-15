@@ -1,0 +1,37 @@
+apiVersion: pathchord.io/v1
+kind: IngressService
+metadata:
+  name: local
+spec:
+  dataDir: /var/lib/pathchord/ingress
+  credentialsDir: /var/lib/pathchord/ingress/credentials
+  controlSocket: /run/pathchord/ingress.sock
+---
+apiVersion: pathchord.io/v1
+kind: Listener
+metadata:
+  name: linux-tproxy
+spec:
+  type: tproxy
+  platform: linux
+  protocols: [tcp, udp]
+  bind: 0.0.0.0:15001
+  allowedSources: [192.0.2.0/24]
+  mark: 17
+  routeTable: 47171
+---
+apiVersion: pathchord.io/v1
+kind: DNSPolicy
+metadata:
+  name: dns
+spec:
+  defaultRoute: local
+  local:
+    servers: [192.0.2.53:53]
+---
+apiVersion: pathchord.io/v1
+kind: FallbackPolicy
+metadata:
+  name: fallback
+spec:
+  action: direct

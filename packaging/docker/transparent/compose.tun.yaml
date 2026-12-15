@@ -1,0 +1,75 @@
+# Linux only. Recreate all three services together after namespace loss.
+services:
+  ingress:
+    image: ${PATHCHORD_INGRESS_IMAGE:-pathchord-ingress:local}
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        grep -qx 'CapEff:[[:space:]]*0*1000' /proc/self/status || {
+          echo 'Ingress requires exactly CAP_NET_ADMIN in this profile' >&2
+          exit 1
+        }
+        [ -c /dev/net/tun ] && [ -r /dev/net/tun ] && [ -w /dev/net/tun ] || {
+          echo 'Ingress requires /dev/net/tun with read/write access' >&2
+          exit 1
+        }
+        umask 077
+        chmod 0700 /var/lib/pathchord/ingress
+        exec pathchord-ingressd
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    devices: [/dev/net/tun:/dev/net/tun:rw]
+    tmpfs:
+      - /run/pathchord:mode=0700
+    volumes:
+      - ./tun:/etc/pathchord/ingress:ro
+      - type: volume
+        source: tun-state
+        target: /var/lib/pathchord/ingress
+        volume:
+          nocopy: true
+
+  # Only sends non-local IPv4 traffic from UID 10002 into the TUN.
+  # Ingress opens upstream sockets under a different UID to avoid recursion.
+  routes:
+    image: ${PATHCHORD_INGRESS_IMAGE:-pathchord-ingress:local}
+    network_mode: service:ingress
+    depends_on:
+      ingress:
+        condition: service_healthy
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      disable: true
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        ip -4 route replace default dev pctun0 table 47200
+        if [ -z "$$(ip -4 rule show priority 29000)" ]; then
+          ip -4 rule add priority 29000 uidrange 10002-10002 lookup 47200
+        fi
+        ip -4 route get 192.0.2.1 uid 10002 | grep -q 'dev pctun0 '
+
+  # Replace the idle application image and command together.
+  application:
+    image: ${PATHCHORD_APPLICATION_IMAGE:-alpine:3.24}
+    command: ["sleep", "infinity"]
+    user: "10002:10002"
+    network_mode: service:ingress
+    depends_on:
+      ingress:
+        condition: service_healthy
+      routes:
+        condition: service_completed_successfully
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  tun-state:

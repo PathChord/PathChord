@@ -8,6 +8,65 @@
 拥有独立进程。普通示例使用显式代理监听器，不需要流量拦截或 TUN 权限。Linux 透明代理和 TUN 示例
 单独提供，需要下面描述的平台权限和路由设置。
 
+## 在 Linux 上使用 Docker
+
+在仓库根目录使用 Docker Compose v2 或更高版本执行以下命令。将同一次构建的角色压缩包和可信的 SHA256SUMS 文件放入 dist/。arm64 主机请将 target 改为 aarch64-unknown-linux-musl。
+
+```sh
+target=x86_64-unknown-linux-musl
+for role in egress ingress; do
+  scripts/build-container.sh "$role" "dist/pathchord-$role-$target.tar.gz" dist/SHA256SUMS
+done
+```
+
+### 初始化 Egress
+
+仅在新卷中首次生成私有身份。记录公开指纹并在 Ingress 端独立核验。恢复已有卷时跳过密钥生成。
+
+```sh
+export COMPOSE_FILE=packaging/docker/compose.egress.yaml
+docker compose run --rm --entrypoint pathchordctl egress keygen \
+  --identity-file /var/lib/pathchord/egress/identity.json
+docker compose up -d --wait
+docker compose exec egress pathchordctl --role egress status
+```
+
+默认在宿主机回环地址发布 TCP 7443。需要远程连接时，在启动前通过 PATHCHORD_EGRESS_BIND 和 PATHCHORD_EGRESS_PORT 指定可达接口和端口，并在宿主机防火墙限制访问。将下面的登记参数替换为实际 Ingress ID 和独立核验的指纹。
+
+```sh
+docker compose exec egress pathchordctl enroll add \
+  --ingress-id local-ingress --public-key INGRESS_FINGERPRINT
+unset COMPOSE_FILE
+```
+
+### 运行 Ingress 显式代理
+
+两个示例都默认直连。使用 Egress 时，通过 PATHCHORD_INGRESS_CONFIG 指定完整资源目录，包含可达地址、已核验的指纹及路由规则。单独生成 Ingress 身份并将指纹登记到 Egress。
+
+```sh
+docker compose -f packaging/docker/compose.ingress.yaml up -d --wait
+docker compose -f packaging/docker/compose.ingress.yaml exec ingress pathchordctl status
+```
+
+使用 127.0.0.1 的 7890 端口接入 HTTP 或 SOCKS5 TCP。若桥接网段和现有路由冲突，请同时调整子网、网关和 allowedSources。使用 SOCKS5 UDP 时先停止桥接配置，再在 Linux 上使用 compose.ingress-host.yaml。中继返回动态端口，仅发布 UDP 7890 无法使其可达。
+
+### 按需启用 Linux 透明接入
+
+使用前请检查[透明接入配置](../../packaging/docker/transparent/)。这些示例默认直连，每个 Compose 项目选择一种模式。
+
+- `compose.tun.yaml` 让应用与 Ingress 共享网络命名空间。请一起替换占位应用的镜像和命令，
+  保持应用 UID 为 10002。示例仅接管该用户的非本地 IPv4 流量，本地 DNS 存根和 IPv6 可以绕过此路由。
+  Ingress 需要 `/dev/net/tun`，路由初始化服务和 Ingress 均以 root 运行且只保留 `NET_ADMIN`。
+  计划维护前先停应用，网络命名空间丢失后重建整个项目。TUN 消失时流量可能直连。
+- `compose.tproxy.yaml` 使用宿主机网络，以 root 运行且只保留 `NET_ADMIN`。
+  `compose.redirect.yaml` 仅处理 TCP，无需额外能力。请替换示例中的客户端网段和 DNS 地址。
+  接入客户端前由管理员在网关配置流量投递和上游绕行，TPROXY 的监听地址、标记和路由表须与配置一致。
+  保留网关状态卷以便根据路由日志恢复。
+
+### 升级时保留状态
+
+保持 Compose 项目名不变。停止服务，备份只读配置和完整命名卷，包括身份、凭据及授权数据库。私有状态归 UID/GID 10001 所有。需要保留数据时不要执行 down -v。通过 PATHCHORD_EGRESS_IMAGE 或 PATHCHORD_INGRESS_IMAGE 指定新镜像并重建服务。检查就绪状态、指纹和新 Session。回滚时先停止写入，再恢复配套备份和原镜像摘要。
+
 ## 构建 Android 调试宿主
 
 使用 JDK 21、仓库指定的 Rust 工具链和 Android SDK，将命令行工具和平台工具加入 PATH。
