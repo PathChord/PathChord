@@ -22,6 +22,15 @@ internal data class AppInfo(val id: String, val name: String)
 
 internal class ClientModel(private val app: Application) : AndroidViewModel(app) {
     private val store = ProfileStore(app)
+    private val networkStore = NetworkStore(app.noBackupFilesDir)
+    var settings by mutableStateOf<NetworkSettings?>(null)
+        private set
+    var networkDraft by mutableStateOf(NetworkPolicy())
+    var limitText by mutableStateOf("")
+    var usage by mutableStateOf<Usage?>(null)
+        private set
+    var networkNotice by mutableStateOf<Int?>(null)
+        private set
     var profiles by mutableStateOf<List<ProfileInfo>>(emptyList())
         private set
     var candidate by mutableStateOf<ProfileSelection?>(null)
@@ -48,6 +57,10 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
 
     init {
         action(R.string.load_failed) {
+            val networkSettings = withContext(Dispatchers.IO) { networkStore.read() }
+            settings = networkSettings
+            networkDraft = networkSettings.policy
+            limitText = networkDraft.limit?.toString().orEmpty()
             val (available, previous) = withContext(Dispatchers.IO) { store.profiles() to store.active() }
             profiles = available
             candidate = IngressVpnService.activeSelection ?: previous ?: ProfileSelection(ProfileStore.DEFAULT_ID)
@@ -60,7 +73,18 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
     // queue observations or treat the previously selected profile as live.
     suspend fun observe() {
         while (true) {
+            val wasLive = status == Status.ACTIVE
             status = IngressVpnService.status
+            networkNotice = IngressVpnService.networkNotice
+            if (wasLive && status != Status.ACTIVE) {
+                withContext(Dispatchers.IO) { runCatching { networkStore.read() }.getOrNull() }
+                    ?.let { settings = it }
+            }
+            usage = if (status == Status.ACTIVE) {
+                withContext(Dispatchers.IO) {
+                    runCatching { Usage.decode(NativeBridge.networkUsage()) }.getOrNull()
+                }
+            } else null
             active = IngressVpnService.activeSelection.takeIf { status == Status.ACTIVE }
             network = IngressVpnService.networkAvailable
             activationError = IngressVpnService.lastError != null
@@ -92,6 +116,23 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
                 busy = false
             }
         }
+    }
+
+    fun setNetworkPolicy(policy: NetworkPolicy) = action(R.string.policy_failed) {
+        policy.validate()
+        val result = withContext(Dispatchers.IO) { networkStore.update(policy) }
+        settings = result
+        networkDraft = policy
+        limitText = policy.limit?.toString().orEmpty()
+        IngressVpnService.applyNetworkSettings(result)
+        message = R.string.policy_applied
+    }
+
+    fun resetUsage() = action(R.string.policy_failed) {
+        val result = withContext(Dispatchers.IO) { networkStore.reset() }
+        settings = result
+        IngressVpnService.applyNetworkSettings(result)
+        message = R.string.usage_reset
     }
 
     fun importProfile(uri: Uri) = action(R.string.import_failed) {

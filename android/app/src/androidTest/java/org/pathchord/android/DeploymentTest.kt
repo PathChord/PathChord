@@ -61,6 +61,7 @@ class DeploymentTest {
         assertNull(VpnService.prepare(app))
         ActivityScenario.launch(MainActivity::class.java).use {
             val selection = ProfileSelection(profile.id, CaptureMode.ALLOW, setOf("com.android.shell"))
+            File(app.cacheDir, "network-report").delete()
             val report = File(app.cacheDir, "deployment-report")
             val stop = File(app.cacheDir, "deployment-stop")
             stop.delete()
@@ -71,6 +72,7 @@ class DeploymentTest {
                 val deadline = SystemClock.elapsedRealtime() + 180_000
                 while (!stop.exists() && SystemClock.elapsedRealtime() < deadline) {
                     assertTrue(NativeBridge.running())
+                    publishNetworkReport(app.cacheDir)
                     val raw = NativeBridge.manage("""{"op":"snapshot"}""")
                     val data = JSONObject(raw)
                     if (data.optBoolean("ok")) {
@@ -108,7 +110,17 @@ class DeploymentTest {
             try {
                 IngressVpnService.start(app, selection)
                 await { IngressVpnService.activeSelection == selection }
+                val service = checkNotNull(IngressVpnService.owner)
+                var nextSample = 0L
                 await(150_000) {
+                    if (IngressVpnService.status == IngressVpnService.Status.ACTIVE) {
+                        assertSame(service, IngressVpnService.owner)
+                        assertTrue(NativeBridge.running())
+                        if (SystemClock.elapsedRealtime() >= nextSample) {
+                            publishNetworkReport(app.cacheDir)
+                            nextSample = SystemClock.elapsedRealtime() + 500
+                        }
+                    }
                     marker.writeText("${IngressVpnService.status} ${IngressVpnService.networkAvailable}")
                     done.exists()
                 }

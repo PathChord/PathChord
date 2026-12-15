@@ -15,6 +15,8 @@ internal object NativeBridge {
     external fun validateProfile(yaml: ByteArray): Boolean
     external fun requiresIdentity(yaml: ByteArray): Boolean
     external fun manage(request: String): String
+    external fun networkChanged(plan: String): Boolean
+    external fun networkUsage(): String
 
     // The descriptor is borrowed for this call only. Rust owns its duplicate.
     external fun start(root: String, fd: Int, service: Any, roots: Array<ByteArray>, yaml: ByteArray, identity: ByteArray): Boolean

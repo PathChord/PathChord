@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import org.pathchord.android.IngressVpnService.Status
 
 private enum class Page(val title: Int) {
-    OVERVIEW(R.string.overview), PROFILES(R.string.profiles), NODES(R.string.nodes), APPS(R.string.apps)
+    OVERVIEW(R.string.overview), PROFILES(R.string.profiles), NODES(R.string.nodes), APPS(R.string.apps), DATA(R.string.data_tab)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -93,6 +93,7 @@ internal fun ClientScreen(
                     Page.PROFILES -> Profiles(model, onImport, onStart)
                     Page.NODES -> Nodes(model)
                     Page.APPS -> Apps(model, onStart)
+                    Page.DATA -> DataScreen(model)
                 }
             }
         }
@@ -166,6 +167,7 @@ private fun Overview(model: ClientModel, onStart: (ProfileSelection) -> Unit, on
         }
         if (sample != null && live) {
             item {
+                Heading(stringResource(R.string.payload_bytes))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     listOf(R.string.sent to sample.sent, R.string.received to sample.received).forEach { (label, size) ->
                         Column {

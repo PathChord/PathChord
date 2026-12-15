@@ -26,3 +26,4 @@ run_case allow 'VpnSmokeTest#lifecycle'
 run_case allow ProfileStoreTest
 run_case allow ClientUiTest
 run_case allow DeploymentTest
+run_case allow NetworkHostTest

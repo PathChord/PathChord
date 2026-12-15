@@ -3,6 +3,7 @@
 
 mod device;
 mod management;
+mod network;
 mod profile;
 
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -12,9 +13,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use jni::{
-    Env, JValue, NativeMethod,
+    Env, NativeMethod,
     errors::Result,
-    jni_str, native_method,
+    native_method,
     objects::{JByteArray, JObject, JObjectArray, JString},
     sys::jint,
 };
@@ -115,32 +116,27 @@ fn start(
     };
     let profile = AndroidProfile { yaml, identity };
     let (management, control) = embedded_management();
-    let vm = env.get_java_vm()?;
-    let service = env.new_global_ref(service)?;
+    let network = network::AndroidNetwork::new(env, service)?;
+    let plan = network.plan(env)?;
     let mut certificates = Vec::new();
     for index in 0..roots.len(env)? {
         let bytes = roots.get_element(env, index)?;
         certificates.push(env.convert_byte_array(bytes)?);
     }
-    let protect = move |socket| {
-        vm.attach_current_thread(|env| -> Result<bool> {
-            env.call_method(
-                &service,
-                jni_str!("protect"),
-                jni::jni_sig!("(I)Z"),
-                &[JValue::Int(socket)],
-            )?
-            .z()
-        })
-        .unwrap_or(false)
-    };
     let (stop, stopped) = oneshot::channel();
     let (started, status) = mpsc::sync_channel(1);
     let worker = std::thread::Builder::new()
         .name("pathchord-vpn".into())
         .spawn(move || {
-            let Ok(_guard) = pathchord_transit::outbound::install_protector(protect, certificates)
+            let Ok(_network) = pathchord_transit::outbound::install_network(network.clone(), &plan)
             else {
+                return;
+            };
+            // The network host protects and binds the same borrowed descriptor.
+            let Ok(_guard) = pathchord_transit::outbound::install_protector(
+                move |fd| network.protect(fd),
+                certificates,
+            ) else {
                 return;
             };
             let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()

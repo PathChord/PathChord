@@ -9,15 +9,12 @@ import android.content.IntentFilter
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
-import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
-import android.os.Build
 import android.net.VpnService
 import android.os.Handler
 import android.os.Looper
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Ignore out-of-order losses after Android has already selected a successor. */
 internal class DefaultNetwork<T : Any>(initial: T?) {
@@ -59,6 +56,23 @@ class IngressVpnService : VpnService() {
         @Volatile internal var lastError: String? = null
             private set
 
+        @Volatile internal var networkNotice: Int? = null
+            private set
+
+        // Call on the main thread after storing the device-local choice.
+        internal fun applyNetworkSettings(settings: NetworkSettings) {
+            owner?.let { service ->
+                if (service.watching && !service.closing) {
+                    try {
+                        service.networks.apply(settings)
+                    } catch (_: Exception) {
+                        service.close(Status.FAILED)
+                        throw IllegalStateException("Network policy unavailable")
+                    }
+                }
+            }
+        }
+
         internal fun start(context: Context, selection: ProfileSelection) {
             selection.validate()
             context.startForegroundService(Intent(context, IngressVpnService::class.java)
@@ -78,9 +92,17 @@ class IngressVpnService : VpnService() {
     private val main = Handler(Looper.getMainLooper())
     private val store by lazy { ProfileStore(this) }
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
-    private lateinit var networks: DefaultNetwork<Network>
+    private val costs by lazy { NetworkStore(noBackupFilesDir) }
+    private val networks: PhysicalNetworks by lazy {
+        PhysicalNetworks(connectivity, main) { plan, unavailable ->
+            networkAvailable = plan.primary != null
+            networkNotice = if (unavailable) R.string.radio_unavailable else null
+            if (status == Status.ACTIVE) setUnderlyingNetworks(networks.underlying())
+            notifyPolicy()
+        }
+    }
+    private val notifying = AtomicBoolean()
     private var watching = false
-    private var pendingNetwork = false
     private var pendingSelection: ProfileSelection? = null
     private var monitoring = false
     @Volatile private var closing = false
@@ -95,27 +117,32 @@ class IngressVpnService : VpnService() {
         }
     }
 
-    private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onLost(network: Network) {
-            if (closing || owner !== this@IngressVpnService) return
-            networks.lost(network)
-            networkAvailable = networks.current != null
-        }
-
-        override fun onAvailable(network: Network) {
-            if (closing || owner !== this@IngressVpnService || !networks.available(network)) return
-            networkAvailable = true
-            val generation = networks.generation
-            main.postDelayed({
-                if (!closing && owner === this@IngressVpnService && networks.generation == generation) {
-                    // New sockets must use the new default. Drain the old runtime
-                    // before starting a new Session, even after a brief outage.
-                    if (status == Status.STARTING) pendingNetwork = true
-                    else activeSelection?.let { activate(it, reconnect = true) }
-                }
-            }, 500)
+    // Never enter Rust inside a network callback on the main thread. One
+    // pending notification reads the latest immutable state, even during startup.
+    private fun notifyPolicy() {
+        if (!notifying.compareAndSet(false, true)) return
+        worker.execute {
+            notifying.set(false)
+            if (closing || owner !== this || !NativeBridge.running()) return@execute
+            val ok = runCatching { NativeBridge.networkChanged(networks.encode()) }.getOrDefault(false)
+            if (!ok) main.post { if (owner === this) close(Status.FAILED) }
         }
     }
+
+    // Called by JNI on worker threads. These methods must keep their exact names.
+    fun networkPlan(): String {
+        val current = costs.read()
+        return networks.encode(current)
+    }
+
+    fun bindPhysical(fd: Int, generation: Long): Boolean =
+        !closing && owner === this && networks.bindPhysical(fd, generation)
+
+    fun resolveOnNetwork(host: String, generation: Long): String =
+        if (closing || owner !== this) "" else networks.resolveOnNetwork(host, generation)
+
+    fun persistMetered(epoch: Long, bytes: Long): Boolean = costs.persist(epoch, bytes, settle = false)
+    fun settleMetered(epoch: Long, bytes: Long): Boolean = costs.persist(epoch, bytes, settle = true)
 
     override fun onCreate() {
         super.onCreate()
@@ -125,8 +152,8 @@ class IngressVpnService : VpnService() {
             addDataScheme("package")
         })
         lastError = null
-        networks = DefaultNetwork(connectivity.activeNetwork)
-        networkAvailable = networks.current != null
+        networkAvailable = false
+        networkNotice = null
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -140,20 +167,6 @@ class IngressVpnService : VpnService() {
                         val selection = intent.getStringExtra("profile")?.let {
                             ProfileSelection(it, CaptureMode.valueOf(requireNotNull(intent.getStringExtra("mode"))),
                                 intent.getStringArrayExtra("packages").orEmpty().toSet())
-                        }
-                        if (!watching) {
-                            // The default callback can follow our own VPN and miss
-                            // physical handoffs. Ask Android for one non-VPN network.
-                            val request = NetworkRequest.Builder()
-                                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                                .build()
-                            if (Build.VERSION.SDK_INT >= 31) {
-                                connectivity.registerBestMatchingNetworkCallback(request, callback, main)
-                            } else {
-                                connectivity.requestNetwork(request, callback, main)
-                            }
-                            watching = true
                         }
                         if (status == Status.STARTING) {
                             if (selection != null) pendingSelection = selection
@@ -170,10 +183,30 @@ class IngressVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private fun activate(requested: ProfileSelection?, reconnect: Boolean = false) {
+    private fun activate(requested: ProfileSelection?) {
         if (closing || owner !== this || status == Status.STARTING) return
         status = Status.STARTING
         startForeground(NOTIFICATION, notification(getString(R.string.starting)))
+        if (watching) {
+            activatePrepared(requested)
+        } else {
+            worker.execute {
+                val settings = runCatching { costs.read() }.getOrNull()
+                main.post {
+                    if (closing || owner !== this) return@post
+                    try {
+                        watching = true
+                        networks.apply(checkNotNull(settings))
+                        activatePrepared(requested)
+                    } catch (_: Exception) {
+                        close(Status.FAILED)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun activatePrepared(requested: ProfileSelection?) {
         worker.execute {
             var live = activeSelection
             val ok = runCatching {
@@ -182,7 +215,7 @@ class IngressVpnService : VpnService() {
                 candidate.validate()
                 require(packageName !in candidate.packages)
                 candidate.packages.forEach { packageManager.getApplicationInfo(it, 0) }
-                if (!reconnect && candidate == live && NativeBridge.running()) true
+                if (candidate == live && NativeBridge.running()) true
                 else store.activate(candidate, { next ->
                     startIngress(next).also { if (it) live = next }
                 }, {
@@ -194,23 +227,18 @@ class IngressVpnService : VpnService() {
             main.post {
                 if (closing || owner !== this) return@post
                 if (!ok) lastError = "activation_failed"
-                else if (!reconnect) lastError = null
+                else lastError = null
                 activeSelection = result
                 if (result == null) {
                     close(Status.FAILED)
                 } else {
                     status = Status.ACTIVE
+                    setUnderlyingNetworks(networks.underlying())
                     startForeground(NOTIFICATION, notification(getString(R.string.active)))
                     if (!monitoring) monitor()
                     val next = pendingSelection
                     pendingSelection = null
-                    if (next != null) {
-                        pendingNetwork = false
-                        activate(next)
-                    } else if (pendingNetwork) {
-                        pendingNetwork = false
-                        if (networkAvailable) activate(result, reconnect = true)
-                    }
+                    if (next != null) activate(next)
                 }
             }
         }
@@ -227,6 +255,7 @@ class IngressVpnService : VpnService() {
             val builder = Builder()
                 .setSession("PathChord")
                 .setBlocking(false)
+                .setUnderlyingNetworks(networks.underlying())
                 .setMtu(1500)
                 .addAddress("198.18.0.1", 30)
                 .addAddress("fd00:7063::1", 126)
@@ -281,7 +310,7 @@ class IngressVpnService : VpnService() {
     private fun close(result: Status) {
         if (closing || owner !== this) return
         closing = true
-        if (watching) connectivity.unregisterNetworkCallback(callback)
+        if (watching) networks.stop()
         status = Status.STOPPING
         activeSelection = null
         networkAvailable = false
