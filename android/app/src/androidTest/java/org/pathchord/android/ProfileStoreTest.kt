@@ -37,6 +37,31 @@ class ProfileStoreTest {
         }
     }
 
+    @Test fun guidedPairingPreservesIdentityPinsAndActiveSelection() {
+        val id = store.pairingId()
+        assertTrue(id.matches(Regex("android-[0-9a-f]{32}")))
+        assertEquals(id, ProfileStore(app, scope).pairingId())
+        val key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+        val request = """{"kind":"request","v":1,"ingressId":"$id","publicKey":"$key"}"""
+        assertArrayEquals(request.toByteArray(), readQr(requestQr(request)))
+        rejected { ConnectionCard.parse(request.toByteArray()) }
+        val card = ConnectionCard.manual("exit", key, "::1", "7443")
+        assertEquals(listOf("[::1]:7443"), card.endpoints)
+        assertEquals(card, store.readCard(card.json.byteInputStream()))
+        assertEquals(card, ConnectionCard.parse(readQr(requestQr(card.json))))
+        rejected { store.readCard(" ".repeat(16385).byteInputStream()) }
+        assertTrue(store.activate(builtin, { true }))
+        val saved = store.importCard(card)
+        val yaml = store.read(saved.id)
+        assertTrue(yaml.decodeToString().contains(id))
+        assertTrue(NativeBridge.requiresIdentity(yaml))
+        val changed = ConnectionCard.manual("exit", key.replace("AQEBA", "BQEBA"), "::1", "7443")
+        assertThrows(PinConflict::class.java) { store.importCard(changed) }
+        assertEquals(2, store.profiles().size)
+        assertEquals(builtin, store.active())
+        assertArrayEquals(yaml, store.read(saved.id))
+    }
+
     @Test fun routeRulesArePrivateValidatedAndIsolatedPerProfile() {
         val second = store.importProfile("Separate", example)
         val rule = DeviceRule(ports = listOf(443), networks = listOf("192.0.2.0/24"),

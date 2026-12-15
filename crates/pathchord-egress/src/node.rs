@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use pathchord_core::{
     AdmissionReason, CAPABILITY_SESSION_SUSPEND, CapacityState, ErrorClass, PathReady,
     ProtocolLimits, SessionId, SessionState, TargetEndpoint,
@@ -381,17 +382,34 @@ where
     /// Return live Path and Session counts by enrolled Ingress identity.
     pub fn authorization_activity(
         &self,
-    ) -> Result<std::collections::BTreeMap<String, (usize, usize)>, EgressNodeError> {
+    ) -> Result<BTreeMap<String, (usize, usize)>, EgressNodeError> {
+        Ok(self.authorization_activity_snapshot()?.totals)
+    }
+
+    pub fn authorization_activity_snapshot(
+        &self,
+    ) -> Result<AuthorizationActivity, EgressNodeError> {
         let runtime = self
             .runtime
             .lock()
             .map_err(|_| EgressNodeError::RuntimeStateLock)?;
-        let mut activity = std::collections::BTreeMap::<String, (usize, usize)>::new();
+        let mut activity = AuthorizationActivity::default();
         for ((ingress_id, _), session) in &runtime.sessions {
             if let Some(controller) = &session.controller {
                 let snapshot = controller.snapshot();
                 if !snapshot.closed {
-                    let entry = activity.entry(ingress_id.clone()).or_default();
+                    // Joined Paths must use the bootstrap identity, even when two
+                    // fingerprints are authorized for the same logical device.
+                    let key = URL_SAFE_NO_PAD.encode(session.ingress_public_key);
+                    let counts = activity
+                        .by_fingerprint
+                        .entry(ingress_id.clone())
+                        .or_default()
+                        .entry(key)
+                        .or_default();
+                    counts.0 += snapshot.ready_paths;
+                    counts.1 += 1;
+                    let entry = activity.totals.entry(ingress_id.clone()).or_default();
                     entry.0 += snapshot.ready_paths;
                     entry.1 += 1;
                 }
@@ -849,6 +867,7 @@ where
                     runtime.sessions.insert(
                         key,
                         SessionRegistration {
+                            ingress_public_key,
                             owner_token: token,
                             controller: None,
                         },
@@ -1046,7 +1065,15 @@ struct CleanupBarrier {
     targets: Vec<Arc<AtomicU64>>,
 }
 
+/// Counts are (ready Paths, live Sessions) from one locked runtime observation.
+#[derive(Default)]
+pub struct AuthorizationActivity {
+    pub totals: BTreeMap<String, (usize, usize)>,
+    pub by_fingerprint: BTreeMap<String, BTreeMap<String, (usize, usize)>>,
+}
+
 struct SessionRegistration {
+    ingress_public_key: [u8; 32],
     owner_token: u64,
     controller: Option<EgressSessionController>,
 }
@@ -2885,6 +2912,7 @@ mod tests {
         runtime.lock().unwrap().sessions.insert(
             (ingress_id.clone(), session_id),
             SessionRegistration {
+                ingress_public_key: [0; 32],
                 owner_token: 1,
                 controller: None,
             },
@@ -3537,6 +3565,11 @@ mod tests {
         exercise_authorization_cleanup(false, false, AuthorizationMutation::Revoke).await;
     }
 
+    #[tokio::test]
+    async fn cancel_staged_identity_retires_its_tickets_and_pending_join_only() {
+        exercise_authorization_cleanup(false, true, AuthorizationMutation::CancelKey).await;
+    }
+
     async fn exercise_authorization_cleanup(
         with_udp: bool,
         duplicate_join: bool,
@@ -3545,7 +3578,9 @@ mod tests {
         use pathchord_path::diagnostics::{DiagnosticDetail, DiagnosticOutcome, DiagnosticReason};
         let expected_reason = match mutation {
             AuthorizationMutation::Disable => DiagnosticReason::AuthorizationDisabled,
-            AuthorizationMutation::Revoke => DiagnosticReason::AuthorizationRevoked,
+            AuthorizationMutation::Revoke | AuthorizationMutation::CancelKey => {
+                DiagnosticReason::AuthorizationRevoked
+            }
             _ => unreachable!(),
         };
         let ingress_key = test_identity();
@@ -3559,7 +3594,24 @@ mod tests {
             )
             .expect("authorization store"),
         );
-        enroll(&store, &ingress_key);
+        let retained_key = test_identity();
+        let cancelling = mutation == AuthorizationMutation::CancelKey;
+        if cancelling {
+            enroll(&store, &retained_key);
+            store
+                .mutate(AuthorizationMutationRequest {
+                    actor_id: "test-admin".into(),
+                    request_id: "stage".into(),
+                    expected_generation: 1,
+                    ingress_id: IngressId::new("runtime-ingress"),
+                    mutation: AuthorizationMutation::StageKey {
+                        public_key: ingress_key.fingerprint().unwrap(),
+                    },
+                })
+                .unwrap();
+        } else {
+            enroll(&store, &ingress_key);
+        }
         let connector = EchoConnector::default();
         let node = Arc::new(
             EgressNode::bind(
@@ -3669,11 +3721,31 @@ mod tests {
                     .is_some()
             );
         }
+        let retained = if cancelling {
+            let retained = dial_ingress(&node, &retained_key, &egress_key, 9, 9)
+                .await
+                .unwrap()
+                .start();
+            let counts = node.authorization_activity_snapshot().unwrap();
+            let by_key = &counts.by_fingerprint["runtime-ingress"];
+            assert_eq!(
+                by_key[&URL_SAFE_NO_PAD.encode(retained_key.fingerprint().unwrap())],
+                (1, 1)
+            );
+            assert_eq!(
+                by_key[&URL_SAFE_NO_PAD.encode(ingress_key.fingerprint().unwrap())],
+                (2, 1)
+            );
+            assert_eq!(counts.totals["runtime-ingress"], (3, 2));
+            Some(retained)
+        } else {
+            None
+        };
         let receipt = store
             .mutate(AuthorizationMutationRequest {
                 actor_id: "test-admin".to_owned(),
-                request_id: "disable-1".to_owned(),
-                expected_generation: 1,
+                request_id: "withdraw-1".to_owned(),
+                expected_generation: if cancelling { 2 } else { 1 },
                 ingress_id: IngressId::new("runtime-ingress"),
                 mutation,
             })
@@ -3714,6 +3786,17 @@ mod tests {
                 .await
                 .is_err()
         );
+        if cancelling {
+            assert!(!node.tickets.can_recover(SessionId::new(5)));
+            let counts = node.authorization_activity_snapshot().unwrap();
+            assert_eq!(counts.totals["runtime-ingress"], (1, 1));
+            assert_eq!(
+                counts.by_fingerprint["runtime-ingress"]
+                    [&URL_SAFE_NO_PAD.encode(retained_key.fingerprint().unwrap())],
+                (1, 1)
+            );
+        }
+        drop(retained);
         drop(stream);
         drop(ingress);
         shutdown.send(()).expect("node shutdown");

@@ -21,7 +21,8 @@ pub use authorization_store::{
 };
 pub use control::AuthorizationControlDispatcher;
 pub use node::{
-    EgressNode, EgressNodeConfig, EgressNodeError, EgressNodeSnapshot, EgressResourceSnapshot,
+    AuthorizationActivity, EgressNode, EgressNodeConfig, EgressNodeError, EgressNodeSnapshot,
+    EgressResourceSnapshot,
 };
 
 /// Default bound for target connection establishment when callers do not

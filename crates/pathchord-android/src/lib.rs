@@ -4,6 +4,7 @@
 mod device;
 mod management;
 mod network;
+mod pairing;
 mod profile;
 mod routes;
 

@@ -1,5 +1,6 @@
 const state = {
   generation: 0,
+  sequence: 0,
   listeners: [],
   events: [],
   lastEventId: sessionStorage.getItem("pathchord-last-event-id") || "",
@@ -28,7 +29,7 @@ function showNotice(message, type = "") {
   showNotice.timer = setTimeout(() => { notice.hidden = true; }, 5000);
 }
 
-async function api(path, options = {}) {
+async function api(path, options = {}, includeEnvelope = false) {
   const headers = {
     Accept: "application/json",
     ...authHeaders(),
@@ -37,18 +38,18 @@ async function api(path, options = {}) {
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
     headers["X-Request-ID"] = requestId();
-    headers["X-PathChord-Generation"] = String(state.generation);
+    headers["X-PathChord-Generation"] ??= String(state.generation);
   }
   const response = await fetch(path, { ...options, headers });
   let envelope;
   try { envelope = await response.json(); } catch { throw new Error(`HTTP ${response.status}`); }
   if (!response.ok || envelope.ok === false) {
     const error = envelope.error || {};
-    throw Object.assign(new Error(error.message || error.code || `HTTP ${response.status}`), { status: response.status });
+    throw Object.assign(new Error(error.message || error.code || `HTTP ${response.status}`), { status: response.status, reason: error.details?.reason });
   }
   const applied = envelope.result?.applied_generation?.value;
   if (Number.isInteger(applied)) state.generation = applied;
-  return envelope.result ?? envelope;
+  return includeEnvelope ? envelope : (envelope.result ?? envelope);
 }
 
 function text(value, fallback = "-") {
@@ -257,17 +258,34 @@ function renderEvents() {
 }
 
 async function refreshAll(silent = false) {
+  const sequence = ++state.sequence;
   try {
-    const [status, nodes, sessions, connections, listeners, subscriptions, metrics, proxy] = await Promise.all([
-      api("/api/v1/status"), api("/api/v1/nodes"), api("/api/v1/sessions"),
+    const status = await api("/api/v1/status");
+    if (sequence !== state.sequence) return;
+    const egress = Number.isSafeInteger(status.authorization_generation);
+    showGatewayRole(egress);
+    if (egress) {
+      await refreshDevices(status, sequence);
+      return;
+    }
+    const [nodes, sessions, connections, listeners, subscriptions, metrics, proxy] = await Promise.all([
+      api("/api/v1/nodes"), api("/api/v1/sessions"),
       api("/api/v1/connections"), api("/api/v1/listeners"), api("/api/v1/subscriptions"),
       api("/api/v1/metrics/snapshot"), api("/api/v1/system-proxy"),
     ]);
+    if (sequence !== state.sequence) return;
     renderStatus(status); renderNodes(nodes); renderSessions(sessions); renderConnections(connections);
     renderListeners(listeners); renderSubscriptions(subscriptions); renderProxy(proxy);
     if (metrics.captured_at_ms) $("snapshot-time").textContent += `; captured ${new Date(metrics.captured_at_ms).toLocaleTimeString()}`;
     if (!silent) showNotice("Snapshot refreshed", "success");
-  } catch (error) { showNotice(error.message, "error"); }
+  } catch (error) {
+    if (sequence !== state.sequence) return;
+    if (devices || !document.querySelector('[data-view="devices"]').hidden) {
+      resetDevices();
+      $("device-summary").textContent = error.message;
+    }
+    showNotice(error.message, "error");
+  }
 }
 
 function scheduleRefresh() {
@@ -764,6 +782,7 @@ tokenInput.addEventListener("change", () => {
     tokenInput.value = sessionStorage.getItem("pathchord-token") || "";
     return;
   }
+  resetDevices();
   routing = {};
   $("rules-source").value = "";
   $("egress-rules").replaceChildren();
@@ -826,6 +845,7 @@ async function connectEvents() {
   }
 }
 
+bindDevices();
 renderEvents();
 refreshAll(true);
 connectEvents();

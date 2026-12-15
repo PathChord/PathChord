@@ -13,6 +13,7 @@ use thiserror::Error;
 mod compiled;
 mod config;
 pub mod geodata;
+pub mod pairing;
 mod resource;
 mod service_config;
 mod transit_options;

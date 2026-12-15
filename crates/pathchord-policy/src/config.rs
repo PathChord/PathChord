@@ -31,7 +31,7 @@ const MAX_MAP_ENTRIES: usize = 256;
 const MAX_MAP_KEY_BYTES: usize = 64;
 const MAX_MAP_VALUE_BYTES: usize = 256;
 const MAX_WEIGHT: u32 = 1_000_000;
-const MAX_EGRESS_ENDPOINTS: usize = 32;
+pub(super) const MAX_EGRESS_ENDPOINTS: usize = 32;
 /// Internal marker for a rule without an explicit trafficPolicyRef. Its name
 /// cannot be authored as a Kubernetes-style resource name.
 pub(crate) const IMPLICIT_SINGLE_TRANSIT_POLICY: &str = "__pathchord_implicit_single_transit";
@@ -2107,7 +2107,7 @@ fn invalid_spec(resource: &str, name: &str, reason: impl Into<String>) -> Config
     }
 }
 
-fn validate_host(field: &str, host: &str) -> Result<(), String> {
+pub(super) fn validate_host(field: &str, host: &str) -> Result<(), String> {
     if host.is_empty() || host.len() > 255 || contains_control(host) {
         return Err(format!(
             "{field} must be a non-empty hostname or IP literal"
@@ -2131,7 +2131,7 @@ fn validate_host(field: &str, host: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_public_key(field: &str, key: &str) -> Result<(), String> {
+pub(super) fn validate_public_key(field: &str, key: &str) -> Result<(), String> {
     if key.len() != 43
         || base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(key)
@@ -2271,7 +2271,7 @@ fn normalize_egress_endpoints(
     Ok(normalized)
 }
 
-fn normalize_endpoint_host(host: &str) -> String {
+pub(super) fn normalize_endpoint_host(host: &str) -> String {
     if let Ok(address) = host.parse::<IpAddr>() {
         address.to_string()
     } else {

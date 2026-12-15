@@ -1,0 +1,36 @@
+<resources>
+    <string name="pair_generate">生成身份并登记 Egress</string>
+    <string name="pair_title">登记 Egress</string>
+    <string name="pair_verify">核验 Egress</string>
+    <string name="pair_scope">将创建独立配置。启动后，接管的流量经该 Egress 转发，DNS 使用本地解析，失败时不回退到直连。应用前不会改变当前 VPN。</string>
+    <string name="pair_independent">我已通过独立可信渠道核验 Egress ID 和完整指纹。</string>
+    <string name="pair_save">保存配置</string>
+    <string name="pair_camera_failed">无法打开或拍摄，请尝试文件导入或手动填写。</string>
+    <string name="pair_share">请向 Egress 管理员展示登记请求或发送请求文件。请管理员通过独立渠道核验设备 ID 和指纹后再批准。</string>
+    <string name="pair_request">设备登记请求二维码</string>
+    <string name="pair_export">保存请求文件</string>
+    <string name="pair_import">添加连接配置</string>
+    <string name="pair_scan">拍摄二维码</string>
+    <string name="pair_image">从图片识别二维码</string>
+    <string name="pair_file">导入连接配置文件</string>
+    <string name="pair_manual">手动填写</string>
+    <string name="pair_id">Egress ID</string>
+    <string name="pair_key">Egress 指纹</string>
+    <string name="pair_host">域名或 IP 地址</string>
+    <string name="pair_port">端口</string>
+    <string name="pair_invalid">无法读取此连接配置，请检查二维码或手动填写。</string>
+    <string name="pair_conflict">该 Egress 指纹与已有配置冲突，未做更改。</string>
+    <string name="pair_saved">配置已保存，请启动 VPN 检查连接。登记状态尚未确认。</string>
+    <string name="pair_exported">公开登记请求已保存</string>
+    <string name="pair_export_failed">请求文件保存失败</string>
+    <string name="pair_exchange_error">未收到有效回复，重试前请向管理员确认。</string>
+    <string name="pair_exchange_origin">提交前请独立核验邀请服务器 %1$s</string>
+    <string name="pair_exchange_intro">将设备 ID 和指纹发送给管理员审批。</string>
+    <string name="pair_pending">等待批准。退出核验将丢失私密回执，请在以下时间前刷新。</string>
+    <string name="pair_approved">已批准，请保存配置并启动 VPN 检查连接。</string>
+    <string name="pair_expired">邀请已过期。</string>
+    <string name="pair_rejected">管理员已拒绝请求。</string>
+    <string name="pair_cancelled">邀请已取消。</string>
+    <string name="pair_submit">提交请求</string>
+    <string name="pair_refresh">刷新审批状态</string>
+</resources>

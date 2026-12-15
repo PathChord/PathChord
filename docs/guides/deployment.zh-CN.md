@@ -471,6 +471,58 @@ Shadowsocks Transit 时，只改变传输，端到端 TLS 和显式登记契约�
 经由 Egress 的 UDP flow 要求 Egress 具有 UDP 能力，并具有 TCP Transit Path；普通第三方 UDP
 路由还要求所选节点自身支持原生 UDP。
 
+### 用文件或终端二维码登记
+
+在 Ingress 上用已有私有身份和实际的 Ingress ID 生成公开登记请求。
+以下示例沿用上文身份和本机控制端点。每次文件导出都需要新路径。
+
+```sh
+pathchordctl identity request --ingress-id local-ingress --identity-file ingress.key.json --file request.json
+pathchordctl identity request --ingress-id local-ingress --identity-file ingress.key.json --qr
+```
+
+仅把 `request.json` 传给 Egress 管理员。核对终端显示的目标 Egress、设备 ID
+和完整指纹，独立核验后在交互式终端确认。将示例域名和端口换成客户端可达的
+地址。可重复指定 `--endpoint`，IPv6 使用 `[地址]:端口`。
+
+```sh
+pathchordctl --socket /tmp/pathchord-egress.sock enroll add --request-file request.json
+pathchordctl --socket /tmp/pathchord-egress.sock enroll export --endpoint exit.example.org:7443 --qr
+pathchordctl --socket /tmp/pathchord-egress.sock enroll export --endpoint exit.example.org:7443 --file connection.json
+```
+
+默认二维码使用 Unicode 方块。终端不支持时加 `--ascii`，深色背景加
+`--invert`。保持等宽字体，避免折行。窗口太小时放大终端或改用文件。
+可先导出连接卡再登记。扫码不会批准设备。连接卡不包含私钥。
+
+Android 的配置页可以显示设备请求、读取二维码图片或导入连接卡。
+独立核对服务器指纹与地址，确认新配置的路由范围后保存，另行启动 VPN。
+已保存配置或已登记设备不代表已经连通。使用上文状态命令验证。
+
+轮换时先执行下文的预置操作。通过 `describe enrollment local-ingress`
+检查待提升指纹对应的活跃 Session。新身份未连接时，强制提升会中断旧连接。
+如需放弃轮换，执行以下命令，它也会关闭待提升身份的连接。
+
+```sh
+pathchordctl --socket /tmp/pathchord-egress.sock enroll cancel-key --ingress-id local-ingress
+```
+
+### 可选的远程邀请
+
+在 EgressService 的 `spec.web` 中配置 `bind`、`tokenFile`、`protectedTransport: true`
+和 `pairingExchangeUrl`（例如 `https://pair.example.org`）。令牌至少 32 字节。
+先配置可信 HTTPS 反向代理，保护传输的声明本身不会启用 TLS。仅对外发布
+`POST /api/v1/pairing/submit` 与 `POST /api/v1/pairing/receipt`，管理接口保持私有。
+不要记录请求或响应正文。重启 Egress 后在私有终端执行以下命令。
+
+```sh
+pathchordctl --socket /tmp/pathchord-egress.sock enroll invite --endpoint exit.example.org:7443 --qr
+```
+
+邀请码含有单次凭据。关闭终端录制，避免截图、重定向和共享回滚缓冲区。
+在 Android 核对 HTTPS 来源并提交。在 Egress 控制台独立核验待审批设备指纹，
+再批准或拒绝。邀请自签发起十分钟有效。过期或取消后需要重新签发。
+
 ### TLS 1.3 v2 登记
 
 `pathchordctl keygen` 写入 `PATHCHORD-IDENTITY-V2` 文件头、自签名 ML-DSA-65 PEM

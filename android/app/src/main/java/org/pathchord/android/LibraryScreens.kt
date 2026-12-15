@@ -73,6 +73,7 @@ private fun SearchField(query: String, label: String, tag: String, onChange: (St
 
 @Composable
 internal fun Profiles(model: ClientModel, onImport: () -> Unit, onStart: (ProfileSelection) -> Unit) {
+    PairingDialog(model)
     LazyColumn(contentPadding = pageInsets, verticalArrangement = pageSpacing) {
         item {
             FilledTonalButton(
@@ -84,6 +85,13 @@ internal fun Profiles(model: ClientModel, onImport: () -> Unit, onStart: (Profil
                 Spacer(Modifier.width(10.dp))
                 Text(stringResource(R.string.import_yaml))
             }
+        }
+        item {
+            OutlinedButton(
+                onClick = model::showPairing,
+                modifier = Modifier.fillMaxWidth().testTag("pair-egress"),
+                enabled = model.identityReadable && !model.busy,
+            ) { Text(stringResource(if (model.fingerprint == null) R.string.pair_generate else R.string.pair_title)) }
         }
         item { SectionLabel(stringResource(R.string.library_saved)) }
         items(model.profiles, key = { it.id }) { profile ->

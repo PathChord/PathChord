@@ -243,6 +243,73 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
         message = R.string.import_ok
     }
 
+    var pairingRequest by mutableStateOf<String?>(null)
+        private set
+    var pairingCard by mutableStateOf<ConnectionCard?>(null)
+        private set
+
+    fun showPairing() = action(R.string.identity_failed) {
+        val key = fingerprint ?: withContext(Dispatchers.IO) { store.createIdentity() }.also { fingerprint = it }
+        pairingRequest = withContext(Dispatchers.IO) {
+            val request = JSONObject().put("kind", "request").put("v", 1)
+                .put("ingressId", store.pairingId()).put("publicKey", key)
+            NativeBridge.pairingDocument(request.toString().toByteArray()).also { check(it.isNotEmpty()) }
+        }
+    }
+
+    fun dismissPairing() {
+        if (busy) return
+        if (pairingCard != null) pairingCard = null else pairingRequest = null
+    }
+
+    fun exportRequest(uri: Uri) = action(R.string.pair_export_failed) {
+        val publicRequest = checkNotNull(pairingRequest).toByteArray()
+        withContext(Dispatchers.IO) {
+            checkNotNull(app.contentResolver.openOutputStream(uri, "wt")).use { it.write(publicRequest) }
+        }
+        message = R.string.pair_exported
+    }
+
+    fun importCard(uri: Uri) = previewCard {
+        checkNotNull(app.contentResolver.openInputStream(uri)).use { store.readCard(it) }
+    }
+
+    fun previewCard(load: () -> ConnectionCard) = action(R.string.pair_invalid) {
+        pairingCard = withContext(Dispatchers.IO) { load() }
+    }
+
+    fun updateExchange(card: ConnectionCard) = action(R.string.pair_exchange_error) {
+        check(card == pairingCard)
+        val request = checkNotNull(pairingRequest)
+        val invitation = checkNotNull(card.invitation)
+        try {
+            val next = withContext(Dispatchers.IO) {
+                store.verifyPins(card)
+                invitation.update(request)
+            }
+            pairingCard = card.copy(invitation = next)
+        } catch (_: PinConflict) {
+            message = R.string.pair_conflict
+        }
+    }
+
+    fun confirmCard(card: ConnectionCard) = action(R.string.pair_invalid) {
+        check(card == pairingCard && pairingRequest != null)
+        check(card.invitation == null || card.invitation.state == "approved")
+        try {
+            val (added, available) = withContext(Dispatchers.IO) {
+                store.importCard(card) to store.profiles()
+            }
+            profiles = available
+            candidate = candidate?.copy(id = added.id) ?: ProfileSelection(added.id)
+            pairingRequest = null
+            pairingCard = null
+            message = R.string.pair_saved
+        } catch (_: PinConflict) {
+            message = R.string.pair_conflict
+        }
+    }
+
     fun createIdentity() = action(R.string.identity_failed) {
         fingerprint = withContext(Dispatchers.IO) { store.createIdentity() }
     }

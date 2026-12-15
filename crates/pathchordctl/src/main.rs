@@ -1,5 +1,7 @@
 mod config;
 mod health;
+mod pairing;
+mod qr;
 mod reads;
 mod runtime;
 mod view;
@@ -114,6 +116,9 @@ enum Command {
     SystemProxy(SystemProxyCommand),
     /// Manage Egress authorization records.
     Enroll(EnrollmentArgs),
+    /// Create a public Ingress pairing request.
+    #[command(subcommand)]
+    Identity(pairing::Identity),
     /// Generate a private TLS identity and print its ML-DSA-65 public-key fingerprint.
     Keygen(KeygenArgs),
 }
@@ -179,6 +184,12 @@ enum EnrollmentCommand {
     Get(EnrollmentGetArgs),
     /// Authorize a verified Ingress fingerprint.
     Add(EnrollmentAddArgs),
+    /// Export the selected Egress connection card as a file or printable QR.
+    Export(pairing::Export),
+    /// Show a private, single-use invitation QR on an interactive terminal.
+    Invite(pairing::Invite),
+    /// Withdraw a staged fingerprint and disconnect its Sessions.
+    CancelKey(EnrollmentMutationArgs),
     /// Stage a replacement fingerprint.
     StageKey(EnrollmentStageKeyArgs),
     /// Confirm and activate a staged fingerprint.
@@ -203,14 +214,21 @@ struct EnrollmentGetArgs {
 #[derive(Debug, Args)]
 struct EnrollmentAddArgs {
     /// Exact Ingress identifier.
-    #[arg(long)]
-    ingress_id: String,
+    #[arg(long, required_unless_present = "request_file")]
+    ingress_id: Option<String>,
+    /// Review a public device request interactively before enrollment.
+    #[arg(long, conflicts_with_all=["ingress_id","public_key"])]
+    request_file: Option<PathBuf>,
     /// Expected Egress identifier. Defaults to the selected service.
     #[arg(long)]
     egress_id: Option<String>,
     /// Unpadded base64url ML-DSA-65 fingerprint printed by Ingress keygen.
-    #[arg(long, allow_hyphen_values = true)]
-    public_key: String,
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        required_unless_present = "request_file"
+    )]
+    public_key: Option<String>,
     /// Authorization generation. Defaults to the current generation.
     #[arg(long)]
     expected_generation: Option<u64>,
@@ -237,7 +255,7 @@ struct EnrollmentStageKeyArgs {
 
 #[derive(Debug, Args)]
 struct EnrollmentMutationArgs {
-    /// Confirm promotion, revocation or deletion without prompting.
+    /// Confirm key changes, revocation or deletion without prompting.
     #[arg(long)]
     yes: bool,
     /// Exact Ingress identifier.
@@ -283,17 +301,18 @@ enum CliError {
     Identity(#[from] rcgen::Error),
     #[error("required metadata is missing from the service status")]
     MissingMetadata,
-    #[error("confirmation declined; use --yes for unattended revocation or deletion")]
+    #[error("confirmation declined; use --yes for unattended key changes, revocation or deletion")]
     Confirmation,
     #[error("could not discover a local {role} endpoint: {details}")]
     Discovery { role: &'static str, details: String },
     #[error(
-        "mutation outcome is uncertain at {socket}: {message}. Inspect the resource or repeat the same command at this socket with --retry-request {request_id}:{generation}"
+        "mutation outcome is uncertain at {socket}: {message}. Inspect the resource or repeat the same command at this socket with --retry-request {request_id}:{generation}{rotation}"
     )]
     Uncertain {
         socket: PathBuf,
         request_id: String,
         generation: u64,
+        rotation: String,
         message: String,
     },
     #[error("local control request timed out")]
@@ -390,13 +409,29 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
         Command::SystemProxy(_) => true,
         Command::Enroll(args) => !matches!(
             args.command,
-            EnrollmentCommand::List | EnrollmentCommand::Get(_)
+            EnrollmentCommand::List
+                | EnrollmentCommand::Get(_)
+                | EnrollmentCommand::Invite(_)
+                | EnrollmentCommand::Export(_)
         ),
         _ => false,
     };
     if retry_request.is_some() && !is_mutation {
         return Err(CliError::Config(
             "--retry-request requires a management mutation".into(),
+        ));
+    }
+    let replay_review = retry_request.as_ref().and_then(|r| r.review.as_ref());
+    if replay_review.is_some()
+        && !matches!(
+            &command,
+            Command::Enroll(EnrollmentArgs {
+                command: EnrollmentCommand::PromoteKey(_) | EnrollmentCommand::CancelKey(_)
+            })
+        )
+    {
+        return Err(CliError::Config(
+            "rotation receipt requires promote-key or cancel-key".into(),
         ));
     }
     let alias = |resource: &str, name: Option<String>, watch| ReadArgs {
@@ -445,6 +480,7 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
         ));
     }
     match command {
+        Command::Identity(args) => return args.run(output),
         Command::Keygen(args) => return run_keygen(args, output),
         Command::Completion { shell } => {
             use clap_complete::Generator;
@@ -480,6 +516,17 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                 .map_err(|e| CliError::Config(e.to_string()));
         }
         _ => {}
+    }
+    if matches!(
+        command,
+        Command::Enroll(EnrollmentArgs {
+            command: EnrollmentCommand::Invite(_)
+        })
+    ) && (!std::io::stdout().is_terminal() || !matches!(output, Output::Human))
+    {
+        return Err(CliError::Config(
+            "invitation QR requires an interactive terminal and human output".into(),
+        ));
     }
     let required = match command {
         Command::Enroll(_) => Some(Role::Egress),
@@ -548,6 +595,20 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
         }
         Command::Enroll(args) => {
             let mut command = args.command;
+            if let EnrollmentCommand::Invite(invite) = command {
+                let status = get_status(&socket, &actor, status).await?;
+                if !status.ok {
+                    return print_response(&status, output, false);
+                }
+                return invite.run(&socket, actor, &status).await;
+            }
+            if let EnrollmentCommand::Export(export) = command {
+                let status = get_status(&socket, &actor, status).await?;
+                if !status.ok {
+                    return print_response(&status, output, false);
+                }
+                return export.run(&status, output);
+            }
             let needed = match &command {
                 EnrollmentCommand::Add(args) => {
                     args.egress_id.is_none() || args.expected_generation.is_none()
@@ -555,12 +616,17 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                 EnrollmentCommand::StageKey(args) => {
                     args.egress_id.is_none() || args.expected_generation.is_none()
                 }
-                EnrollmentCommand::PromoteKey(args) => args.expected_generation.is_none(),
+                EnrollmentCommand::CancelKey(args) | EnrollmentCommand::PromoteKey(args) => {
+                    args.expected_generation.is_none()
+                }
                 EnrollmentCommand::Enable(args)
                 | EnrollmentCommand::Disable(args)
                 | EnrollmentCommand::Revoke(args)
                 | EnrollmentCommand::Delete(args) => args.expected_generation.is_none(),
-                EnrollmentCommand::List | EnrollmentCommand::Get(_) => false,
+                EnrollmentCommand::List
+                | EnrollmentCommand::Get(_)
+                | EnrollmentCommand::Invite(_)
+                | EnrollmentCommand::Export(_) => false,
             };
             if needed {
                 let status = get_status(&socket, &actor, status).await?;
@@ -588,7 +654,7 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                                 .map(str::to_owned)
                         });
                     }
-                    EnrollmentCommand::PromoteKey(args) => {
+                    EnrollmentCommand::CancelKey(args) | EnrollmentCommand::PromoteKey(args) => {
                         args.expected_generation = args.expected_generation.or(generation);
                     }
                     EnrollmentCommand::Enable(args)
@@ -600,13 +666,36 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                     _ => {}
                 }
             }
-            match &command {
-                EnrollmentCommand::PromoteKey(args) => confirm("Promote staged key for", args)?,
+            let mut reviewed = None;
+            match &mut command {
+                EnrollmentCommand::Add(args) => {
+                    if let Some(path) = args.request_file.take() {
+                        pairing::review_request(args, &path)?;
+                    }
+                }
+                EnrollmentCommand::PromoteKey(args) if !args.yes || replay_review.is_some() => {
+                    reviewed = Some(
+                        pairing::review_rotation(&socket, &actor, args, true, replay_review)
+                            .await?,
+                    );
+                }
+                EnrollmentCommand::CancelKey(args) => {
+                    reviewed = Some(
+                        pairing::review_rotation(&socket, &actor, args, false, replay_review)
+                            .await?,
+                    );
+                }
                 EnrollmentCommand::Revoke(args) => confirm("Revoke", args)?,
                 EnrollmentCommand::Delete(args) => confirm("Delete", args)?,
                 _ => {}
             }
-            let request = run_enrollment_request(actor, command)?;
+            let mut request = run_enrollment_request(actor, command)?;
+            if let Some((key, ack)) = reviewed {
+                request.body["staged_public_key"] = key;
+                if request.operation == "authorizations.promote_key" {
+                    request.body["offline_acknowledged"] = Value::Bool(ack);
+                }
+            }
             if request.expected_generation.is_some() {
                 mutate(&socket, request, retry_request).await?
             } else {
@@ -627,13 +716,20 @@ fn confirm(action: &str, args: &EnrollmentMutationArgs) -> Result<(), CliError> 
     }
     eprint!("{action} authorization for {:?}? [y/N] ", args.ingress_id);
     std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+    if confirmed()? {
         Ok(())
     } else {
         Err(CliError::Confirmation)
     }
+}
+
+fn confirmed() -> Result<bool, CliError> {
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 async fn get_status(
@@ -732,6 +828,7 @@ async fn configured_socket(
 
 #[derive(Clone, Debug)]
 struct RetryRequest {
+    review: Option<(String, bool)>,
     request_id: String,
     generation: u64,
 }
@@ -745,7 +842,20 @@ fn parse_retry(input: &str) -> Result<RetryRequest, String> {
             "expected the 32-digit hexadecimal request ID from the original command".into(),
         );
     }
+    let (generation, review) = if let Some((generation, review)) = generation.split_once(':') {
+        let (key, ack) = review.split_once(':').ok_or("missing rotation review")?;
+        if URL_SAFE_NO_PAD.decode(key).map(|v| v.len()).ok() != Some(32) {
+            return Err("invalid reviewed fingerprint".into());
+        }
+        let acknowledged = ack
+            .parse::<bool>()
+            .map_err(|_| "invalid rotation acknowledgment")?;
+        (generation, Some((key.to_owned(), acknowledged)))
+    } else {
+        (generation, None)
+    };
     Ok(RetryRequest {
+        review,
         request_id: id.to_owned(),
         generation: generation.parse().map_err(|_| "invalid generation")?,
     })
@@ -768,6 +878,12 @@ async fn mutate(
             "no unique mutation ID available".into(),
         ));
     }
+    let rotation = request
+        .body
+        .get("staged_public_key")
+        .and_then(Value::as_str)
+        .map(|key| format!(":{key}:{}", request.body["offline_acknowledged"] == true))
+        .unwrap_or_default();
     let generation = expected.value;
     let request_id = request.request_id.clone();
     call_local(socket, request)
@@ -776,6 +892,7 @@ async fn mutate(
             socket: socket.to_owned(),
             request_id,
             generation,
+            rotation,
             message: error.to_string(),
         })
 }
@@ -812,6 +929,12 @@ fn run_enrollment_request(
     command: EnrollmentCommand,
 ) -> Result<RequestEnvelope, CliError> {
     Ok(match command {
+        EnrollmentCommand::Invite(_) | EnrollmentCommand::Export(_) => {
+            unreachable!("export handled locally")
+        }
+        EnrollmentCommand::CancelKey(args) => {
+            authorization_mutation("authorizations.cancel_key", actor, args)?
+        }
         EnrollmentCommand::List => request(
             "authorizations.list",
             actor,
@@ -996,6 +1119,27 @@ fn print_response(
     if !response.ok {
         let error = response.error.as_ref().ok_or(CliError::InvalidResponse)?;
         let mut message = error.message.clone();
+        match error
+            .details
+            .as_ref()
+            .and_then(|d| d.get("reason"))
+            .and_then(Value::as_str)
+        {
+            Some("already_enrolled") => {
+                message.push_str(". Already enrolled. Inspect the existing record")
+            }
+            Some("identity_conflict") => message.push_str(
+                ". ID belongs to another fingerprint. Verify the device or use key rotation",
+            ),
+            Some("revoked") => message.push_str(". Revocation is permanent for this record"),
+            Some("staged_key_mismatch") => {
+                message.push_str(". Staged fingerprint changed. Review it again")
+            }
+            Some("offline_acknowledgment_required") => message.push_str(
+                ". Verify the replacement Session or explicitly acknowledge offline rotation",
+            ),
+            _ => {}
+        }
         message.push_str(match error.code {
             ErrorCode::NotFound => ". List available resources with get before retrying",
             ErrorCode::CapabilityDenied => ". Check service access and the account permissions",

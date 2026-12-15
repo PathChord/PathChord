@@ -1,0 +1,350 @@
+// Only Egress advertises the authorization generation. Freeze it with each
+// review, independent of refreshes triggered by SSE.
+let devices = null;
+let review = null;
+let card = null;
+
+function showGatewayRole(egress) {
+  document.querySelectorAll(".tab").forEach((tab) => {
+    tab.hidden = tab.dataset.view !== "overview" && (egress ? tab.dataset.view !== "devices" : tab.dataset.view === "devices");
+    if (tab.hidden && tab.classList.contains("active")) document.querySelector('[data-view="overview"]').click();
+  });
+}
+
+function resetDevices() {
+  devices = review = card = null;
+  $("device-dialog").close();
+  $("card-dialog").close();
+  $("device-list").replaceChildren();
+  $("invite-panel").hidden = true;
+  $("invite-list").replaceChildren();
+  $("device-summary").textContent = $("device-result").textContent = "";
+  $("device-add").disabled = $("card-open").disabled = true;
+}
+
+async function refreshDevices(status, sequence) {
+  const runtime = status.runtime || {};
+  renderStatus({
+    control_plane: {state: "running"},
+    runtime_snapshot: {state: runtime.running ? "running" : "unknown"},
+    data_path_summary: runtime.active_paths > 0 ? "active" : "idle",
+    sessions: runtime.active_sessions, ready_paths: runtime.active_paths,
+    streams: runtime.active_streams, target_connections: runtime.active_target_connections,
+  });
+  const generation = status.authorization_generation;
+  $("snapshot-time").textContent = "Egress " + status.egress_id + " · Authorization generation " + generation;
+  const items = [];
+  let token;
+  do {
+    const page = await api("/api/v1/authorizations?page_size=1000" + (token ? "&page_token=" + encodeURIComponent(token) : ""), {}, true);
+    if (sequence !== state.sequence) return;
+    if (page.observed_generation?.value !== generation) throw new Error("Authorizations changed. Refresh to review.");
+    items.push(...page.result.items);
+    token = page.result.next_page_token;
+  } while (token);
+  devices = {id: status.egress_id, permissions: status.device_permissions || {}, generation, items};
+  $("device-add").disabled = !devices.permissions.write;
+  $("card-open").disabled = !status.egress_public_key;
+  $("device-summary").textContent = devices.id + " · " + items.length + " registered";
+  renderDevices();
+  const enabled = Boolean(status.pairing_exchange_url);
+  $("invite-panel").hidden = !enabled;
+  if (enabled) {
+    try {
+      const result = await api("/api/v1/invitations", {}, true);
+      if (sequence !== state.sequence) return;
+      if (result.observed_generation?.value !== generation) throw new Error("Refresh to review new requests.");
+      renderInvitations(result.result.items, devices);
+    } catch (error) {
+      if (sequence === state.sequence) $("invite-list").textContent = error.message;
+    }
+  }
+}
+
+function renderInvitations(items, snapshot) {
+  const list = $("invite-list");
+  list.replaceChildren();
+  for (const item of items) {
+    const row = document.createElement("div");
+    row.className = "device-item";
+    const details = document.createElement("div");
+    details.append(deviceElement("strong", item.id + " · " + item.state),
+      deviceElement("p", "Expiry · " + new Date(item.expires_at_ms).toLocaleString()));
+    if (item.ingress_id) {
+      details.append(deviceElement("p", "Device · " + item.ingress_id),
+        deviceElement("p", item.public_key));
+    }
+    row.append(details);
+    list.append(row);
+    if (!snapshot.permissions.write) continue;
+    const actions = item.state === "pending" ? ["Approve", "Reject"] : item.state === "issued" ? ["Cancel"] : [];
+    for (const label of actions) {
+      const button = deviceElement("button", label);
+      button.className = "button " + (label === "Approve" ? "primary" : "secondary");
+      button.onclick = async () => {
+        const device = item.ingress_id ? "\nDevice: " + item.ingress_id + "\nFingerprint: " + item.public_key : "";
+        const verify = label === "Approve" ? "\nConfirm you independently verified both values. This will grant access." : "";
+        if (!confirm(label + " invitation " + item.id + " on " + snapshot.id + "?" + device + verify)) return;
+        const body = item.ingress_id ? {ingress_id:item.ingress_id, public_key:item.public_key} : {};
+        button.disabled = true;
+        try {
+          await api("/api/v1/invitations/" + encodeURIComponent(item.id) + "/" + label.toLowerCase(), {
+            method: "POST", body: JSON.stringify(body),
+            headers: {"X-PathChord-Generation": String(snapshot.generation)},
+          });
+          showNotice("Invitation updated", "success");
+        } catch (error) {
+          showNotice(error.message + " Refresh and review the request again.", "error");
+        } finally {
+          refreshAll(true);
+        }
+      };
+      row.append(button);
+    }
+  }
+  if (!items.length) list.append(deviceElement("p", "No invitations."));
+}
+
+function deviceElement(tag, value) {
+  const element = document.createElement(tag);
+  element.textContent = value;
+  return element;
+}
+
+function renderDevices() {
+  const list = $("device-list");
+  list.replaceChildren();
+  if (!devices) return;
+  const term = $("device-search").value.trim().toLowerCase();
+  const filter = $("device-filter").value;
+  for (const item of devices.items) {
+    const labels = Object.entries(item.administrator_labels || {}).map(([k,v]) => k + "=" + v).join(", ");
+    if ((filter && filter !== item.state) || !(item.ingress_id + " " + labels).toLowerCase().includes(term)) continue;
+    const row = document.createElement("div");
+    row.className = "device-item";
+    const name = document.createElement("div");
+    name.append(deviceElement("strong", item.ingress_id), deviceElement("p", labels));
+    const online = item.active_session_count == null ? "Unknown" : item.active_session_count ? "Online" : "Offline";
+    const activity = document.createElement("div");
+    activity.append(deviceElement("strong", online + " · " + item.state),
+      deviceElement("p", text(item.active_path_count) + " Paths" + (item.staged_public_key ? " · Rotation pending" : "")));
+    const open = deviceElement("button", "Details");
+    open.className = "button secondary";
+    open.onclick = () => openDevice(item);
+    row.append(name, activity, open);
+    list.append(row);
+  }
+  if (!list.childElementCount) list.append(deviceElement("p", "No matching devices."));
+}
+
+function openDevice(item = null, staging = false) {
+  const dialog = $("device-dialog");
+  const editing = !item || staging;
+  const form = $("device-form");
+  form.reset();
+  review = {item, staging, generation: devices.generation, id: devices.id};
+  $("device-title").textContent = staging ? "Stage replacement" : item ? "Device details" : "Add device";
+  $("device-owner").textContent = "Egress " + devices.id + " · Authorization generation " + review.generation;
+  $("device-import").hidden = !editing;
+  $("device-id").readOnly = Boolean(item);
+  $("device-id").value = item?.ingress_id || "";
+  $("device-key-label").hidden = !editing;
+  $("device-key").disabled = $("device-verify").hidden = !editing;
+  $("device-verify").querySelector("input").disabled = !editing;
+  $("device-error").textContent = "";
+  const info = $("device-info");
+  const actions = $("device-actions");
+  info.replaceChildren();
+  actions.replaceChildren();
+  function field(label, value) {
+    info.append(deviceElement("dt", label), deviceElement("dd", value));
+  }
+  function key(label, pin, evidence) {
+    field(label, pin);
+    field("Activity", evidence?.freshness === "fresh" ?
+      evidence.active_session_count + " Sessions · " + evidence.active_path_count + " Paths" : "Unknown");
+  }
+  function action(label, op, tone = "secondary") {
+    const button = deviceElement("button", label);
+    button.type = op ? "button" : "submit";
+    button.className = "button " + tone;
+    if (op) button.onclick = () => op === "stage" ? openDevice(item, true) : changeDevice(op);
+    actions.append(button);
+  }
+  if (item) {
+    field("Authorization", item.state);
+    key("Current", item.public_key, item.primary_activity);
+    if (item.staged_public_key) key("Staged", item.staged_public_key, item.staged_activity);
+  }
+  if (editing) action(staging ? "Stage key" : "Enroll", null, "primary");
+  else if (devices.permissions.write) {
+    if (item.state === "revoked") {
+      if (item.active_session_count === 0 && item.active_path_count === 0) action("Delete", "delete", "danger");
+      else field("Cleanup", "Waiting for confirmed cleanup before deletion.");
+    } else {
+      if (devices.permissions.rotation) {
+        if (item.staged_public_key) {
+          action("Cancel rotation", "cancel-key");
+          action("Promote", "promote-key");
+        } else action("Stage key", "stage");
+      } else field("Rotation", "Requires bearer-authenticated Web Gateway.");
+      if (item.state === "enabled") action("Disable", "disable");
+      else action("Enable", "enable");
+      action("Revoke", "revoke", "danger");
+    }
+  }
+  if (!dialog.open) dialog.showModal();
+}
+
+async function changeDevice(op) {
+  const current = review;
+  if (!current || current.busy) return;
+  const {item, generation, id} = current;
+  const ingress = $("device-id").value;
+  const impacts = {
+    disable: "Suspend access and close all active Sessions.",
+    enable: "Allow new authenticated connections.",
+    revoke: "Permanently revoke access and close all active Sessions.",
+    delete: "Permanently remove this revoked record.",
+    "promote-key": "Retire the current fingerprint and close its Sessions.",
+    "cancel-key": "Retire the staged fingerprint and close its Sessions.",
+  };
+  const body = {};
+  if (op === "enroll" || op === "stage-key") {
+    body.public_key = $("device-key").value;
+    body.egress_id = id;
+    if (!item) body.ingress_id = ingress;
+  } else {
+    if (!confirm(ingress + " on " + id + "\n" + impacts[op])) return;
+    if (op === "promote-key" || op === "cancel-key") body.staged_public_key = item.staged_public_key;
+    if (op === "promote-key" && !(item.staged_activity?.freshness === "fresh" && item.staged_activity.active_session_count > 0)) {
+      if (!confirm("No active Session confirmed for " + item.staged_public_key + ". The device may lose access. Promote offline?")) return;
+      body.offline_acknowledged = true;
+    }
+  }
+  const suffix = item ? "/" + encodeURIComponent(ingress) + (op === "delete" ? "" : "/" + op) : "";
+  current.busy = true;
+  try {
+    const result = await api("/api/v1/authorizations" + suffix, {
+      method: op === "delete" ? "DELETE" : "POST", body: JSON.stringify(body),
+      headers: {"X-PathChord-Generation": String(generation)},
+    });
+    if (current !== review) return;
+    $("device-dialog").close();
+    const cleanup = result.cleanup;
+    $("device-result").textContent = ingress + " · " + op + " completed" +
+      (cleanup ? " · Closed " + Object.entries(cleanup).map(([k,v]) => v + " " + k.replaceAll("_", " ")).join(", ") : "");
+    refreshAll(true);
+  } catch (error) {
+    if (current !== review) return;
+    const hints = {
+      already_enrolled: "Already enrolled. Open the existing device.",
+      identity_conflict: "ID belongs to another identity. Verify the device or rotate its key.",
+      revoked: "Revoked records cannot be re-enabled.",
+      offline_acknowledgment_required: "No confirmed replacement Session. Reopen details to review.",
+      staged_key_mismatch: "Staged key changed. Refresh and review again.",
+    };
+    $("device-error").textContent = hints[error.reason] || (error.status === 409 ? "Record changed. Refresh and review again." : error.message);
+  } finally { current.busy = false; }
+}
+
+async function importRequest() {
+  const file = $("device-file").files[0];
+  if (!file) return;
+  const current = review;
+  $("device-verify").querySelector("input").checked = false;
+  $("device-key").value = "";
+  try {
+    let body;
+    if (file.type.startsWith("image/")) {
+      if (file.size > 5 * 1024 * 1024) throw new Error("Choose a QR image smaller than 5 MiB.");
+      if (!window.BarcodeDetector) throw new Error("This browser cannot scan QR images. Choose the request JSON file instead.");
+      const image = await createImageBitmap(file);
+      try {
+        const results = await new BarcodeDetector({formats:["qr_code"]}).detect(image);
+        if (results.length !== 1) throw new Error("Choose an image containing exactly one request QR.");
+        body = results[0].rawValue;
+      } finally { image.close(); }
+    } else {
+      if (file.size > 16384) throw new Error("Request exceeds 16 KiB.");
+      body = await file.arrayBuffer();
+    }
+    if (review !== current || file !== $("device-file").files[0]) return;
+    const request = await api("/api/v1/enrollment/preview", {method: "POST", body});
+    if (review !== current || file !== $("device-file").files[0]) return;
+    if (current.item && request.ingress_id !== current.item.ingress_id) throw new Error("This request names a different device.");
+    $("device-id").value = request.ingress_id;
+    $("device-key").value = request.public_key;
+    $("device-error").textContent = "";
+    $("device-verify").querySelector("input").checked = false;
+  } catch (error) {
+    if (current === review) $("device-error").textContent = error.message;
+  }
+}
+
+async function makeCard(event) {
+  event.preventDefault();
+  const current = card = {};
+  $("card-output").hidden = true;
+  $("card-error").textContent = "";
+  try {
+    const endpoints = $("card-addresses").value.trim().split(/\r?\n/).map(line => {
+      const match = /^(?:\[([^\]]+)\]|([^:]+)):(\d+)$/.exec(line.trim());
+      if (!match) throw new Error("Use host:port or [IPv6]:port.");
+      return {host: match[1] || match[2], port: Number(match[3])};
+    });
+    const result = await api("/api/v1/enrollment/connection-card", {method: "POST", body: JSON.stringify(endpoints)});
+    if (card !== current) return;
+    current.document = result.document;
+    const identity = JSON.parse(result.document);
+    $("card-identity").textContent = identity.egressId + " · " + identity.publicKey;
+    const canvas = $("card-qr");
+    canvas.hidden = !result.rows;
+    if (result.rows) {
+      canvas.width = canvas.height = result.rows.length + 8;
+      const context = canvas.getContext("2d");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = "#000";
+      result.rows.forEach((row, y) => [...row].forEach((bit, x) => {
+        if (bit === "1") context.fillRect(x + 4, y + 4, 1, 1);
+      }));
+    } else $("card-error").textContent = "Too large for one QR. Save the file instead.";
+    $("card-output").hidden = false;
+  } catch (error) {
+    if (current === card) $("card-error").textContent = error.message;
+  }
+}
+
+function bindDevices() {
+  $("device-search").oninput = $("device-filter").onchange = renderDevices;
+  $("device-add").onclick = () => openDevice();
+  $("device-form").onsubmit = event => {
+    event.preventDefault();
+    changeDevice(review.staging ? "stage-key" : "enroll");
+  };
+  $("device-file").onchange = importRequest;
+  $("device-id").oninput = $("device-key").oninput = () => {
+    $("device-verify").querySelector("input").checked = false;
+  };
+  $("device-dialog").onclose = () => { review = null; };
+  $("card-open").onclick = () => {
+    $("card-form").reset();
+    $("card-output").hidden = true;
+    $("card-error").textContent = "";
+    $("card-dialog").showModal();
+  };
+  $("card-form").onsubmit = makeCard;
+  $("card-addresses").oninput = () => { card = null; $("card-output").hidden = true; };
+  $("card-dialog").onclose = () => { card = null; };
+  $("card-save").onclick = () => {
+    const link = document.createElement("a");
+    link.download = "connection.json";
+    link.href = URL.createObjectURL(new Blob([card.document], {type: "application/json"}));
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  for (const dialog of [$("device-dialog"), $("card-dialog")]) {
+    dialog.querySelector(".close").onclick = () => dialog.close();
+  }
+}

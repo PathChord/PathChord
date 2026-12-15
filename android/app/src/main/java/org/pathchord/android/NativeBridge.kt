@@ -10,6 +10,9 @@ internal object NativeBridge {
     }
 
     external fun version(): Int
+    external fun pairingDocument(input: ByteArray): String
+    external fun pairingProfile(card: ByteArray, ingressId: String): ByteArray
+    external fun acceptsCard(yaml: ByteArray, card: ByteArray): Boolean
     external fun validateRoutes(rules: ByteArray, geoIp: ByteArray, geoSite: ByteArray): Boolean
     external fun routeInventory(yaml: ByteArray): String
     external fun generateIdentity(): ByteArray

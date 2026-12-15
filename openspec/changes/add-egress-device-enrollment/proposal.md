@@ -29,6 +29,7 @@ None.
 
 - `deployment` defines portable enrollment artifacts, CLI output and client pairing.
 - `ingress-control-plane` defines device views, operations, feedback and Egress access boundaries.
+- `configuration-schema` adds the explicit Egress HTTPS exchange origin.
 - `state-machines` defines rotation cleanup and single-use invitation transitions.
 
 ## Impact

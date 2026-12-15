@@ -290,6 +290,35 @@ internal class ProfileStore(
         false
     }
 
+    // Guided enrollment has its own stable ID. Existing YAML identities remain untouched.
+    fun pairingId(): String = synchronized(files) {
+        readRecord("pairing-id")?.let { bytes ->
+            return String(bytes, Charsets.UTF_8).also { require(it.matches(Regex("android-[a-f0-9]{32}"))) }
+        }
+        val random = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
+        "android-${random.toHexString()}".also { write("pairing-id", it.toByteArray()) }
+    }
+
+    fun verifyPins(card: ConnectionCard) = synchronized(files) {
+        val bytes = card.json.toByteArray()
+        for (profile in profiles()) {
+            val existing = read(profile.id)
+            try {
+                if (!NativeBridge.acceptsCard(existing, bytes)) throw PinConflict()
+            } finally { existing.fill(0) }
+        }
+    }
+
+    fun importCard(card: ConnectionCard): ProfileInfo = synchronized(files) {
+        verifyPins(card)
+        val yaml = NativeBridge.pairingProfile(card.json.toByteArray(), pairingId())
+        try {
+            importProfile(card.id, yaml)
+        } finally { yaml.fill(0) }
+    }
+
+    fun readCard(stream: InputStream) = ConnectionCard.parse(readLimited(stream, 16 * 1024))
+
     fun identity(): ByteArray? = synchronized(files) { readRecord("identity") }
 
     fun fingerprint(): String? {

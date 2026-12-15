@@ -332,6 +332,20 @@ invalidate stale work even if the final configuration has the same values.
 Cache receipts and admission are separate checks. Administrator preferences
 follow stable provider ownership. Only local policy may choose direct routing.
 
+### Device enrollment and identity rotation
+
+Public requests and connection cards use the same format in files and QR
+symbols. Each peer retains its own private identity. The recipient verifies
+the peer independently and an Egress administrator explicitly approves
+enrollment. A single-use invitation permits submission only. Approval and
+authorization commit together. Public exchange operations are isolated from
+management credentials. Connection cards carry no routing rules.
+
+One device can have a primary and one staged fingerprint. Runtime activity
+is attributed to the authenticated fingerprint. Cancellation withdraws the
+staged identity alone. Promotion withdraws the former primary alone.
+Authorization, connectivity and observation freshness are independent.
+
 ## 12. Service artifacts
 
 Each PathChord release provides three executables across its role artifacts.

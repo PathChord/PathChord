@@ -11,6 +11,8 @@ use crate::{
     EgressId, IngressId,
 };
 
+mod invitation;
+
 const MAX_FAILED_REQUESTS: u64 = 4096;
 const FAILED_REQUEST_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -80,6 +82,7 @@ pub enum AuthorizationMutation {
         public_key: [u8; 32],
     },
     PromoteKey,
+    CancelKey,
     Enable,
     Disable,
     Revoke,
@@ -92,6 +95,7 @@ impl AuthorizationMutation {
             Self::Enroll { .. } => "enroll",
             Self::StageKey { .. } => "stage-key",
             Self::PromoteKey => "promote-key",
+            Self::CancelKey => "cancel-key",
             Self::Enable => "enable",
             Self::Disable => "disable",
             Self::Revoke => "revoke",
@@ -129,6 +133,12 @@ pub struct AuthorizationMutationRequest {
     pub expected_generation: u64,
     pub ingress_id: IngressId,
     pub mutation: AuthorizationMutation,
+}
+
+pub(crate) struct RotationReview {
+    pub staged_public_key: [u8; 32],
+    pub offline_acknowledged: bool,
+    pub observed_session: bool,
 }
 
 pub(crate) struct AuthorizationFailureAudit<'a> {
@@ -173,6 +183,14 @@ pub enum AuthorizationStoreError {
     GenerationConflict { expected: u64, current: u64 },
     #[error("authorization record already exists")]
     AlreadyExists,
+    #[error("the same identity is already enrolled")]
+    AlreadyEnrolled,
+    #[error("a different identity is already enrolled")]
+    IdentityConflict,
+    #[error("staged fingerprint no longer matches")]
+    StagedKeyMismatch,
+    #[error("promotion without a current session requires acknowledgment")]
+    OfflineAcknowledgmentRequired,
     #[error("authorization record was not found")]
     NotFound,
     #[error("a revoked authorization cannot be enabled or replaced")]
@@ -244,6 +262,7 @@ impl AuthorizationStore {
             return Err(AuthorizationStoreError::InvalidField { field: "egress_id" });
         }
         connection.execute_batch(SCHEMA)?;
+        connection.execute_batch(invitation::SCHEMA)?;
         migrate_request_cleanup_columns(&connection)?;
         migrate_authorization_audit_columns(&connection)?;
         migrate_failed_request_columns(&connection)?;
@@ -259,6 +278,7 @@ impl AuthorizationStore {
         match existing {
             Some((stored_id, stored_key)) if stored_id == egress_id.as_str() => {
                 if stored_key != egress_public_key {
+                    transaction.execute("UPDATE device_invitations SET state = 'cancelled' WHERE state IN ('issued','pending')", [])?;
                     if previous
                         .as_ref()
                         .is_none_or(|expected| stored_key != expected.as_slice())
@@ -435,8 +455,26 @@ impl AuthorizationStore {
         request: AuthorizationMutationRequest,
         source: &str,
     ) -> Result<AuthorizationMutationResult, AuthorizationStoreError> {
+        self.mutate_reviewed(request, source, None)
+    }
+
+    pub(crate) fn mutate_reviewed(
+        &self,
+        request: AuthorizationMutationRequest,
+        source: &str,
+        review: Option<RotationReview>,
+    ) -> Result<AuthorizationMutationResult, AuthorizationStoreError> {
         validate_request(&request)?;
-        let fingerprint = request.mutation.fingerprint(&request.ingress_id)?;
+        let mut fingerprint = request.mutation.fingerprint(&request.ingress_id)?;
+        if let Some(review) = &review {
+            // Runtime observations may have changed by the time a lost reply is replayed.
+            fingerprint = fingerprint_digest(&format!(
+                "{fingerprint}:{}:{}:{}",
+                request.expected_generation,
+                encode_key(&review.staged_public_key),
+                review.offline_acknowledged
+            ));
+        }
         let mut connection = self
             .connection
             .lock()
@@ -468,6 +506,25 @@ impl AuthorizationStore {
         }
 
         let current_state = record_state(&transaction, &request.ingress_id)?;
+        if let Some(review) = review {
+            if current_state == Some(AuthorizationState::Revoked) {
+                return Err(AuthorizationStoreError::RevokedIsTerminal);
+            }
+            let matches: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM authorization_staged_keys WHERE ingress_id = ?1 AND public_key = ?2)",
+                params![request.ingress_id.as_str(), review.staged_public_key.as_slice()],
+                |row| row.get(0),
+            )?;
+            if !matches {
+                return Err(AuthorizationStoreError::StagedKeyMismatch);
+            }
+            if request.mutation == AuthorizationMutation::PromoteKey
+                && !review.observed_session
+                && !review.offline_acknowledged
+            {
+                return Err(AuthorizationStoreError::OfflineAcknowledgmentRequired);
+            }
+        }
         let (changed, state) = apply_mutation(&transaction, &request, current_state)?;
         let applied_generation = if changed {
             current_generation
@@ -500,6 +557,7 @@ impl AuthorizationStore {
                 | AuthorizationMutation::Revoke
                 | AuthorizationMutation::Delete
                 | AuthorizationMutation::PromoteKey
+                | AuthorizationMutation::CancelKey
         );
         transaction.execute(
             "INSERT INTO authorization_requests(actor_id, request_id, fingerprint, applied_generation, state, cleanup_complete) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -845,7 +903,16 @@ fn apply_mutation(
                 return Err(AuthorizationStoreError::RevokedIsTerminal);
             }
             if current_state.is_some() {
-                return Err(AuthorizationStoreError::AlreadyExists);
+                let same: bool = transaction.query_row(
+                    "SELECT ingress_public_key = ?2 FROM authorizations WHERE ingress_id = ?1",
+                    params![request.ingress_id.as_str(), public_key.as_slice()],
+                    |row| row.get(0),
+                )?;
+                return Err(if same {
+                    AuthorizationStoreError::AlreadyEnrolled
+                } else {
+                    AuthorizationStoreError::IdentityConflict
+                });
             }
             transaction.execute(
                 "INSERT INTO authorizations(ingress_id, ingress_public_key, state, administrator_labels, record_generation) VALUES (?1, ?2, 'enabled', ?3, 0)",
@@ -881,23 +948,25 @@ fn apply_mutation(
             }
             Ok((true, Some(current)))
         }
-        AuthorizationMutation::PromoteKey => {
+        AuthorizationMutation::PromoteKey | AuthorizationMutation::CancelKey => {
             if current_state == Some(AuthorizationState::Revoked) {
                 return Err(AuthorizationStoreError::RevokedIsTerminal);
             }
             let current = current_state.ok_or(AuthorizationStoreError::NotFound)?;
-            let updated = transaction.execute(
-                "UPDATE authorizations SET ingress_public_key = (SELECT public_key FROM authorization_staged_keys WHERE ingress_id = ?1)
-                 WHERE ingress_id = ?1 AND EXISTS (SELECT 1 FROM authorization_staged_keys WHERE ingress_id = ?1)",
-                [request.ingress_id.as_str()],
-            )?;
-            if updated == 0 {
-                return Err(AuthorizationStoreError::NotFound);
+            if request.mutation == AuthorizationMutation::PromoteKey {
+                transaction.execute(
+                    "UPDATE authorizations SET ingress_public_key = (SELECT public_key FROM authorization_staged_keys WHERE ingress_id = ?1)
+                     WHERE ingress_id = ?1 AND EXISTS (SELECT 1 FROM authorization_staged_keys WHERE ingress_id = ?1)",
+                    [request.ingress_id.as_str()],
+                )?;
             }
-            transaction.execute(
+            let removed = transaction.execute(
                 "DELETE FROM authorization_staged_keys WHERE ingress_id = ?1",
                 [request.ingress_id.as_str()],
             )?;
+            if removed == 0 {
+                return Err(AuthorizationStoreError::NotFound);
+            }
             Ok((true, Some(current)))
         }
         AuthorizationMutation::Enable => set_state(
@@ -1639,5 +1708,56 @@ mod tests {
             Err(AuthorizationStoreError::IdentityMismatch)
         ));
         std::fs::remove_file(path).expect("remove database");
+    }
+
+    #[test]
+    fn cancellation_rolls_back_if_audit_fails() {
+        let store = AuthorizationStore::open_in_memory(EgressId::new("egress-a"), [9; 32]).unwrap();
+        store
+            .mutate(request(
+                "enroll",
+                0,
+                AuthorizationMutation::Enroll {
+                    public_key: [1; 32],
+                    administrator_labels: BTreeMap::new(),
+                },
+            ))
+            .unwrap();
+        store
+            .mutate(request(
+                "stage",
+                1,
+                AuthorizationMutation::StageKey {
+                    public_key: [2; 32],
+                },
+            ))
+            .unwrap();
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER audit_failure BEFORE INSERT ON authorization_audit
+            BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END;",
+            )
+            .unwrap();
+        let cancel = request("cancel", 2, AuthorizationMutation::CancelKey);
+        assert!(matches!(
+            store.mutate(cancel.clone()),
+            Err(AuthorizationStoreError::Sql(_))
+        ));
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.generation(), 2);
+        assert_eq!(
+            snapshot.authorize(&IngressId::new("ingress-a"), &[2; 32]),
+            AuthorizationDecision::Authorized { generation: 2 }
+        );
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER audit_failure")
+            .unwrap();
+        assert!(!store.mutate(cancel).unwrap().replayed);
     }
 }

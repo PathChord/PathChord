@@ -31,12 +31,18 @@ use crate::{
     Actor, ErrorCode, GenerationExpectation, LOCAL_API_VERSION, RequestEnvelope, ResponseEnvelope,
 };
 
+mod enrollment;
+mod invitations;
 mod rules;
 pub use rules::{WebRuleRequest, WebRuleStore};
 
 const INDEX_HTML: &str = include_str!("../web-assets/index.html");
 const APP_CSS: &str = include_str!("../web-assets/app.css");
-const APP_JS: &str = include_str!("../web-assets/app.js");
+const APP_JS: &str = concat!(
+    include_str!("../web-assets/devices.js"),
+    "\n",
+    include_str!("../web-assets/app.js")
+);
 const MAX_WEB_REQUEST_BYTES: usize = 64 * 1024;
 
 #[derive(Clone)]
@@ -71,6 +77,7 @@ pub struct WebGatewayConfig {
     /// Exposes Egress-only authorization routes when the dispatcher owns an
     /// authorization store. Ingress dispatchers leave this disabled.
     pub authorizations_enabled: bool,
+    pub pairing_exchange_enabled: bool,
     pub bearer_token: Option<WebBearerToken>,
     /// Only a standalone Ingress supplies a persisted rule store.
     pub rule_store: Option<Arc<dyn WebRuleStore>>,
@@ -111,6 +118,7 @@ impl Default for WebGatewayConfig {
         Self {
             bind: "127.0.0.1:0".parse().expect("literal loopback address"),
             authorizations_enabled: false,
+            pairing_exchange_enabled: false,
             bearer_token: None,
             rule_store: None,
             allowed_origins: BTreeSet::new(),
@@ -277,6 +285,18 @@ fn validate_config(config: &WebGatewayConfig) -> Result<(), WebGatewayError> {
     {
         return Err(WebGatewayError::InvalidConfig("bearer token is too short"));
     }
+    if config.pairing_exchange_enabled
+        && (!config.authorizations_enabled
+            || !config.protected_transport
+            || config
+                .bearer_token
+                .as_ref()
+                .is_none_or(|token| token.len() < 32))
+    {
+        return Err(WebGatewayError::InvalidConfig(
+            "pairing exchange requires protected Egress and a 32-byte management bearer",
+        ));
+    }
     if !config.bind.ip().is_loopback()
         && (!config.protected_transport
             || config
@@ -366,7 +386,7 @@ where
             .route("/api/v1/rules/preview", post(rules::preview::<D>));
     }
     if state.config.authorizations_enabled {
-        api = api
+        api = enrollment::routes(api, state.config.bearer_token.is_some())
             .route(
                 "/api/v1/authorizations",
                 get(get_authorizations::<D>).post(enroll_authorization::<D>),
@@ -389,6 +409,9 @@ where
             );
     }
 
+    if state.config.pairing_exchange_enabled {
+        api = invitations::admin_routes(api);
+    }
     api = api
         .layer(axum::extract::DefaultBodyLimit::max(MAX_WEB_REQUEST_BYTES))
         .route_layer(middleware::from_fn_with_state(
@@ -396,6 +419,9 @@ where
             gateway_guard::<D>,
         ));
 
+    if state.config.pairing_exchange_enabled {
+        api = api.merge(invitations::exchange_routes(&state));
+    }
     Router::new()
         .route("/", get(index))
         .route("/assets/app.css", get(styles))
@@ -1150,6 +1176,22 @@ where
         .dispatch_from(request, ManagementSource::Web)
         .await;
     redact_response(operation, &state.config.actor_capabilities, &mut response);
+    if operation == "status.get"
+        && state.config.authorizations_enabled
+        && let Some(Value::Object(result)) = response.result.as_mut()
+    {
+        let write = state
+            .config
+            .actor_capabilities
+            .contains("authorization:write");
+        result.insert(
+            "device_permissions".into(),
+            json!({
+                "write": write,
+                "rotation": write && state.config.bearer_token.is_some()
+            }),
+        );
+    }
     management_response(response, success_status)
 }
 
@@ -1229,7 +1271,7 @@ fn expected_generation(
         .and_then(|value| value.parse::<u64>().ok())
         .ok_or(())?;
     Ok(Some(GenerationExpectation {
-        scope: if operation.starts_with("authorizations.") {
+        scope: if operation.starts_with("authorizations.") || operation.starts_with("invite.") {
             "authorization"
         } else {
             "configuration"
@@ -1620,6 +1662,13 @@ mod tests {
                 json!({}),
             )
         }));
+        start_with(config, dispatcher).await
+    }
+
+    async fn start_with<D: ManagementDispatcher>(
+        config: WebGatewayConfig,
+        dispatcher: SharedManagementDispatcher<D>,
+    ) -> RunningGateway {
         let gateway = WebGateway::bind(config, dispatcher).await.unwrap();
         let address = gateway.local_addr().unwrap();
         let (shutdown, signal) = oneshot::channel();
@@ -1750,6 +1799,283 @@ mod tests {
             response.status(),
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
         ));
+        gateway.stop().await;
+    }
+
+    #[tokio::test]
+    async fn rotation_requires_authenticated_egress_and_binds_path_and_generation() {
+        let token = "0123456789abcdef";
+        let client = Client::new();
+        for (egress, bearer) in [(false, true), (true, false), (true, true)] {
+            let config = WebGatewayConfig {
+                authorizations_enabled: egress,
+                bearer_token: bearer.then(|| WebBearerToken::new(token)),
+                ..WebGatewayConfig::default()
+            };
+            let gateway = start_with(
+                config,
+                Arc::new(Mutex::new(|request: RequestEnvelope| {
+                    ResponseEnvelope::success(
+                        request.request_id,
+                        request.expected_generation.unwrap(),
+                        json!({"op":request.operation,"body":request.body}),
+                    )
+                })),
+            )
+            .await;
+            for action in ["stage-key", "promote-key", "cancel-key"] {
+                let url = gateway.url(&format!("/api/v1/authorizations/mobile/{action}"));
+                let response = client
+                    .post(&url)
+                    .bearer_auth(token)
+                    .header("X-PathChord-Generation", "42")
+                    .json(&json!({"ingress_id":"other","staged_public_key":"expected"}))
+                    .send()
+                    .await
+                    .unwrap();
+                if egress && bearer {
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let body = response.json::<Value>().await.unwrap();
+                    assert_eq!(
+                        body["observed_generation"],
+                        json!({"scope":"authorization","value":42})
+                    );
+                    assert_eq!(
+                        body["result"]["op"],
+                        format!("authorizations.{}", action.replace('-', "_"))
+                    );
+                    assert_eq!(
+                        body["result"]["body"],
+                        json!({"ingress_id":"mobile","staged_public_key":"expected"})
+                    );
+                    assert_eq!(
+                        client.post(url).send().await.unwrap().status(),
+                        StatusCode::UNAUTHORIZED
+                    );
+                } else {
+                    assert!(matches!(
+                        response.status(),
+                        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                    ));
+                }
+            }
+            gateway.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn device_preview_validates_original_bytes_and_exports_the_running_identity() {
+        let config = WebGatewayConfig {
+            authorizations_enabled: true,
+            ..WebGatewayConfig::default()
+        };
+        let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+        let gateway = start_with(
+            config,
+            Arc::new(Mutex::new(move |request: RequestEnvelope| {
+                assert_eq!(request.operation, "status.get");
+                ResponseEnvelope::success(
+                    request.request_id,
+                    GenerationExpectation {
+                        scope: "authorization".into(),
+                        value: 2,
+                    },
+                    json!({"egress_id":"exit","egress_public_key":key}),
+                )
+            })),
+        )
+        .await;
+        let client = Client::new();
+        let url = gateway.url("/api/v1/enrollment/preview");
+        let request =
+            format!(r#"{{"kind":"request","v":1,"ingressId":"phone","publicKey":"{key}"}}"#);
+        let result = client
+            .post(&url)
+            .body(request.clone())
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            result["result"],
+            json!({"ingress_id":"phone","public_key":key})
+        );
+        let duplicate = request.replace(r#""v":1"#, r#""v":2,"v":1"#);
+        assert!(
+            client
+                .post(&url)
+                .body(duplicate)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+        let endpoints = json!([{"host":"edge.example","port":7443}]);
+        let response = client
+            .post(gateway.url("/api/v1/enrollment/connection-card"))
+            .json(&endpoints)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let document: Value =
+            serde_json::from_str(response["result"]["document"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            document,
+            json!({"kind":"connection","v":1,"egressId":"exit","publicKey":key,"endpoints":endpoints})
+        );
+        let rows = response["result"]["rows"].as_array().unwrap();
+        assert!(
+            rows.len() >= 21
+                && rows
+                    .iter()
+                    .all(|row| row.as_str().unwrap().len() == rows.len())
+        );
+        gateway.stop().await;
+    }
+
+    #[tokio::test]
+    async fn pairing_exchange_is_opt_in_bounded_and_separate_from_administration() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use orion::hazardous::hash::sha2::sha256::Sha256;
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut config = WebGatewayConfig {
+            authorizations_enabled: true,
+            pairing_exchange_enabled: true,
+            max_requests_per_minute: 4,
+            ..WebGatewayConfig::default()
+        };
+        assert!(validate_config(&config).is_err());
+        config.protected_transport = true;
+        assert!(validate_config(&config).is_err());
+        config.bearer_token = Some(WebBearerToken::new(token));
+        validate_config(&config).unwrap();
+        let client = Client::new();
+        let disabled = start(WebGatewayConfig::default()).await;
+        assert!(matches!(
+            client
+                .post(disabled.url("/api/v1/pairing/submit"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ));
+        disabled.stop().await;
+        let mut receipt_hash = Value::Null;
+        let gateway = start_with(
+            config,
+            Arc::new(Mutex::new(move |request: RequestEnvelope| {
+                assert_eq!(request.actor.id, "invitation-exchange");
+                assert_eq!(request.actor.capabilities, ["invitation:exchange"]);
+                match request.operation.as_str() {
+                    "invite.submit" => {
+                        assert_eq!(
+                            request.body["token_hash"],
+                            URL_SAFE_NO_PAD.encode(Sha256::digest(&[2; 32]).unwrap().as_ref())
+                        );
+                        assert!(request.body.get("token").is_none());
+                        receipt_hash = request.body["receipt_hash"].clone();
+                        assert!(receipt_hash.is_string());
+                    }
+                    "invite.receipt" => {
+                        assert_eq!(request.body, json!({"receipt_hash":receipt_hash}))
+                    }
+                    _ => panic!("unexpected exchange operation"),
+                }
+                ResponseEnvelope::success(
+                    request.request_id,
+                    GenerationExpectation {
+                        scope: "authorization".into(),
+                        value: 3,
+                    },
+                    json!({"state":"pending","expires_at_ms":42,"private":"sensitive"}),
+                )
+            })),
+        )
+        .await;
+        let submit = gateway.url("/api/v1/pairing/submit");
+        let request = json!({"token":URL_SAFE_NO_PAD.encode([2;32]),"request":{"v":1,"kind":"request","ingressId":"phone","publicKey":URL_SAFE_NO_PAD.encode([1;32])}});
+        assert_eq!(
+            client
+                .post(&submit)
+                .bearer_auth(token)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(gateway.url("/api/v1/invitations"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&submit)
+                .json(&json!({"token":"x".repeat(17000)}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let mut extra = request.clone();
+        extra["actor"] = json!({"id":"admin"});
+        assert_eq!(
+            client
+                .post(&submit)
+                .json(&extra)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = client.post(&submit).json(&request).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        let value = response.json::<Value>().await.unwrap();
+        let receipt = value["result"]["receipt"].as_str().unwrap();
+        assert_eq!(receipt.len(), 43);
+        assert_eq!(
+            value,
+            json!({"ok":true,"result":{"state":"pending","expires_at_ms":42,"receipt":receipt}})
+        );
+        let value = client
+            .post(gateway.url("/api/v1/pairing/receipt"))
+            .json(&json!({"receipt":receipt}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            value,
+            json!({"ok":true,"result":{"state":"pending","expires_at_ms":42}})
+        );
+        assert_eq!(
+            client
+                .post(&submit)
+                .json(&request)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         gateway.stop().await;
     }
 

@@ -75,6 +75,7 @@ struct EgressConfiguration {
     web_token_file: Option<PathBuf>,
     web_origins: Vec<String>,
     web_protected_transport: bool,
+    pairing_exchange_url: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -207,7 +208,9 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
     let cleanup_node = Arc::clone(&node);
     let status_node = Arc::clone(&node);
     let resources_node = Arc::clone(&node);
+    let pairing_exchange_url = args.pairing_exchange_url.clone();
     let dispatcher = AuthorizationControlDispatcher::new(authorizations)
+        .with_invitation_exchange(pairing_exchange_url.is_some())
         .with_cleanup_hook(move |_| {
             let node = Arc::clone(&cleanup_node);
             async move {
@@ -218,16 +221,18 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
         })
         .with_status_hook(move || {
             let node = Arc::clone(&status_node);
+            let pairing_exchange_url = pairing_exchange_url.clone();
             let restart_required = restart_required.load(Ordering::Relaxed);
             async move {
                 let snapshot = node.snapshot().map_err(|error| error.to_string())?;
                 let sample = node.status_sample();
                 let capacity_available = matches!(sample.capacity_state, pathchord_core::CapacityState::Measured | pathchord_core::CapacityState::Provisional);
                 let activity = node
-                    .authorization_activity()
+                    .authorization_activity_snapshot()
                     .map_err(|error| error.to_string())?;
                 Ok(serde_json::json!({
                     "running": snapshot.running,
+                    "pairing_exchange_url": pairing_exchange_url,
                     "uptime_seconds": started.elapsed().as_secs(),
                     "restart_required": restart_required,
                     // The node samples its bound listeners and Sessions for this request.
@@ -270,7 +275,8 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                     "last_session_end": snapshot.last_session_end,
                     "last_session_end_generation": snapshot.last_session_end_generation,
                     "path_diagnostics": node.diagnostic_snapshot().map(|snapshot| snapshot.path_summary()),
-                    "authorization_activity": activity,
+                    "authorization_activity": activity.totals,
+                    "authorization_key_activity": activity.by_fingerprint,
                     "quota_remaining": snapshot.quota_remaining,
                     "traffic_multiplier_basis_points": snapshot.traffic_multiplier_basis_points,
                     "configuration": {
@@ -320,6 +326,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                         .transpose()?,
                     allowed_origins: args.web_origins.into_iter().collect(),
                     protected_transport: args.web_protected_transport,
+                    pairing_exchange_enabled: args.pairing_exchange_url.is_some(),
                     ..WebGatewayConfig::default()
                 },
                 web_dispatcher,
@@ -451,6 +458,10 @@ fn merge(
         web_origins: spec.web.as_ref().map_or_else(Vec::new, |web| {
             web.allowed_origins.iter().cloned().collect()
         }),
+        pairing_exchange_url: spec
+            .web
+            .as_ref()
+            .and_then(|web| web.pairing_exchange_url.clone()),
         web_protected_transport: spec
             .web
             .as_ref()
@@ -475,6 +486,7 @@ fn validate(config: EgressConfiguration) -> Result<EgressConfiguration, ServiceE
             token_file: config.web_token_file.clone(),
             allowed_origins: config.web_origins.iter().cloned().collect(),
             protected_transport: Some(config.web_protected_transport),
+            pairing_exchange_url: config.pairing_exchange_url.clone(),
         }),
         ..EgressServiceSpec::default()
     }

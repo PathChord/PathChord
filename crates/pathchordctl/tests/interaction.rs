@@ -425,3 +425,6 @@ mod configuration;
 
 #[path = "interaction/terminal.rs"]
 mod terminal;
+
+#[path = "interaction/terminal_qr.rs"]
+mod terminal_qr;

@@ -8,6 +8,34 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Egress device enrollment
+
+The CLI exports public device requests and Egress connection cards to files
+or printable QR symbols. Linux pseudo-terminal tests and independent QR
+decoding covered normal and inverted ASCII and Unicode output. Loopback
+processes exercised both exchange orders, enrollment, replacement TLS
+connections, cancellation, promotion with and without fresh activity, and
+revocation. The local Egress suite covered competing submissions, approval,
+expiration, audit rollback and restart.
+
+A pre-change daemon and the new daemon alternately reopened an isolated
+authorization database. Both retained the disabled and revoked records and
+their fingerprints across upgrade and rollback.
+
+A local Egress and a certificate-verified HTTPS reverse proxy exercised an
+ASCII invitation from a real terminal session. An independent decoder read
+the symbol. A test client submitted a device request and checked the private
+receipt before and after approval in Chromium. Duplicate submission and a
+wrong receipt were rejected. This used a temporary trust root and loopback
+addresses. It provides no evidence of deployment interoperability.
+
+Android includes a guided pairing flow with camera preview, file import,
+pin review and separate candidate activation. Kotlin compilation, JVM tests
+and Linux JNI profile tests cover parts of this workflow. The debug APK
+passed JNI export and asset checks for x86_64 and arm64-v8a. The API 28
+emulator stopped during installation under host I/O pressure. A physical phone
+scanning a terminal over SSH and native desktop pairing remain unverified.
+
 ## Ingress routing editors
 
 Standalone Ingress exposes authenticated persisted rule views in the Console.

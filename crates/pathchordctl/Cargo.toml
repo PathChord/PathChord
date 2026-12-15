@@ -21,6 +21,7 @@ serde_yaml.workspace = true
 noyalib = "=0.0.65"
 pathchord-control = { path = "../pathchord-control" }
 pathchord-core = { path = "../pathchord-core" }
+pathchord-path = { path = "../pathchord-path" }
 orion.workspace = true
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs_unstable", "pem", "zeroize"] }
 serde_json.workspace = true
@@ -30,9 +31,15 @@ tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "macros"
 zeroize.workspace = true
 clap_complete = "4.6.12"
 unicode-width = "0.2.3"
+qrcodegen = "1.8.0"
+terminal_size = "0.4"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
+quircs = "0.10"
 tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["term"] }

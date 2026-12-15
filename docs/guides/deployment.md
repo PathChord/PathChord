@@ -565,6 +565,68 @@ contracts. UDP flows through an Egress require its UDP capability and a TCP
 Transit Path; ordinary third-party UDP routing additionally requires native
 UDP support from the selected node.
 
+### Pair by file or terminal QR
+
+On Ingress, use the existing private identity and effective Ingress ID to
+generate a public request. These examples use the identities and local
+control endpoints above. Choose a new path for each file export.
+
+```sh
+pathchordctl identity request --ingress-id local-ingress --identity-file ingress.key.json --file request.json
+pathchordctl identity request --ingress-id local-ingress --identity-file ingress.key.json --qr
+```
+
+Transfer only `request.json` to the Egress administrator. Independently
+verify the selected Egress, device ID and full fingerprint before confirming
+in an interactive terminal. Replace the example address with a reachable
+endpoint. Repeat `--endpoint` in preference order and bracket IPv6 addresses.
+
+```sh
+pathchordctl --socket /tmp/pathchord-egress.sock enroll add --request-file request.json
+pathchordctl --socket /tmp/pathchord-egress.sock enroll export --endpoint exit.example.org:7443 --qr
+pathchordctl --socket /tmp/pathchord-egress.sock enroll export --endpoint exit.example.org:7443 --file connection.json
+```
+
+Use `--ascii` for terminals without Unicode blocks and `--invert` for a
+dark background. Use a monospaced font and avoid wrapping. Enlarge a narrow
+terminal or export a file. You can export the connection card first. Scanning
+alone grants no access. The card contains no private key.
+
+In Android Profiles, display a device request, read a QR image or import the
+card. Independently verify the server fingerprint and endpoints. Review the
+new profile's routing scope, save it and start the VPN separately. Check
+connectivity with the status commands above after enrollment.
+
+For rotation, stage the new fingerprint as described below. Use
+`describe enrollment local-ingress` to inspect active Sessions under that
+fingerprint. Forcing promotion before it connects interrupts old connections.
+To abandon the change, run the following command. This closes any Sessions
+using the staged fingerprint.
+
+```sh
+pathchordctl --socket /tmp/pathchord-egress.sock enroll cancel-key --ingress-id local-ingress
+```
+
+### Optional remote invitations
+
+Set `bind`, `tokenFile`, `protectedTransport: true` and `pairingExchangeUrl`
+(such as `https://pair.example.org`) in EgressService `spec.web`. Use at least
+32 bytes for the token. Configure a trusted HTTPS reverse proxy first. The
+transport assertion alone does not enable TLS. Publish only
+`POST /api/v1/pairing/submit` and `POST /api/v1/pairing/receipt`, keep
+administration private and disable body logging. Restart Egress and use a
+private terminal.
+
+```sh
+pathchordctl --socket /tmp/pathchord-egress.sock enroll invite --endpoint exit.example.org:7443 --qr
+```
+
+The invitation contains a single-use credential. Disable terminal recording
+and avoid screenshots, redirection and shared scrollback. Verify the HTTPS
+origin on Android before submitting. Independently verify the pending device
+fingerprint in the Egress Console before approving or rejecting. Invitations
+expire ten minutes after issuance. Issue a new one after cancellation or expiry.
+
 ### TLS 1.3 v2 enrollment
 
 `pathchordctl keygen` writes the `PATHCHORD-IDENTITY-V2` header, a self-signed

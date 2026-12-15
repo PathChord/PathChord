@@ -77,7 +77,7 @@ pub(super) fn parse(args: impl IntoIterator<Item = OsString>) -> (Cli, bool) {
         ("Automation", "is-active is-ready is-connected show wait"),
         (
             "Configuration and administration",
-            "config explain api-resources enroll keygen system-proxy",
+            "config explain api-resources enroll identity keygen system-proxy",
         ),
         ("Client", "completion version"),
     ] {

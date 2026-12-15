@@ -24,6 +24,7 @@
   <div class="workspace">
     <nav class="tabs" aria-label="Console sections">
       <button class="tab active" data-view="overview" type="button">Overview</button>
+      <button class="tab" data-view="devices" type="button" hidden>Devices</button>
       <button class="tab" data-view="rules" type="button">Rules</button>
       <button class="tab" data-view="nodes" type="button">Nodes</button>
       <button class="tab" data-view="sessions" type="button">Sessions</button>
@@ -50,6 +51,30 @@
           <h2>Recent events</h2>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Type</th><th>Resource</th><th>Generation</th></tr></thead><tbody id="events-body"></tbody></table></div>
         </div>
+      </section>
+
+      <section id="view-devices" class="view" aria-labelledby="devices-title">
+        <div class="section-head">
+          <div><h1 id="devices-title">Devices</h1><p id="device-summary" role="status"></p></div>
+          <div class="row-actions">
+            <button id="card-open" type="button" class="button secondary">Connection card</button>
+            <button id="device-add" type="button" class="button primary">Add device</button>
+          </div>
+        </div>
+        <div class="device-filters">
+          <input type="search" id="device-search" placeholder="Find a device or label" aria-label="Search devices">
+          <select id="device-filter" aria-label="Authorization state">
+            <option value="">All authorizations</option>
+            <option>enabled</option><option>disabled</option><option>revoked</option>
+          </select>
+        </div>
+        <p id="device-result" role="status"></p>
+        <div id="device-list"></div>
+        <section id="invite-panel" class="section-block" hidden aria-labelledby="invite-title">
+          <h2 id="invite-title">Pairing invitations</h2>
+          <p>Issue invitations from the Egress CLI. Review the device ID and fingerprint independently before approval.</p>
+          <div id="invite-list"></div>
+        </section>
       </section>
 
       <section id="view-rules" class="view" aria-labelledby="rules-title">
@@ -137,6 +162,38 @@
       </section>
     </main>
   </div>
+
+  <dialog id="device-dialog" aria-labelledby="device-title">
+    <form id="device-form" class="dialog-form">
+      <div class="dialog-head"><h2 id="device-title">Add device</h2><button type="button" class="close">Close</button></div>
+      <p id="device-owner"></p>
+      <div id="device-import">
+        <label>Request file or QR image<input type="file" accept=".json,application/json,image/png,image/jpeg" id="device-file"></label>
+        <p>Or enter the device ID and fingerprint below.</p>
+      </div>
+      <label>Ingress ID<input id="device-id" required autocomplete="off"></label>
+      <label id="device-key-label">Device fingerprint<input id="device-key" class="mono" required autocomplete="off"></label>
+      <dl id="device-info" class="details"></dl>
+      <label class="check" id="device-verify"><input type="checkbox" required> I independently verified the ID and full fingerprint.</label>
+      <p id="device-error" role="alert" class="state bad"></p>
+      <div id="device-actions" class="row-actions"></div>
+    </form>
+  </dialog>
+
+  <dialog id="card-dialog" aria-labelledby="card-title">
+    <form id="card-form" class="dialog-form">
+      <div class="dialog-head"><h2 id="card-title">Connection card</h2><button type="button" class="close">Close</button></div>
+      <label>Advertised endpoints, one per line<textarea rows="3" placeholder="exit.example.org:7443" required id="card-addresses"></textarea></label>
+      <p>Choose addresses reachable from the device. Verify the Egress fingerprint independently before use.</p>
+      <button class="button primary" type="submit">Generate card</button>
+      <p id="card-error" role="alert" class="state bad"></p>
+      <div id="card-output" hidden>
+        <canvas id="card-qr" aria-label="Egress connection QR code"></canvas>
+        <p id="card-identity" class="mono"></p>
+        <button class="button secondary" type="button" id="card-save">Save JSON file</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="rule-dialog" aria-labelledby="rule-title">
     <form id="rule-form" class="dialog-form">

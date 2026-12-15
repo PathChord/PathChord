@@ -1,0 +1,36 @@
+<resources>
+    <string name="pair_generate">Create identity and pair with Egress</string>
+    <string name="pair_title">Pair with Egress</string>
+    <string name="pair_verify">Verify Egress</string>
+    <string name="pair_scope">This creates a separate profile. Once started, captured traffic goes through this Egress with local DNS and no direct fallback. Your current VPN stays unchanged until you apply.</string>
+    <string name="pair_independent">I verified the Egress ID and full fingerprint through a separate trusted channel.</string>
+    <string name="pair_save">Save profile</string>
+    <string name="pair_camera_failed">Cannot open or capture. Try a file or manual entry.</string>
+    <string name="pair_share">Show this request to the Egress administrator or send the file. Ask them to verify the ID and fingerprint independently before approving.</string>
+    <string name="pair_request">Device enrollment request QR code</string>
+    <string name="pair_export">Save request file</string>
+    <string name="pair_import">Add a connection card</string>
+    <string name="pair_scan">Photograph a QR code</string>
+    <string name="pair_image">Open QR image</string>
+    <string name="pair_file">Import connection file</string>
+    <string name="pair_manual">Enter manually</string>
+    <string name="pair_id">Egress ID</string>
+    <string name="pair_key">Egress fingerprint</string>
+    <string name="pair_host">Host or IP address</string>
+    <string name="pair_port">Port</string>
+    <string name="pair_invalid">Cannot read this connection card. Check the QR code or enter the details manually.</string>
+    <string name="pair_conflict">The Egress fingerprint conflicts with a saved profile. No changes were made.</string>
+    <string name="pair_saved">Profile saved. Start the VPN to check connectivity. Enrollment is not yet confirmed.</string>
+    <string name="pair_exported">Public request saved</string>
+    <string name="pair_export_failed">Cannot save request</string>
+    <string name="pair_exchange_error">No verified response. Check with the administrator before retrying.</string>
+    <string name="pair_exchange_origin">Verify the invitation server independently before submitting. Server %1$s</string>
+    <string name="pair_exchange_intro">Submit this device ID and fingerprint for administrator approval.</string>
+    <string name="pair_pending">Awaiting approval. Closing this review discards the private receipt. Refresh before expiry.</string>
+    <string name="pair_approved">Approved. Save the profile and start the VPN to check connectivity.</string>
+    <string name="pair_expired">This invitation has expired.</string>
+    <string name="pair_rejected">The administrator rejected this request.</string>
+    <string name="pair_cancelled">Invitation cancelled.</string>
+    <string name="pair_submit">Submit request</string>
+    <string name="pair_refresh">Refresh approval</string>
+</resources>

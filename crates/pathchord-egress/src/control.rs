@@ -40,6 +40,7 @@ type ResourcesHook = dyn Fn() -> StatusFuture + Send + Sync;
 pub struct AuthorizationControlDispatcher {
     store: Arc<AuthorizationStore>,
     cleanup_hook: Arc<CleanupHook>,
+    invitation_exchange: bool,
     status_hook: Arc<StatusHook>,
     resources_hook: Arc<ResourcesHook>,
     events: Arc<Mutex<AuthorizationEvents>>,
@@ -59,6 +60,7 @@ impl AuthorizationControlDispatcher {
     pub fn new(store: Arc<AuthorizationStore>) -> Self {
         Self {
             store,
+            invitation_exchange: false,
             cleanup_hook: Arc::new(|_| Box::pin(async { Ok(AuthorizationCleanup::default()) })),
             status_hook: Arc::new(|| Box::pin(async { Ok(Value::Object(Default::default())) })),
             resources_hook: Arc::new(|| {
@@ -66,6 +68,12 @@ impl AuthorizationControlDispatcher {
             }),
             events: Arc::new(Mutex::new(AuthorizationEvents::default())),
         }
+    }
+
+    #[must_use]
+    pub fn with_invitation_exchange(mut self, enabled: bool) -> Self {
+        self.invitation_exchange = enabled;
+        self
     }
 
     #[must_use]
@@ -248,6 +256,10 @@ impl AuthorizationControlDispatcher {
             );
         }
         match request.operation.as_str() {
+            "invite.create" | "invite.cancel" | "invite.reject" | "invite.approve"
+            | "invite.list" | "invite.submit" | "invite.receipt" => {
+                self.invitation(request, source)
+            }
             "status.get" => self.status(request).await,
             "metrics.snapshot" => self.metrics_snapshot(request).await,
             "diagnostics.get" => self.metrics_snapshot(request).await,
@@ -274,6 +286,9 @@ impl AuthorizationControlDispatcher {
             "authorizations.promote_key" => {
                 self.mutate(request, MutationKind::PromoteKey, source).await
             }
+            "authorizations.cancel_key" => {
+                self.mutate(request, MutationKind::CancelKey, source).await
+            }
             "authorizations.enable" => self.mutate(request, MutationKind::Enable, source).await,
             "authorizations.disable" => self.mutate(request, MutationKind::Disable, source).await,
             "authorizations.revoke" => self.mutate(request, MutationKind::Revoke, source).await,
@@ -285,6 +300,81 @@ impl AuthorizationControlDispatcher {
                 "operation is not supported by the Egress control plane",
                 Some(json!({"operation": operation})),
             ),
+        }
+    }
+
+    fn invitation(&self, request: RequestEnvelope, source: ManagementSource) -> ResponseEnvelope {
+        if !self.invitation_exchange {
+            return failure(
+                request.request_id,
+                self.observed_generation(),
+                ErrorCode::UnsupportedOperation,
+                "pairing exchange disabled",
+                None,
+            );
+        }
+        let exchange = matches!(
+            request.operation.as_str(),
+            "invite.submit" | "invite.receipt"
+        );
+        if exchange {
+            if source != ManagementSource::Web
+                || request.actor.id != "invitation-exchange"
+                || request.actor.capabilities != ["invitation:exchange"]
+            {
+                return failure(
+                    request.request_id,
+                    self.observed_generation(),
+                    ErrorCode::CapabilityDenied,
+                    "invitation exchange only",
+                    None,
+                );
+            }
+        } else {
+            let cap = if request.operation == "invite.list" {
+                "status:read"
+            } else {
+                "authorization:write"
+            };
+            if let Some(denial) = require_capability(&request, cap, self.observed_generation()) {
+                return denial;
+            }
+        }
+        match self.store.invitation(
+            &request,
+            source.as_str(),
+            &authorization_request_fingerprint(&request),
+        ) {
+            Ok((applied, result, replayed)) => {
+                if !replayed && request.operation == "invite.approve" {
+                    self.emit_authorization_change(
+                        &IngressId::new(result["ingress_id"].as_str().unwrap_or_default()),
+                        &AuthorizationMutationResult {
+                            applied_generation: applied,
+                            state: Some(AuthorizationState::Enabled),
+                            replayed,
+                            cleanup: AuthorizationCleanup::default(),
+                            cleanup_complete: true,
+                        },
+                    );
+                } else if !replayed
+                    && matches!(
+                        request.operation.as_str(),
+                        "invite.create" | "invite.submit" | "invite.cancel" | "invite.reject"
+                    )
+                {
+                    // Wake administrative subscribers without publishing a device,
+                    // invitation ID, public key or exchange digest on the event bus.
+                    self.emit_event(
+                        "audit.notice",
+                        "invitations",
+                        applied,
+                        json!({"operation":request.operation,"result":"applied"}),
+                    );
+                }
+                ResponseEnvelope::success(request.request_id, generation(applied), result)
+            }
+            Err(err) => self.store_failure(request.request_id, err),
         }
     }
 
@@ -310,6 +400,10 @@ impl AuthorizationControlDispatcher {
                 );
             }
         };
+        if let Some(runtime) = runtime.as_object_mut() {
+            // Per-key evidence belongs to authorized enrollment views only.
+            runtime.remove("authorization_key_activity");
+        }
         if !request
             .actor
             .capabilities
@@ -325,6 +419,8 @@ impl AuthorizationControlDispatcher {
             json!({
                 "egress_id": snapshot.egress_id().as_str(),
                 "authorization_generation": snapshot.generation(),
+                "egress_public_key": URL_SAFE_NO_PAD.encode(snapshot.egress_public_key()),
+                "pairing_exchange_url": runtime.get("pairing_exchange_url").filter(|_| self.invitation_exchange),
                 "runtime": runtime,
             }),
         )
@@ -566,7 +662,7 @@ impl AuthorizationControlDispatcher {
         let runtime = (self.status_hook)().await.ok();
         let mut items: Vec<_> = snapshot
             .records()
-            .map(|record| record_value(snapshot.egress_id().as_str(), record, runtime.as_ref()))
+            .map(|record| record_value(&snapshot, record, runtime.as_ref()))
             .collect();
         items.retain(|item| {
             query
@@ -626,7 +722,7 @@ impl AuthorizationControlDispatcher {
         ResponseEnvelope::success(
             request.request_id,
             generation(snapshot.generation()),
-            record_value(snapshot.egress_id().as_str(), record, runtime.as_ref()),
+            record_value(&snapshot, record, runtime.as_ref()),
         )
     }
 
@@ -643,11 +739,12 @@ impl AuthorizationControlDispatcher {
         }
         let expected_generation = match request.expected_generation.as_ref() {
             Some(expected) if expected.scope == AUTHORIZATION_SCOPE => expected.value,
-            None if request
-                .actor
-                .capabilities
-                .iter()
-                .any(|value| value == "force") =>
+            None if !matches!(kind, MutationKind::PromoteKey | MutationKind::CancelKey)
+                && request
+                    .actor
+                    .capabilities
+                    .iter()
+                    .any(|value| value == "force") =>
             {
                 self.store
                     .snapshot()
@@ -689,8 +786,47 @@ impl AuthorizationControlDispatcher {
             Ok(mutation) => mutation,
             Err(response) => return *response,
         };
+        // Preserve existing unattended local promotion and its idempotency
+        // fingerprint. Web requests and new interactive clients bind the
+        // reviewed fingerprint and generation to the transaction.
+        let legacy_promotion = source == ManagementSource::Local
+            && kind == MutationKind::PromoteKey
+            && request.body.get("staged_public_key").is_none()
+            && request.body.get("offline_acknowledged").is_none();
+        let review = if matches!(kind, MutationKind::PromoteKey | MutationKind::CancelKey)
+            && !legacy_promotion
+        {
+            let Some((encoded, staged_public_key)) = request.body["staged_public_key"]
+                .as_str()
+                .and_then(|key| decode_public_key(key).ok().map(|bytes| (key, bytes)))
+            else {
+                return failure(
+                    request.request_id,
+                    self.observed_generation(),
+                    ErrorCode::ValidationFailed,
+                    "staged fingerprint is required",
+                    Some(json!({"reason":"staged_key_mismatch"})),
+                );
+            };
+            let offline_acknowledged = request.body["offline_acknowledged"] == true;
+            let observed_session = if kind == MutationKind::PromoteKey && !offline_acknowledged {
+                let runtime = (self.status_hook)().await.ok();
+                key_activity(runtime.as_ref(), ingress_id.as_str(), encoded)["active_session_count"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            } else {
+                false
+            };
+            Some(crate::authorization_store::RotationReview {
+                staged_public_key,
+                offline_acknowledged,
+                observed_session,
+            })
+        } else {
+            None
+        };
         let actor_id = request.actor.id.clone();
-        let mut result = match self.store.mutate_from(
+        let mut result = match self.store.mutate_reviewed(
             AuthorizationMutationRequest {
                 actor_id: request.actor.id,
                 request_id: request.request_id.clone(),
@@ -699,6 +835,7 @@ impl AuthorizationControlDispatcher {
                 mutation,
             },
             source.as_str(),
+            review,
         ) {
             Ok(result) => result,
             Err(error) => return self.store_failure(request.request_id, error),
@@ -713,6 +850,7 @@ impl AuthorizationControlDispatcher {
                 | MutationKind::Revoke
                 | MutationKind::Delete
                 | MutationKind::PromoteKey
+                | MutationKind::CancelKey
         ) && !result.cleanup_complete
         {
             let cleanup = match (self.cleanup_hook)(ingress_id.clone()).await {
@@ -794,6 +932,7 @@ impl AuthorizationControlDispatcher {
             MutationKind::Revoke => Some(AuthorizationMutation::Revoke),
             MutationKind::Delete => Some(AuthorizationMutation::Delete),
             MutationKind::PromoteKey => Some(AuthorizationMutation::PromoteKey),
+            MutationKind::CancelKey => Some(AuthorizationMutation::CancelKey),
             MutationKind::Enroll | MutationKind::StageKey => None,
         };
         if let Some(mutation) = simple {
@@ -893,6 +1032,26 @@ impl AuthorizationControlDispatcher {
                 "authorization generation conflict",
                 Some(json!({"expected": expected, "current": current})),
             ),
+            AuthorizationStoreError::AlreadyEnrolled => (
+                ErrorCode::ValidationFailed,
+                "identity already enrolled",
+                Some(json!({"reason":"already_enrolled"})),
+            ),
+            AuthorizationStoreError::IdentityConflict => (
+                ErrorCode::ValidationFailed,
+                "different identity enrolled",
+                Some(json!({"reason":"identity_conflict"})),
+            ),
+            AuthorizationStoreError::StagedKeyMismatch => (
+                ErrorCode::ValidationFailed,
+                "staged key mismatch",
+                Some(json!({"reason":"staged_key_mismatch"})),
+            ),
+            AuthorizationStoreError::OfflineAcknowledgmentRequired => (
+                ErrorCode::ValidationFailed,
+                "offline promotion requires acknowledgment",
+                Some(json!({"reason":"offline_acknowledgment_required"})),
+            ),
             AuthorizationStoreError::AlreadyExists => (
                 ErrorCode::ValidationFailed,
                 "authorization record already exists",
@@ -906,7 +1065,7 @@ impl AuthorizationControlDispatcher {
             AuthorizationStoreError::RevokedIsTerminal => (
                 ErrorCode::ValidationFailed,
                 "revoked authorization state is terminal",
-                None,
+                Some(json!({"reason":"revoked"})),
             ),
             AuthorizationStoreError::IdempotencyConflict => (
                 ErrorCode::IdempotencyConflict,
@@ -984,6 +1143,7 @@ enum MutationKind {
     Enroll,
     StageKey,
     PromoteKey,
+    CancelKey,
     Enable,
     Disable,
     Revoke,
@@ -1023,9 +1183,14 @@ fn body_string<'a>(body: &'a Value, field: &'static str) -> Result<&'a str, &'st
 fn is_authorization_mutation(operation: &str) -> bool {
     matches!(
         operation,
-        "authorizations.enroll"
+        "invite.create"
+            | "invite.approve"
+            | "invite.reject"
+            | "invite.cancel"
+            | "authorizations.enroll"
             | "authorizations.stage_key"
             | "authorizations.promote_key"
+            | "authorizations.cancel_key"
             | "authorizations.enable"
             | "authorizations.disable"
             | "authorizations.revoke"
@@ -1082,10 +1247,24 @@ fn sanitize_authorization_failure(response: &mut ResponseEnvelope) {
         ErrorCode::UnsupportedOperation => "operation is unsupported".to_owned(),
         _ => return,
     };
-    // Validation details can include caller-supplied field names. Keep only
-    // numeric generation details constructed by the store itself.
+    // Retain only store-generated numeric generations or known reason codes.
+    // Never cache arbitrary request fields or caller-supplied text.
     if error.code != ErrorCode::GenerationConflict {
-        error.details = None;
+        error.details = error
+            .details
+            .as_ref()
+            .and_then(|d| d["reason"].as_str())
+            .filter(|reason| {
+                matches!(
+                    *reason,
+                    "already_enrolled"
+                        | "identity_conflict"
+                        | "revoked"
+                        | "staged_key_mismatch"
+                        | "offline_acknowledgment_required"
+                )
+            })
+            .map(|reason| json!({"reason":reason}));
     }
 }
 
@@ -1298,7 +1477,36 @@ fn sort_resource_rows(items: &mut [Value], sort: &str, descending: bool, identit
     });
 }
 
-fn record_value(egress_id: &str, record: &AuthorizationRecord, runtime: Option<&Value>) -> Value {
+fn key_activity(runtime: Option<&Value>, ingress_id: &str, fingerprint: &str) -> Value {
+    let evidence = runtime
+        .filter(|value| value["running"] == true)
+        .and_then(|value| value.get("authorization_key_activity"))
+        .and_then(Value::as_object);
+    let counts = evidence.map(|all| {
+        let entry = all.get(ingress_id).and_then(|keys| keys.get(fingerprint));
+        (
+            entry.and_then(|v| v[0].as_u64()).unwrap_or(0),
+            entry.and_then(|v| v[1].as_u64()).unwrap_or(0),
+        )
+    });
+    json!({
+        "freshness": if counts.is_some() {"fresh"} else {"unknown"},
+        "active_path_count": counts.map(|c| c.0),
+        "active_session_count": counts.map(|c| c.1),
+    })
+}
+
+fn record_value(
+    snapshot: &crate::AuthorizationSnapshot,
+    record: &AuthorizationRecord,
+    runtime: Option<&Value>,
+) -> Value {
+    let egress_id = snapshot.egress_id().as_str();
+    let primary = URL_SAFE_NO_PAD.encode(record.ingress_public_key);
+    let staged = snapshot
+        .staged_keys
+        .get(&record.ingress_id)
+        .map(|key| URL_SAFE_NO_PAD.encode(key));
     let all_activity = runtime
         .and_then(|value| value.get("authorization_activity"))
         .and_then(Value::as_object);
@@ -1318,7 +1526,10 @@ fn record_value(egress_id: &str, record: &AuthorizationRecord, runtime: Option<&
     json!({
         "ingress_id": record.ingress_id.as_str(),
         "egress_id": egress_id,
-        "public_key": URL_SAFE_NO_PAD.encode(record.ingress_public_key),
+        "public_key": primary,
+        "staged_public_key": staged,
+        "primary_activity": key_activity(runtime, record.ingress_id.as_str(), &primary),
+        "staged_activity": staged.as_ref().map(|key| key_activity(runtime, record.ingress_id.as_str(), key)),
         "state": state_name(record.state),
         "administrator_labels": record.administrator_labels,
         "generation": record.record_generation,
@@ -1681,5 +1892,256 @@ mod tests {
             enable.error.expect("error").code,
             ErrorCode::ValidationFailed
         );
+    }
+
+    async fn staged_dispatcher() -> AuthorizationControlDispatcher {
+        let dispatcher = dispatcher();
+        for (operation, generation, key) in [
+            ("authorizations.enroll", 0, [7; 32]),
+            ("authorizations.stage_key", 1, [8; 32]),
+        ] {
+            let response = dispatcher.dispatch(request(operation, operation, Some(generation),
+                json!({"ingress_id":"ingress-a","egress_id":"egress-a","public_key":URL_SAFE_NO_PAD.encode(key)}))).await;
+            assert!(response.ok);
+        }
+        dispatcher
+    }
+
+    #[tokio::test]
+    async fn authorization_reads_scope_observations_to_the_authenticated_key() {
+        let dispatcher = staged_dispatcher().await;
+        let primary = URL_SAFE_NO_PAD.encode([7; 32]);
+        let staged = URL_SAFE_NO_PAD.encode([8; 32]);
+        for (has_primary, has_staged) in
+            [(true, false), (false, true), (true, true), (false, false)]
+        {
+            let mut keys = json!({});
+            if has_primary {
+                keys[&primary] = json!([3, 1]);
+            }
+            if has_staged {
+                keys[&staged] = json!([4, 2]);
+            }
+            let source = dispatcher.clone().with_status_hook(move || {
+                let runtime =
+                    json!({"running":true,"authorization_key_activity":{"ingress-a":keys}});
+                async move { Ok(runtime) }
+            });
+            let record = source
+                .dispatch(request(
+                    "authorizations.get",
+                    "get",
+                    None,
+                    json!({"ingress_id":"ingress-a"}),
+                ))
+                .await
+                .result
+                .unwrap();
+            assert_eq!(record["staged_public_key"], staged);
+            assert_eq!(
+                record["primary_activity"],
+                json!({"freshness":"fresh","active_path_count":if has_primary {3} else {0},"active_session_count":u64::from(has_primary)})
+            );
+            assert_eq!(
+                record["staged_activity"],
+                json!({"freshness":"fresh","active_path_count":if has_staged {4} else {0},"active_session_count":if has_staged {2} else {0}})
+            );
+            let status = source
+                .dispatch(request("status.get", "status", None, json!({})))
+                .await
+                .result
+                .unwrap();
+            assert_eq!(status["egress_public_key"], URL_SAFE_NO_PAD.encode([9; 32]));
+            assert!(
+                status["runtime"]
+                    .get("authorization_key_activity")
+                    .is_none()
+            );
+        }
+        let record = dispatcher
+            .with_status_hook(|| async { Err("unavailable".into()) })
+            .dispatch(request(
+                "authorizations.get",
+                "get",
+                None,
+                json!({"ingress_id":"ingress-a"}),
+            ))
+            .await
+            .result
+            .unwrap();
+        for side in ["primary_activity", "staged_activity"] {
+            assert_eq!(record[side]["freshness"], "unknown");
+            assert!(record[side]["active_session_count"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_review_fences_a_stale_key_and_allows_replay_after_cleanup() {
+        let dispatcher = staged_dispatcher().await;
+        let body =
+            json!({"ingress_id":"ingress-a","staged_public_key":URL_SAFE_NO_PAD.encode([8;32])});
+        let promote = request(
+            "authorizations.promote_key",
+            "promote",
+            Some(2),
+            body.clone(),
+        );
+        let error = dispatcher.dispatch(promote.clone()).await.error.unwrap();
+        assert_eq!(
+            error.details,
+            Some(json!({"reason":"offline_acknowledgment_required"}))
+        );
+        let bad = request(
+            "authorizations.cancel_key",
+            "wrong",
+            Some(2),
+            json!({"ingress_id":"ingress-a","staged_public_key":URL_SAFE_NO_PAD.encode([1;32])}),
+        );
+        assert_eq!(
+            dispatcher.dispatch(bad).await.error.unwrap().details,
+            Some(json!({"reason":"staged_key_mismatch"}))
+        );
+        let cancel = request("authorizations.cancel_key", "cancel", Some(2), body.clone());
+        let first = dispatcher.dispatch(cancel.clone()).await;
+        assert!(first.ok);
+        assert_eq!(dispatcher.dispatch(cancel).await, first);
+        let stage = request(
+            "authorizations.stage_key",
+            "restage",
+            Some(3),
+            json!({"ingress_id":"ingress-a","egress_id":"egress-a","public_key":URL_SAFE_NO_PAD.encode([8;32])}),
+        );
+        assert!(dispatcher.dispatch(stage).await.ok);
+        let stale = request("authorizations.cancel_key", "stale", Some(2), body.clone());
+        assert_eq!(
+            dispatcher.dispatch(stale).await.error.unwrap().code,
+            ErrorCode::GenerationConflict
+        );
+        let mut confirmed = request("authorizations.promote_key", "confirmed", Some(4), body);
+        confirmed.body["offline_acknowledged"] = json!(true);
+        assert!(dispatcher.dispatch(confirmed).await.ok);
+        let snapshot = dispatcher.store.snapshot().unwrap();
+        assert!(snapshot.staged_keys.is_empty());
+        assert_eq!(
+            snapshot.records().next().unwrap().ingress_public_key,
+            [8; 32]
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_revoked_enrollments_only_disclose_safe_reasons() {
+        let dispatcher = staged_dispatcher().await;
+        for (key, reason) in [(7, "already_enrolled"), (6, "identity_conflict")] {
+            let duplicate = request(
+                "authorizations.enroll",
+                reason,
+                Some(2),
+                json!({"ingress_id":"ingress-a","egress_id":"egress-a","public_key":URL_SAFE_NO_PAD.encode([key;32]), "administrator_labels":{"note":"secret"}}),
+            );
+            let result = dispatcher.dispatch(duplicate).await;
+            assert!(!serde_json::to_string(&result).unwrap().contains("secret"));
+            assert_eq!(
+                result.error.unwrap().details,
+                Some(json!({"reason":reason}))
+            );
+        }
+        assert!(
+            dispatcher
+                .dispatch(request(
+                    "authorizations.revoke",
+                    "revoke",
+                    Some(2),
+                    json!({"ingress_id":"ingress-a"})
+                ))
+                .await
+                .ok
+        );
+        let cancel = request(
+            "authorizations.cancel_key",
+            "revoked",
+            Some(3),
+            json!({"ingress_id":"ingress-a","staged_public_key":URL_SAFE_NO_PAD.encode([8;32])}),
+        );
+        assert_eq!(
+            dispatcher.dispatch(cancel).await.error.unwrap().details,
+            Some(json!({"reason":"revoked"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_revocation_and_rotation_share_a_generation_fence() {
+        let dispatcher = staged_dispatcher().await.with_status_hook(|| async {
+            Ok(json!({"running":true,"authorization_key_activity":{"ingress-a":{(URL_SAFE_NO_PAD.encode([8;32])):[1,1]}}}))
+        });
+        let promote = request(
+            "authorizations.promote_key",
+            "reviewed",
+            Some(2),
+            json!({"ingress_id":"ingress-a","staged_public_key":URL_SAFE_NO_PAD.encode([8;32])}),
+        );
+        let revoke = request(
+            "authorizations.revoke",
+            "revoke",
+            Some(2),
+            json!({"ingress_id":"ingress-a"}),
+        );
+        let (a, b) = tokio::join!(dispatcher.dispatch(promote), dispatcher.dispatch(revoke));
+        assert_ne!(a.ok, b.ok);
+        let failed = if a.ok { b } else { a };
+        assert_eq!(failed.error.unwrap().code, ErrorCode::GenerationConflict);
+        assert_eq!(dispatcher.store.generation().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn reviewed_web_promotion_requires_proof_for_the_staged_key() {
+        let dispatcher = staged_dispatcher().await;
+        let body = json!({"ingress_id":"ingress-a"});
+        let promote = request("authorizations.promote_key", "missing", Some(2), body);
+        assert!(
+            !dispatcher
+                .dispatch_with_source(promote, ManagementSource::Web)
+                .await
+                .ok
+        );
+        let dispatcher = dispatcher.with_status_hook(|| async {
+            Ok(json!({"running":true,"authorization_key_activity":{"ingress-a":{(URL_SAFE_NO_PAD.encode([8;32])):[1,1]}}}))
+        });
+        let promote = request(
+            "authorizations.promote_key",
+            "reviewed",
+            Some(2),
+            json!({"ingress_id":"ingress-a","staged_public_key":URL_SAFE_NO_PAD.encode([8;32])}),
+        );
+        assert!(
+            dispatcher
+                .dispatch_with_source(promote, ManagementSource::Web)
+                .await
+                .ok
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_web_actors_cannot_rotate_keys() {
+        let dispatcher = staged_dispatcher().await;
+        for operation in [
+            "authorizations.stage_key",
+            "authorizations.promote_key",
+            "authorizations.cancel_key",
+        ] {
+            let mut action = request(
+                operation,
+                "read-only",
+                Some(2),
+                json!({"ingress_id":"ingress-a"}),
+            );
+            action.actor.capabilities = vec!["status:read".to_owned()];
+            let error = dispatcher
+                .dispatch_with_source(action, ManagementSource::Web)
+                .await
+                .error
+                .unwrap();
+            assert_eq!(error.code, ErrorCode::CapabilityDenied);
+        }
+        assert_eq!(dispatcher.store.generation().unwrap(), 2);
     }
 }

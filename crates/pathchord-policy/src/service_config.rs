@@ -67,6 +67,8 @@ pub struct EgressWebSettings {
     #[serde(default)]
     pub allowed_origins: BTreeSet<String>,
     pub protected_transport: Option<bool>,
+    /// Public HTTPS origin of the optional invitation exchange.
+    pub pairing_exchange_url: Option<String>,
 }
 
 impl EgressServiceSpec {
@@ -83,6 +85,21 @@ impl EgressServiceSpec {
             })
         {
             return Err("previousIdentityFingerprint must be a 32-byte base64url fingerprint");
+        }
+        if let Some(web) = &self.web
+            && let Some(origin) = &web.pairing_exchange_url
+        {
+            if web.bind.is_none()
+                || web.protected_transport != Some(true)
+                || web.token_file.is_none()
+            {
+                return Err(
+                    "pairingExchangeUrl requires web.bind, tokenFile and protectedTransport",
+                );
+            }
+            if !crate::pairing::valid_exchange_origin(origin) {
+                return Err("pairingExchangeUrl must be a canonical HTTPS origin");
+            }
         }
         if self.bind.is_some() && self.binds.is_some() {
             return Err("EgressService bind and binds are mutually exclusive");
@@ -187,6 +204,38 @@ impl NodeProbePolicySpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invitation_exchange_requires_a_protected_authenticated_origin() {
+        let mut config = EgressServiceSpec::default();
+        let mut web = EgressWebSettings {
+            pairing_exchange_url: Some("https://pair.example".into()),
+            ..EgressWebSettings::default()
+        };
+        for index in 0..3 {
+            config.web = Some(web.clone());
+            assert!(config.validate().is_err());
+            match index {
+                0 => web.bind = Some("127.0.0.1:9443".parse().unwrap()),
+                1 => web.token_file = Some("token".into()),
+                _ => web.protected_transport = Some(true),
+            }
+        }
+        config.web = Some(web.clone());
+        config.validate().unwrap();
+        for invalid in [
+            "http://pair.example",
+            "https://user@pair.example",
+            "https://pair.example/path",
+            "https://pair.example?token",
+            "https://pair.example#secret",
+            "https://pair.example:0",
+        ] {
+            web.pairing_exchange_url = Some(invalid.into());
+            config.web = Some(web.clone());
+            assert!(config.validate().is_err());
+        }
+    }
 
     #[test]
     fn deserializes_nested_web_gateway_settings() {

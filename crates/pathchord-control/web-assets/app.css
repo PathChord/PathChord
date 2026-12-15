@@ -208,3 +208,22 @@ dialog::backdrop { background: rgba(18, 27, 30, .46); }
   .rule-identity, .rule-fields { grid-template-columns: 1fr; }
   .rule-fallback select { width: 100%; }
 }
+
+.tab[hidden], #device-dialog [hidden] { display: none; }
+#view-devices .section-head, .device-filters, .device-item { display: flex; flex-wrap: wrap; gap: 12px; }
+.device-filters > * { width: auto; }
+.device-filters input, #card-addresses {
+  min-width: 0; flex: 1; border: 1px solid #aeb9b7; border-radius: 4px; padding: 8px;
+  font: inherit; color: var(--ink);
+}
+#card-addresses { display: block; width: 100%; margin-top: 6px; }
+#device-result { margin-block: 12px; }
+.device-item { background: white; align-items: center; border: 1px solid var(--border); padding: 14px; }
+.device-item + .device-item { border-top: none; }
+.device-item > div { flex: 1 1 200px; min-width: 0; }
+.device-item strong, .device-item p, #device-info dd, #card-identity { overflow-wrap: anywhere; }
+#device-info dt { padding-right: 8px; }
+#device-info { grid-template-columns: minmax(84px, 28%) minmax(0, 1fr); }
+#card-output { text-align: center; }
+#card-qr { width: min(100%, 380px); image-rendering: pixelated; }
+#card-save { margin-top: 12px; }
