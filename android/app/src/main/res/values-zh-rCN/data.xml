@@ -1,0 +1,18 @@
+<resources>
+    <string name="data_reset">重置</string>
+    <string name="data_limit">额度 · %1$s</string>
+    <string name="data_show_billing">查看流量统计说明</string>
+    <string name="data_hide_billing">收起流量统计说明</string>
+    <string name="data_exhausted">已用完计费流量额度</string>
+    <string name="data_secondary_unavailable">第二条网络不可用</string>
+    <string name="data_unsupported">不支持此模式</string>
+    <string name="data_copy_restriction">对端无法限制冗余副本</string>
+    <string name="data_no_capacity">已达到路径数量上限</string>
+    <string name="data_recovering">正在重新连接</string>
+    <string name="data_active">使用中</string>
+    <string name="data_fallback">已切换到蜂窝网络</string>
+    <string name="data_aggregating">正在使用双网聚合</string>
+    <string name="data_standby">备用路径就绪</string>
+    <string name="data_promoting">正在切换到备用路径</string>
+    <string name="data_waiting_wifi">正在等待 Wi-Fi</string>
+</resources>

@@ -1,0 +1,23 @@
+<resources>
+    <string name="built_in">默认直连</string>
+    <string name="start_hint">启动后将按所选配置转发流量。</string>
+    <string name="live_hint">正在按当前配置转发流量。</string>
+    <string name="no_network">正在等待可用网络。</string>
+    <string name="apps_short">应用范围</string>
+    <string name="traffic">实时流量</string>
+    <string name="upload">上传</string>
+    <string name="download">下载</string>
+    <string name="live_rate">%1$s/秒</string>
+    <string name="idle_graph">启动 VPN 后显示实时流量</string>
+    <string name="no_activity">暂无流量</string>
+    <string name="rate_window">最近 30 秒</string>
+    <string name="path_count">就绪路径</string>
+    <string name="session_count">会话</string>
+    <string name="stream_count">数据流</string>
+    <string name="access_hint">请先在「应用」中选择要接管的应用。</string>
+    <string name="capture_count">%1$s · %2$d</string>
+    <string name="connection_totals">↑ %1$s   ↓ %2$s</string>
+    <string name="idle_connections">启动 VPN 后，可在这里查看活跃连接。</string>
+    <string name="topology_title">连接概况</string>
+    <string name="rate_peak">近 30 秒峰值 · %1$s</string>
+</resources>

@@ -5,6 +5,10 @@ plugins {
 
 android {
     buildFeatures { compose = true }
+    androidResources {
+        generateLocaleConfig = true
+        localeFilters += setOf("en", "zh-rCN")
+    }
     namespace = "org.pathchord.android"
     compileSdk {
         version = release(36) { minorApiLevel = 1 }

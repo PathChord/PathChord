@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performScrollTo
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -19,6 +20,44 @@ import org.junit.Test
 
 class ClientUiTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    @Test fun overviewKeepsControlsBesideTrafficOnlyWhenBothColumnsFit() {
+        val metrics = ui.activity.resources.displayMetrics
+        val width = metrics.widthPixels / metrics.density
+        val scale = ui.activity.resources.configuration.fontScale
+        val activity = ui.onNodeWithTag("activity-list")
+        if (width >= 960 && scale <= 1f) {
+            activity.assertIsDisplayed()
+            val controls = ui.onNodeWithTag("overview-list").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val traffic = activity.fetchSemanticsNode().boundsInRoot
+            assertTrue(controls.right <= traffic.left || traffic.right <= controls.left)
+            ui.onNodeWithText(ui.activity.getString(R.string.traffic)).assertIsDisplayed()
+            ui.onNodeWithTag("activate").assertIsDisplayed()
+        } else if (width < 840) {
+            activity.assertDoesNotExist()
+            ui.onNodeWithTag("overview-list").assertIsDisplayed()
+        }
+    }
+
+    @Test fun overviewShortcutsAndCancelResetPreserveSettings() {
+        val store = NetworkStore(ui.activity.noBackupFilesDir)
+        val original = store.read()
+        ui.onNodeWithTag("shortcut-Profile").performScrollTo().performClick()
+        ui.onNodeWithTag("import").assertIsDisplayed()
+        ui.onNodeWithTag("OVERVIEW").performClick()
+        ui.onNodeWithTag("shortcut-Apps").performScrollTo().performClick()
+        ui.waitUntil(10_000) {
+            ui.onAllNodes(hasTestTag("ALL")).fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onNodeWithTag("OVERVIEW").performClick()
+        ui.onNodeWithTag("network-mode").performClick()
+        ui.onNodeWithTag("reset-metered").performScrollTo().performClick()
+        ui.onNodeWithTag("confirm-reset").assertIsDisplayed()
+        ui.onNodeWithText(ui.activity.getString(android.R.string.cancel)).performClick()
+        ui.onNodeWithTag("confirm-reset").assertDoesNotExist()
+        assertEquals(original, store.read())
+        assertFalse(NativeBridge.running())
+    }
 
     @Test fun optionalModeRequiresExplicitConsentAndDoesNotPersistTheDraft() {
         val store = NetworkStore(ui.activity.noBackupFilesDir)

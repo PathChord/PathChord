@@ -1,0 +1,18 @@
+<resources>
+    <string name="data_reset">Reset</string>
+    <string name="data_limit">Limit · %1$s</string>
+    <string name="data_show_billing">How usage is counted</string>
+    <string name="data_hide_billing">Hide usage details</string>
+    <string name="data_exhausted">Metered allowance reached</string>
+    <string name="data_secondary_unavailable">Second network unavailable</string>
+    <string name="data_unsupported">Mode unsupported</string>
+    <string name="data_copy_restriction">Peer cannot restrict copies</string>
+    <string name="data_no_capacity">Path capacity reached</string>
+    <string name="data_recovering">Reconnecting</string>
+    <string name="data_active">Active</string>
+    <string name="data_fallback">Using cellular fallback</string>
+    <string name="data_aggregating">Using both networks</string>
+    <string name="data_standby">Standby ready</string>
+    <string name="data_promoting">Switching to standby</string>
+    <string name="data_waiting_wifi">Waiting for Wi-Fi</string>
+</resources>

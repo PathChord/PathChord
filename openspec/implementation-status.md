@@ -125,7 +125,31 @@ and host-specific service options. Physical network changes keep the VPN, TUN re
 Direct and ordinary Proxy sockets can still fail when their transport disappears. The standalone executables
 retain their own startup and management transports.
 
+The Material 3 client uses English and Simplified Chinese resources, follows
+the system theme and switches between bottom navigation and a navigation
+rail. The Overview rate chart derives up to 30 seconds of samples from
+application payload counters. It resets on observation gaps, counter
+rollback or service replacement. Tab changes reuse the existing observation
+loop and never open a second native polling channel.
+
 ### Android automated verification
+
+The UI revision passed the local dual-ABI debug build, APK inspection,
+13 JVM tests, lint and all six API 28 x86_64 emulator smoke invocations.
+The UI tests cover navigation shortcuts, cancelling metered reset, consent
+and draft retention. Visual checks covered light and dark palettes, Simplified
+Chinese and English, a 320 dp layout with enlarged text and a 640 dp rail
+layout. All four client UI tests also passed in a separate 1280 dp wide
+emulator window, including the check for non-overlapping columns.
+These are emulator results. The Pixel 7 measurements below predate
+the visual changes.
+
+The shared TUN TCP pump now commits only the contiguous bytes accepted
+by the bridge. A regression test checks payload order, EOF and byte counts
+across a receive ring wrap under backpressure. On the API 28 emulator a
+local TCP fixture reproduced duplicate upload bytes past 256 KiB with the
+previous APK. With the rebuilt APK, both the 80 ms and one-second schedules
+completed all 36 exchanges with byte-for-byte verification.
 
 The Android changes in `b777131` passed the local locked workspace gates
 on 2026-12-15. Formatting, strict Clippy, binary builds, role isolation,
@@ -169,6 +193,31 @@ configuration examples, heading structure, local links and anchors,
 strict OpenSpec validation and whitespace. The tablet and deployed Egress
 observations below are from earlier tests. This verification used no
 physical device or cellular plan.
+
+### Lenovo tablet UI and TCP verification
+
+On 2026-12-15 the rebuilt debug APK ran on a Lenovo TB-X606F
+(Android 10, API 29, arm64-v8a, Simplified Chinese). Both 800 dp portrait
+and 1280 dp landscape layouts displayed the navigation rail. The five
+destinations, shell-only app selection, VPN start and stop, live chart
+and cumulative counters were exercised. The firmware locked night mode
+off, so dark theme verification remains emulator-only.
+
+A local Wi-Fi TCP target checked the uploaded frames and returned triple
+the payload. A control run without capture and two runs with VPN capture
+(80 ms and one-second pacing) each passed all 36 exchanges, including
+273,552 uploaded bytes with framing and 820,224 returned bytes. The same
+socket remained usable while rotating from landscape to portrait during
+the slower run. The VPN stopped, both temporary artifacts were removed
+and automatic rotation was restored.
+
+A second tablet run verified the adaptive dashboard on the same device.
+At 1280 dp the left pane kept its stop button in place while the right
+pane scrolled through seven simultaneous local TCP connections. Rotation
+to 800 dp switched to a single column during another 36-block transfer.
+The original connection verified all 273,408 uploaded bytes and 820,224
+returned bytes. The counters survived rotation. The VPN stopped, the
+debug package was removed and automatic rotation was restored.
 
 ### Pixel 7 physical device verification
 

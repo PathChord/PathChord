@@ -3,6 +3,7 @@ package org.pathchord.android
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
@@ -60,6 +61,8 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
         private set
     var snapshot by mutableStateOf<Snapshot?>(null)
         private set
+    var traffic by mutableStateOf<TrafficHistory?>(null)
+        private set
     var busy by mutableStateOf(false)
         private set
     var message by mutableStateOf<Int?>(null)
@@ -81,6 +84,9 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
     // Called by a single repeatOnLifecycle collector. Do not retain the activity,
     // queue observations or treat the previously selected profile as live.
     suspend fun observe(page: Page) {
+        traffic = null
+        var previousOwner: IngressVpnService? = null
+        var previousSelection: ProfileSelection? = null
         while (true) {
             val wasLive = status == Status.ACTIVE
             status = IngressVpnService.status
@@ -112,6 +118,14 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
             } else null
             snapshot = sample?.snapshot
             usage = sample?.usage
+            traffic = sample?.snapshot?.takeIf { page == Page.OVERVIEW }?.let { counters ->
+                val time = SystemClock.elapsedRealtime()
+                traffic?.takeIf { owner === previousOwner && active == previousSelection }
+                    ?.sample(time, counters.sent, counters.received)
+                    ?: TrafficHistory(time, counters.sent, counters.received)
+            }
+            previousOwner = owner
+            previousSelection = active
             delay(1000)
         }
     }

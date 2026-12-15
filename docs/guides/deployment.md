@@ -175,13 +175,23 @@ Egress tunnel. Stop from the notification. Uninstalling
 
 ### Use the Android client
 
+The interface follows the system theme and supports English and Simplified
+Chinese. Navigation moves from the bottom to the side on wide screens.
+On wide screens **Overview** keeps the VPN controls, profile and connection
+counts in one column and traffic and active connections in the other.
+Scroll the connection list independently. Narrow windows and larger font
+settings can switch the layout back to one column. The peak label in the
+wide chart shows the highest upload or download rate in the visible window.
+Tap the profile or app coverage row to change that selection.
+The top-right shortcut opens **Data** for the requested network mode.
+
 1. Open **Profiles** and select **Import YAML file**. Choose one self-contained
    multi-document YAML file up to 4 MiB. Start from the [TUN example](../../examples/ingress-tun.yaml).
    Keep its single TCP and UDP listener, address and MTU. Include a DNS policy.
    Omit host paths, Web Gateway settings, geodata files, subscription disk caches
    and external credential references. The app rejects those resources.
 2. For an Egress route, set a unique `IngressService.spec.ingressId` in the
-   profile. Choose **Generate identity** once and copy the public fingerprint.
+   profile. Choose **Generate identity** once and use **Copy fingerprint** to copy the public fingerprint.
    Follow [enrollment](#ingress-and-egress-enrollment) on each Egress using this
    ID and fingerprint. Verify the Egress ID and public key independently before
    using the profile. Direct and ordinary Proxy profiles need no Egress identity.
@@ -201,6 +211,11 @@ missing apps before retrying. Loss of a Keystore key requires explicit
 recovery or re-enrollment. Uninstalling clears the app identity and profiles.
 Stop the VPN before replacing an installation. A signed in-place upgrade with
 the same app ID and key preserves private data.
+
+While the VPN is active, **Overview** plots upload and download rates from
+successive application payload counters for up to 30 seconds. Returning to
+the page starts a new sample window. The totals remain cumulative for
+the running VPN. **Nodes** lets you filter by node name or protocol.
 
 Switching tabs changes which statistics the app reads. **Overview** and
 **Nodes** request a management snapshot. **Data** reads per-network counters.
@@ -247,7 +262,7 @@ field removes the limit. The allowance includes observed uploads, downloads,
 retries and background traffic on all networks Android marks metered,
 including metered Wi-Fi. It survives a restart and profile change. When the
 allowance runs out, choose an eligible unmetered network, increase the limit
-or confirm **Reset metered usage**. A reset affects every profile and can
+or confirm **Reset**. A reset affects every profile and can
 resume metered traffic immediately.
 
 **Overview** shows application payload. **Data** shows transport traffic by

@@ -1,0 +1,24 @@
+<resources>
+    <string name="library_clear_search">Clear search</string>
+    <string name="library_saved">Saved profiles</string>
+    <string name="library_local">Imported · %1$s</string>
+    <string name="library_changes">The active VPN keeps its current settings until you apply your changes.</string>
+    <string name="library_copy">Copy fingerprint</string>
+    <string name="library_copied">Fingerprint copied</string>
+    <string name="library_pick_app">Select at least one app to continue.</string>
+    <string name="library_no_apps">No matching installed apps</string>
+    <string name="library_disabled">Disabled</string>
+    <string name="library_healthy">Updated</string>
+    <string name="library_queued">Queued</string>
+    <string name="library_refresh_failed">Refresh failed</string>
+    <string name="library_idle">Idle</string>
+    <string name="library_provider_summary">%1$s · Nodes %2$d</string>
+    <string name="library_up">Reachable</string>
+    <string name="library_down">Unreachable</string>
+    <string name="library_degraded">Degraded</string>
+    <string name="library_unknown">Not measured</string>
+    <string name="library_rtt">%1$d ms</string>
+    <string name="library_ineligible">Unavailable for selection</string>
+    <string name="library_find_node">Search by name or protocol</string>
+    <string name="library_no_nodes">No matching nodes</string>
+</resources>
