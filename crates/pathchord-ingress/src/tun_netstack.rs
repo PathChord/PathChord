@@ -726,22 +726,26 @@ impl Reactor {
             }
             let mut context = Context::from_waker(&self.waker);
             if socket.can_recv() {
-                let mut buffer =
-                    vec![0_u8; self.config.per_flow_buffer_bytes.min(socket.recv_queue())];
-                if let Ok(length) = socket.peek_slice(&mut buffer)
-                    && length > 0
-                {
-                    match Pin::new(&mut flow.io).poll_write(&mut context, &buffer[..length]) {
-                        Poll::Ready(Ok(written)) if written > 0 => {
-                            if let Some(traffic) = &self.traffic {
-                                traffic.count(TrafficKey::Tcp(id), written, 0);
-                            }
-                            let _ = socket.recv(|data| (written.min(data.len()), ()));
-                            flow.last_activity = StdInstant::now();
+                // recv exposes only the contiguous part of the ring. Commit exactly
+                // what the bridge accepted, leaving wrapped or blocked bytes queued.
+                let write = socket.recv(|data| {
+                    let len = data.len().min(self.config.per_flow_buffer_bytes);
+                    let result = Pin::new(&mut flow.io).poll_write(&mut context, &data[..len]);
+                    let consumed = match &result {
+                        Poll::Ready(Ok(written)) => *written,
+                        _ => 0,
+                    };
+                    (consumed, result)
+                });
+                match write {
+                    Ok(Poll::Ready(Ok(written))) if written > 0 => {
+                        if let Some(traffic) = &self.traffic {
+                            traffic.count(TrafficKey::Tcp(id), written, 0);
                         }
-                        Poll::Ready(Err(_)) => socket.abort(),
-                        _ => {}
+                        flow.last_activity = StdInstant::now();
                     }
+                    Ok(Poll::Ready(Err(_))) => socket.abort(),
+                    _ => {}
                 }
             }
             if socket.can_send() && !flow.local_eof {
@@ -1746,6 +1750,70 @@ mod tests {
         let context = seen.as_ref().unwrap();
         assert_eq!(context.source, SocketAddr::from(source));
         assert_eq!(context.target.port, 443);
+    }
+
+    #[tokio::test]
+    async fn tcp_wrapped_receive_ring_forwards_and_counts_each_byte_once() {
+        let device = crate::FakePacketDevice::new(1500, 64);
+        let (mut target_peer, target_stream) = tokio::io::duplex(1024);
+        let target_slot = Mutex::new(Some(target_stream));
+        let mut settings = config();
+        settings.socket_buffer_bytes = 64;
+        settings.per_flow_buffer_bytes = 16;
+        let mut runtime =
+            TunFlowRuntime::new(
+                settings,
+                Arc::new(crate::FixedTargetDialer::new(move |_| {
+                    target_slot.lock().unwrap().take().ok_or_else(|| {
+                        crate::FlowBridgeError::Dial("target already used".to_owned())
+                    })
+                })),
+                Arc::new(FakeUdpOpener::default()),
+                ProtectedEndpointSet::default(),
+            )
+            .unwrap();
+        let traffic = TunTraffic::default();
+        runtime.traffic = Some(traffic.clone());
+        let (shutdown, signal) = oneshot::channel();
+        let task = tokio::spawn(runtime.run(device.clone(), async move {
+            let _ = signal.await;
+        }));
+        let source = (Ipv4Address::new(10, 0, 0, 2), 40_003);
+        let target = (Ipv4Address::new(198, 51, 100, 21), 443);
+        let syn = TcpSeqNumber(1_000);
+        let ack = complete_tcp_handshake(&device, source, target, syn).await + 1;
+        let mut seq = syn + 1;
+        // Leave four contiguous bytes at the end of the ring. The next
+        // segment spans that boundary and also exceeds a single bridge write.
+        let payload: Vec<u8> = (0..96).collect();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for bytes in [&payload[..60], &payload[60..84], &payload[84..]] {
+                device
+                    .inject(build_tcp_v4(
+                        source,
+                        target,
+                        TestTcpSegment::data(seq, ack, bytes),
+                    ))
+                    .await
+                    .unwrap();
+                seq += bytes.len();
+                let mut actual = vec![0; bytes.len()];
+                target_peer.read_exact(&mut actual).await.unwrap();
+                assert_eq!(actual, bytes);
+            }
+            device
+                .inject(build_tcp_v4(source, target, TestTcpSegment::fin(seq, ack)))
+                .await
+                .unwrap();
+            let mut extra = Vec::new();
+            target_peer.read_to_end(&mut extra).await.unwrap();
+            assert!(extra.is_empty());
+        })
+        .await
+        .unwrap();
+        assert_eq!(traffic.snapshot(0).0, payload.len() as u64);
+        shutdown.send(()).unwrap();
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
