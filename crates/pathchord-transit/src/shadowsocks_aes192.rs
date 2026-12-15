@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use crate::outbound::UdpSocket;
 use aes::Aes192;
 use aes_gcm::aead::{Aead, KeyInit, consts::U12};
 use aes_gcm::{AesGcm, Nonce};
@@ -16,7 +17,6 @@ use hkdf::Hkdf;
 use sha1::Sha1;
 use shadowsocks::relay::socks5::Address;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -515,7 +515,7 @@ mod tests {
     #[tokio::test]
     async fn udp_rejects_reflection_tampering_wrong_source_and_replayed_salts() {
         timeout(Duration::from_secs(5), async {
-            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let address = server.local_addr().unwrap();
             let config = Config::new(
                 Endpoint {

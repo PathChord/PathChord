@@ -1,13 +1,20 @@
-//! Application-owned sockets must be prepared before connect or first send.
-//! Android has one active VPN owner per process. Keep the guard until all its
-//! workers have joined. Platform DNS lookups use Android's resolver under the
-//! host application's VPN exclusion, independently of these socket callbacks.
-
+//! Protect and bind each outer socket before network use. Hosted resolution
+//! uses the same physical Network as the dial and rejects stale results.
+mod network;
+mod socket;
+use network::Lease;
+pub(crate) use network::current_network;
+pub use network::{
+    NetworkGuard, NetworkHost, NetworkId, NetworkMode, NetworkPlan, install_network, lookup_host,
+    network_changed, network_changes, network_plan, network_usage, report_network_state,
+    with_network,
+};
+pub use socket::{TcpStream, UdpSocket};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::net::TcpSocket;
 
 #[cfg(unix)]
 mod unix {
@@ -106,18 +113,20 @@ pub async fn connect_tcp(address: SocketAddr) -> io::Result<TcpStream> {
     };
     #[cfg(unix)]
     unix::prepare(&socket)?;
-    socket.connect(address).await
+    let lease = Lease::bind(&socket)?;
+    Ok(TcpStream(socket.connect(address).await?, lease))
 }
 
 pub async fn bind_udp(bind: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(bind).await?;
+    let socket = tokio::net::UdpSocket::bind(bind).await?;
     #[cfg(unix)]
     unix::prepare(&socket)?;
-    Ok(socket)
+    let lease = Lease::bind(&socket)?;
+    Ok(UdpSocket(socket, lease))
 }
 
 pub(crate) async fn connect_udp(host: &str, port: u16) -> io::Result<UdpSocket> {
-    for address in tokio::net::lookup_host((host, port)).await? {
+    for address in lookup_host((host, port)).await? {
         let bind = if address.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -131,18 +140,20 @@ pub(crate) async fn connect_udp(host: &str, port: u16) -> io::Result<UdpSocket> 
     Err(io::Error::other("UDP destination unavailable"))
 }
 
-pub(crate) fn bind_quic(bind: SocketAddr) -> io::Result<std::net::UdpSocket> {
+pub(crate) fn bind_quic(bind: SocketAddr) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
     let socket = std::net::UdpSocket::bind(bind)?;
     #[cfg(unix)]
     unix::prepare(&socket)?;
-    Ok(socket)
+    let lease = Lease::bind(&socket)?;
+    let socket = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket)?;
+    Ok(Arc::new(socket::QuicSocket(socket, lease)))
 }
 
 pub(crate) fn quic_endpoint(bind: SocketAddr) -> io::Result<quinn::Endpoint> {
     if !required() {
         return quinn::Endpoint::client(bind);
     }
-    quinn::Endpoint::new(
+    quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         None,
         bind_quic(bind)?,

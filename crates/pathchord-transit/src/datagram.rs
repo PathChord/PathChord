@@ -3,6 +3,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
+use crate::outbound::{UdpSocket, lookup_host};
 use async_trait::async_trait;
 use futures_util::FutureExt;
 use shadowsocks::ProxySocket;
@@ -11,7 +12,6 @@ use shadowsocks::context::SharedContext;
 use shadowsocks::relay::socks5::Address;
 use shadowsocks::relay::udprelay::options::UdpSocketControlData;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UdpSocket, lookup_host};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -474,7 +474,7 @@ impl ServerSessions {
 
 #[derive(Debug)]
 struct ShadowsocksDatagram {
-    socket: ProxySocket<shadowsocks::net::UdpSocket>,
+    socket: ProxySocket<UdpSocket>,
     target: Address,
     destination: Endpoint,
     aead_2022: bool,
@@ -499,7 +499,7 @@ pub(crate) async fn ss_connect_udp(
     .await
     .map_err(|_| connection("Shadowsocks UDP connection timed out"))?
     .map_err(|_| connection("Shadowsocks UDP connection failed"))?;
-    let socket = ProxySocket::from_socket(UdpSocketType::Client, context, server, socket.into());
+    let socket = ProxySocket::from_socket(UdpSocketType::Client, context, server, socket);
     let mut identifier = [0; 8];
     getrandom::fill(&mut identifier)
         .map_err(|_| connection("Shadowsocks UDP identifier generation failed"))?;
@@ -589,7 +589,7 @@ mod tests {
     use shadowsocks::config::ServerType;
     use shadowsocks::context::Context;
     use shadowsocks::crypto::CipherKind;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::sync::oneshot;
 
     #[tokio::test]

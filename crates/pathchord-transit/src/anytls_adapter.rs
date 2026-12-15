@@ -464,6 +464,11 @@ impl Session {
     }
 
     async fn wait_for_lease(&mut self, pool: &Weak<SessionPool>) -> Option<OpenRequest> {
+        // A parked worker no longer owns the dialing task's network scope.
+        // Do not lease it to a different physical network on Android.
+        if crate::outbound::network_plan().is_some() {
+            return None;
+        }
         let deadline = Instant::now() + IDLE_SESSION_TIMEOUT;
         let mut lease = pool.upgrade()?.release(deadline);
         let request = tokio::time::timeout_at(deadline, async {

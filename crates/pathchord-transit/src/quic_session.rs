@@ -34,6 +34,7 @@ impl<S> Default for SessionCache<S> {
 
 #[derive(Debug)]
 struct Entry<S> {
+    network: Option<crate::outbound::NetworkId>,
     session: Arc<S>,
     leases: usize,
     expires: Option<tokio::time::Instant>,
@@ -77,6 +78,7 @@ impl<S: Send + Sync + 'static> SessionCache<S> {
         {
             let mut slot = self.slot.lock().expect("QUIC session cache");
             if let Some(entry) = slot.as_mut()
+                && entry.network == crate::outbound::current_network()
                 && entry
                     .expires
                     .is_none_or(|at| tokio::time::Instant::now() < at)
@@ -102,6 +104,7 @@ impl<S: Send + Sync + 'static> SessionCache<S> {
         let resource = reserve(&session)
             .ok_or_else(|| TransitError::Connection("new QUIC connection unavailable".into()))?;
         *self.slot.lock().expect("QUIC session cache") = Some(Entry {
+            network: crate::outbound::current_network(),
             session: Arc::clone(&session),
             leases: 1,
             expires: None,

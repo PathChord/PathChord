@@ -30,7 +30,7 @@ async fn dial_native_tcp(
     endpoint: &Endpoint,
     timeout: Duration,
     flow: NativeFlow,
-) -> Result<tokio::net::TcpStream, TransitError> {
+) -> Result<crate::outbound::TcpStream, TransitError> {
     let stream = connect_tcp_endpoint(endpoint, timeout).await?;
     if flow == NativeFlow::Path {
         // Path heartbeats and ACKs share the carrier with data. Set this on

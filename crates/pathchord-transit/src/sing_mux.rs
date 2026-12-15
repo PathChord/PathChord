@@ -127,6 +127,7 @@ impl Drop for Pool {
 }
 
 struct Session {
+    network: Option<crate::outbound::NetworkId>,
     kind: SessionKind,
     active: AtomicUsize,
     dead: AtomicBool,
@@ -269,6 +270,7 @@ impl MultiplexAdapter {
             let selected = pool
                 .sessions
                 .iter()
+                .filter(|session| session.network == crate::outbound::current_network())
                 .filter(|session| {
                     let active = session.active.load(Ordering::Acquire);
                     (self.options.max_streams == 0 || active < self.options.max_streams)
@@ -384,6 +386,7 @@ impl MultiplexAdapter {
             ),
         };
         Ok(Arc::new(Session {
+            network: crate::outbound::current_network(),
             kind,
             active: AtomicUsize::new(0),
             dead: AtomicBool::new(false),

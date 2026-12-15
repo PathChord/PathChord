@@ -7,9 +7,9 @@ use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use outbound::{TcpStream, lookup_host};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
 use zeroize::Zeroize;
 

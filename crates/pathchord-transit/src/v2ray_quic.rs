@@ -27,6 +27,7 @@ pub(crate) struct QuicTransport {
 }
 
 struct Session {
+    network: Option<crate::outbound::NetworkId>,
     connection: Connection,
     _endpoint: quinn::Endpoint,
 }
@@ -60,12 +61,13 @@ impl QuicTransport {
     async fn session(&self) -> Result<Arc<Session>, TransitError> {
         let mut cached = self.session.lock().await;
         if let Some(session) = cached.as_ref()
+            && session.network == crate::outbound::current_network()
             && session.connection.close_reason().is_none()
         {
             return Ok(Arc::clone(session));
         }
         *cached = None;
-        let addresses = tokio::net::lookup_host((self.remote.host.as_str(), self.remote.port))
+        let addresses = crate::outbound::lookup_host((self.remote.host.as_str(), self.remote.port))
             .await
             .map_err(|_| connection_error("V2Ray QUIC endpoint resolution failed"))?;
         let session = Arc::new(self.dial_addresses(addresses).await?);
@@ -119,6 +121,7 @@ impl QuicTransport {
             ));
         }
         Ok(Session {
+            network: crate::outbound::current_network(),
             connection,
             _endpoint: endpoint,
         })
@@ -139,7 +142,11 @@ impl QuicTransport {
                             shutdown_timeout: self.timeout.min(Duration::from_secs(2)),
                         }) as BoxedTransitConnection);
                     }
-                    Err(_) if attempt == 0 && session.connection.close_reason().is_some() => {
+                    Err(_)
+                        if attempt == 0
+                            && session.network == crate::outbound::current_network()
+                            && session.connection.close_reason().is_some() =>
+                    {
                         let mut cached = self.session.lock().await;
                         if cached
                             .as_ref()

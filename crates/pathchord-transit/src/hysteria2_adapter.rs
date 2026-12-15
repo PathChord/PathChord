@@ -615,7 +615,7 @@ impl Hysteria2Adapter {
     async fn connect_session(&self) -> Result<Hysteria2Session, TransitError> {
         let address = timeout(
             self.connect_timeout,
-            tokio::net::lookup_host((self.endpoint.host.as_str(), self.endpoint.port)),
+            crate::outbound::lookup_host((self.endpoint.host.as_str(), self.endpoint.port)),
         )
         .await
         .map_err(|_| TransitError::Connection("Hysteria2 endpoint resolution timed out".into()))?
@@ -643,14 +643,12 @@ impl Hysteria2Adapter {
             "0.0.0.0:0"
         };
         let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
-        let std_socket =
+        let inner =
             crate::outbound::bind_quic(bind.parse::<std::net::SocketAddr>().map_err(|_| {
                 TransitError::Connection("Hysteria2 local QUIC bind failed".into())
             })?)
             .map_err(|_| TransitError::Connection("Hysteria2 QUIC socket failed".into()))?;
-        let inner = runtime
-            .wrap_udp_socket(std_socket)
-            .map_err(|_| TransitError::Connection("Hysteria2 QUIC socket failed".into()))?;
+
         let password = match &self.obfuscation {
             Obfuscation::None => None,
             Obfuscation::Salamander(password) | Obfuscation::Gecko(password, _) => {

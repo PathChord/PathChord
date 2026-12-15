@@ -193,7 +193,7 @@ impl TuicAdapter {
     async fn connect_session(&self) -> Result<TuicSession, TransitError> {
         let address = timeout(
             self.timeout,
-            tokio::net::lookup_host((self.endpoint.host.as_str(), self.endpoint.port)),
+            crate::outbound::lookup_host((self.endpoint.host.as_str(), self.endpoint.port)),
         )
         .await
         .map_err(|_| TransitError::Connection("TUIC endpoint resolution timed out".into()))?
