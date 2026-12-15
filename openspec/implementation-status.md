@@ -19,7 +19,7 @@ legacy Session closure remain available independently.
 
 ### Controlled validation
 
-The [window comparison](changes/add-session-suspension/research/window.md)
+The [window comparison](changes/archive/2026-12-15-add-session-suspension/research/window.md)
 uses simulated time and a fixed payload model. Fake clocks exercised late
 commit, expiration, repeated gaps, ticket exhaustion and ACK deadlines.
 Loopback TLS tests exercised recovery with a saturated target quota, revocation

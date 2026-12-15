@@ -4,7 +4,7 @@
 
 ### Requirement: Complete protocol contract
 
-Implementations claiming v2 conformance SHALL satisfy the complete [detailed contract](../../../../specs/protocol/spec.md#detailed-contract) and the [v2 wire profile](../../../../specs/wire-profile/spec.md#tls-13-wire-profile-v2) together. These requirements and scenarios supplement the detailed invariants, message semantics, and management boundaries.
+Implementations claiming v2 conformance SHALL satisfy the complete [detailed contract](../../../../../specs/protocol/spec.md#detailed-contract) and the [v2 wire profile](../../../../../specs/wire-profile/spec.md#tls-13-wire-profile-v2) together. These requirements and scenarios supplement the detailed invariants, message semantics, and management boundaries.
 
 #### Scenario: Last ready Path is lost
 

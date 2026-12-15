@@ -1,6 +1,6 @@
 # Suspension retention experiment
 
-2026-12-14. Non-normative sizing evidence. Run `python3 openspec/changes/add-session-suspension/research/window.py` from the repository root.
+2026-12-14. Non-normative sizing evidence. Run `python3 openspec/changes/archive/2026-12-15-add-session-suspension/research/window.py` from the repository root.
 
 Before the change, SessionActor::retire_path marked the final Path terminal through MultipathSession, dropped the Egress ticket registration and exited the loop. Cleanup then cancelled target tasks and released the application streams. Ingress retained its TLS configuration outside the actor. Recovery needs both that client inventory and the Egress owner's unspent tickets or pending claims. The existing stream send permits and ACK ledger must stay with the actor.
 
