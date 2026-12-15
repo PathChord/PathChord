@@ -158,6 +158,39 @@ strict OpenSpec validation and whitespace. The tablet and deployed Egress
 observations below are from earlier tests. This verification used no
 physical device or cellular plan.
 
+### Pixel 7 physical device verification
+
+On 2026-12-15 a Pixel 7 running Android 17 (API 37, arm64-v8a)
+ran the debug APK without root. The VPN allowlist contained only the
+Android shell test client. In each of two start and stop cycles a controlled
+Wi-Fi target verified distinct sources for direct and Egress TCP and UDP
+echoes. The explicitly enrolled local Egress used an ADB reverse mapping
+for its Path. All four 24-byte challenges returned the expected prefixed
+response in each cycle. The virtual DNS endpoint forwarded a query to the
+controlled Wi-Fi resolver, preserving ID `0x1234` and returning the expected
+A record `192.0.2.99`. The servers observed exactly one request per case,
+including DNS, and the VPN was inactive after each stop. The two cycles
+had distinct SessionIDs.
+
+The [Pixel 7 comparison](changes/add-android-ingress/research/pixel-7.md)
+records both client builds, four network modes, 16 stationary windows
+and eight completed Wi-Fi to LTE and return trials against the deployed
+JP Egress. Each original TCP socket remained usable and retained one
+SessionID across the handoff. The current client used no cellular bytes
+in the stationary system and cold trials. Hot standby used 1,561 LTE bytes
+in 12.414 seconds at idle with a mean modem rail reading of 438 mW.
+The corresponding cold trial measured 11 mW. USB power, radio tail time
+and device-wide counters limit comparisons. App-specific wakeups and
+unplugged battery life were not established.
+
+In a separate full outage the JP Session resumed after 6,316 ms suspended.
+Withdrawing the metered allowance retired the hot reserve before a Wi-Fi
+cut and left the counter unchanged until recovery. In an isolated Wi-Fi
+test the original v0.2.0 Egress lacked suspension. Its Session closed and
+a new SessionID appeared on reconnect. Direct and ordinary HTTP Proxy
+sockets also closed. The original mobile settings were restored and the
+temporary JP enrollment was revoked and removed.
+
 ### Android network modes and deployed evidence
 
 On 2026-12-15 the debug client built for both ABIs and passed APK inspection.
@@ -193,8 +226,8 @@ records the compatibility matrix, matched exchanges and capture boundaries.
 - The locked Rust workspace passed formatting, strict Clippy, independent
   role builds and all-target tests (1,431 passed, 115 ignored). The Android
   build, nine JVM tests, lint and emulator smoke suite passed locally.
-  Physical radio handoff, energy, wakeups and carrier accounting remain
-  unmeasured. The emulator tests used no physical cellular traffic.
+  The emulator tests used no physical cellular traffic. The Pixel 7
+  results above separately cover physical handoff and rail energy.
 
 ### Default-network client evidence
 
@@ -205,9 +238,9 @@ records the compatibility matrix, matched exchanges and capture boundaries.
   VPN. An in-place debug upgrade retained the identity fingerprint.
 - On that emulator, switching from Wi-Fi to LTE, disabling both networks,
   restoring LTE and returning to Wi-Fi updated availability and recreated TUN
-  on recovery and network replacement. These were virtual networks. No physical
-  radio handoff or SessionID trace across that handoff was collected. The
-  separate Rust reconnection tests verified fresh SessionID allocation.
+  on recovery and network replacement. These were virtual networks.
+  The separate Rust reconnection tests verified fresh SessionID allocation.
+  The Pixel 7 runs above record physical handoff and Session identity.
 - With a separately generated Android identity, two authorized HTTPS providers
   refreshed successfully with 64 and 32 eligible nodes. Subscription contents
   and endpoints were omitted from the evidence. JP and CA Egress services
@@ -242,8 +275,8 @@ Local verification on 2026-12-14 covered the following environments.
   Queries to the virtual DNS endpoint retained ID `0x1234` and returned
   `REFUSED` under a blocked policy. The UDP clients were stopped after
   responses arrived. After cleanup no test package, VPN or test mapping
-  remained. This covers a tablet and a controlled peer. Phone-specific operation
-  and live upstream DNS remain unverified.
+  remained. This covers a tablet and a controlled peer. The Pixel 7 run above
+  separately covers phone operation and a controlled upstream resolver.
 - Host packet fixtures exercised dual-stack TCP half-close, UDP boundaries,
   DNS blocking and queue limits. Descriptor tests verified ownership and
   cancellation. Protection failure injection rejected 26 attempts before
