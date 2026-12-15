@@ -20,6 +20,15 @@ import org.pathchord.android.IngressVpnService.Status
 
 internal data class AppInfo(val id: String, val name: String)
 
+internal data class PageStatistics(val snapshot: Snapshot? = null, val usage: Usage? = null)
+
+internal inline fun Page.readStatistics(snapshot: () -> Snapshot?, usage: () -> Usage?): PageStatistics? =
+    when (this) {
+        Page.OVERVIEW, Page.NODES -> PageStatistics(snapshot = snapshot())
+        Page.DATA -> PageStatistics(usage = usage())
+        Page.APPS, Page.PROFILES -> null
+    }
+
 internal class ClientModel(private val app: Application) : AndroidViewModel(app) {
     private val store = ProfileStore(app)
     private val networkStore = NetworkStore(app.noBackupFilesDir)
@@ -71,7 +80,7 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
 
     // Called by a single repeatOnLifecycle collector. Do not retain the activity,
     // queue observations or treat the previously selected profile as live.
-    suspend fun observe() {
+    suspend fun observe(page: Page) {
         while (true) {
             val wasLive = status == Status.ACTIVE
             status = IngressVpnService.status
@@ -80,22 +89,29 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
                 withContext(Dispatchers.IO) { runCatching { networkStore.read() }.getOrNull() }
                     ?.let { settings = it }
             }
-            usage = if (status == Status.ACTIVE) {
-                withContext(Dispatchers.IO) {
-                    runCatching { Usage.decode(NativeBridge.networkUsage()) }.getOrNull()
-                }
-            } else null
             active = IngressVpnService.activeSelection.takeIf { status == Status.ACTIVE }
             network = IngressVpnService.networkAvailable
             activationError = IngressVpnService.lastError != null
-            snapshot = if (status == Status.ACTIVE) {
-                val sample = withContext(Dispatchers.IO) {
-                    runCatching { Snapshot.decode(NativeBridge.manage("""{"op":"snapshot"}""")) }.getOrNull()
-                }
-                sample.takeIf {
-                    IngressVpnService.status == Status.ACTIVE && active == IngressVpnService.activeSelection
+            val owner = IngressVpnService.owner
+            val sample = if (status == Status.ACTIVE && owner != null) {
+                page.readStatistics(
+                    snapshot = {
+                        withContext(Dispatchers.IO) {
+                            runCatching { Snapshot.decode(NativeBridge.manage("""{"op":"snapshot"}""")) }.getOrNull()
+                        }
+                    },
+                    usage = {
+                        withContext(Dispatchers.IO) {
+                            runCatching { Usage.decode(NativeBridge.networkUsage()) }.getOrNull()
+                        }
+                    },
+                ).takeIf {
+                    IngressVpnService.owner === owner && IngressVpnService.status == Status.ACTIVE &&
+                        active == IngressVpnService.activeSelection
                 }
             } else null
+            snapshot = sample?.snapshot
+            usage = sample?.usage
             delay(1000)
         }
     }

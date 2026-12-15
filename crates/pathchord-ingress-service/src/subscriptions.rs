@@ -5,10 +5,12 @@ use super::*;
 use pathchord_ingress::{ControlError, SubscriptionRefreshState};
 use pathchord_policy::{SubscriptionConfig, SubscriptionId};
 use pathchord_transit::{CacheLoadOutcome, PreparedSubscriptionRefresh};
+use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
 
 const MAX_PARALLEL_REFRESHES: usize = 4;
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 struct SourceSchedule {
     epoch: u64,
@@ -62,28 +64,53 @@ impl SubscriptionWorker {
     pub(super) async fn run(
         mut self,
         shutdown: tokio::sync::watch::Receiver<bool>,
+        refresh_requested: Option<&Notify>,
     ) -> Result<(), ServiceError> {
-        cancellable_ingress_work(shutdown, self.drive())
+        cancellable_ingress_work(shutdown, self.drive(refresh_requested))
             .await
             .unwrap_or(Ok(()))
     }
 
-    async fn drive(&mut self) -> Result<(), ServiceError> {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+    async fn drive(&mut self, refresh_requested: Option<&Notify>) -> Result<(), ServiceError> {
+        let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut schedule = Schedule::default();
+        let mut deadline = Some(Instant::now());
         loop {
+            let reconcile = async {
+                if let Some(wake) = refresh_requested {
+                    match deadline {
+                        Some(at) => tokio::select! {
+                            _ = tokio::time::sleep_until(at) => (),
+                            _ = wake.notified() => (),
+                        },
+                        None => wake.notified().await,
+                    }
+                } else {
+                    tick.tick().await;
+                }
+            };
             let completed = tokio::select! {
-                _ = tick.tick() => None,
+                _ = reconcile => None,
                 Some(job) = schedule.jobs.join_next(), if !schedule.jobs.is_empty() => {
                     match job {
                         Ok(refresh) => Some(refresh),
-                        Err(error) if error.is_cancelled() => continue,
+                        Err(error) if error.is_cancelled() => None,
                         Err(error) => return Err(error.into()),
                     }
                 }
             };
-            match self.advance(&mut schedule, completed).await {
+            let result = self.advance(&mut schedule, completed).await;
+            if refresh_requested.is_some() {
+                // A failed publication must retry even if all sources are
+                // inactive. start_refreshes still enforces per-source backoff.
+                deadline = if result.is_err() {
+                    Some(Instant::now() + RECONCILE_INTERVAL)
+                } else {
+                    self.managed_deadline(&schedule, Instant::now())
+                };
+            }
+            match result {
                 Err(ServiceError::Control(ControlError::PersistenceUnavailable)) => {
                     log_service_event(
                         DiagnosticRole::Ingress,
@@ -103,6 +130,39 @@ impl SubscriptionWorker {
                 result => result?,
             }
         }
+    }
+
+    fn managed_deadline(&self, schedule: &Schedule, now: Instant) -> Option<Instant> {
+        // Pending adapters and live drains have no completion notification.
+        let mut deadline = self
+            .manager
+            .snapshot()
+            .nodes
+            .values()
+            .any(|node| {
+                matches!(
+                    node.state,
+                    DynamicNodeState::Pending | DynamicNodeState::Draining
+                )
+            })
+            .then_some(now + RECONCILE_INTERVAL);
+        // A completed job always drives another pass. A due source waiting
+        // for capacity must not keep a timer permanently ready.
+        if schedule.jobs.len() < MAX_PARALLEL_REFRESHES {
+            for config in &self.configs {
+                if !config.enabled || config.source.source_type == SubscriptionSourceType::Static {
+                    continue;
+                }
+                let Some(source) = schedule.sources.get(&config.id) else {
+                    return Some(now + RECONCILE_INTERVAL);
+                };
+                if source.running.is_none() {
+                    let due = source.retry_after.unwrap_or(source.due);
+                    deadline = Some(deadline.map_or(due, |prior| due.min(prior)));
+                }
+            }
+        }
+        deadline
     }
 
     async fn advance(
@@ -561,6 +621,50 @@ mod tests {
         ));
         std::fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn managed_refresh_sleeps_until_due_except_for_backoff_and_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = fixture(dir.path()).await;
+        let id = worker.configs[0].id.clone();
+        let mut schedule = Schedule::default();
+        worker.advance(&mut schedule, None).await.unwrap();
+        // The initial job itself will wake the worker.
+        assert_eq!(schedule.jobs.len(), 1);
+        assert_eq!(worker.managed_deadline(&schedule, Instant::now()), None);
+        let refresh = schedule.jobs.join_next().await.unwrap().unwrap();
+        worker.advance(&mut schedule, Some(refresh)).await.unwrap();
+        let due = schedule.sources[&id].due;
+        let now = due - Duration::from_secs(3600);
+        assert_eq!(worker.managed_deadline(&schedule, now), Some(due));
+
+        let retry = now + Duration::from_secs(5);
+        schedule.sources.get_mut(&id).unwrap().retry_after = Some(retry);
+        assert_eq!(worker.managed_deadline(&schedule, now), Some(retry));
+        worker.manager.retire_source(&id);
+        assert_eq!(
+            worker.managed_deadline(&schedule, now),
+            Some(now + RECONCILE_INTERVAL)
+        );
+        worker.publish(&mut schedule).await.unwrap();
+        assert_eq!(worker.managed_deadline(&schedule, now), Some(retry));
+        worker.configs[0].enabled = false;
+        assert_eq!(worker.managed_deadline(&schedule, now), None);
+    }
+
+    #[tokio::test]
+    async fn managed_refresh_waits_for_capacity_instead_of_spinning_on_due_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = fixture(dir.path()).await;
+        let mut schedule = Schedule::default();
+        assert!(worker.reconcile(&mut schedule).await.unwrap());
+        let now = Instant::now();
+        assert!(worker.managed_deadline(&schedule, now).unwrap() <= now);
+        for _ in 0..MAX_PARALLEL_REFRESHES {
+            schedule.jobs.spawn(std::future::pending());
+        }
+        assert_eq!(worker.managed_deadline(&schedule, now), None);
     }
 
     #[test]

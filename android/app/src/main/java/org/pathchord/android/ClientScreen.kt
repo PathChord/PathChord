@@ -21,9 +21,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.flow.collectLatest
 import org.pathchord.android.IngressVpnService.Status
 
-private enum class Page(val title: Int) {
+internal enum class Page(val title: Int) {
     OVERVIEW(R.string.overview), PROFILES(R.string.profiles), NODES(R.string.nodes), APPS(R.string.apps), DATA(R.string.data_tab)
 }
 
@@ -42,6 +46,13 @@ internal fun ClientScreen(
     }
     val snack = remember { SnackbarHostState() }
     var page by rememberSaveable { mutableStateOf(Page.OVERVIEW) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(model, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            // Cancel and join the previous read before sampling the newly visible tab.
+            snapshotFlow { page }.collectLatest { model.observe(it) }
+        }
+    }
     val context = LocalContext.current
     LaunchedEffect(model.message) {
         model.message?.let {

@@ -1550,6 +1550,68 @@ async fn committed_probe_policy_starts_reschedules_and_stops_the_running_worker(
     assert!(worker.await.unwrap_err().is_cancelled());
 }
 
+#[tokio::test(start_paused = true)]
+async fn mobile_probe_schedule_parks_offline_and_skips_missed_batches() {
+    let node = proxy("mobile", "127.0.0.1:1080".parse().unwrap());
+    let plane = plane(policy(1, vec![node.clone()]));
+    let (adapter, calls, _) = failover_adapter("mobile", false, false);
+    let mut adapter = Arc::try_unwrap(adapter).unwrap();
+    let release = Arc::new(Notify::new());
+    adapter.tcp_release = Some(Arc::clone(&release));
+    register_fixture_adapter(&plane, &node, Arc::new(adapter)).await;
+    let config = crate::TransitProbeConfig::new(TransitEndpoint {
+        host: "probe.test".into(),
+        port: 443,
+    });
+    let interval = config.interval;
+    plane.configure_node_probe(Some(config)).await.unwrap();
+    let plan = |generation, primary| NetworkPlan {
+        generation,
+        primary,
+        mode: outbound::NetworkMode::System,
+        cellular: None,
+        suppress_cellular_copies: true,
+    };
+    let (changes, receiver) = tokio::sync::watch::channel(plan(1, None));
+    let worker = tokio::spawn({
+        let plane = Arc::clone(&plane);
+        async move { plane.probe_on_interval(interval, Some(receiver)).await }
+    });
+    async fn elapse(duration: Duration) {
+        tokio::time::advance(duration).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+    elapse(Duration::ZERO).await;
+    let offset = Duration::from_secs(7);
+    elapse(3 * interval + offset).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    changes.send(plan(2, Some(1))).unwrap();
+    elapse(Duration::ZERO).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Another eligible update and a concurrent manual probe do not
+    // interrupt or duplicate the scheduled connect.
+    changes.send(plan(3, Some(1))).unwrap();
+    elapse(Duration::ZERO).await;
+    plane.probe_transits().await;
+    release.notify_one();
+    elapse(Duration::ZERO).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(plane.transit_observations().await[&node.id].successes, 1);
+
+    elapse(interval - offset).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    changes.send(plan(4, None)).unwrap();
+    elapse(Duration::ZERO).await;
+    elapse(2 * interval).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(plane.transit_observations().await[&node.id].attempts, 1);
+    drop(changes);
+    worker.await.unwrap();
+}
+
 #[tokio::test]
 async fn probes_require_an_explicit_target_are_bounded_and_recover_without_inventing_bandwidth() {
     let configs: Vec<_> = (0..5)

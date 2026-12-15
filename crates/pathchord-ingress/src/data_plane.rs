@@ -1180,17 +1180,44 @@ impl IngressDataPlane {
                 }
                 continue;
             };
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tokio::select! {
                 biased;
                 _ = policies.changed() => {},
-                () = async {
-                    loop {
-                        timer.tick().await;
-                        self.probe_transits().await;
+                () = self.probe_on_interval(interval, outbound::network_changes()) => return,
+            }
+        }
+    }
+
+    async fn probe_on_interval(
+        &self,
+        interval: Duration,
+        mut networks: Option<tokio::sync::watch::Receiver<NetworkPlan>>,
+    ) {
+        // Keep one schedule across outages. A missed interval permits one
+        // batch on recovery, never a burst or a reset on every plan update.
+        let mut timer = tokio::time::interval(interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let online = async {
+                loop {
+                    timer.tick().await;
+                    self.probe_transits().await;
+                }
+            };
+            let Some(link) = networks.as_mut() else {
+                return online.await;
+            };
+            if link.wait_for(|plan| plan.primary.is_some()).await.is_err() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                offline = link.wait_for(|plan| plan.primary.is_none()) => {
+                    if offline.is_err() {
+                        return;
                     }
-                } => return,
+                }
+                () = online => return,
             }
         }
     }

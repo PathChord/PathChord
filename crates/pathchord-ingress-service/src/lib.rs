@@ -871,6 +871,9 @@ async fn run(
     let subscription_plane = Arc::clone(&data_plane);
     let subscription_registry = Arc::clone(&adapter_registry);
     let subscription_configs = effective_subscriptions;
+    // A managed profile has a fixed resource graph and exactly one writer
+    // for manual refresh requests. Reloadable hosts still poll for edits.
+    let refresh_requested = tokio::sync::Notify::new();
     let subscription_future = SubscriptionWorker {
         adapter_diagnostics: initial_adapter_diagnostics,
         manager: subscription_manager,
@@ -882,7 +885,10 @@ async fn run(
         protection: protection.clone(),
         dynamic_snapshot: Arc::clone(&dynamic_snapshot),
     }
-    .run(shutdown.subscribe());
+    .run(
+        shutdown.subscribe(),
+        management.as_ref().map(|_| &refresh_requested),
+    );
     let maintenance_future =
         run_data_plane_maintenance(Arc::clone(&data_plane), shutdown.subscribe());
     let probe_plane = Arc::clone(&data_plane);
@@ -901,6 +907,7 @@ async fn run(
                     traffic,
                     policy_config.node_probe.is_some(),
                     dynamic_snapshot.clone(),
+                    &refresh_requested,
                 ),
             )
             .await;

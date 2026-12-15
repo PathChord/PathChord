@@ -126,6 +126,7 @@ impl EmbeddedReceiver {
         traffic: TunTraffic,
         probe_enabled: bool,
         dynamic: Arc<RwLock<DynamicTransitSnapshot>>,
+        refresh_requested: &tokio::sync::Notify,
     ) {
         let actor = Actor {
             id: "android-app".into(),
@@ -147,6 +148,7 @@ impl EmbeddedReceiver {
                     &traffic,
                     epoch,
                     probe_enabled,
+                    refresh_requested,
                 )
                 .await;
             drop(dispatcher);
@@ -183,6 +185,7 @@ impl State {
         traffic: &TunTraffic,
         epoch: u64,
         probe_enabled: bool,
+        refresh_requested: &tokio::sync::Notify,
     ) -> Value {
         if !command.op.allowed(actor) {
             return error("CAPABILITY_DENIED");
@@ -240,6 +243,11 @@ impl State {
                         }),
                         body: json!({"id":id.as_str(),"revision":sub.revision}),
                     });
+                    if response.ok {
+                        // Notify retains one permit until the worker rescans
+                        // the durable queue, including requests during a fetch.
+                        refresh_requested.notify_one();
+                    }
                     json!({"ok":response.ok,"error":response.error.map(|e|e.code)})
                 }
                 Op::Select => {

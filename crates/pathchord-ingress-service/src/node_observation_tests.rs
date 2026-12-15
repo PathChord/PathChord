@@ -766,7 +766,8 @@ async fn queued_refresh_preserves_last_good_nodes_and_backs_off_until_sqlite_rec
         shutdown.send(true).unwrap();
     };
     tokio::time::timeout(Duration::from_secs(15), async {
-        let (result, ()) = tokio::join!(worker.run(stopping), verify);
+        let wake = tokio::sync::Notify::new();
+        let (result, ()) = tokio::join!(worker.run(stopping, Some(&wake)), verify);
         result.unwrap();
     })
     .await
