@@ -202,6 +202,13 @@ recovery or re-enrollment. Uninstalling clears the app identity and profiles.
 Stop the VPN before replacing an installation. A signed in-place upgrade with
 the same app ID and key preserves private data.
 
+Switching tabs changes which statistics the app reads. **Overview** and
+**Nodes** request a management snapshot. **Data** reads per-network counters.
+**Profiles** and **Apps** skip both reads. Leaving the screen stops UI
+sampling. Configured subscription refreshes still run while the VPN is
+active. If no eligible network is available, scheduled probes pause and
+resume without replaying missed batches.
+
 ### Choose an Android network mode
 
 Open **Data**. The requested mode is saved on this device for all profiles.

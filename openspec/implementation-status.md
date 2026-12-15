@@ -127,6 +127,18 @@ retain their own startup and management transports.
 
 ### Android automated verification
 
+The Android changes in `b777131` passed the local locked workspace gates
+on 2026-12-15. Formatting, strict Clippy, binary builds, role isolation,
+HTTP forwarding and SOCKS5 UDP echo passed. The all-target Rust run
+reported 1,434 passed, 0 failed and 115 ignored. Both API 28 target
+libraries built and passed APK inspection. Ten JVM tests and the six
+API 28 x86_64 emulator smoke invocations passed. Lint reported no errors
+and one existing pluralization warning in the topology string.
+[CI](https://github.com/PathChord/PathChord/actions/runs/49469186655)
+and [Android Ingress](https://github.com/PathChord/PathChord/actions/runs/49469186684)
+passed for the same revision, including inspection of both ABIs and
+Android 9 emulator VPN tests.
+
 At commit `a2ee270` on 2026-12-15, the
 [Rust workspace job](https://github.com/PathChord/PathChord/actions/runs/49454698091/job/152236645340)
 passed formatting, strict Clippy, workspace binary builds, role isolation,
@@ -176,7 +188,7 @@ The [Pixel 7 comparison](changes/add-android-ingress/research/pixel-7.md)
 records both client builds, four network modes, 16 stationary windows
 and eight completed Wi-Fi to LTE and return trials against the deployed
 JP Egress. Each original TCP socket remained usable and retained one
-SessionID across the handoff. The current client used no cellular bytes
+SessionID across the handoff. The heartbeat-tuned client used no cellular bytes
 in the stationary system and cold trials. Hot standby used 1,561 LTE bytes
 in 12.414 seconds at idle with a mean modem rail reading of 438 mW.
 The corresponding cold trial measured 11 mW. USB power, radio tail time
@@ -190,6 +202,16 @@ test the original v0.2.0 Egress lacked suspension. Its Session closed and
 a new SessionID appeared on reconnect. Direct and ordinary HTTP Proxy
 sockets also closed. The original mobile settings were restored and the
 temporary JP enrollment was revoked and removed.
+
+The [supplementary Pixel 7 runs](changes/add-android-ingress/research/background-work.md)
+compared `650ac24` with `b777131` using an isolated Wi-Fi subscription,
+scheduled and manual probes, and per-tab statistics. All 64 echo blocks
+across the two builds and four modes matched, with zero metered application
+bytes. The new client skipped hidden statistics reads and honored the
+configured refresh and retry limits. Device-wide energy varied between
+runs. The data do not demonstrate a consistent energy reduction. This
+fixture did not use a deployed Egress or repeat the earlier physical
+network cuts.
 
 ### Android network modes and deployed evidence
 

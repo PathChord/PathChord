@@ -31,6 +31,15 @@ in-process channel with generation checks and redacted observations. Network
 callbacks follow the best eligible non-VPN network and discard stale losses.
 A replacement runtime opens fresh Sessions under the existing trust rules.
 
+Android samples only the statistics used by the visible tab while the
+activity is started. Changing tabs cancels the previous observation before
+starting the next. The managed subscription worker wakes at refresh and
+retry deadlines, on an accepted manual request or on fetch completion.
+Unfinished adapter admissions and draining nodes retain bounded maintenance
+checks. Scheduled node probes pause when the mobile plan has no eligible
+primary and skip accumulated intervals on recovery. These schedules are
+independent of Path liveness and promotion timers.
+
 ### Physical network ownership
 
 The VPN and the bounded TUN reactor live across physical network changes.
