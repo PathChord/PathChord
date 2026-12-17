@@ -1,5 +1,6 @@
 package org.pathchord.android
 
+import android.view.KeyEvent
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsFocused
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModelProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assume.assumeTrue
 import androidx.compose.ui.test.performScrollTo
 import org.junit.Assert.assertTrue
@@ -180,7 +182,11 @@ class ClientUiTest {
         ui.waitUntil(10_000) { !model.busy && model.routesReady }
         ui.runOnIdle { model.candidate = plan }
         ui.waitUntil(10_000) { model.routesReady }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val wasInTouchMode = ui.runOnIdle { ui.activity.window.decorView.isInTouchMode }
         try {
+            // Compose buttons need keyboard mode before the first focus request.
+            if (wasInTouchMode) instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
             ui.onNodeWithTag("activate").performSemanticsAction(SemanticsActions.RequestFocus)
                 .assertIsFocused().performKeyInput { pressKey(Key.Enter) }
             ui.waitUntil(30_000) { model.active == plan }
@@ -201,6 +207,7 @@ class ClientUiTest {
             ui.onNodeWithTag("ALLOW").assertIsFocused()
             ui.runOnIdle { assertFalse(model.consumeFailure(checkNotNull(model.activationError))) }
         } finally {
+            instrumentation.setInTouchMode(wasInTouchMode)
             if (IngressVpnService.owner != null) IngressVpnService.stop(app)
             ui.waitUntil(30_000) { IngressVpnService.owner == null }
         }
