@@ -1,9 +1,16 @@
 package org.pathchord.android
 
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -160,6 +167,41 @@ class ClientUiTest {
         } finally {
             file.delete()
             IngressVpnService.stop(app)
+            ui.waitUntil(30_000) { IngressVpnService.owner == null }
+        }
+    }
+
+    @OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+    @Test fun focusedVpnButtonSurvivesStartStopAndHandsFailureToRepair() {
+        val app = ui.activity.applicationContext
+        assumeTrue(android.net.VpnService.prepare(app) == null)
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[ClientModel::class.java] }
+        val plan = ProfileSelection(ProfileStore.DEFAULT_ID, CaptureMode.ALLOW, setOf("com.android.shell"))
+        ui.waitUntil(10_000) { !model.busy && model.routesReady }
+        ui.runOnIdle { model.candidate = plan }
+        ui.waitUntil(10_000) { model.routesReady }
+        try {
+            ui.onNodeWithTag("activate").performSemanticsAction(SemanticsActions.RequestFocus)
+                .assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+            ui.waitUntil(30_000) { model.active == plan }
+            ui.onNodeWithTag("stop").assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+            ui.waitUntil(30_000) { model.status == IngressVpnService.Status.STOPPED }
+            ui.onNodeWithTag("activate").assertIsFocused()
+            ui.activityRule.scenario.recreate()
+            ui.waitUntil(10_000) {
+                ui.onAllNodes(hasTestTag("activate") and isFocused()).fetchSemanticsNodes().isNotEmpty()
+            }
+            ui.onNodeWithTag("activate").assertIsFocused()
+            ui.runOnIdle { model.candidate = plan.copy(packages = setOf("invalid.pathchord.missing")) }
+            ui.onNodeWithTag("activate").performKeyInput { pressKey(Key.Enter) }
+            ui.waitUntil(30_000) { model.activationError?.reason == "package_removed" }
+            ui.onNodeWithTag("activation-error").assertIsDisplayed()
+            ui.onNodeWithTag("repair").assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+            ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("ALLOW")).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithTag("ALLOW").assertIsFocused()
+            ui.runOnIdle { assertFalse(model.consumeFailure(checkNotNull(model.activationError))) }
+        } finally {
+            if (IngressVpnService.owner != null) IngressVpnService.stop(app)
             ui.waitUntil(30_000) { IngressVpnService.owner == null }
         }
     }

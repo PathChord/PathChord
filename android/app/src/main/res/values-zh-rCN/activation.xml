@@ -19,4 +19,5 @@
     <string name="review_no_path">Egress · 暂未检测到就绪路径</string>
     <string name="review_proxies">可用代理节点 · %1$d / %2$d</string>
     <string name="review_flow_unknown">暂时无法确认每条连接实际采用的路线。</string>
+    <string name="repair_apps">检查应用</string>
 </resources>

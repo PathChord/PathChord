@@ -1,5 +1,6 @@
 package org.pathchord.android
 
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -15,6 +16,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -32,7 +41,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import org.pathchord.android.IngressVpnService.Status
 
 internal enum class Page(val title: Int, val icon: Glyph) {
@@ -131,22 +142,8 @@ internal fun ClientScreen(
                                     LinearProgressIndicator(Modifier.padding(horizontal = 20.dp).fillMaxWidth())
                                 }
                             }
-                            model.activationError?.let { error ->
-                                val removed = error == "package_removed"
-                                val target = if (removed) Page.APPS else Page.OVERVIEW
-                                val reason = when {
-                                    removed -> R.string.review_missing
-                                    error == "review_changed" -> R.string.review_changed
-                                    else -> R.string.review_failed
-                                }
-                                Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(stringResource(reason) + " · " + stringResource(if (model.active != null)
-                                        R.string.active else R.string.inactive), color = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                                    if (page != target) TextButton({ page = target }, Modifier.testTag("repair")) {
-                                        Text(stringResource(target.title))
-                                    }
-                                }
+                            model.activationError?.let { failure ->
+                                FailureNotice(model, failure, page) { page = it }
                             }
                             if (page == Page.ROUTES && model.routesPending) {
                                 Box(Modifier.padding(horizontal = 18.dp, vertical = 4.dp)) {
@@ -168,6 +165,48 @@ internal fun ClientScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun FailureNotice(model: ClientModel, failure: ActivationFailure, page: Page, select: (Page) -> Unit) {
+    val removed = failure.reason == "package_removed"
+    val target = if (removed) Page.APPS else Page.OVERVIEW
+    val reason = when (failure.reason) {
+        "package_removed" -> R.string.review_missing
+        "review_changed" -> R.string.review_changed
+        "denied" -> R.string.denied
+        else -> R.string.review_failed
+    }
+    val message = stringResource(reason) + " · " + stringResource(
+        if (model.active != null) R.string.active else R.string.inactive,
+    )
+    val repair = remember { FocusRequester() }
+    val view = LocalView.current
+    val hasAction = page != target
+    Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1f).testTag("activation-error").semantics {
+                if (android.os.Build.VERSION.SDK_INT >= 36) liveRegion = LiveRegionMode.Assertive
+            })
+        if (hasAction) {
+            TextButton({ select(target) }, Modifier.focusRequester(repair).testTag("repair")) {
+                Text(stringResource(if (removed) R.string.repair_apps else target.title))
+            }
+        }
+    }
+    LaunchedEffect(failure) {
+        // Publish the new virtual node before sending the input-focus event.
+        withFrameNanos { }
+        if (!model.consumeFailure(failure)) return@LaunchedEffect
+        if (hasAction) repair.requestFocus()
+        // On older Android versions inserting a live region can be silent.
+        // Let focus settle before speaking the final outcome, once per attempt.
+        if (android.os.Build.VERSION.SDK_INT < 36) {
+            withFrameNanos { }
+            @Suppress("DEPRECATION")
+            view.announceForAccessibility(message)
         }
     }
 }
@@ -283,23 +322,69 @@ private fun PageHeader(page: Page, model: ClientModel, compact: Boolean, select:
 internal val Teal = androidx.compose.ui.graphics.Color(0xFF006B60)
 
 @Composable
-internal fun Activate(model: ClientModel, onStart: (ProfileSelection) -> Unit, highlighted: Boolean = false) {
+internal fun Activate(
+    model: ClientModel, onStart: (ProfileSelection) -> Unit, onStop: (() -> Unit)? = null,
+) {
     val plan = model.candidate
-    val enabled = plan != null && !model.busy && model.routesReady && (plan != model.active || model.routesPending) &&
-        model.status != Status.STARTING && model.status != Status.STOPPING &&
-        (plan.mode != CaptureMode.ALLOW || plan.packages.isNotEmpty())
+    val highlighted = onStop != null
+    val changing = model.status == Status.STARTING || model.status == Status.STOPPING
+    val stop = highlighted && (model.status == Status.ACTIVE || changing)
+    val enabled = if (stop) model.status != Status.STOPPING else {
+        plan != null && !model.busy && model.routesReady && (plan != model.active || model.routesPending) &&
+            !changing && (plan.mode != CaptureMode.ALLOW || plan.packages.isNotEmpty())
+    }
+    // Use one focus node for the whole VPN lifecycle. A transient busy state
+    // must not remove the focused button and restart traversal at the rail.
+    val requester = remember { FocusRequester() }
+    val window = LocalWindowInfo.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val context = LocalContext.current
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (highlighted && model.restoreVpnFocus) {
+            snapshotFlow { window.isWindowFocused }.first { it }
+            withFrameNanos { }
+            // TalkBack restores its own window focus after a font-scale reflow.
+            // Wait for that initial traversal before moving input focus to the
+            // saved action. Never interfere with ordinary button transitions.
+            if (context.getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled == true) {
+                delay(350)
+            }
+            if (window.isWindowFocused && model.restoreVpnFocus && model.activationError == null) {
+                requester.requestFocus()
+            }
+        }
+    }
+    val retainFocus = highlighted && focused && !enabled
     Button(
-        onClick = { plan?.let(onStart) },
+        onClick = {
+            if (enabled) {
+                if (stop) onStop?.invoke() else plan?.let(onStart)
+            }
+        },
         modifier = Modifier.then(if (highlighted) Modifier else Modifier.fillMaxWidth())
-            .heightIn(min = 50.dp).testTag("activate"),
-        colors = if (highlighted) ButtonDefaults.buttonColors(Mint, Ink,
-            disabledContainerColor = Mint.copy(alpha = 0.3f), disabledContentColor = Mint)
+            .heightIn(min = 50.dp).testTag(if (stop) "stop" else "activate")
+            .focusRequester(requester).onFocusChanged {
+                if (highlighted && focused != it.isFocused) {
+                    focused = it.isFocused
+                    // A window losing focus is not navigation to another control.
+                    if (focused || (window.isWindowFocused && lifecycle.currentState == Lifecycle.State.RESUMED)) {
+                        model.restoreVpnFocus = focused
+                    }
+                }
+            }
+            .semantics { if (retainFocus) disabled() },
+        colors = if (highlighted) ButtonDefaults.buttonColors(if (stop) androidx.compose.ui.graphics.Color.White else Mint,
+            Ink, disabledContainerColor = Mint.copy(alpha = 0.3f), disabledContentColor = Mint)
             else ButtonDefaults.buttonColors(),
-        enabled = enabled,
+        enabled = enabled || retainFocus,
     ) {
         Symbol(Glyph.Power, Modifier.size(19.dp), tint = LocalContentColor.current)
         Spacer(Modifier.width(9.dp))
-        Text(stringResource(if (model.status == Status.ACTIVE) R.string.apply else R.string.start),
-            fontWeight = FontWeight.SemiBold)
+        Text(stringResource(when {
+            stop -> R.string.stop
+            model.status == Status.ACTIVE -> R.string.apply
+            else -> R.string.start
+        }), fontWeight = FontWeight.SemiBold)
     }
 }

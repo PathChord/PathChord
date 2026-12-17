@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-16.
+Status snapshot: 2026-12-17.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -51,7 +51,45 @@ a second profile during capture, reviewed a scope change from Settings and
 cancelled the restart. The first profile stayed active. Fixture-based
 route evidence is separate from on-device traffic. The application shows
 aggregate Egress availability and leaves unresolved flow decisions unknown.
-Physical devices, TalkBack and deployed handoffs have no new results.
+
+### Physical Android tablet and accessibility
+
+On 2026-12-17 a Lenovo TB-X606F running Android 10 (API 29, arm64-v8a,
+1200 × 1920, 240 dpi, Simplified Chinese) exercised the debug APK from
+`8afba26`. All eight ClientUiTest cases and all eight ProfileStoreTest
+cases passed, including profile switching with cancelled activation,
+stale consent, rule draft recreation and guided pairing. VPN denial,
+lifecycle and missing-package rollback checks passed. Portrait used a
+single pane, landscape used two panes and landscape at 1.6 font scale
+returned to one pane.
+
+A separate handoff run restricted capture to the shell and a disposable
+fixture. Across Wi-Fi loss and recovery the same VPN service stayed active
+and the native runtime remained running. The network flag was false for
+approximately seven seconds. Removing the selected fixture stopped capture
+as expected. This covers Wi-Fi interruption on one tablet. It does not
+establish cellular failover or uninterrupted remote traffic.
+
+On the original build, TalkBack and keyboard focus returned to Overview
+after opening App scope, after VPN transitions and after a failed start.
+The missing-package repair action then required six Tab presses.
+
+The revised debug build was tested on the same tablet with TalkBack 17.2
+and touch exploration enabled. A temporary instrumentation observer kept
+accessibility services running and inspected only PathChord focus and
+announcement events. Keyboard and accessibility focus remained together on
+the VPN action after start, stop, portrait to landscape rotation and font
+scale changes between 1.0 and 1.6. Two consecutive attempts with a removed
+package each emitted one localized announcement containing the reason and
+the actual inactive VPN state. Both focused the repair action immediately.
+Enter moved focus to the selected application scope. The old failure was
+not announced again during navigation or subsequent polling.
+
+The new ClientUiTest exercises the VPN control, Activity recreation,
+failure recovery and single delivery. Android 10 uses an explicit
+announcement for the error. The Android 16 and later live region path
+has no device evidence here. TTS playback was observed. Spoken wording,
+physical touch gestures and phone layouts were not verified.
 
 ## Egress device enrollment
 

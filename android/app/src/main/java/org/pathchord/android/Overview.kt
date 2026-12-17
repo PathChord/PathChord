@@ -234,7 +234,9 @@ private fun StatusCard(
                     }
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(status),
-                        Modifier.testTag("status").semantics { liveRegion = LiveRegionMode.Polite },
+                        Modifier.testTag("status").semantics {
+                            if (model.activationError == null) liveRegion = LiveRegionMode.Polite
+                        },
                         style = if (expanded) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold)
                 }
@@ -246,17 +248,7 @@ private fun StatusCard(
                     RouteEvidence(model.applied, model.snapshot)
                 }
                 Spacer(Modifier.height(if (expanded) 30.dp else 18.dp))
-                if (live || model.status == Status.STARTING || model.status == Status.STOPPING) {
-                    FilledTonalButton(
-                        onClick = onStop, enabled = model.status != Status.STOPPING,
-                        modifier = Modifier.heightIn(min = 50.dp).testTag("stop"),
-                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = Color.White, contentColor = Ink),
-                    ) {
-                        Symbol(Glyph.Power, Modifier.size(19.dp), Ink)
-                        Spacer(Modifier.width(9.dp))
-                        Text(stringResource(R.string.stop), fontWeight = FontWeight.SemiBold)
-                    }
-                } else Activate(model, onStart, highlighted = true)
+                Activate(model, onStart, onStop)
             }
         }
     }

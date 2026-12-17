@@ -40,6 +40,9 @@ internal class DefaultNetwork<T : Any>(initial: T?) {
     }
 }
 
+// Identity distinguishes consecutive failures with the same sanitized reason.
+internal class ActivationFailure(val reason: String)
+
 class IngressVpnService : VpnService() {
     companion object {
         const val START = "org.pathchord.android.START"
@@ -58,7 +61,7 @@ class IngressVpnService : VpnService() {
             get() = owner?.policy?.takeIf { status == Status.ACTIVE && it.selection == activeSelection }
         @Volatile internal var networkAvailable = false
             private set
-        @Volatile internal var lastError: String? = null
+        @Volatile internal var lastError: ActivationFailure? = null
             private set
 
         @Volatile internal var networkNotice: Int? = null
@@ -132,7 +135,7 @@ class IngressVpnService : VpnService() {
         override fun onReceive(context: Context, intent: Intent) {
             val name = intent.data?.schemeSpecificPart ?: return
             if (activeSelection?.packages?.contains(name) == true) {
-                lastError = "package_removed"
+                lastError = ActivationFailure("package_removed")
                 close(Status.FAILED)
             }
         }
@@ -206,6 +209,7 @@ class IngressVpnService : VpnService() {
 
     private fun activate(requested: StartRequest?) {
         if (closing || owner !== this || status == Status.STARTING) return
+        lastError = null
         status = Status.STARTING
         startForeground(NOTIFICATION, notification(getString(R.string.starting)))
         if (watching) {
@@ -261,8 +265,7 @@ class IngressVpnService : VpnService() {
             val result = live?.takeIf { !closing && NativeBridge.running() }
             main.post {
                 if (closing || owner !== this) return@post
-                if (!ok) lastError = error
-                else lastError = null
+                lastError = if (ok) null else ActivationFailure(error)
                 activeSelection = result
                 if (result == null) {
                     close(Status.FAILED)
@@ -353,6 +356,11 @@ class IngressVpnService : VpnService() {
     private fun close(result: Status) {
         if (closing || owner !== this) return
         closing = true
+        lastError = when (result) {
+            Status.FAILED -> lastError ?: ActivationFailure("activation_failed")
+            Status.DENIED -> ActivationFailure("denied")
+            else -> null
+        }
         if (watching) networks.stop()
         status = Status.STOPPING
         activeSelection = null

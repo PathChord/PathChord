@@ -16,6 +16,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -71,15 +73,32 @@ private fun SearchField(query: String, label: String, tag: String, onChange: (St
     )
 }
 
+// Scrolling a lazy item back into view must not steal focus again.
+@Composable
+private fun rememberEntryFocus(): @Composable () -> Modifier {
+    val requester = remember { FocusRequester() }
+    var entered by remember { mutableStateOf(false) }
+    return {
+        LaunchedEffect(Unit) {
+            if (!entered) {
+                entered = true
+                requester.requestFocus()
+            }
+        }
+        Modifier.focusRequester(requester)
+    }
+}
+
 @Composable
 internal fun Profiles(model: ClientModel, onImport: () -> Unit, onStart: (ProfileSelection) -> Unit, expanded: Boolean) {
     PairingDialog(model)
+    val focusEntry = rememberEntryFocus()
     AdaptiveLists(expanded, "profiles-list", primary = {
         item {
             FilledTonalButton(
                 onClick = onImport,
                 enabled = !model.busy,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("import"),
+                modifier = focusEntry().fillMaxWidth().heightIn(min = 52.dp).testTag("import"),
             ) {
                 Symbol(Glyph.Import, Modifier.size(20.dp), LocalContentColor.current)
                 Spacer(Modifier.width(10.dp))
@@ -190,6 +209,7 @@ internal fun Apps(model: ClientModel, onStart: (ProfileSelection) -> Unit, expan
         val selected = plan.packages.sorted().map { installed[it] ?: AppInfo(it, it) }
         selected + model.apps.filter { it.id !in plan.packages }
     }
+    val focusEntry = rememberEntryFocus()
     AdaptiveLists(expanded && plan.mode != CaptureMode.ALL, "apps-list", primary = {
         item {
             Panel {
@@ -197,11 +217,13 @@ internal fun Apps(model: ClientModel, onStart: (ProfileSelection) -> Unit, expan
                     Emblem(Glyph.Apps)
                     Text(stringResource(R.string.capture), style = MaterialTheme.typography.titleMedium)
                 }
+                val entry = focusEntry()
                 Column(Modifier.selectableGroup()) {
                     CaptureMode.entries.forEach { mode ->
                         val selected = mode == plan.mode
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(mode.name)
+                                .then(if (selected) entry else Modifier)
                                 .selectable(selected, role = Role.RadioButton) {
                                     // Switching between inclusion and exclusion must never invert the same list.
                                     if (!selected) model.candidate = plan.copy(mode = mode, packages = emptySet())

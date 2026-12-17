@@ -63,12 +63,24 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
         private set
     var network by mutableStateOf(false)
         private set
-    var activationError by mutableStateOf<String?>(null)
+    var activationError by mutableStateOf<ActivationFailure?>(null)
         private set
     var snapshot by mutableStateOf<Snapshot?>(null)
         private set
     var traffic by mutableStateOf<TrafficHistory?>(null)
         private set
+    // The two Overview layouts have different lazy-list owners. Remember the
+    // last active control across Activity recreation, only for this UI session.
+    var restoreVpnFocus = false
+    // Keep the delivery receipt through Activity recreation and page changes.
+    private var announcedFailure: ActivationFailure? = null
+
+    fun consumeFailure(failure: ActivationFailure): Boolean {
+        if (failure !== activationError || failure === announcedFailure) return false
+        announcedFailure = failure
+        return true
+    }
+
     var busy by mutableStateOf(false)
         private set
     var message by mutableStateOf<Int?>(null)
@@ -164,7 +176,9 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
             }
             active = IngressVpnService.activeSelection.takeIf { status == Status.ACTIVE }
             network = IngressVpnService.networkAvailable
-            activationError = IngressVpnService.lastError
+            activationError = IngressVpnService.lastError.takeIf {
+                status == Status.ACTIVE || status == Status.FAILED || status == Status.DENIED
+            }
             applied = IngressVpnService.appliedPolicy
             val owner = IngressVpnService.owner
             runtimeRevision = owner?.routeRevision.orEmpty()
