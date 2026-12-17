@@ -1,0 +1,66 @@
+const zh = {
+  "Runtime status":"运行状态","Console sections":"控制台导航","Runtime counters":"运行计数器","Pending":"待处理","Completed":"已完成","Cleanup pending":"清理中",
+  "Search devices":"搜索设备","Authorization state":"授权状态","Advertised endpoints, one per line":"客户端可达的端点，每行一个","Choose addresses reachable from the device. Verify the Egress fingerprint independently before use.":"使用设备可访问的地址，连接前请独立核验 Egress 指纹。","Egress connection QR code":"Egress 连接二维码",
+  "Named Egress":"指定 Egress","Egress selector":"Egress 选择器","Continue to ordinary proxies":"继续匹配普通代理","Any eligible proxy":"任意可用代理","Proxy selector":"代理选择器","Direct":"直连",
+  "Exact hosts or IP addresses":"精确主机名或 IP 地址","Target ports":"目标端口","Protocols":"协议","Source networks":"源网络","Flow tags":"流量标记","Authentication identities":"认证身份","Process executables":"进程程序","GeoSite sets":"GeoSite 集合","GeoIP sets":"GeoIP 集合","Capabilities":"能力",
+  "No Egress rules":"暂无 Egress 规则","No ordinary proxy rules":"暂无普通代理规则","All traffic":"全部流量","Move up":"上移","Move down":"下移",
+  "Rules loaded.":"规则已加载。","Valid draft. No changes saved.":"校验通过，尚未保存。","Loading rules…":"正在加载规则…","Saving…":"正在保存…","Validating…":"正在校验…","Rules persisted. Check reload diagnostics for the active state.":"规则已保存，请查看重载诊断确认生效情况。","Validate this draft or save to apply changes.":"可校验草稿或保存以应用更改。","Discard unsaved rule changes and reload from the service?":"确定丢弃未保存的更改并从服务重新加载规则？",
+  "Enable spec.web.editRules with tokenFile, restart Ingress and use rules:write on a supported source to edit.":"编辑时需配置 tokenFile 和 spec.web.editRules，重启 Ingress 并在受支持的配置源上使用 rules:write 权限。",
+  "The service changed. Copy your draft before reloading.":"服务配置已更新，请先复制草稿再重新加载。","Separate documents with ---. Conversion to visual mode validates the draft. Saving can normalize formatting and remove comments.":"使用 --- 分隔多个文档。切换为可视化模式会校验草稿。保存可能规范化格式并删除注释。",
+  "Suspend access and close all active Sessions.":"暂停访问并关闭所有活跃会话。","Permanently revoke access and close all active Sessions.":"永久撤销访问并关闭所有活跃会话。","Permanently remove this revoked record.":"永久删除此已撤销记录。","Allow new authenticated connections.":"允许建立新的认证连接。","Retire the current fingerprint and close its Sessions.":"撤回当前指纹并关闭对应会话。","Retire the staged fingerprint and close its Sessions.":"取消预置指纹并关闭对应会话。",
+  "Waiting for confirmed cleanup before deletion.":"完成清理后才可删除。","Cleanup":"清理","Rotation":"轮换","Requires bearer-authenticated Web Gateway.":"需要启用令牌认证的 Web Gateway。","Invalid response":"响应无效","Incomplete inventory":"列表不完整","Access changed":"访问凭据已改变",
+
+  "Online":"在线","Offline":"离线","Menu":"菜单","Control":"控制面","Runtime":"运行状态","Remote paths":"远端路径","Refresh":"刷新","Access":"身份验证",
+  "Console access":"控制台身份验证","Bearer token":"访问令牌","Apply":"应用","Cancel":"取消","Close":"关闭","Save":"保存",
+  "Stored for this tab only. Submit an empty token to clear access.":"令牌仅保存在当前标签页，提交空令牌即可清除。",
+  "Overview":"概览","Rules":"规则","Nodes":"节点","Sessions":"会话","Paths":"路径","Connections":"连接","Listeners":"监听器","Subscriptions":"订阅","System proxy":"系统代理","Devices":"设备",
+  "Streams":"数据流","Available paths":"可用路径","Target connections":"目标连接","Ready paths":"就绪路径","Usable paths":"可用路径",
+  "Configuration generation":"配置代次","Observation generation":"观测代次","Authorization generation":"授权代次",
+  "Capacity and admission":"容量与准入","Wire rate":"线路速率","Peak":"峰值","Admission":"准入状态","Allowed":"允许","Denied":"拒绝","Effective capacity":"有效容量","Observed":"观测时间","Last refresh":"上次刷新","Waiting for comparable observations":"等待可比较的观测数据",
+  "Recent events":"近期事件","Type":"类型","Resource":"资源","Generation":"代次","Waiting for runtime snapshot":"等待运行时快照",
+  "Loading…":"加载中…","No recent events":"暂无事件","Retry":"重试","Stale":"数据已过期","Unknown":"未知","Not ready":"未就绪","Ready":"就绪",
+  "Access denied. Check the token and permissions.":"访问被拒绝，请检查令牌和权限。","Current state unavailable":"无法获取当前状态","Service reports stale data":"服务报告数据已过期","Live events":"实时更新中","Discovery failed":"获取服务能力失败","Status access unavailable":"无权查看状态","Live updates interrupted":"实时更新中断","Live updates interrupted. Reconnecting…":"实时更新中断，正在重连…","Older gateway. Status only. Upgrade to manage resources.":"旧版网关仅支持查看状态，请升级后管理资源。",
+  "Changing credentials will discard the rule draft. Continue?":"更换凭据将丢弃规则草稿，是否继续？",
+  "Delete this subscription and remove its managed nodes?":"确定删除此订阅及其管理的节点？",
+  "Transport quality by Session":"各会话的传输质量","Authenticated sessions":"已认证的会话","Path":"路径","Session":"会话","Node":"节点","Listener":"监听器","Loss (ppm)":"丢包 (ppm)","Rate (bit/s)":"速率 (bit/s)",
+  "State":"状态","Labels":"标签","Tags":"标记","State / reason":"状态与原因","Connection":"连接","Session / Stream":"会话 / 数据流","Target":"目标","Traffic":"流量","Kind":"类型","Bind":"监听地址","Sources":"来源","Subscription":"订阅","Source":"来源","Revision":"修订号","Last error":"最近错误",
+  "Administrative metadata and current generation":"管理元数据与当前代次","Live local and target connection state":"本地与目标的实时连接状态","Configured ingress endpoints":"已配置的 Ingress 端点","Dynamic Transit Proxy sources":"动态中转代理来源","Operating system proxy settings":"操作系统代理设置","Owner scope":"生效账户范围","Platform effect":"平台效果","Restoration":"恢复状态","Use the address under Listeners for manual setup. Only the local owner can restore proxy settings.":"请使用监听器页面中的地址手动配置代理。只有本地所有者可以恢复代理设置。",
+  "Enabled":"已启用","Disabled":"已停用","Unverified":"未验证","Manual":"手动配置","Enable":"启用","Disable":"停用","Revoke":"撤销","Delete":"删除","Edit":"编辑","Details":"详情","New subscription":"新建订阅",
+  "No nodes":"暂无节点","No listeners":"暂无监听器","No subscriptions":"暂无订阅","No active sessions":"暂无活跃会话","No live connections":"暂无活动连接","No resources":"暂无资源","None":"无",
+  "Connection card":"连接卡","Add device":"添加设备","No matching devices.":"没有匹配的设备。","Device details":"设备详情","All authorizations":"全部授权","Pairing invitations":"配对邀请","Issue invitations from the Egress CLI. Review the device ID and fingerprint independently before approval.":"在 Egress 命令行签发邀请，批准前请独立核对设备 ID 和指纹。",
+  "Device fingerprint":"设备指纹","Request file or QR image":"请求文件或二维码图片","Or enter the device ID and fingerprint below.":"也可以在下方输入设备 ID 和指纹。","I independently verified the ID and full fingerprint.":"我已独立核验 ID 和完整指纹。","No invitations.":"暂无邀请。","Approve":"批准","Reject":"拒绝","Authorization":"授权","Activity":"活动","Current":"当前","Staged":"待提升","Stage key":"预置密钥","Stage replacement":"预置新密钥","Enroll":"登记","Promote":"提升","Cancel rotation":"取消轮换","Generate card":"生成连接卡","Save JSON file":"保存 JSON 文件",
+  "Routing rules":"路由规则","Ingress evaluates Egress rules first, then ordinary proxies, then the fallback.":"Ingress 依次评估 Egress 规则、普通代理规则和兜底策略。","Reload":"重新加载","Validate":"校验","Save rules":"保存规则","Visual":"可视化","Not loaded":"尚未加载","Saved":"已保存","Read only":"只读","Unsaved changes":"未保存的更改","Egress rules":"Egress 规则","+ Egress rule":"+ Egress 规则","Ordinary proxy rules":"普通代理规则","+ Proxy rule":"+ 代理规则","Fallback":"兜底策略","When no rule selects a route":"无规则匹配时","Reject connection":"拒绝连接","Connect directly":"直接连接",
+  "Edit rule":"编辑规则","Name":"名称","Namespace":"命名空间","Order":"顺序","Destination":"目标","Action":"操作","Egress name":"Egress 名称","Require additional proxy properties":"要求额外代理属性","Match traffic":"流量匹配","Match all traffic":"匹配所有流量","All populated conditions must match. Enter alternatives on separate lines.":"所有已填写的条件均需匹配。每个备选值单独一行。","More conditions":"更多条件","Apply to draft":"应用到草稿","Edit node metadata":"编辑节点元数据","Set labels":"设置标签","Remove labels":"移除标签","Add tags":"添加标记","Remove tags":"移除标记","Display name":"显示名称","Source type":"来源类型","Source URL":"来源地址","Credentials reference":"凭据引用","Create":"创建","Automatic":"自动","Refresh interval (seconds)":"刷新间隔（秒）","Refresh timeout (seconds)":"刷新超时（秒）","Refresh attempts":"刷新尝试次数","Retry backoff (seconds)":"重试间隔（秒）","Cache path":"缓存路径","Cache max age (seconds)":"最大缓存时间（秒）",
+  running:"运行中",connected:"已连接",fresh:"最新",idle:"空闲",stale:"已过期",unknown:"未知",degraded:"降级",disabled:"已停用",enabled:"已启用",revoked:"已撤销"
+};
+const chinese = (localStorage.getItem("language") || navigator.language).toLowerCase().startsWith("zh");
+function t(value) {
+  return chinese && Object.hasOwn(zh,value) ? zh[value] : value;
+}
+
+function localize() {
+  document.documentElement.lang = chinese ? "zh-CN" : "en";
+  if (chinese) {
+    const walker = document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const key = node.nodeValue.trim();
+      if (key && t(key) !== key) node.nodeValue = node.nodeValue.replace(key,t(key));
+    }
+    for (const el of document.querySelectorAll("[aria-label]")) el.setAttribute("aria-label",t(el.getAttribute("aria-label")));
+  }
+  $("language").textContent = chinese ? "English" : "简体中文";
+  $("language").onclick = () => {
+    localStorage.setItem("language", chinese ? "en" : "zh-CN");
+    location.reload();
+  };
+  function theme(dark) {
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    $("theme").textContent = dark ? (chinese ? "浅色" : "Light") : (chinese ? "深色" : "Dark");
+  }
+  theme((localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light")) === "dark");
+  $("theme").onclick = () => {
+    theme(document.documentElement.dataset.theme !== "dark");
+    localStorage.setItem("theme",document.documentElement.dataset.theme);
+  };
+}

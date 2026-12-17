@@ -1,5 +1,6 @@
 //! Shared local control transport and service adapters.
 
+pub mod client;
 mod local_protocol;
 mod local_server;
 mod metrics_export;
@@ -15,6 +16,8 @@ pub use local_protocol::{
 pub use local_server::{
     DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS, LocalControlServer, LocalServerError,
 };
+#[cfg(windows)]
+pub use local_server::{LocalPipePeer, local_pipe_peer};
 pub use runtime_resource::{RUNTIME_RESOURCES, RuntimeResource};
 pub use shutdown::{service_shutdown_signal, wait_for_shutdown};
 pub use web_gateway::{

@@ -1,0 +1,446 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod profiles;
+mod service;
+mod startup;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tauri::{AppHandle, Emitter, Manager, menu::MenuBuilder, tray::TrayIconBuilder};
+use tauri_plugin_dialog::DialogExt;
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Preferences {
+    device: String,
+    selected: String,
+    profiles: BTreeMap<String, String>,
+    language: String,
+    theme: String,
+    login: bool,
+}
+
+struct Host {
+    root: PathBuf,
+    prefs: Preferences,
+    owned: Option<service::Owned>,
+    offered: Option<PathBuf>,
+    attached: Option<PathBuf>,
+    pending: Option<profiles::Pending>,
+}
+
+impl Host {
+    fn open(root: PathBuf) -> Result<Self> {
+        profiles::private_dir(&root)?;
+        let file = root.join("preferences.json");
+        let prefs = if file.try_exists().map_err(|_| "storage")? {
+            serde_json::from_str(&profiles::read(&file)?).map_err(|_| "storage")?
+        } else {
+            Preferences {
+                device: format!(
+                    "desktop-{:032x}",
+                    crate::random_id().map_err(|_| "storage")?
+                ),
+                selected: String::new(),
+                profiles: BTreeMap::new(),
+                language: "auto".into(),
+                theme: "auto".into(),
+                login: false,
+            }
+        };
+        let mut h = Self {
+            root,
+            prefs,
+            owned: None,
+            attached: None,
+            offered: None,
+            pending: None,
+        };
+        h.store(h.prefs.clone())?;
+        Ok(h)
+    }
+
+    fn store(&mut self, prefs: Preferences) -> Result<()> {
+        let mut file = atomic_write_file::AtomicWriteFile::open(self.root.join("preferences.json"))
+            .map_err(|_| "storage")?;
+        let bytes = serde_json::to_vec(&prefs).map_err(|_| "storage")?;
+        file.write_all(&bytes)
+            .and_then(|_| file.commit())
+            .map_err(|_| "storage")?;
+        self.prefs = prefs;
+        Ok(())
+    }
+}
+
+struct Desktop {
+    host: tokio::sync::Mutex<Host>,
+    tray: AtomicBool,
+    exiting: AtomicBool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+enum Action {
+    Status,
+    Attach,
+    Detach,
+    Start,
+    Stop,
+    Quit,
+    Hide,
+    Select {
+        id: String,
+    },
+    Setup,
+    Import,
+    Identity,
+    Card {
+        text: String,
+    },
+    Save {
+        token: String,
+    },
+    Rules,
+    SaveRules {
+        revision: String,
+        yaml: String,
+    },
+    Inventory {
+        kind: String,
+    },
+    Refresh {
+        id: String,
+        revision: u64,
+        generation: u64,
+    },
+    Proxy {
+        enabled: bool,
+        id: String,
+        generation: u64,
+    },
+    Preferences {
+        language: String,
+        theme: String,
+        login: bool,
+    },
+}
+
+#[tauri::command]
+async fn desktop(
+    window: tauri::WebviewWindow,
+    action: Action,
+    state: tauri::State<'_, Desktop>,
+) -> Result<Value> {
+    let url = window.url().map_err(|_| "denied")?;
+    if window.label() != "main"
+        || !matches!(
+            (url.scheme(), url.host_str()),
+            ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
+        )
+    {
+        return Err("denied");
+    }
+    // The native picker is the only file-input capability. No renderer path strings.
+    let imported = if matches!(action, Action::Import) {
+        let app = window.app_handle().clone();
+        Some(
+            tauri::async_runtime::spawn_blocking(move || {
+                let path = app
+                    .dialog()
+                    .file()
+                    .add_filter("PathChord", &["yaml", "yml", "json"])
+                    .blocking_pick_file()
+                    .ok_or("cancel")?
+                    .into_path()
+                    .map_err(|_| "file")?;
+                Ok::<_, &'static str>((
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Profile")
+                        .to_owned(),
+                    profiles::read(&path)?,
+                ))
+            })
+            .await
+            .map_err(|_| "file")??,
+        )
+    } else {
+        None
+    };
+    let mut host = state.host.lock().await;
+    match action {
+        Action::Status => {
+            let mut value = host.state().await?;
+            value["tray"] = json!(state.tray.load(Ordering::Acquire));
+            return Ok(value);
+        }
+        Action::Attach => host.attach().await?,
+        Action::Detach => host.attached = None,
+        Action::Start => host.start().await?,
+        Action::Stop => host.stop().await?,
+        Action::Quit => {
+            if host.owned.is_some() {
+                host.stop().await?
+            }
+            state.exiting.store(true, Ordering::Release);
+            window.app_handle().exit(0);
+        }
+        Action::Hide => {
+            if !state.tray.load(Ordering::Acquire) {
+                return Err("tray");
+            }
+            window.hide().map_err(|_| "tray")?;
+        }
+        Action::Identity => return host.identity(),
+        Action::Setup => return host.preview("Direct".into(), profiles::DEFAULT.into()),
+        Action::Import => {
+            let (name, source) = imported.ok_or("file")?;
+            return host.preview(name, source);
+        }
+        Action::Card { text } => {
+            let Ok(pathchord_policy::pairing::Document::Connection { egress_id, .. }) =
+                pathchord_policy::pairing::Document::decode(text.as_bytes())
+            else {
+                return Err("invalid");
+            };
+            return host.preview(egress_id, text);
+        }
+        Action::Save { token } => host.save(token).await?,
+        Action::Select { id } => {
+            if host.owned.is_some() || host.attached.is_some() {
+                return Err("stopFirst");
+            }
+            if !host.prefs.profiles.contains_key(&id) {
+                return Err("profile");
+            }
+            let mut prefs = host.prefs.clone();
+            prefs.selected = id;
+            host.store(prefs)?;
+        }
+        Action::Rules => return host.rules(),
+        Action::SaveRules { revision, yaml } => host.save_rules(revision, yaml).await?,
+        Action::Inventory { kind } => return host.inventory(&kind).await,
+        Action::Refresh {
+            id,
+            revision,
+            generation,
+        } => host.mutate("refresh", &id, revision, generation).await?,
+        Action::Proxy {
+            enabled,
+            id,
+            generation,
+        } => {
+            host.mutate(
+                if enabled { "enable" } else { "disable" },
+                &id,
+                0,
+                generation,
+            )
+            .await?
+        }
+        Action::Preferences {
+            language,
+            theme,
+            login,
+        } => {
+            if !matches!(language.as_str(), "en" | "zh" | "auto")
+                || !matches!(theme.as_str(), "dark" | "light" | "auto")
+            {
+                return Err("invalid");
+            }
+            let previous = host.prefs.clone();
+            if login != previous.login {
+                startup::set(login)?
+            }
+            if let Err(e) = host.store(Preferences {
+                language,
+                theme,
+                login,
+                ..previous.clone()
+            }) {
+                if login != previous.login {
+                    let _ = startup::set(previous.login);
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+fn open(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn install_tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = MenuBuilder::new(app)
+        .text("open", "PathChord")
+        .text("toggle", "Start / Stop local Ingress")
+        .text("copy", "Copy listener")
+        .separator()
+        .text("quit", "Quit")
+        .build()?;
+    let mut builder = TrayIconBuilder::with_id("pathchord")
+        .tooltip("PathChord")
+        .menu(&menu);
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder
+        .on_menu_event(|app, event| {
+            open(app);
+            let _ = app.emit_to("main", "tray", event.id().as_ref());
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| open(app)))
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let host = Host::open(app.path().app_local_data_dir()?.join("client"))
+                .map_err(std::io::Error::other)?;
+            app.manage(Desktop {
+                host: tokio::sync::Mutex::new(host),
+                tray: AtomicBool::new(false),
+                exiting: AtomicBool::new(false),
+            });
+            if startup::tray_available() && install_tray(app.handle()).is_ok() {
+                app.state::<Desktop>().tray.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![desktop])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<Desktop>();
+                if !state.exiting.load(Ordering::Acquire) {
+                    api.prevent_close();
+                    if state.tray.load(Ordering::Acquire) && startup::tray_available() {
+                        let _ = window.hide();
+                    } else {
+                        let _ = window.emit("tray", "quit");
+                    }
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("desktop initialization failed")
+        .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event
+                && !app.state::<Desktop>().exiting.load(Ordering::Acquire)
+            {
+                api.prevent_exit();
+                open(app);
+                let _ = app.emit_to("main", "tray", "quit");
+            }
+        });
+}
+
+fn random_id() -> std::result::Result<u128, getrandom::Error> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)?;
+    Ok(u128::from_ne_bytes(bytes))
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    #[test]
+    #[ignore = "requires packaged sidecars and an isolated account"]
+    fn profile_conflicts_and_owned_shutdown() {
+        // The integration harness places the bundled executables beside the test binary.
+        let root = std::env::temp_dir().join(format!("pc-desktop-{:032x}", random_id().unwrap()));
+        let mut host = Host::open(root.clone()).unwrap();
+        assert!(
+            host.preview("invalid".into(), "not a profile".into())
+                .is_err()
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let preview = host
+                .preview(
+                    "Direct".into(),
+                    profiles::DEFAULT.replace(":7890", &format!(":{port}")),
+                )
+                .unwrap();
+            host.save(preview["token"].as_str().unwrap().to_owned())
+                .await
+                .unwrap();
+            let rules = host.rules().unwrap();
+            let draft = rules["yaml"].as_str().unwrap().replace("direct", "reject");
+            assert_eq!(
+                host.save_rules("stale".into(), draft.clone()).await,
+                Err("conflict")
+            );
+            host.save_rules(rules["revision"].as_str().unwrap().into(), draft)
+                .await
+                .unwrap();
+            assert!(
+                host.rules().unwrap()["yaml"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reject")
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::{fs::PermissionsExt,net::UnixListener};
+                let endpoint=pathchord_config::RoleLayout::current(pathchord_config::Role::Ingress).unwrap().socket;
+                assert!(endpoint.starts_with(std::env::var_os("XDG_RUNTIME_DIR").unwrap()));
+                std::fs::create_dir_all(endpoint.parent().unwrap()).unwrap();
+                let listener=UnixListener::bind(&endpoint).unwrap();
+                std::fs::set_permissions(&endpoint,std::fs::Permissions::from_mode(0)).unwrap();
+                assert_eq!(host.start().await,Err("denied"));
+                assert!(host.owned.is_none());
+                drop(listener);
+                std::fs::remove_file(endpoint).unwrap();
+            }
+            host.start().await.unwrap();
+            let view = host.state().await.unwrap();
+            assert_eq!(view["owner"], "desktop");
+            assert_eq!(
+                view["listeners"]["items"][0]["bind"],
+                format!("127.0.0.1:{port}")
+            );
+            assert!(host.start().await.is_err());
+            let selected = host.prefs.selected.clone();
+            let invalid = format!("{}\n---\napiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {{name: conflict}}\nspec: {{controlSocket: /tmp/other}}",profiles::DEFAULT);
+            assert_eq!(host.preview("foreign".into(),invalid),Err("external"));
+            assert_eq!(host.prefs.selected,selected);
+            assert_eq!(host.state().await.unwrap()["owner"],"desktop");
+            assert!(host.preview("subscriptions".into(),include_str!("../../../examples/ingress-subscriptions.yaml").to_string()).unwrap()["subscriptions"]==1);
+            let request=host.identity().unwrap();
+            let doc=pathchord_policy::pairing::Document::decode(request["request"].as_str().unwrap().as_bytes()).unwrap();
+            assert!(matches!(doc,pathchord_policy::pairing::Document::Request{ingress_id,..} if ingress_id==host.prefs.device));
+            let mut viewer=Host::open(root.join("viewer")).unwrap();
+            viewer.attached=Some(host.socket());
+            assert_eq!(viewer.state().await.unwrap()["owner"],"external");
+            assert_eq!(viewer.stop().await,Err("independent"));
+            assert_eq!(viewer.mutate("refresh","test",1,1).await,Err("independent"));
+            drop(viewer);
+            assert_eq!(host.state().await.unwrap()["owner"],"desktop");
+            host.stop().await.unwrap();
+            assert!(host.owned.is_none());
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

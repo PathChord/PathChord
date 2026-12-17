@@ -1,0 +1,15 @@
+{
+  "name": "pathchord-desktop",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc && node prepare.mjs",
+    "bundle": "tauri build",
+    "test": "node --test tests/*.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0",
+    "playwright": "^1.66.0",
+    "typescript": "^5.9.3"
+  }
+}

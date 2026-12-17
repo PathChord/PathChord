@@ -2240,6 +2240,60 @@ impl IngressControlService {
         self.system_proxy.clone()
     }
 
+    pub(crate) fn proxy_owner(&self) -> crate::ProxyOwnerScope {
+        self.platform_proxy.owner_scope()
+    }
+
+    fn require_proxy_owner(&self) -> Result<(), ControlError> {
+        if self.proxy_owner() != crate::ProxyOwnerScope::InteractiveUser {
+            return Err(ControlError::PlatformProxy {
+                message: "system proxy requires a matching interactive Windows owner".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn proxy_verified(&self) -> bool {
+        self.system_proxy.enabled
+            && self
+                .system_proxy
+                .listener_id
+                .as_ref()
+                .and_then(|id| self.proxy_request(id).ok())
+                .is_some_and(|request| self.platform_proxy.verifies(&request))
+    }
+
+    fn proxy_request(
+        &self,
+        listener_id: &ListenerId,
+    ) -> Result<PlatformProxyRequest, ControlError> {
+        let descriptor = self
+            .listeners
+            .get(listener_id)
+            .ok_or_else(|| ControlError::ListenerNotFound(listener_id.clone()))?;
+        let proxy_kind = match descriptor.kind {
+            ListenerKind::Http | ListenerKind::Mixed => PlatformProxyKind::Http,
+            ListenerKind::Socks5 => PlatformProxyKind::Socks5,
+            kind => {
+                return Err(ControlError::InvalidSystemProxyListener {
+                    listener_id: listener_id.clone(),
+                    kind,
+                });
+            }
+        };
+        let request = PlatformProxyRequest {
+            listener_id: listener_id.clone(),
+            kind: proxy_kind,
+            endpoint: descriptor
+                .bind
+                .ok_or_else(|| ControlError::InvalidSystemProxyListener {
+                    listener_id: listener_id.clone(),
+                    kind: descriptor.kind,
+                })?,
+        };
+        Ok(request)
+    }
+
     /// Enables Windows system-proxy integration for an HTTP/SOCKS Listener.
     pub fn enable_system_proxy(
         &mut self,
@@ -2272,27 +2326,13 @@ impl IngressControlService {
                 platform,
             });
         }
-        let descriptor = self
-            .listeners
-            .get(&listener_id)
-            .ok_or_else(|| ControlError::ListenerNotFound(listener_id.clone()))?;
-        let proxy_kind = match descriptor.kind {
-            ListenerKind::Http | ListenerKind::Mixed => PlatformProxyKind::Http,
-            ListenerKind::Socks5 => PlatformProxyKind::Socks5,
-            kind => {
-                return Err(ControlError::InvalidSystemProxyListener { listener_id, kind });
-            }
-        };
-        let request = PlatformProxyRequest {
-            listener_id: listener_id.clone(),
-            kind: proxy_kind,
-            endpoint: descriptor
-                .bind
-                .ok_or_else(|| ControlError::InvalidSystemProxyListener {
-                    listener_id: listener_id.clone(),
-                    kind: descriptor.kind,
-                })?,
-        };
+        let request = self.proxy_request(&listener_id)?;
+        self.require_proxy_owner()?;
+        if self.system_proxy.restoration_state == SystemProxyRestorationState::Failed {
+            return Err(ControlError::PlatformProxy {
+                message: "restore previous proxy settings before enabling".into(),
+            });
+        }
         let fingerprint =
             format!("system-proxy-enable:{listener_id:?}:{platform:?}:{expected_generation}");
         if let Some(receipt) = self.cached(actor, request_id, &fingerprint)? {
@@ -2300,7 +2340,9 @@ impl IngressControlService {
         }
         self.ensure_cache_capacity(actor, request_id)?;
         self.check_generation(expected_generation)?;
-        if self.system_proxy.enabled && self.system_proxy.listener_id.as_ref() == Some(&listener_id)
+        if self.system_proxy.enabled
+            && self.system_proxy.listener_id.as_ref() == Some(&listener_id)
+            && self.platform_proxy.verifies(&request)
         {
             let mutation = self.system_proxy_mutation(true);
             self.cache(
@@ -2410,6 +2452,7 @@ impl IngressControlService {
                 platform,
             });
         }
+        self.require_proxy_owner()?;
         let fingerprint = format!("system-proxy-disable:{platform:?}:{expected_generation}");
         if let Some(receipt) = self.cached(actor, request_id, &fingerprint)? {
             return Ok(self.replayed_system_proxy_mutation(actor, request_id, receipt));
@@ -4774,6 +4817,57 @@ mod tests {
         let applied = adapter.applied().expect("applied proxy settings");
         assert_eq!(applied.kind, PlatformProxyKind::Http);
         assert_eq!(applied.endpoint, endpoint);
+    }
+
+    #[test]
+    fn proxy_mutations_recheck_owner_and_failed_restore_blocks_activation() {
+        use crate::ProxyOwnerScope;
+        let adapter = Arc::new(FakePlatformProxyAdapter::new());
+        let mut service = IngressControlService::with_platform_proxy(adapter.clone());
+        service.register_listener(listener("local-http", crate::ListenerKind::Http));
+        let enable = |service: &mut IngressControlService, id| {
+            service.enable_system_proxy(
+                "operator",
+                RequestId::new(id),
+                SystemProxyPlatform::Windows,
+                pathchord_policy::ListenerId::new("local-http"),
+            )
+        };
+        let disable = |service: &mut IngressControlService, id| {
+            service.disable_system_proxy(
+                "operator",
+                RequestId::new(id),
+                SystemProxyPlatform::Windows,
+            )
+        };
+        for scope in [
+            ProxyOwnerScope::Service,
+            ProxyOwnerScope::Unknown,
+            ProxyOwnerScope::Mismatch,
+        ] {
+            adapter.set_owner_scope(scope);
+            assert!(enable(&mut service, 1).is_err());
+            assert!(adapter.applied().is_none());
+        }
+        adapter.set_owner_scope(ProxyOwnerScope::InteractiveUser);
+        enable(&mut service, 2).unwrap();
+        assert!(service.proxy_verified());
+        let original = adapter.applied();
+        adapter.set_owner_scope(ProxyOwnerScope::Mismatch);
+        assert!(disable(&mut service, 3).is_err());
+        assert_eq!(adapter.applied(), original);
+        adapter.set_owner_scope(ProxyOwnerScope::InteractiveUser);
+        adapter.fail_next("restoration failed");
+        assert!(disable(&mut service, 4).is_err());
+        assert!(enable(&mut service, 5).is_err());
+        assert_eq!(
+            service.system_proxy_status().restoration_state,
+            SystemProxyRestorationState::Failed
+        );
+        disable(&mut service, 6).unwrap();
+        assert!(adapter.applied().is_none());
+        assert!(!service.proxy_verified());
+        enable(&mut service, 7).unwrap();
     }
 
     #[test]

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>PathChord</title>
+    <link rel="stylesheet" href="app.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <aside>
+      <strong class="brand"
+        ><img src="logo.svg" alt="" width="34" height="34" />PathChord</strong
+      >
+      <nav></nav>
+      <footer><span id="owner"></span><button id="quit">Quit</button></footer>
+    </aside>
+    <main>
+      <header>
+        <h1 tabindex="-1"></h1>
+        <button id="refresh"></button>
+      </header>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <div id="screen"></div>
+    </main>
+    <dialog id="dialog" aria-labelledby="title">
+      <h2 id="title"></h2>
+      <div id="body"></div>
+      <div class="actions">
+        <button id="cancel"></button
+        ><button class="primary" id="confirm"></button>
+      </div>
+    </dialog>
+  </body>
+</html>

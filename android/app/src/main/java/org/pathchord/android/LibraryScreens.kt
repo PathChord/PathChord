@@ -72,9 +72,9 @@ private fun SearchField(query: String, label: String, tag: String, onChange: (St
 }
 
 @Composable
-internal fun Profiles(model: ClientModel, onImport: () -> Unit, onStart: (ProfileSelection) -> Unit) {
+internal fun Profiles(model: ClientModel, onImport: () -> Unit, onStart: (ProfileSelection) -> Unit, expanded: Boolean) {
     PairingDialog(model)
-    LazyColumn(contentPadding = pageInsets, verticalArrangement = pageSpacing) {
+    AdaptiveLists(expanded, "profiles-list", primary = {
         item {
             FilledTonalButton(
                 onClick = onImport,
@@ -127,6 +127,7 @@ internal fun Profiles(model: ClientModel, onImport: () -> Unit, onStart: (Profil
             }
             Activate(model, onStart)
         }
+    }) {
         item { Identity(model) }
     }
 }
@@ -179,7 +180,7 @@ private fun Identity(model: ClientModel) {
 private val packageName = Regex("[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+")
 
 @Composable
-internal fun Apps(model: ClientModel, onStart: (ProfileSelection) -> Unit) {
+internal fun Apps(model: ClientModel, onStart: (ProfileSelection) -> Unit, expanded: Boolean) {
     val plan = model.candidate ?: return
     var query by rememberSaveable { mutableStateOf("") }
     val ownId = LocalContext.current.packageName
@@ -189,7 +190,7 @@ internal fun Apps(model: ClientModel, onStart: (ProfileSelection) -> Unit) {
         val selected = plan.packages.sorted().map { installed[it] ?: AppInfo(it, it) }
         selected + model.apps.filter { it.id !in plan.packages }
     }
-    LazyColumn(contentPadding = pageInsets, verticalArrangement = pageSpacing) {
+    AdaptiveLists(expanded && plan.mode != CaptureMode.ALL, "apps-list", primary = {
         item {
             Panel {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -221,6 +222,7 @@ internal fun Apps(model: ClientModel, onStart: (ProfileSelection) -> Unit) {
                 Activate(model, onStart)
             }
         }
+    }) {
         if (plan.mode != CaptureMode.ALL) {
             item {
                 SectionLabel(stringResource(R.string.chosen_apps, plan.packages.size))
@@ -327,10 +329,10 @@ private fun NodeRow(node: Node, busy: Boolean, choose: () -> Unit) {
 }
 
 @Composable
-internal fun Nodes(model: ClientModel, onStart: (ProfileSelection) -> Unit) {
+internal fun Nodes(model: ClientModel, onStart: (ProfileSelection) -> Unit, expanded: Boolean) {
     val snapshot = model.snapshot
-    var query by remember { mutableStateOf("") }
-    LazyColumn(contentPadding = pageInsets, verticalArrangement = pageSpacing) {
+    var query by rememberSaveable { mutableStateOf("") }
+    AdaptiveLists(expanded && snapshot != null && model.status == Status.ACTIVE, "nodes-list", primary = {
         if (model.status != Status.ACTIVE) {
             item {
                 Panel {
@@ -342,11 +344,11 @@ internal fun Nodes(model: ClientModel, onStart: (ProfileSelection) -> Unit) {
                     Activate(model, onStart)
                 }
             }
-            return@LazyColumn
+            return@AdaptiveLists
         }
         if (snapshot == null) {
             item { Detail(stringResource(R.string.no_snapshot)) }
-            return@LazyColumn
+            return@AdaptiveLists
         }
         item { SectionLabel(stringResource(R.string.subscriptions)) }
         if (snapshot.subscriptions.isEmpty()) item { Panel { Detail(stringResource(R.string.no_subscriptions)) } }
@@ -355,6 +357,8 @@ internal fun Nodes(model: ClientModel, onStart: (ProfileSelection) -> Unit) {
                 model.command(Action.REFRESH, snapshot.generation, provider.id)
             }
         }
+    }) {
+        if (snapshot == null || model.status != Status.ACTIVE) return@AdaptiveLists
         item {
             SectionLabel(stringResource(R.string.nodes))
             Panel {

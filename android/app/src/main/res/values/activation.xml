@@ -1,0 +1,22 @@
+<resources>
+    <string name="settings">Settings</string>
+    <string name="review_title">Review VPN changes</string>
+    <string name="review_candidate">Selected for next start</string>
+    <string name="review_packages">Added %1$d · Removed %2$d</string>
+    <string name="review_unchanged">Device rules unchanged</string>
+    <string name="review_geo">Geographic data will change</string>
+    <string name="review_missing">A selected app is missing. Check VPN coverage.</string>
+    <string name="review_failed">Changes could not be applied</string>
+    <string name="review_changed">Your selection changed. Review it again.</string>
+    <string name="review_discard_title">Discard rule edits?</string>
+    <string name="review_keep">Keep editing</string>
+    <string name="review_discard">Discard</string>
+    <string name="review_live">Capturing traffic for the active app scope.</string>
+    <string name="review_direct">Direct routing · No Egress required</string>
+    <string name="review_policy">Using profile rules</string>
+    <string name="review_unknown">Route status unavailable</string>
+    <string name="review_paths">Egress · Ready Paths %1$d · Sessions %2$d</string>
+    <string name="review_no_path">Egress · No ready Path observed</string>
+    <string name="review_proxies">Eligible proxy nodes · %1$d of %2$d</string>
+    <string name="review_flow_unknown">The route taken by each connection is unknown.</string>
+</resources>

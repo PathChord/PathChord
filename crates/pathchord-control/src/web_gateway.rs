@@ -39,6 +39,10 @@ pub use rules::{WebRuleRequest, WebRuleStore};
 const INDEX_HTML: &str = include_str!("../web-assets/index.html");
 const APP_CSS: &str = include_str!("../web-assets/app.css");
 const APP_JS: &str = concat!(
+    include_str!("../web-assets/locale.js"),
+    "\n",
+    include_str!("../web-assets/observations.js"),
+    "\n",
     include_str!("../web-assets/devices.js"),
     "\n",
     include_str!("../web-assets/app.js")
@@ -217,6 +221,8 @@ impl WebGateway {
 }
 
 struct WebState<D> {
+    // A new binding (including a changed principal) invalidates Console observations.
+    context_id: Arc<str>,
     generation: Arc<dyn Fn() -> GenerationExpectation + Send + Sync>,
     dispatcher: SharedManagementDispatcher<D>,
     config: Arc<WebGatewayConfig>,
@@ -228,6 +234,7 @@ struct WebState<D> {
 impl<D> Clone for WebState<D> {
     fn clone(&self) -> Self {
         Self {
+            context_id: Arc::clone(&self.context_id),
             dispatcher: Arc::clone(&self.dispatcher),
             generation: Arc::clone(&self.generation),
             config: Arc::clone(&self.config),
@@ -250,6 +257,7 @@ impl<D> WebState<D> {
             dispatcher,
             generation,
             config: Arc::new(config),
+            context_id: request_id(&HeaderMap::new()).into(),
             requests,
             sse_clients,
             rate: Arc::new(StdMutex::new(RateWindow {
@@ -324,6 +332,7 @@ where
     D: ManagementDispatcher,
 {
     let mut api = Router::new()
+        .route("/api/v1/capabilities", get(console_capabilities::<D>))
         .route("/api/v1/status", get(get_status::<D>))
         .route("/api/v1/nodes", get(get_nodes::<D>))
         .route("/api/v1/nodes/{node_id}", get(get_node::<D>))
@@ -603,6 +612,79 @@ fn secure_asset_headers(response: &mut Response, content_type: &'static str) {
             "default-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         ),
     );
+}
+
+// This is a presentation allowlist for the current gateway actor. Each actual
+// operation still goes through its normal dispatcher checks and redaction.
+async fn console_capabilities<D>(State(state): State<WebState<D>>, headers: HeaderMap) -> Response {
+    let config = &state.config;
+    let has = |cap: &str| config.actor_capabilities.contains(cap);
+    let egress = config.authorizations_enabled;
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    if has("status:read") {
+        reads.extend(["status", "sessions"]);
+        if egress {
+            reads.push("devices");
+            if config.pairing_exchange_enabled {
+                reads.push("invitations");
+            }
+            if has("authorization:write") {
+                writes.push("devices");
+                if config.bearer_token.is_some() {
+                    writes.push("rotation");
+                }
+            }
+        } else {
+            reads.extend(["subscriptions", "proxy"]);
+            if has("subscriptions:write") {
+                writes.push("subscriptions");
+            }
+            if has("system_proxy:write") {
+                writes.push("proxy");
+            }
+        }
+    }
+    if has("metrics:read") {
+        reads.extend(["metrics", "events", "paths"]);
+        if !egress {
+            reads.push("connections");
+        }
+    }
+    if !egress {
+        if has("listeners:read") {
+            reads.push("listeners");
+        }
+        if has("nodes:read") {
+            reads.push("nodes");
+            if has("nodes:write") && has("status:read") {
+                writes.push("nodes");
+            }
+        }
+        if has("rules:read") && config.bearer_token.is_some() && config.rule_store.is_some() {
+            reads.push("rules");
+            if has("rules:write") {
+                writes.push("rules");
+            }
+        }
+    }
+    let mut response = management_response(
+        ResponseEnvelope::success(
+            request_id(&headers),
+            (state.generation)(),
+            json!({
+                "role": if egress { "egress" } else { "ingress" },
+                "context": state.context_id.as_ref(),
+                "reads": reads,
+                "writes": writes,
+            }),
+        ),
+        StatusCode::OK,
+    );
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn get_status<D>(State(state): State<WebState<D>>, headers: HeaderMap) -> Response
@@ -1691,6 +1773,51 @@ mod tests {
             request: WebRuleRequest,
         ) -> Result<Value, (ErrorCode, &'static str)> {
             Ok(json!({"editable": true, "saved": matches!(request, WebRuleRequest::Replace(_))}))
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_is_guarded_and_projects_only_role_specific_grants() {
+        let token = "0123456789abcdef";
+        let client = Client::new();
+        let mut contexts = BTreeSet::new();
+        for egress in [true, false] {
+            let gateway = start(WebGatewayConfig {
+                authorizations_enabled: egress,
+                bearer_token: Some(WebBearerToken::new(token)),
+                actor_id: "private-actor".to_owned(),
+                actor_capabilities: BTreeSet::from([
+                    "status:read".into(),
+                    "nodes:read".into(),
+                    "rules:write".into(),
+                ]),
+                ..WebGatewayConfig::default()
+            })
+            .await;
+            let url = gateway.url("/api/v1/capabilities");
+            assert_eq!(
+                client.get(&url).send().await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+            let response = client.get(&url).bearer_auth(token).send().await.unwrap();
+            assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+            let data = response.json::<Value>().await.unwrap();
+            let result = &data["result"];
+            assert!(!data.to_string().contains("private-actor"));
+            assert!(!data.to_string().contains(token));
+            assert!(contexts.insert(result["context"].as_str().unwrap().to_owned()));
+            assert_eq!(result["writes"], json!([]));
+            if egress {
+                assert_eq!(result["role"], "egress");
+                assert_eq!(result["reads"], json!(["status", "sessions", "devices"]));
+            } else {
+                assert_eq!(result["role"], "ingress");
+                assert_eq!(
+                    result["reads"],
+                    json!(["status", "sessions", "subscriptions", "proxy", "nodes"])
+                );
+            }
+            gateway.stop().await;
         }
     }
 

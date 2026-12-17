@@ -1,12 +1,57 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-15.
+Status snapshot: 2026-12-16.
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
 `openspec/specs/`. User configuration and operation guides live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
+
+## Cross-platform client experience
+
+The optional desktop package builds separately from the role workspace.
+A Linux x86_64 debug Debian bundle was extracted and exercised in an
+isolated X11 session with a private home, network and runtime directory.
+The packaged application created and started a direct profile, displayed a
+loopback listener, copied its address and removed the owned socket on quit.
+A separate native run exercised Simplified Chinese and dark mode. A real
+independent system endpoint prevented a competing launch. Tests covered
+permission denial, redacted projections, profile validation, read-only
+attachment, identity requests, rule conflicts and shutdown. The browser
+fixture used a mock desktop bridge. Windows and macOS packaging, tray hosts
+and desktop assistive technology have no native acceptance evidence here.
+Desktop QR image import depends on WebView barcode support. Public JSON
+cards and request display remain available. Remote invitations are currently
+handled by Android and Egress administration.
+
+The Console discovers gateway capabilities and updates panels separately.
+Chromium fixtures covered partial failures, stale observations, event-stream
+EOF, principal changes, grant loss, drafts, narrow layouts, keyboard controls
+and themes. Local Ingress and Egress binaries served embedded assets during
+a second browser run covering role-specific queries and authorization cleanup.
+Some technical labels and service diagnostics retain English text.
+
+The locked Rust workspace passed 1,480 tests with 115 ignored, formatting,
+Clippy with warnings denied, and independent role builds. Local proxy owner
+fixtures passed. A disposable FreeBSD 15.1 guest ran both roles as a service account with
+explicit writable state paths. It exercised local status, JSON and YAML,
+listener readiness without an Egress Session, SQLite permissions and SIGTERM
+cleanup. The Windows GNU target compiled the Ingress and control
+tests. Interactive Windows account, registry and recovery behavior still
+requires native verification.
+
+Android debug assembly, instrumentation compilation, 19 JVM tests and lint
+passed with three dependency version warnings. An isolated Android 9 API 28
+x86_64 emulator completed the smoke script, including profile storage,
+activation consent, draft recreation, network and VPN checks. Additional
+1600 × 1000 emulator runs covered landscape navigation and rule draft
+recreation with the system font scale set to 1.6. A separate run imported
+a second profile during capture, reviewed a scope change from Settings and
+cancelled the restart. The first profile stayed active. Fixture-based
+route evidence is separate from on-device traffic. The application shows
+aggregate Egress availability and leaves unresolved flow decisions unknown.
+Physical devices, TalkBack and deployed handoffs have no new results.
 
 ## Egress device enrollment
 
@@ -33,8 +78,8 @@ Android includes a guided pairing flow with camera preview, file import,
 pin review and separate candidate activation. Kotlin compilation, JVM tests
 and Linux JNI profile tests cover parts of this workflow. The debug APK
 passed JNI export and asset checks for x86_64 and arm64-v8a. The API 28
-emulator stopped during installation under host I/O pressure. A physical phone
-scanning a terminal over SSH and native desktop pairing remain unverified.
+profile tests exercise guided enrollment. Physical scanning over SSH and
+full desktop enrollment across operating systems remain unverified.
 
 ## Ingress routing editors
 

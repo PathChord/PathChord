@@ -182,7 +182,7 @@ private fun NetworkTotals(link: TransportUsage) {
 }
 
 @Composable
-internal fun DataScreen(model: ClientModel) {
+internal fun DataScreen(model: ClientModel, expanded: Boolean) {
     val settings = model.settings
     if (settings == null) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -201,11 +201,7 @@ internal fun DataScreen(model: ClientModel) {
     var confirmReset by rememberSaveable { mutableStateOf(false) }
     val revoke = { model.setNetworkPolicy(saved.copy(mode = NetworkMode.SYSTEM, consent = false)) }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize().testTag("data-screen"),
-        contentPadding = pageInsets,
-        verticalArrangement = pageSpacing,
-    ) {
+    AdaptiveLists(expanded, "data-screen", primary = {
         item("meter") { MeteredSummary(settings, usage, model.busy) { confirmReset = true } }
         item("mode-header") {
             SectionLabel(stringResource(R.string.network_mode))
@@ -247,6 +243,7 @@ internal fun DataScreen(model: ClientModel) {
                 }
             }
         }
+    }) {
         item("cost-header") { SectionLabel(stringResource(R.string.cost_controls)) }
         item("cost") {
             Panel {

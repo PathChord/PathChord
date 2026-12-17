@@ -1,18 +1,18 @@
 const state = {
-  generation: 0,
+  generation: null,
   sequence: 0,
   listeners: [],
   events: [],
-  lastEventId: sessionStorage.getItem("pathchord-last-event-id") || "",
+  lastEventId: "",
   refreshTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
 const tokenInput = $("token");
-tokenInput.value = sessionStorage.getItem("pathchord-token") || "";
+let credential = sessionStorage.getItem("pathchord-token") || "";
 
 function authHeaders() {
-  const token = tokenInput.value.trim();
+  const token = credential;
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
@@ -22,7 +22,7 @@ function requestId() {
 
 function showNotice(message, type = "") {
   const notice = $("notice");
-  notice.textContent = message;
+  notice.textContent = t(message);
   notice.className = `notice ${type}`.trim();
   notice.hidden = false;
   clearTimeout(showNotice.timer);
@@ -30,6 +30,10 @@ function showNotice(message, type = "") {
 }
 
 async function api(path, options = {}, includeEnvelope = false) {
+  if (options.body !== undefined && state.generation === null &&
+      /^\/api\/v1\/(nodes|subscriptions|system-proxy)\b/.test(path)) {
+    throw new Error(t("Current state unavailable"));
+  }
   const headers = {
     Accept: "application/json",
     ...authHeaders(),
@@ -38,17 +42,28 @@ async function api(path, options = {}, includeEnvelope = false) {
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
     headers["X-Request-ID"] = requestId();
-    headers["X-PathChord-Generation"] ??= String(state.generation);
+    if (state.generation !== null) headers["X-PathChord-Generation"] ??= String(state.generation);
   }
-  const response = await fetch(path, { ...options, headers });
-  let envelope;
-  try { envelope = await response.json(); } catch { throw new Error(`HTTP ${response.status}`); }
+  const scope = context;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  let response, envelope;
+  try {
+    response = await fetch(path, { ...options, headers, cache:"no-store", signal:controller.signal });
+    envelope = await response.json().catch(() => null);
+  } finally {
+    clearTimeout(timeout);
+    if (scope !== context) throw new Error(t("Access changed"));
+  }
+  if (response.status === 401 || (response.status === 403 &&
+      (path === "/api/v1/capabilities" || path.startsWith("/api/v1/rules")))) accessLost();
+  if (!envelope) throw Object.assign(new Error(`HTTP ${response.status}`),{status:response.status});
   if (!response.ok || envelope.ok === false) {
     const error = envelope.error || {};
     throw Object.assign(new Error(error.message || error.code || `HTTP ${response.status}`), { status: response.status, reason: error.details?.reason });
   }
   const applied = envelope.result?.applied_generation?.value;
-  if (Number.isInteger(applied)) state.generation = applied;
+  if (Number.isInteger(applied) && grants?.role === "ingress") state.generation = applied;
   return includeEnvelope ? envelope : (envelope.result ?? envelope);
 }
 
@@ -67,7 +82,7 @@ function tags(values, tone = "") {
   if (!list.length) {
     const span = document.createElement("span");
     span.className = "muted";
-    span.textContent = "None";
+    span.textContent = t("None");
     return span;
   }
   list.forEach((value) => {
@@ -88,7 +103,7 @@ function stateClass(value) {
 }
 
 function setStatus(prefix, value) {
-  $(`${prefix}-state`).textContent = text(value, "Unknown");
+  $(`${prefix}-state`).textContent = t(text(value, "Unknown"));
   $(`${prefix}-dot`).className = `dot ${stateClass(value) || "neutral"}`;
 }
 
@@ -98,26 +113,35 @@ function emptyRow(body, columns, label = "No resources") {
   const cell = row.insertCell();
   cell.colSpan = columns;
   cell.className = "empty";
-  cell.textContent = label;
+  cell.textContent = t(label);
 }
 
 function cell(row, content, className = "") {
   const value = row.insertCell();
+  value.dataset.label = row.closest("table").tHead.rows[0].cells[value.cellIndex]?.textContent || "";
   if (content instanceof Node) value.append(content); else value.textContent = text(content);
   if (className) value.className = className;
   return value;
 }
 
 function renderStatus(status) {
-  setStatus("control", status.control_plane?.state);
-  setStatus("runtime", status.runtime_snapshot?.state);
-  setStatus("path", status.data_path_summary);
-  state.generation = Number(status.configuration_generation || 0);
-  $("metric-sessions").textContent = status.sessions ?? 0;
-  $("metric-paths").textContent = status.ready_paths ?? 0;
-  $("metric-streams").textContent = status.streams ?? 0;
-  $("metric-targets").textContent = status.target_connections ?? 0;
-  $("snapshot-time").textContent = `Configuration generation ${state.generation}; observation generation ${status.observation_generation ?? 0}`;
+  const host = status.runtime;
+  const egress = Number.isInteger(status.authorization_generation);
+  const sessions = egress ? host?.active_sessions : status.sessions;
+  const paths = egress ? host?.active_paths : status.ready_paths;
+  const ready = egress ? host?.listeners_ready : status.runtime_snapshot?.listeners_ready;
+  setStatus("control",egress ? "running" : status.control_plane?.state);
+  setStatus("runtime",egress ? host?.freshness : status.runtime_snapshot?.state);
+  const available = sessions > 0 && paths > 0 && (egress ? host.running : status.runtime_snapshot?.data_plane === "fresh");
+  setStatus("path", available ? "connected" : sessions === 0 ? "idle" : sessions > 0 ? "degraded" : "unknown");
+  $("readiness").textContent = t("Listeners") + " · " + t(ready == null ? "Unknown" : ready ? "Ready" : "Not ready");
+  state.generation = status.configuration_generation ?? null;
+  $("metric-sessions").textContent = sessions ?? "—";
+  $("metric-paths").textContent = paths ?? "—";
+  $("metric-streams").textContent = (egress ? host?.active_streams : status.streams) ?? "—";
+  $("metric-targets").textContent = (egress ? host?.active_target_connections : status.target_connections) ?? "—";
+  $("snapshot-time").textContent = egress ? "Egress " + status.egress_id + " · " + t("Authorization generation") + " " + status.authorization_generation
+    : t("Configuration generation") + " " + text(state.generation) + " · " + t("Observation generation") + " " + text(status.observation_generation);
 }
 
 function renderNodes(result) {
@@ -143,10 +167,10 @@ function renderNodes(result) {
     const button = document.createElement("button");
     button.className = "button secondary small";
     button.type = "button";
-    button.textContent = "Edit";
+    button.textContent = t("Edit");
     button.dataset.node = item.id;
     button.addEventListener("click", () => openNodeDialog(item));
-    actions.append(button);
+    if (canWrite("nodes")) actions.append(button);
     cell(row, actions);
   });
 }
@@ -159,10 +183,10 @@ function renderSessions(result) {
   items.forEach((item) => {
     const row = body.insertRow();
     cell(row, item.session_id, "mono");
-    cell(row, item.egress_id);
-    cell(row, item.state, `state ${stateClass(item.state)}`);
+    cell(row, grants.role === "egress" ? item.ingress_id : item.egress_id);
+    cell(row, t(item.state), `state ${stateClass(item.state)}`);
     cell(row, item.ready_path_count);
-    cell(row, item.admission_generation, "mono");
+    cell(row, grants.role === "egress" ? item.usable_path_count : item.admission_generation, "mono");
   });
 }
 
@@ -175,7 +199,7 @@ function renderConnections(result) {
     const row = body.insertRow();
     cell(row, item.connection_id, "mono");
     cell(row, `${text(item.session_id)} / ${text(item.stream_id)}`, "mono");
-    cell(row, item.state, `state ${stateClass(item.state)}`);
+    cell(row, t(item.state), `state ${stateClass(item.state)}`);
     cell(row, item.target ?? item.target_redaction_reason ?? "Redacted", item.target ? "" : "muted");
     cell(row, `${item.bytes_sent || 0} up / ${item.bytes_received || 0} down`, "mono");
   });
@@ -191,8 +215,10 @@ function renderListeners(result) {
       const row = body.insertRow();
       cell(row, resourceName(item), "mono");
       cell(row, item.kind);
-      cell(row, item.bind, "mono");
-      cell(row, item.state, `state ${stateClass(item.state)}`);
+      const address = document.createElement("code");
+    address.textContent = text(item.bind);
+    cell(row, address, "mono");
+      cell(row, t(item.state), `state ${stateClass(item.state)}`);
       cell(row, tags(item.allowed_sources || []));
     });
   }
@@ -216,7 +242,7 @@ function renderSubscriptions(result) {
     cell(row, resourceName(item), "mono");
     cell(row, item.source_type);
     cell(row, item.source?.user_agent || "clash.meta", "mono");
-    cell(row, item.state, `state ${stateClass(item.state)}`);
+    cell(row, t(item.state), `state ${stateClass(item.state)}`);
     cell(row, item.revision, "mono");
     cell(row, item.last_error, item.last_error ? "state bad" : "muted");
     const actions = document.createElement("div");
@@ -224,20 +250,25 @@ function renderSubscriptions(result) {
     const refresh = document.createElement("button");
     refresh.className = "button secondary small";
     refresh.type = "button";
-    refresh.textContent = "Refresh";
+    refresh.textContent = t("Refresh");
     refresh.addEventListener("click", () => mutateSubscription(item.id, "refresh", item.revision));
     const remove = document.createElement("button");
     remove.className = "button danger small";
     remove.type = "button";
-    remove.textContent = "Delete";
+    remove.textContent = t("Delete");
     remove.addEventListener("click", () => mutateSubscription(item.id, "delete"));
-    actions.append(refresh, remove);
+    if (canWrite("subscriptions")) actions.append(refresh, remove);
     cell(row, actions);
   });
 }
 
 function renderProxy(result) {
-  $("proxy-enabled").textContent = result.enabled ? "Enabled" : "Disabled";
+  const manual = result.activation_available !== true;
+  $("proxy-owner").textContent = text(result.owner_scope);
+  $("proxy-enabled").textContent = t(result.enabled ? result.effect_verified ? "Enabled" : "Unverified" : manual ? "Manual" : "Disabled");
+  $("proxy-form").hidden = !canWrite("proxy") || (manual);
+  $("proxy-form").querySelector('[type="submit"]').disabled = manual;
+  $("proxy-hint").textContent = manual ? t("Use the address under Listeners for manual setup. Only the local owner can restore proxy settings.") : "";
   const listener = state.listeners.find((item) => item.id === result.listener_id);
   $("proxy-listener").textContent = text(listener ? resourceName(listener) : result.listener_id, "None");
   $("proxy-effect").textContent = text(result.platform_effect);
@@ -255,42 +286,6 @@ function renderEvents() {
     cell(row, item.resource_id, "mono");
     cell(row, item.generation?.value ?? item.generation, "mono");
   });
-}
-
-async function refreshAll(silent = false) {
-  const sequence = ++state.sequence;
-  try {
-    const status = await api("/api/v1/status");
-    if (sequence !== state.sequence) return;
-    const egress = Number.isSafeInteger(status.authorization_generation);
-    showGatewayRole(egress);
-    if (egress) {
-      await refreshDevices(status, sequence);
-      return;
-    }
-    const [nodes, sessions, connections, listeners, subscriptions, metrics, proxy] = await Promise.all([
-      api("/api/v1/nodes"), api("/api/v1/sessions"),
-      api("/api/v1/connections"), api("/api/v1/listeners"), api("/api/v1/subscriptions"),
-      api("/api/v1/metrics/snapshot"), api("/api/v1/system-proxy"),
-    ]);
-    if (sequence !== state.sequence) return;
-    renderStatus(status); renderNodes(nodes); renderSessions(sessions); renderConnections(connections);
-    renderListeners(listeners); renderSubscriptions(subscriptions); renderProxy(proxy);
-    if (metrics.captured_at_ms) $("snapshot-time").textContent += `; captured ${new Date(metrics.captured_at_ms).toLocaleTimeString()}`;
-    if (!silent) showNotice("Snapshot refreshed", "success");
-  } catch (error) {
-    if (sequence !== state.sequence) return;
-    if (devices || !document.querySelector('[data-view="devices"]').hidden) {
-      resetDevices();
-      $("device-summary").textContent = error.message;
-    }
-    showNotice(error.message, "error");
-  }
-}
-
-function scheduleRefresh() {
-  clearTimeout(state.refreshTimer);
-  state.refreshTimer = setTimeout(() => refreshAll(true), 250);
 }
 
 function parsePairs(value) {
@@ -371,6 +366,7 @@ $("subscription-form").addEventListener("submit", async (event) => {
 });
 
 async function mutateSubscription(id, action, revision) {
+  if (action === "delete" && !confirm(id + "\n" + t("Delete this subscription and remove its managed nodes?"))) return;
   try {
     const path = `/api/v1/subscriptions/${encodeURIComponent(id)}${action === "refresh" ? "/refresh" : ""}`;
     await api(path, { method: action === "refresh" ? "POST" : "DELETE", body: JSON.stringify(action === "refresh" ? { revision } : {}) });
@@ -383,7 +379,7 @@ $("proxy-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     await api("/api/v1/system-proxy/enable", { method: "POST", body: JSON.stringify({ listener_id: $("proxy-listener-select").value }) });
-    showNotice("System proxy enabled", "success"); await refreshAll(true);
+    await refreshAll(true);
   } catch (error) { showNotice(error.message, "error"); }
 });
 $("proxy-disable").addEventListener("click", async () => {
@@ -420,7 +416,7 @@ let routing = {};
 let editing;
 
 function rulesMessage(message, type = "") {
-  $("rules-status").textContent = message;
+  $("rules-status").textContent = t(message);
   $("rules-status").className = `state ${type}`;
 }
 
@@ -430,7 +426,7 @@ function updateRulesControls() {
   $("rules-reload").disabled = !!busy;
   $("rules-save").disabled = !ready || !editable || !dirty || routing.conflict;
   $("rules-validate").disabled = !ready;
-  $("rules-state").textContent = !revision ? "Not loaded" : !editable ? "Read only" : dirty ? "Unsaved changes" : "Saved";
+  $("rules-state").textContent = t(!revision ? "Not loaded" : !editable ? "Read only" : dirty ? "Unsaved changes" : "Saved");
   $("rules-state").className = dirty ? "state warn" : "state";
   for (const name of ["visual", "yaml"]) {
     $(`rules-${name}`).disabled = !ready;
@@ -468,16 +464,16 @@ function renderRules() {
     const list = $(id);
     list.replaceChildren();
     const rows = routing.rules.filter((rule) => rule.kind === kind).sort((a, b) => a.spec.order - b.spec.order);
-    if (!rows.length) list.append(ruleText("p", "empty", kind === "EgressRule" ? "No Egress rules" : "No ordinary proxy rules"));
+    if (!rows.length) list.append(ruleText("p", "empty", t(kind === "EgressRule" ? "No Egress rules" : "No ordinary proxy rules")));
     rows.forEach((rule, i) => {
       const { metadata, spec } = rule;
       const action = ruleAction(spec, kind);
       const row = ruleText("div", "rule-row");
       const name = resourceName(metadata);
       const conditions = ruleText("div", "rule-conditions");
-      conditions.append(ruleText("strong", "", name), ruleText("p", "", summaryFields(spec.match, matchFields) || "All traffic"));
+      conditions.append(ruleText("strong", "", name), ruleText("p", "", summaryFields(spec.match, matchFields) || t("All traffic")));
       const target = ruleText("div", "rule-target");
-      const destination = spec.egressRef || actions[kind][action];
+      const destination = spec.egressRef || t(actions[kind][action]);
       target.append(ruleText("strong", "", destination));
       if (action === "select" || action === "egressSelector") target.append(ruleText("p", "", summaryFields(spec[action], selectorFields)));
       if (spec.require) target.append(ruleText("p", "", summaryFields(spec.require, selectorFields)));
@@ -487,8 +483,8 @@ function renderRules() {
         function button(label, title, handler) {
           const b = ruleText("button", `button small ${label === "Delete" ? "danger" : "secondary"}`, label);
           b.type = "button";
-          b.title = title;
-          b.setAttribute("aria-label", `${title} ${name}`);
+          b.title = t(title);
+          b.setAttribute("aria-label", `${t(title)} ${name}`);
           b.addEventListener("click", handler);
           buttons.append(b);
         }
@@ -517,7 +513,7 @@ function renderRules() {
 function ruleText(type, className, value = "") {
   const el = document.createElement(type);
   el.className = className;
-  el.textContent = value;
+  el.textContent = type === "button" || type === "label" ? t(value) : value;
   return el;
 }
 
@@ -526,7 +522,7 @@ async function rulesRequest(operation, switchTo) {
   if (draft.busy) return;
   const read = operation === "load";
   const save = operation === "save";
-  if (read && draft.dirty && !confirm("Discard unsaved rule changes and reload from the service?")) return;
+  if (read && draft.dirty && !confirm(t("Discard unsaved rule changes and reload from the service?"))) return;
   draft.busy = true;
   updateRulesControls();
   rulesMessage(read ? "Loading rules…" : save ? "Saving…" : "Validating…");
@@ -658,7 +654,7 @@ function openRule(kind, current) {
   $("rule-name").value = metadata.name || "";
   $("rule-namespace").value = metadata.namespace || "";
   $("rule-order").value = spec.order ?? Math.max(0, ...orders) + 10;
-  $("rule-action").replaceChildren(...Object.entries(actions[kind]).map(([value, label]) => new Option(label, value)));
+  $("rule-action").replaceChildren(...Object.entries(actions[kind]).map(([value, label]) => new Option(t(label), value)));
   if (current) $("rule-action").value = ruleAction(spec, kind);
   $("rule-egress").value = spec.egressRef || "";
   const egresses = $("rule-egresses");
@@ -770,35 +766,44 @@ window.addEventListener("beforeunload", (event) => {
   }
 });
 
-document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => {
-  document.querySelectorAll(".tab").forEach((candidate) => candidate.classList.toggle("active", candidate === tab));
-  if (tab.dataset.view === "rules" && !routing.revision) rulesRequest("load");
-  document.querySelectorAll(".view").forEach((view) => view.classList.toggle("active", view.id === `view-${tab.dataset.view}`));
-}));
-
-$("refresh").addEventListener("click", () => refreshAll());
-tokenInput.addEventListener("change", () => {
-  if (routing.dirty && !confirm("Changing credentials will discard the rule draft. Continue?")) {
-    tokenInput.value = sessionStorage.getItem("pathchord-token") || "";
-    return;
+for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => {
+  selectView(tab.dataset.view);
+  loadSnapshots();
+  const title = document.querySelector(".view.active h1");
+  title.tabIndex = -1;
+  title.focus();
+};
+$("menu").onclick = () => {
+  const open = $("tabs").classList.toggle("expanded");
+  $("menu").setAttribute("aria-expanded",String(open));
+  if (open) $("tabs").querySelector(".tab.active").focus();
+};
+$("tabs").onkeydown = event => {
+  if (event.key === "Escape") {
+    $("tabs").classList.remove("expanded");
+    $("menu").setAttribute("aria-expanded","false");
+    $("menu").focus();
   }
-  resetDevices();
-  routing = {};
-  $("rules-source").value = "";
-  $("egress-rules").replaceChildren();
-  $("proxy-rules").replaceChildren();
-  rulesMessage("");
-  updateRulesControls();
-  if ($("view-rules").classList.contains("active")) rulesRequest("load");
-  sessionStorage.setItem("pathchord-token", tokenInput.value.trim());
+};
+$("refresh").onclick = refreshAll;
+$("authenticate").onclick = () => {
+  tokenInput.value = credential;
+  $("auth-dialog").showModal();
+};
+$("auth-cancel").onclick = () => $("auth-dialog").close();
+$("auth-form").onsubmit = event => {
+  event.preventDefault();
+  if (routing.dirty && !confirm(t("Changing credentials will discard the rule draft. Continue?"))) return;
+  credential = tokenInput.value.trim();
+  sessionStorage.setItem("pathchord-token",credential);
+  clearContext();
   refreshAll();
-  connectEvents();
-});
+};
 
 function handleEvent(event) {
   if (event.id) {
     state.lastEventId = event.id;
-    sessionStorage.setItem("pathchord-last-event-id", event.id);
+
   }
   if (event.data) {
     try {
@@ -813,22 +818,27 @@ function handleEvent(event) {
   }
 }
 
-let eventAbort;
+
 async function connectEvents() {
-  if (eventAbort) eventAbort.abort();
-  eventAbort = new AbortController();
+  const active = new AbortController();
+  stream = active;
+  const started = Date.now();
   try {
     const headers = { Accept: "text/event-stream", ...authHeaders() };
     if (state.lastEventId) headers["Last-Event-ID"] = state.lastEventId;
-    const response = await fetch("/api/v1/events", { headers, signal: eventAbort.signal });
+    const response = await fetch("/api/v1/events", { headers, signal: active.signal, cache:"no-store" });
+    if (stream !== active) return;
+    if ([401,403].includes(response.status)) return accessLost();
     if (!response.ok || !response.body) throw new Error(`Event stream HTTP ${response.status}`);
+    $("stream-health").textContent = t("Live events");
+    $("stream-health").classList.remove("failed");
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     let event = {};
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || stream !== active) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop();
@@ -840,12 +850,29 @@ async function connectEvents() {
         else if (line.startsWith("data:")) event.data = `${event.data || ""}${line.slice(5).trim()}`;
       }
     }
-  } catch (error) {
-    if (error.name !== "AbortError") setTimeout(connectEvents, 1500);
-  }
+  } catch { /* A stream error and a clean EOF both require resynchronization. */ }
+  if (stream !== active) return;
+  stream = null;
+  $("stream-health").textContent = t("Live updates interrupted. Reconnecting…");
+  $("stream-health").classList.add("failed");
+  for (const key of observed.keys()) markStale(key,t("Live updates interrupted"));
+  if (Date.now()-started > 30000) backoff = 1000;
+  reconnect = setTimeout(() => {
+    reconnect = null;
+    refreshAll();
+  },backoff);
+  backoff = Math.min(backoff * 2,30000);
 }
 
+for (const name of ["sessions","nodes","connections","paths","listeners","subscriptions","devices","proxy"]) {
+  const el = document.createElement("div");
+  el.className = "freshness";
+  el.id = name + "-health";
+  $("view-" + name).querySelector(".section-head").after(el);
+}
 bindDevices();
+localize();
 renderEvents();
-refreshAll(true);
-connectEvents();
+refreshAll();
+setInterval(() => { if (!document.hidden && grants) refreshAll(); },15000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshAll(); });

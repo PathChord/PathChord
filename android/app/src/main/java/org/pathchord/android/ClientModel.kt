@@ -29,7 +29,7 @@ internal inline fun Page.readStatistics(snapshot: () -> Snapshot?, usage: () -> 
     when (this) {
         Page.OVERVIEW, Page.NODES, Page.ROUTES -> PageStatistics(snapshot = snapshot())
         Page.DATA -> PageStatistics(usage = usage())
-        Page.APPS, Page.PROFILES -> null
+        Page.APPS, Page.PROFILES, Page.SETTINGS -> null
     }
 
 internal class ClientModel(private val app: Application) : AndroidViewModel(app) {
@@ -46,7 +46,11 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
     var profiles by mutableStateOf<List<ProfileInfo>>(emptyList())
         private set
     var candidate by mutableStateOf<ProfileSelection?>(null)
-    var pendingConsent: ProfileSelection? = null
+    var pendingConsent: ActivationPlan? = null
+    var review by mutableStateOf<ActivationPlan?>(null)
+    var ruleDraft by mutableStateOf<RuleDraft?>(null)
+    var applied by mutableStateOf<AppliedPolicy?>(null)
+        private set
     var fingerprint by mutableStateOf<String?>(null)
         private set
     var identityReadable by mutableStateOf(false)
@@ -59,7 +63,7 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
         private set
     var network by mutableStateOf(false)
         private set
-    var activationError by mutableStateOf(false)
+    var activationError by mutableStateOf<String?>(null)
         private set
     var snapshot by mutableStateOf<Snapshot?>(null)
         private set
@@ -160,7 +164,8 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
             }
             active = IngressVpnService.activeSelection.takeIf { status == Status.ACTIVE }
             network = IngressVpnService.networkAvailable
-            activationError = IngressVpnService.lastError != null
+            activationError = IngressVpnService.lastError
+            applied = IngressVpnService.appliedPolicy
             val owner = IngressVpnService.owner
             runtimeRevision = owner?.routeRevision.orEmpty()
             val sample = if (status == Status.ACTIVE && owner != null) {
@@ -209,6 +214,39 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
             } finally {
                 busy = false
             }
+        }
+    }
+
+    // Use the live service and persisted revision at both boundaries. The observation
+    // loop may be suspended during the system permission dialog.
+    fun requestActivation(selection: ProfileSelection, launch: (ActivationPlan) -> Unit) =
+        checkActivation(selection, null, launch)
+
+    fun recheck(plan: ActivationPlan, launch: (ActivationPlan) -> Unit) =
+        checkActivation(plan.selection, plan, launch)
+
+    private fun checkActivation(
+        requested: ProfileSelection, reviewed: ActivationPlan?, launch: (ActivationPlan) -> Unit,
+    ) = action(R.string.activation_failed) {
+        val selection = candidate ?: return@action
+        val routes = withContext(Dispatchers.IO) { store.routeSettings(selection.id) }
+        if (selection != candidate || IngressVpnService.status in
+            listOf(Status.STARTING, Status.STOPPING)) {
+            review = null
+            message = R.string.review_changed
+            return@action
+        }
+        val activePolicy = IngressVpnService.appliedPolicy
+        val current = ActivationPlan(activePolicy, selection.copy(packages = selection.packages.toSet()), routes)
+        val needsReview = if (reviewed == null) {
+            activePolicy != null || requested != selection
+        } else !reviewed.stillCurrent(activePolicy, selection, routes.revision)
+        if (needsReview) {
+            review = current
+            if (reviewed != null) message = R.string.review_changed
+        } else {
+            review = null
+            launch(current)
         }
     }
 

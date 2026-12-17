@@ -146,6 +146,54 @@ They default to direct forwarding. Choose one profile per Compose project.
    complete snapshot into empty storage, without merging database side files.
    Restore the original digest or package, start one writer and repeat the checks.
 
+## Optional desktop client
+
+The Windows, Linux and macOS desktop client uses local control endpoints.
+Install the platform build prerequisites for Tauri 2, Node.js and npm. Build
+both companion executables and the desktop package on the target platform
+from the repository root. Linux requires the development libraries for
+WebKitGTK 4.1, GTK 3 and AppIndicator. Skip this step on headless hosts.
+
+```sh
+cargo build --locked --release -p pathchord-ingressd -p pathchordctl
+cd desktop
+npm ci
+npm run bundle
+```
+
+For a custom Cargo output directory, set `PATHCHORD_BIN_DIR` to the absolute
+directory containing both programs. The package uses `pathchord-desktop-ingressd`
+and `pathchord-desktop-ctl` to coexist with independent service packages.
+
+- If an independent Ingress is detected, review the endpoint and selected
+  configuration source, then choose **Attach read-only**. Closing the client
+  leaves that service running. Check account and endpoint permissions on denial.
+- Choose **Set up direct profile**, review and save it, then start the local
+  service. Configure individual applications with the displayed address.
+  Listeners can be ready with no Session. Launch at login opens only the client.
+- Under **Profiles**, import self-contained YAML or a public connection card.
+  Independently verify Egress fingerprints and addresses. Use explicit
+  loopback listeners. The client manages service paths and identity, so omit
+  IngressService, external credential references and geodata files. Refresh
+  configured subscriptions under **Nodes**. Show the device request QR to an
+  administrator for enrollment. Use JSON if the WebView lacks image scanning.
+- **Routes** edits rules for local profiles only. Copy drafts before reloading
+  after a conflict. Check reload status after saving. **Quit** asks to stop
+  an owned service. Closing hides the window when a tray is available.
+- Windows offers system proxy activation only for a matching interactive
+  account and pipe caller. Restore prior settings before changing versions.
+  An older journal with no owner is retained and blocks reactivation. Check
+  proxy settings and environment variables under the original account.
+  Use manual proxy addresses on other platforms.
+
+### Console connection status
+
+Use the authentication panel to connect. The Console scopes navigation by
+role and permissions. Older services lacking discovery show status only.
+Check each failed panel's last successful refresh and retry it as needed.
+An interrupted event stream shows a warning until snapshots recover. Only
+observed connection evidence can establish the route taken by a flow.
+
 ## Build the Android debug host
 
 Use JDK 21, the repository Rust toolchain and an Android SDK with command-line
@@ -185,7 +233,7 @@ wide chart shows the highest upload or download rate in the visible window.
 Tap the profile or app coverage row to change that selection.
 The top-right shortcut opens **Data** for the requested network mode.
 
-1. Open **Profiles** and select **Import YAML file**. Choose one self-contained
+1. Open **Settings → Profiles** and select **Import YAML file**. Choose one self-contained
    multi-document YAML file up to 4 MiB. Start from the [TUN example](../../examples/ingress-tun.yaml).
    Keep its single TCP and UDP listener, address and MTU. Include a DNS policy.
    Omit host paths, Web Gateway settings, geodata files, subscription disk caches
@@ -195,9 +243,9 @@ The top-right shortcut opens **Data** for the requested network mode.
    Follow [enrollment](#ingress-and-egress-enrollment) on each Egress using this
    ID and fingerprint. Verify the Egress ID and public key independently before
    using the profile. Direct and ordinary Proxy profiles need no Egress identity.
-3. In **Apps**, choose all apps, only selected apps, or all except selected apps.
+3. In **Settings → Apps**, choose all apps, only selected apps, or all except selected apps.
    PathChord always excludes itself. Start the VPN or apply the change and
-   approve Android consent. A replacement briefly interrupts capture.
+   approve Android consent. Review the target profile, app scope and ordered rule changes before a restart. A replacement briefly interrupts capture.
 4. Check **Overview** for the running profile, network, Sessions, ready Paths,
    traffic and active connections. **Nodes** refreshes configured subscriptions.
    A preference affects eligible new ordinary Proxy flows. Latency checks

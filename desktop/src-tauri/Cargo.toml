@@ -1,0 +1,41 @@
+[workspace]
+
+[package]
+name = "pathchord-desktop"
+version = "0.2.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+pathchord-config = { path = "../../crates/pathchord-config" }
+pathchord-control = { path = "../../crates/pathchord-control" }
+tokio = { version = "1", features = ["net", "time", "rt", "macros"] }
+serde_yaml = { package = "noyalib-serde-yaml", version = "=0.0.65" }
+orion = { version="0.18", default-features=false, features= ["zeroize"] }
+pathchord-policy = { path = "../../crates/pathchord-policy" }
+atomic-write-file = "0.3"
+qrcodegen = "1.8"
+getrandom = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", features = ["signal", "user", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.101"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+default = ["custom-protocol"]
+
+[profile.dev]
+debug = 0
+incremental = false

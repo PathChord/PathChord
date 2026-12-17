@@ -54,6 +54,8 @@ class IngressVpnService : VpnService() {
             private set
         @Volatile internal var activeSelection: ProfileSelection? = null
             private set
+        internal val appliedPolicy: AppliedPolicy?
+            get() = owner?.policy?.takeIf { status == Status.ACTIVE && it.selection == activeSelection }
         @Volatile internal var networkAvailable = false
             private set
         @Volatile internal var lastError: String? = null
@@ -76,11 +78,12 @@ class IngressVpnService : VpnService() {
             }
         }
 
-        internal fun start(context: Context, selection: ProfileSelection) {
+        internal fun start(context: Context, selection: ProfileSelection, revision: String? = null) {
             selection.validate()
             context.startForegroundService(Intent(context, IngressVpnService::class.java)
                 .setAction(START)
                 .putExtra("profile", selection.id)
+                .putExtra("revision", revision)
                 .putExtra("mode", selection.mode.name)
                 .putExtra("packages", selection.packages.toTypedArray()))
         }
@@ -92,8 +95,9 @@ class IngressVpnService : VpnService() {
 
     enum class Status { STOPPED, STARTING, ACTIVE, STOPPING, DENIED, FAILED }
 
-    @Volatile internal var routeRevision = ""
-        private set
+    @Volatile private var policy: AppliedPolicy? = null
+    internal val routeRevision get() = policy?.routes?.revision.orEmpty()
+    private data class StartRequest(val selection: ProfileSelection, val revision: String?)
 
     // Rust passes only literal TUN addresses. Never resolve a name or log a tuple here.
     fun flowPackages(protocol: Int, source: String, sourcePort: Int, target: String, targetPort: Int): String {
@@ -120,7 +124,7 @@ class IngressVpnService : VpnService() {
     }
     private val notifying = AtomicBoolean()
     private var watching = false
-    private var pendingSelection: ProfileSelection? = null
+    private var pendingSelection: StartRequest? = null
     private var monitoring = false
     @Volatile private var closing = false
 
@@ -182,8 +186,8 @@ class IngressVpnService : VpnService() {
                 } else {
                     try {
                         val selection = intent.getStringExtra("profile")?.let {
-                            ProfileSelection(it, CaptureMode.valueOf(requireNotNull(intent.getStringExtra("mode"))),
-                                intent.getStringArrayExtra("packages").orEmpty().toSet())
+                            StartRequest(ProfileSelection(it, CaptureMode.valueOf(requireNotNull(intent.getStringExtra("mode"))),
+                                intent.getStringArrayExtra("packages").orEmpty().toSet()), intent.getStringExtra("revision"))
                         }
                         if (status == Status.STARTING) {
                             if (selection != null) pendingSelection = selection
@@ -200,7 +204,7 @@ class IngressVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
-    private fun activate(requested: ProfileSelection?) {
+    private fun activate(requested: StartRequest?) {
         if (closing || owner !== this || status == Status.STARTING) return
         status = Status.STARTING
         startForeground(NOTIFICATION, notification(getString(R.string.starting)))
@@ -223,28 +227,41 @@ class IngressVpnService : VpnService() {
         }
     }
 
-    private fun activatePrepared(requested: ProfileSelection?) {
+    private fun activatePrepared(requested: StartRequest?) {
         worker.execute {
             var live = activeSelection
+            val original = policy
+            var error = "activation_failed"
             val ok = runCatching {
-                val candidate = requested ?: store.active() ?: ProfileSelection(ProfileStore.DEFAULT_ID)
+                val candidate = requested?.selection ?: store.active() ?: ProfileSelection(ProfileStore.DEFAULT_ID)
                 // Resolve the whole scope before releasing a working interface.
                 candidate.validate()
                 require(packageName !in candidate.packages)
                 candidate.packages.forEach { packageManager.getApplicationInfo(it, 0) }
-                if (candidate == live && NativeBridge.running() &&
-                    store.routeSettings(candidate.id).revision == routeRevision) true
-                else store.activate(candidate, { next ->
-                    startIngress(next).also { if (it) live = next }
-                }, {
-                    NativeBridge.stop()
-                    live = null
-                })
+                val routes = store.routeSettings(candidate.id)
+                if (requested?.revision != null && requested.revision != routes.revision) {
+                    error = "review_changed"
+                    false
+                } else if (candidate == live && NativeBridge.running() && routes.revision == routeRevision) true
+                else {
+                    var restoring = false
+                    store.activate(candidate, { next ->
+                        // A rollback cannot silently apply a different saved revision.
+                        val expected = if (restoring) original?.routes else routes
+                        restoring = true
+                        startIngress(next, expected).also { if (it) live = next }
+                    }, {
+                        NativeBridge.stop()
+                        live = null
+                    })
+                }
+            }.onFailure {
+                if (it is android.content.pm.PackageManager.NameNotFoundException) error = "package_removed"
             }.getOrDefault(false)
             val result = live?.takeIf { !closing && NativeBridge.running() }
             main.post {
                 if (closing || owner !== this) return@post
-                if (!ok) lastError = "activation_failed"
+                if (!ok) lastError = error
                 else lastError = null
                 activeSelection = result
                 if (result == null) {
@@ -262,7 +279,7 @@ class IngressVpnService : VpnService() {
         }
     }
 
-    private fun startIngress(selection: ProfileSelection): Boolean {
+    private fun startIngress(selection: ProfileSelection, expected: RouteSettings?): Boolean {
         if (closing || prepare(this) != null) return false
         val yaml = store.read(selection.id)
         var identity = byteArrayOf()
@@ -291,12 +308,16 @@ class IngressVpnService : VpnService() {
                 }
             }
             if (closing) return false
+            val applied = expected ?: store.routeSettings(selection.id)
+            val inventory = org.json.JSONObject(NativeBridge.routeInventory(yaml))
             return store.routePayload(selection.id).use { routes ->
-                if (!routes.validate()) return false
+                if (routes.revision != applied.revision || !routes.validate()) return false
                 builder.establish()?.use {
                     !closing && NativeBridge.start(noBackupFilesDir.path, it.fd, this, roots, yaml,
                         identity, routes.rules, routes.ip, routes.site)
-                }?.also { started -> if (started) routeRevision = routes.revision } ?: false
+                }?.also { started ->
+                    if (started) policy = AppliedPolicy(selection, applied, inventory.strings("egresses"))
+                } ?: false
             }
         } finally {
             yaml.fill(0)

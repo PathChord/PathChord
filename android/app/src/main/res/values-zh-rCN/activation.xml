@@ -1,0 +1,22 @@
+<resources>
+    <string name="settings">设置</string>
+    <string name="review_title">确认 VPN 变更</string>
+    <string name="review_candidate">下次启动时使用</string>
+    <string name="review_packages">新增 %1$d 个 · 移除 %2$d 个</string>
+    <string name="review_unchanged">本机规则未改动</string>
+    <string name="review_geo">地理数据库将变更</string>
+    <string name="review_missing">所选应用已不存在，请检查接管范围。</string>
+    <string name="review_failed">未能应用变更</string>
+    <string name="review_changed">选择已变化，请重新确认。</string>
+    <string name="review_discard_title">放弃对规则的修改？</string>
+    <string name="review_keep">继续编辑</string>
+    <string name="review_discard">放弃修改</string>
+    <string name="review_live">正在接管当前应用范围内的流量。</string>
+    <string name="review_direct">直连模式 · 无需 Egress</string>
+    <string name="review_policy">按配置规则分流</string>
+    <string name="review_unknown">暂无可用的分流状态</string>
+    <string name="review_paths">Egress · %2$d 个会话，共 %1$d 条路径就绪</string>
+    <string name="review_no_path">Egress · 暂未检测到就绪路径</string>
+    <string name="review_proxies">可用代理节点 · %1$d / %2$d</string>
+    <string name="review_flow_unknown">暂时无法确认每条连接实际采用的路线。</string>
+</resources>

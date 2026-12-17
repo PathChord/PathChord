@@ -16,6 +16,20 @@ Clients SHALL distinguish local service or VPN activity, capture scope, target a
 - **WHEN** two of three Paths to a target are ready and no flow observation is available
 - **THEN** the client shows two ready Paths for that target and leaves actual flow routing unknown
 
+### Requirement: Console capability discovery
+
+GET `/api/v1/capabilities` SHALL apply the same authentication, origin and rate constraints as other management reads. The result SHALL expose the service `role`, opaque gateway instance `context`, and permitted `reads` and `writes`. The server SHALL reauthorize each operation independently. A write grant alone cannot establish platform support or interactive ownership.
+
+#### Scenario: Service or identity changes
+
+- **WHEN** the client changes credentials or receives a different context identifier
+- **THEN** old resource values and late responses cannot populate the next view
+
+#### Scenario: Legacy service
+
+- **WHEN** capability discovery is unsupported
+- **THEN** the client attempts only status and does not expose mutation controls
+
 ### Requirement: Scoped Console observations
 
 The authenticated Console SHALL request resources by role and grant, update each panel independently and expose last success and freshness. It SHALL invalidate inaccessible data on access loss, reject responses from prior contexts and preserve same-context editor drafts during observation refresh.

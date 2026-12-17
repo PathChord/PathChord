@@ -97,10 +97,7 @@ private fun SelectionPanel(
             Shortcut(Glyph.Profile, compact, stringResource(R.string.profile),
                 profile?.let { profileName(it) } ?: "—") { navigate(Page.PROFILES) }
             HorizontalDivider(Modifier.padding(start = 68.dp, end = 16.dp), thickness = 0.5.dp)
-            val scope = selection?.let {
-                if (it.mode == CaptureMode.ALL) stringResource(it.mode.label)
-                else stringResource(R.string.capture_count, stringResource(it.mode.label), it.packages.size)
-            }
+            val scope = selection?.scopeSummary()
             Shortcut(Glyph.Apps, compact, stringResource(R.string.apps_short), scope ?: "—") { navigate(Page.APPS) }
         }
     }
@@ -212,8 +209,10 @@ private fun StatusCard(
         model.status == Status.FAILED -> R.string.failed
         live && !model.network -> R.string.no_network
         selection?.mode == CaptureMode.ALLOW && selection.packages.isEmpty() -> R.string.access_hint
-        selection?.id == ProfileStore.DEFAULT_ID -> R.string.profile_notice
-        live -> R.string.live_hint
+        live && model.applied?.directOnly == true -> R.string.profile_notice
+        live -> R.string.review_live
+        selection?.id == ProfileStore.DEFAULT_ID && model.routesReady &&
+            model.rules.none { it.enabled && it.action != "direct" } -> R.string.profile_notice
         else -> R.string.start_hint
     }
     Surface(
@@ -242,7 +241,11 @@ private fun StatusCard(
                 Spacer(Modifier.height(8.dp))
                 Text(stringResource(hint), Modifier.fillMaxWidth(0.7f), color = Color(0xFFD1E6E5),
                     style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.height(if (expanded) 46.dp else 24.dp))
+                if (live) {
+                    Spacer(Modifier.height(10.dp))
+                    RouteEvidence(model.applied, model.snapshot)
+                }
+                Spacer(Modifier.height(if (expanded) 30.dp else 18.dp))
                 if (live || model.status == Status.STARTING || model.status == Status.STOPPING) {
                     FilledTonalButton(
                         onClick = onStop, enabled = model.status != Status.STOPPING,
@@ -381,6 +384,45 @@ private fun TrafficPanel(live: Boolean, sample: Snapshot?, rates: List<Rate>, ex
                         style = if (expanded) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall)
                 }
             }
+        }
+    }
+}
+
+// Only the built-in profile with no enabled non-direct overrides is known to be direct-only.
+internal val AppliedPolicy.directOnly get() = selection.id == ProfileStore.DEFAULT_ID &&
+    routes.rules.none { it.enabled && it.action != "direct" }
+
+internal enum class TargetEvidence { UNKNOWN, DIRECT, NO_PATH, AVAILABLE, POLICY }
+
+internal fun targetEvidence(policy: AppliedPolicy?, snapshot: Snapshot?): TargetEvidence = when {
+    policy == null -> TargetEvidence.UNKNOWN
+    policy.directOnly -> TargetEvidence.DIRECT
+    snapshot == null -> TargetEvidence.UNKNOWN
+    snapshot.readyPaths > 0 && snapshot.sessions > 0 -> TargetEvidence.AVAILABLE
+    policy.egresses.isNotEmpty() -> TargetEvidence.NO_PATH
+    else -> TargetEvidence.POLICY
+}
+
+@Composable
+private fun RouteEvidence(policy: AppliedPolicy?, sample: Snapshot?) {
+    val evidence = targetEvidence(policy, sample)
+    Column(Modifier.testTag("route-evidence"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val text = when (evidence) {
+            TargetEvidence.UNKNOWN -> stringResource(R.string.review_unknown)
+            TargetEvidence.DIRECT -> stringResource(R.string.review_direct)
+            TargetEvidence.AVAILABLE -> stringResource(R.string.review_paths,
+                checkNotNull(sample).readyPaths, sample.sessions)
+            TargetEvidence.NO_PATH -> stringResource(R.string.review_no_path)
+            TargetEvidence.POLICY -> stringResource(R.string.review_policy)
+        }
+        Text(text, style = MaterialTheme.typography.labelLarge,
+            color = if (evidence == TargetEvidence.NO_PATH) Color(0xFFFFC689) else Mint)
+        if (policy != null && !policy.directOnly && sample != null) {
+            val proxies = sample.nodes.filter { it.protocol != null && it.protocol != "direct" }
+            if (proxies.isNotEmpty()) Text(stringResource(R.string.review_proxies,
+                proxies.count { it.eligible }, proxies.size), style = MaterialTheme.typography.bodyMedium)
+            Text(stringResource(R.string.review_flow_unknown), style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFFD1E6E5))
         }
     }
 }

@@ -13,6 +13,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -28,7 +31,7 @@ private const val MAX_RULES = 128
 private const val MAX_VALUES = 64
 private val supportsOwner get() = Build.VERSION.SDK_INT >= 29
 
-private val actions = mapOf(
+internal val actions = mapOf(
     "egress" to R.string.route_egress, "proxy" to R.string.route_proxy,
     "group" to R.string.route_group, "direct" to R.string.route_direct, "reject" to R.string.route_reject,
 )
@@ -57,7 +60,7 @@ private fun Note(text: String, error: Boolean = false) {
 }
 
 @Composable
-internal fun RoutesScreen(model: ClientModel) {
+internal fun RoutesScreen(model: ClientModel, expanded: Boolean) {
     val profileId = model.candidate?.id
     if (!model.routesReady || profileId == null) {
         Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
@@ -68,13 +71,12 @@ internal fun RoutesScreen(model: ClientModel) {
     key(profileId) {
         val rules = model.rules
         val active = model.active?.id == profileId && !model.routesPending && model.snapshot != null
-        var edit by remember { mutableStateOf<DeviceRule?>(null) }
+        fun edit(rule: DeviceRule) {
+            model.ruleDraft = RuleDraft(profileId, rule)
+        }
         var remove by remember { mutableStateOf<DeviceRule?>(null) }
         val profile = model.profiles.firstOrNull { it.id == profileId }
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().testTag("routes-list"),
-            contentPadding = pageInsets, verticalArrangement = pageSpacing,
-        ) {
+        AdaptiveLists(expanded && rules.isNotEmpty(), "routes-list", primary = {
             item("summary") {
                 Panel {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -90,7 +92,7 @@ internal fun RoutesScreen(model: ClientModel) {
                         Note(stringResource(R.string.route_misses, model.routeMisses), error = true)
                     }
                     Button(
-                        onClick = { edit = DeviceRule() },
+                        onClick = { edit(DeviceRule()) },
                         enabled = !model.busy && rules.size < MAX_RULES,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("route-add"),
                     ) {
@@ -101,6 +103,8 @@ internal fun RoutesScreen(model: ClientModel) {
                     if (rules.size >= MAX_RULES) Note(stringResource(R.string.route_limit, MAX_RULES))
                 }
             }
+            if (expanded && rules.isNotEmpty()) item("files") { GeoFiles(model) }
+        }) {
             itemsIndexed(rules, key = { _, rule -> rule.id }) { i, rule ->
                 val up = rules.move(i, i - 1)
                 val down = rules.move(i, i + 1)
@@ -140,7 +144,7 @@ internal fun RoutesScreen(model: ClientModel) {
                             down?.let { model.saveRules(it) }
                         }
                         Spacer(Modifier.weight(1f))
-                        TextButton({ edit = rule }, enabled = !model.busy, modifier = Modifier.testTag("route-edit-$i")) {
+                        TextButton({ edit(rule) }, enabled = !model.busy, modifier = Modifier.testTag("route-edit-$i")) {
                             Text(stringResource(R.string.route_edit))
                         }
                         TextButton({ remove = rule }, enabled = !model.busy, modifier = Modifier.testTag("route-delete-$i")) {
@@ -149,9 +153,13 @@ internal fun RoutesScreen(model: ClientModel) {
                     }
                 }
             }
-            item("files") { GeoFiles(model) }
+            if (!expanded || rules.isEmpty()) item("files") { GeoFiles(model) }
         }
-        edit?.let { rule -> RuleEditor(model, rule) { edit = null } }
+        model.ruleDraft?.takeIf { it.profileId == profileId }?.let { draft ->
+            CompositionLocalProvider(LocalDraft provides draft) {
+                RuleEditor(model, draft) { model.ruleDraft = null }
+            }
+        }
         remove?.let { rule ->
             AlertDialog(
                 onDismissRequest = { remove = null },
@@ -182,7 +190,7 @@ private fun RouteIcon(icon: Glyph, label: Int, tag: String, enabled: Boolean, on
 }
 
 @Composable
-private fun RuleSummary(rule: DeviceRule) {
+internal fun RuleSummary(rule: DeviceRule) {
     val facts = listOfNotNull(
         rule.apps.takeIf { it.isNotEmpty() }?.joinToString(", "),
         rule.hosts.takeIf { it.isNotEmpty() }?.joinToString(", "),
@@ -229,11 +237,19 @@ private fun String.values() = split(',', '，', '\n').map { it.trim() }.filter(S
 private fun RouteField(
     label: Int, tag: String, value: String, enabled: Boolean = true, onChange: (String) -> Unit,
 ) {
+    val draft = LocalDraft.current
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(draft, tag) {
+        if (enabled && draft?.focusedField == tag && !draft.discard.value && draft.picking.value == null) {
+            focus.requestFocus()
+        }
+    }
     OutlinedTextField(
         value = value, onValueChange = { if (it.length <= 16384) onChange(it) },
         enabled = enabled, shape = RoundedCornerShape(14.dp), maxLines = 4,
         label = { Text(stringResource(label)) },
-        modifier = Modifier.fillMaxWidth().testTag("route-$tag"),
+        modifier = Modifier.fillMaxWidth().testTag("route-$tag").focusRequester(focus)
+            .onFocusChanged { if (it.isFocused && tag != "search") draft?.focusedField = tag },
     )
 }
 
@@ -253,22 +269,52 @@ private fun Options(
     }
 }
 
+// Keep invalid and partial text exactly as typed. Drafts are never placed in
+// a saved-instance Bundle, serialized with a profile or passed to the service.
+internal class RuleDraft(val profileId: String, val initial: DeviceRule) {
+    val apps = mutableStateOf(initial.apps.joinToString(", "))
+    val hosts = mutableStateOf(initial.hosts.joinToString(", "))
+    val networks = mutableStateOf(initial.networks.joinToString(", "))
+    val ports = mutableStateOf(initial.ports.joinToString(", "))
+    val geoIps = mutableStateOf(initial.geoIps.joinToString(", "))
+    val geoSites = mutableStateOf(initial.geoSites.joinToString(", "))
+    val protocol = mutableStateOf(initial.protocol)
+    val action = mutableStateOf(initial.action)
+    val targets = mutableStateOf(initial.targets.joinToString(", "))
+    val picking = mutableStateOf<String?>(null)
+    val submitted = mutableStateOf<List<DeviceRule>?>(null)
+    val failed = mutableStateOf(false)
+    val discard = mutableStateOf(false)
+    val list = androidx.compose.foundation.lazy.LazyListState()
+    var focusedField: String? = null
+
+    val dirty get() = apps.value != initial.apps.joinToString(", ") ||
+        hosts.value != initial.hosts.joinToString(", ") || networks.value != initial.networks.joinToString(", ") ||
+        ports.value != initial.ports.joinToString(", ") || geoIps.value != initial.geoIps.joinToString(", ") ||
+        geoSites.value != initial.geoSites.joinToString(", ") || protocol.value != initial.protocol ||
+        action.value != initial.action || targets.value != initial.targets.joinToString(", ")
+}
+
+private val LocalDraft = staticCompositionLocalOf<RuleDraft?> { null }
+
 @Composable
-private fun RuleEditor(model: ClientModel, initial: DeviceRule, close: () -> Unit) {
+private fun RuleEditor(model: ClientModel, draft: RuleDraft, close: () -> Unit) {
+    val initial = draft.initial
     val rules = model.rules
     val index = rules.indexOfFirst { it.id == initial.id }
-    var apps by remember { mutableStateOf(initial.apps.joinToString(", ")) }
-    var hosts by remember { mutableStateOf(initial.hosts.joinToString(", ")) }
-    var networks by remember { mutableStateOf(initial.networks.joinToString(", ")) }
-    var ports by remember { mutableStateOf(initial.ports.joinToString(", ")) }
-    var geoIps by remember { mutableStateOf(initial.geoIps.joinToString(", ")) }
-    var geoSites by remember { mutableStateOf(initial.geoSites.joinToString(", ")) }
-    var protocol by remember { mutableStateOf(initial.protocol) }
-    var action by remember { mutableStateOf(initial.action) }
-    var targets by remember { mutableStateOf(initial.targets.joinToString(", ")) }
-    var picking by remember { mutableStateOf<String?>(null) }
-    var submitted by remember { mutableStateOf<List<DeviceRule>?>(null) }
-    var failed by remember { mutableStateOf(false) }
+    var apps by draft.apps
+    var hosts by draft.hosts
+    var networks by draft.networks
+    var ports by draft.ports
+    var geoIps by draft.geoIps
+    var geoSites by draft.geoSites
+    var protocol by draft.protocol
+    var action by draft.action
+    var targets by draft.targets
+    var picking by draft.picking
+    var submitted by draft.submitted
+    var failed by draft.failed
+    var discard by draft.discard
     val rule = initial.copy(
         apps = apps.values(), hosts = hosts.values(), networks = networks.values(), protocol = protocol,
         ports = ports.values().map { it.toIntOrNull() ?: 0 }, geoIps = geoIps.values(), geoSites = geoSites.values(),
@@ -306,7 +352,12 @@ private fun RuleEditor(model: ClientModel, initial: DeviceRule, close: () -> Uni
         }
     }
 
-    Dialog(onDismissRequest = { if (!saving) close() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    val dismiss = {
+        if (!saving) {
+            if (draft.dirty) discard = true else close()
+        }
+    }
+    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
             Modifier.padding(12.dp).imePadding().widthIn(max = 640.dp).fillMaxWidth().fillMaxHeight(.94f),
             shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.background,
@@ -316,10 +367,11 @@ private fun RuleEditor(model: ClientModel, initial: DeviceRule, close: () -> Uni
                     verticalAlignment = Alignment.CenterVertically) {
                     SectionLabel(stringResource(if (index < 0) R.string.route_add else R.string.route_edit))
                     Spacer(Modifier.weight(1f))
-                    RouteIcon(Glyph.Close, android.R.string.cancel, "route-cancel", !saving, close)
+                    RouteIcon(Glyph.Close, android.R.string.cancel, "route-cancel", !saving, dismiss)
                 }
                 LazyColumn(
                     modifier = Modifier.weight(1f).testTag("route-editor"),
+                    state = draft.list,
                     contentPadding = PaddingValues(12.dp), verticalArrangement = pageSpacing,
                 ) {
                     item {
@@ -400,6 +452,18 @@ private fun RuleEditor(model: ClientModel, initial: DeviceRule, close: () -> Uni
                 }
             }
         }
+        if (discard) AlertDialog(
+            onDismissRequest = { discard = false },
+            title = { Text(stringResource(R.string.review_discard_title)) },
+            confirmButton = {
+                TextButton(close, Modifier.testTag("discard-rule")) { Text(stringResource(R.string.review_discard)) }
+            },
+            dismissButton = {
+                TextButton({ discard = false }, Modifier.testTag("keep-rule")) {
+                    Text(stringResource(R.string.review_keep))
+                }
+            },
+        )
         picking?.let { kind ->
             val isApps = kind == "apps"
             if (isApps) LaunchedEffect(Unit) { model.loadApps() }

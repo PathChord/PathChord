@@ -108,30 +108,13 @@ impl Health {
                 paths: current.then(|| count("/runtime/active_paths")).flatten(),
             })
         } else if status.get("ingress").is_some() {
-            let current = fresh("/runtime_snapshot/data_plane");
-            let ready = fresh("/runtime_snapshot/listeners")
-                .then(|| {
-                    let listeners = status
-                        .pointer("/runtime_snapshot/listeners_ready")?
-                        .as_bool()?;
-                    let control = status.pointer("/control_plane/state")?.as_str()?;
-                    match control {
-                        "running" => Some(listeners),
-                        "degraded" | "stopped" => Some(false),
-                        _ => None,
-                    }
-                })
-                .flatten();
+            let health = pathchord_control::client::IngressHealth::read(status);
             Ok(Self {
                 role: Role::Ingress,
-                active: match status.pointer("/ingress/state").and_then(Value::as_str) {
-                    Some("running") => Some(true),
-                    Some("stopped") => Some(false),
-                    _ => None,
-                },
-                ready,
-                sessions: current.then(|| count("/sessions")).flatten(),
-                paths: current.then(|| count("/ready_paths")).flatten(),
+                active: health.active,
+                ready: health.ready,
+                sessions: health.sessions,
+                paths: health.paths,
             })
         } else {
             Err(CliError::InvalidResponse)

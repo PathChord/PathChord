@@ -26,6 +26,15 @@ Windows, Linux and macOS SHALL offer a shared optional Ingress desktop experienc
 - **WHEN** the desktop does not provide a tray or menu bar
 - **THEN** window controls expose all tray operations and closing cannot strand a hidden window
 
+### Requirement: Desktop process lifetime
+
+The Ingress daemon SHALL accept `--exit-on-stdin-close` for supervised launches. EOF on the inherited private stdin pipe SHALL request the same coordinated shutdown as a service stop signal. Without the flag, stdin closure SHALL have no effect. An attachment to an existing service SHALL never obtain this ownership channel.
+
+#### Scenario: Desktop owner exits unexpectedly
+
+- **WHEN** the daemon loses its last private stdin writer during a supervised launch
+- **THEN** the daemon initiates normal shutdown, including proxy restoration and control endpoint cleanup
+
 ### Requirement: Accessible navigation and status
 
 Graphical clients SHALL support English and Simplified Chinese, light and dark themes, non-color status cues and accessible action names. Desktop and Console SHALL support keyboard navigation. Human CLI views SHALL distinguish stale, missing and current evidence without changing structured envelopes or automation exit codes.

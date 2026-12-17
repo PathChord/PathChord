@@ -1,0 +1,388 @@
+//! Process ownership is represented by a private child handle and stdin pipe.
+//! An already-running service is always an independent, read-only attachment.
+use crate::{Host, Result, profiles};
+use pathchord_config::{Role, RoleLayout, SelectedSource, SourceOrigin};
+use pathchord_control::{
+    Actor, GenerationExpectation, LOCAL_API_VERSION, RequestEnvelope,
+    client::{ClientError, IngressHealth, call_endpoint},
+};
+use serde_json::{Value, json};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+pub fn sidecar(name: &str) -> Result<Command> {
+    let mut path = std::env::current_exe().map_err(|_| "binary")?;
+    // A desktop package can coexist with the independently installed role packages.
+    let packaged = match name {
+        "pathchordctl" => "pathchord-desktop-ctl",
+        "pathchord-ingressd" => "pathchord-desktop-ingressd",
+        _ => return Err("binary"),
+    };
+    #[cfg(test)]
+    let packaged = if let Some(root) = std::env::var_os("PATHCHORD_TEST_BIN_DIR") {
+        path = PathBuf::from(root).join("test");
+        name
+    } else {
+        packaged
+    };
+    path.set_file_name(format!("{packaged}{}", std::env::consts::EXE_SUFFIX));
+    if !path.is_file() {
+        return Err("binary");
+    }
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
+async fn exchange(
+    path: &Path,
+    operation: &str,
+    body: Value,
+    generation: Option<u64>,
+) -> Result<Option<Value>> {
+    let id = crate::random_id().map_err(|_| "control")?;
+    let capability = match operation {
+        "listeners.list" => "listeners:read",
+        "nodes.list" => "nodes:read",
+        "connections.list" | "metrics.snapshot" => "metrics:read",
+        "subscriptions.refresh" => "subscriptions:write",
+        "system_proxy.enable" | "system_proxy.disable" => "system_proxy:write",
+        _ => "status:read",
+    };
+    let req = RequestEnvelope {
+        api_version: LOCAL_API_VERSION.into(),
+        operation: operation.into(),
+        request_id: format!("{id:032x}"),
+        actor: Actor {
+            id: "desktop".into(),
+            capabilities: vec![capability.into()],
+        },
+        expected_generation: generation.map(|value| GenerationExpectation {
+            scope: "configuration".into(),
+            value,
+        }),
+        body,
+    };
+    match call_endpoint(path, req).await {
+        Ok(r) if r.ok => r.result.map(Some).ok_or("incompatible"),
+        Ok(r) => Err(match r.error.map(|e| e.code) {
+            Some(pathchord_control::ErrorCode::GenerationConflict) => "conflict",
+            Some(pathchord_control::ErrorCode::CapabilityDenied) => "denied",
+            _ => "control",
+        }),
+        Err(ClientError::Connect(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(ClientError::Connect(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err("denied")
+        }
+        Err(ClientError::Timeout) => Err("timeout"),
+        Err(_) => Err("incompatible"),
+    }
+}
+
+async fn read(socket: &Path, op: &str) -> Result<Value> {
+    exchange(socket, op, json!({}), None)
+        .await?
+        .ok_or("missing")
+}
+
+async fn discover() -> Result<(Option<PathBuf>, PathBuf)> {
+    let layout = RoleLayout::current(Role::Ingress).map_err(|_| "configuration")?;
+    let selected = SelectedSource::resolve(&layout, None, None).map_err(|_| "configuration")?;
+    let mut paths = layout.socket_candidates;
+    let config = selected.path.clone();
+    if config.try_exists().map_err(|_| "denied")? || selected.origin != SourceOrigin::AccountDefault
+    {
+        let source = selected.bind().await.map_err(|_| "configuration")?;
+        let files = source.load().await.map_err(|_| "configuration")?;
+        let graph = pathchord_policy::KubeConfig::from_documents(
+            files.documents.iter().map(String::as_str),
+        )
+        .and_then(|g| g.into_policy_config())
+        .map_err(|_| "configuration")?;
+        if let Some(endpoint) = graph.ingress_service.and_then(|s| s.control_socket) {
+            paths.insert(0, source.base_directory().join(endpoint));
+        }
+    }
+    for path in paths {
+        if let Some(s) = exchange(&path, "status.get", json!({}), None).await? {
+            if !s["ingress"].is_object() {
+                return Err("incompatible");
+            }
+            return Ok((Some(path), config));
+        }
+    }
+    Ok((None, config))
+}
+
+pub struct Owned {
+    pub child: Child,
+    pub endpoint: PathBuf,
+}
+
+impl Host {
+    pub async fn start(&mut self) -> Result<()> {
+        self.reap()?;
+        if self.owned.is_some() || self.attached.is_some() || discover().await?.0.is_some() {
+            return Err("existing");
+        }
+        let dir = self.directory()?;
+        profiles::validate(&dir)?;
+        let endpoint = self.socket();
+        if exchange(&endpoint, "status.get", json!({}), None)
+            .await?
+            .is_some()
+        {
+            return Err("existing");
+        }
+        let child = sidecar("pathchord-ingressd")?
+            .arg("-C")
+            .arg(&dir)
+            .arg("--socket")
+            .arg(&endpoint)
+            .arg("--exit-on-stdin-close")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|_| "binary")?;
+        self.owned = Some(Owned {
+            child,
+            endpoint: endpoint.clone(),
+        });
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.reap()?;
+            if self.owned.is_none() {
+                return Err("startup");
+            }
+            if let Some(s) = exchange(&endpoint, "status.get", json!({}), None).await? {
+                if s["ingress"].is_object() {
+                    return Ok(());
+                }
+                return Err("incompatible");
+            }
+        }
+        Err("timeout")
+    }
+    fn reap(&mut self) -> Result<()> {
+        if let Some(proc) = self.owned.as_mut()
+            && let Some(status) = proc.child.try_wait().map_err(|_| "control")?
+        {
+            self.owned = None;
+            if !status.success() {
+                return Err("startup");
+            }
+        }
+        Ok(())
+    }
+    pub async fn stop(&mut self) -> Result<()> {
+        let Some(owned) = self.owned.as_mut() else {
+            return Err("independent");
+        };
+        drop(owned.child.stdin.take());
+        for _ in 0..100 {
+            self.reap()?;
+            if self.owned.is_none() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err("timeout")
+    }
+    pub fn socket(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            PathBuf::from(format!(r"\\.\pipe\pathchord-desktop-{}", self.prefs.device))
+        }
+        #[cfg(not(windows))]
+        {
+            self.root.join("desktop.sock")
+        }
+    }
+    pub async fn attach(&mut self) -> Result<()> {
+        if self.owned.is_some() {
+            return Err("existing");
+        }
+        let path = self.offered.clone().ok_or("missing")?;
+        if discover().await?.0.as_ref() != Some(&path) {
+            return Err("conflict");
+        }
+        self.attached = Some(path);
+        Ok(())
+    }
+    pub async fn state(&mut self) -> Result<Value> {
+        self.reap()?;
+        let mut view = json!({"profiles":self.profiles()?,"preferences":self.prefs,"owner":"none"});
+        let socket = if let Some(owned) = &self.owned {
+            view["owner"] = json!("desktop");
+            view["source"] = json!(self.directory()?);
+            owned.endpoint.clone()
+        } else if let Some(path) = &self.attached {
+            view["owner"] = json!("external");
+            path.clone()
+        } else {
+            let (found, config) = discover().await?;
+            view["source"] = json!(config);
+            view["endpoint"] = json!(found);
+            self.offered = found;
+            return Ok(view);
+        };
+        view["endpoint"] = json!(socket);
+        let status = match read(&socket, "status.get").await {
+            Ok(s) if s["ingress"].is_object() => s,
+            _ => {
+                view["unavailable"] = json!(true);
+                return Ok(view);
+            }
+        };
+        let health = IngressHealth::read(&status);
+        view["ready"] = json!(health.ready);
+        view["connected"] = json!(health.connected());
+        view["sessions"] = json!(health.sessions);
+        view["paths"] = json!(health.paths);
+        view["generation"] = status["configuration_generation"].clone();
+        view["reload"] = status["configuration_reload"]["state"].clone();
+        view["freshness"] = status["runtime_snapshot"]["data_plane"].clone();
+        if health.sessions.is_some() {
+            view["streams"] = status["streams"].clone();
+            view["targets"] = status["target_connections"].clone();
+        }
+        if let Ok(list) = read(&socket, "listeners.list").await {
+            view["listeners"] = project(&list, &["id", "kind", "state", "bind", "freshness"]);
+        }
+        if let Ok(proxy) = read(&socket, "system_proxy.get").await {
+            for key in [
+                "enabled",
+                "activation_available",
+                "owner_scope",
+                "effect_verified",
+                "restoration_state",
+            ] {
+                view[key] = proxy[key].clone();
+            }
+        }
+        Ok(view)
+    }
+    pub fn endpoint(&self) -> Result<&Path> {
+        self.owned
+            .as_ref()
+            .map(|o| o.endpoint.as_path())
+            .or(self.attached.as_deref())
+            .ok_or("missing")
+    }
+    pub async fn inventory(&self, kind: &str) -> Result<Value> {
+        let (operation, fields): (&str, &[&str]) = match kind {
+            "nodes" => (
+                "nodes.list",
+                &[
+                    "id",
+                    "name",
+                    "protocol",
+                    "observed.state",
+                    "observed.diagnostic.code",
+                ],
+            ),
+            "sessions" => (
+                "sessions.list",
+                &[
+                    "egress_id",
+                    "session_id",
+                    "state",
+                    "ready_paths",
+                    "usable_path_count",
+                    "freshness",
+                    "bytes_sent",
+                    "bytes_received",
+                ],
+            ),
+            "subscriptions" => (
+                "subscriptions.list",
+                &["id", "name", "revision", "state", "enabled"],
+            ),
+            "connections" => (
+                "connections.list",
+                &[
+                    "connection_id",
+                    "state",
+                    "protocol",
+                    "session_id",
+                    "listener_id",
+                    "bytes_sent",
+                    "bytes_received",
+                    "freshness",
+                ],
+            ),
+            _ => return Err("invalid"),
+        };
+        let list = read(self.endpoint()?, operation).await?;
+        Ok(project(&list, fields))
+    }
+    pub async fn mutate(
+        &self,
+        action: &str,
+        id: &str,
+        revision: u64,
+        generation: u64,
+    ) -> Result<()> {
+        let socket = &self.owned.as_ref().ok_or("independent")?.endpoint;
+        let (op, body) = match action {
+            "refresh" => (
+                "subscriptions.refresh",
+                json!({"id":id,"revision":revision}),
+            ),
+            "enable"
+                if cfg!(windows)
+                    && read(socket, "system_proxy.get").await?["activation_available"] == true =>
+            {
+                ("system_proxy.enable", json!({"listener_id":id}))
+            }
+            "disable" if cfg!(windows) => ("system_proxy.disable", json!({})),
+            _ => return Err("denied"),
+        };
+        exchange(socket, op, body, Some(generation))
+            .await?
+            .ok_or("missing")?;
+        Ok(())
+    }
+}
+
+fn project(list: &Value, fields: &[&str]) -> Value {
+    let rows = list["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let mut row = json!({});
+            for key in fields {
+                let v = key.split('.').fold(item, |v, k| &v[k]);
+                if v.is_string() || v.is_number() || v.is_boolean() {
+                    row[*key] = v.clone();
+                }
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    json!({"items":rows,"more":list["next_page_token"].as_str().is_some_and(|s|!s.is_empty())})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_credentials_or_destinations_in_device_rows() {
+        let rows = json!({"items":[{"id":"n","observed":{"state":"ready","url":"private"},"target":"private","password":"private"}]});
+        assert_eq!(
+            project(&rows, &["id", "observed.state"]),
+            json!({"items":[{"id":"n","observed.state":"ready"}],"more":false})
+        );
+    }
+}

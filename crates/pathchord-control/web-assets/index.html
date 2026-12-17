@@ -3,51 +3,75 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>PathChord Console</title>
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">PathChord</div>
+    <div class="brand"><button id="menu" class="button secondary" aria-expanded="false" aria-controls="tabs" type="button">Menu</button> PathChord <span id="role"></span></div>
     <div class="status-strip" aria-label="Runtime status">
-      <span><i id="control-dot" class="dot neutral"></i>Control <strong id="control-state">Loading</strong></span>
-      <span><i id="runtime-dot" class="dot neutral"></i>Runtime <strong id="runtime-state">Loading</strong></span>
-      <span><i id="path-dot" class="dot neutral"></i>Data path <strong id="path-state">Loading</strong></span>
+      <span><i id="control-dot" class="dot neutral"></i>Control <strong id="control-state">—</strong></span>
+      <span><i id="runtime-dot" class="dot neutral"></i>Runtime <strong id="runtime-state">—</strong></span>
+      <span><i id="path-dot" class="dot neutral"></i>Remote paths <strong id="path-state">—</strong></span>
     </div>
     <div class="top-actions">
-      <input id="token" class="token-input" type="password" autocomplete="off" placeholder="Bearer token" aria-label="Bearer token">
+      <button id="language" class="button secondary" type="button">简体中文</button>
+      <button id="theme" class="button secondary" type="button"></button>
+      <button id="authenticate" class="button secondary" type="button">Access</button>
       <button id="refresh" class="button secondary" type="button">Refresh</button>
     </div>
   </header>
 
   <div class="workspace">
-    <nav class="tabs" aria-label="Console sections">
+    <nav class="tabs" id="tabs" aria-label="Console sections">
       <button class="tab active" data-view="overview" type="button">Overview</button>
-      <button class="tab" data-view="devices" type="button" hidden>Devices</button>
-      <button class="tab" data-view="rules" type="button">Rules</button>
-      <button class="tab" data-view="nodes" type="button">Nodes</button>
-      <button class="tab" data-view="sessions" type="button">Sessions</button>
-      <button class="tab" data-view="connections" type="button">Connections</button>
-      <button class="tab" data-view="listeners" type="button">Listeners</button>
-      <button class="tab" data-view="subscriptions" type="button">Subscriptions</button>
-      <button class="tab" data-view="proxy" type="button">System proxy</button>
+      <button class="tab" hidden data-view="devices" type="button">Devices</button>
+      <button class="tab" hidden data-view="rules" type="button">Rules</button>
+      <button class="tab" hidden data-view="nodes" type="button">Nodes</button>
+      <button class="tab" hidden data-view="sessions" type="button">Sessions</button>
+      <button class="tab" hidden data-view="paths" type="button">Paths</button>
+      <button class="tab" hidden data-view="connections" type="button">Connections</button>
+      <button class="tab" hidden data-view="listeners" type="button">Listeners</button>
+      <button class="tab" hidden data-view="subscriptions" type="button">Subscriptions</button>
+      <button class="tab" hidden data-view="proxy" type="button">System proxy</button>
     </nav>
 
     <main class="content">
+      <div class="health-bar">
+        <span id="discovery" role="status"></span>
+        <span id="stream-health" role="status"></span>
+      </div>
+      <div id="status-health" class="freshness"></div>
       <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
 
       <section id="view-overview" class="view active" aria-labelledby="overview-title">
         <div class="section-head">
           <div><h1 id="overview-title">Overview</h1><p id="snapshot-time">Waiting for runtime snapshot</p></div>
         </div>
+        <p id="readiness"></p>
         <div class="metrics" aria-label="Runtime counters">
-          <div class="metric"><span>Sessions</span><strong id="metric-sessions">0</strong></div>
-          <div class="metric"><span>Ready paths</span><strong id="metric-paths">0</strong></div>
-          <div class="metric"><span>Streams</span><strong id="metric-streams">0</strong></div>
-          <div class="metric"><span>Target connections</span><strong id="metric-targets">0</strong></div>
+          <div class="metric"><span>Sessions</span><strong id="metric-sessions">—</strong></div>
+          <div class="metric"><span>Available paths</span><strong id="metric-paths">—</strong></div>
+          <div class="metric"><span>Streams</span><strong id="metric-streams">—</strong></div>
+          <div class="metric"><span>Target connections</span><strong id="metric-targets">—</strong></div>
         </div>
-        <div class="section-block">
+        <div id="telemetry" class="section-block" hidden>
+          <div class="section-head"><h2>Capacity and admission</h2><div class="freshness" id="metrics-health"></div></div>
+          <div class="telemetry-grid">
+            <div>
+              <h3>Wire rate</h3><strong id="wire-rate">—</strong>
+              <canvas id="trend" width="780" height="140" role="img" aria-describedby="trend-summary"></canvas>
+              <p id="trend-summary"></p>
+            </div>
+            <dl class="details">
+              <dt>Effective capacity</dt><dd id="capacity">—</dd>
+              <dt>Admission</dt><dd id="admission">—</dd>
+              <dt>Observed</dt><dd id="observed">—</dd>
+            </dl>
+          </div>
+        </div>
+        <div class="section-block" id="recent" hidden>
           <h2>Recent events</h2>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Type</th><th>Resource</th><th>Generation</th></tr></thead><tbody id="events-body"></tbody></table></div>
         </div>
@@ -65,7 +89,7 @@
           <input type="search" id="device-search" placeholder="Find a device or label" aria-label="Search devices">
           <select id="device-filter" aria-label="Authorization state">
             <option value="">All authorizations</option>
-            <option>enabled</option><option>disabled</option><option>revoked</option>
+            <option value="enabled">enabled</option><option value="disabled">disabled</option><option value="revoked">revoked</option>
           </select>
         </div>
         <p id="device-result" role="status"></p>
@@ -129,10 +153,14 @@
       </section>
 
       <section id="view-sessions" class="view" aria-labelledby="sessions-title">
-        <div class="section-head"><div><h1 id="sessions-title">Sessions</h1><p>Ingress to Egress session inventory</p></div></div>
-        <div class="table-wrap"><table><thead><tr><th>Session</th><th>Egress</th><th>State</th><th>Ready paths</th><th>Generation</th></tr></thead><tbody id="sessions-body"></tbody></table></div>
+        <div class="section-head"><div><h1 id="sessions-title">Sessions</h1><p>Authenticated sessions</p></div></div>
+        <div class="table-wrap"><table><thead><tr><th>Session</th><th id="session-peer">Egress</th><th>State</th><th>Ready paths</th><th id="session-extra">Generation</th></tr></thead><tbody id="sessions-body"></tbody></table></div>
       </section>
 
+      <section id="view-paths" class="view" aria-labelledby="paths-title">
+        <div class="section-head"><div><h1 id="paths-title">Paths</h1><p>Transport quality by Session</p></div></div>
+        <div class="table-wrap"><table><thead><tr><th>Session</th><th>Path</th><th>State</th><th>RTT (ms)</th><th>Loss (ppm)</th><th>Rate (bit/s)</th></tr></thead><tbody id="paths-body"></tbody></table></div>
+      </section>
       <section id="view-connections" class="view" aria-labelledby="connections-title">
         <div class="section-head"><div><h1 id="connections-title">Connections</h1><p>Live local and target connection state</p></div></div>
         <div class="table-wrap"><table><thead><tr><th>Connection</th><th>Session / Stream</th><th>State</th><th>Target</th><th>Traffic</th></tr></thead><tbody id="connections-body"></tbody></table></div>
@@ -149,10 +177,11 @@
       </section>
 
       <section id="view-proxy" class="view" aria-labelledby="proxy-title">
-        <div class="section-head"><div><h1 id="proxy-title">System proxy</h1><p>Windows operating-system proxy state</p></div></div>
+        <div class="section-head"><div><h1 id="proxy-title">System proxy</h1><p>Operating system proxy settings</p></div></div>
         <div class="proxy-editor">
-          <dl class="details"><dt>State</dt><dd id="proxy-enabled">Unknown</dd><dt>Listener</dt><dd id="proxy-listener">None</dd><dt>Platform effect</dt><dd id="proxy-effect">Unknown</dd><dt>Restoration</dt><dd id="proxy-restoration">Unknown</dd></dl>
-          <form id="proxy-form" class="command-row">
+          <dl class="details"><dt>Owner scope</dt><dd id="proxy-owner">—</dd><dt>State</dt><dd id="proxy-enabled">Unknown</dd><dt>Listener</dt><dd id="proxy-listener">None</dd><dt>Platform effect</dt><dd id="proxy-effect">Unknown</dd><dt>Restoration</dt><dd id="proxy-restoration">Unknown</dd></dl>
+          <p id="proxy-hint"></p>
+          <form id="proxy-form" hidden class="command-row">
             <label for="proxy-listener-select">Listener</label>
             <select id="proxy-listener-select"></select>
             <button class="button primary" type="submit">Enable</button>
@@ -163,6 +192,15 @@
     </main>
   </div>
 
+  <dialog id="auth-dialog" aria-labelledby="auth-title">
+    <form id="auth-form" class="dialog-form">
+      <h2 id="auth-title">Console access</h2>
+      <label for="token">Bearer token</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false">
+      <p>Stored for this tab only. Submit an empty token to clear access.</p>
+      <div class="dialog-actions"><button class="button secondary" type="button" id="auth-cancel">Cancel</button><button class="button primary" type="submit">Apply</button></div>
+    </form>
+  </dialog>
   <dialog id="device-dialog" aria-labelledby="device-title">
     <form id="device-form" class="dialog-form">
       <div class="dialog-head"><h2 id="device-title">Add device</h2><button type="button" class="close">Close</button></div>
@@ -234,19 +272,19 @@
 
   <dialog id="node-dialog">
     <form id="node-form" method="dialog" class="dialog-form">
-      <div class="dialog-head"><h2>Edit node metadata</h2><button class="close" value="cancel" aria-label="Close" type="submit">Close</button></div>
+      <div class="dialog-head"><h2>Edit node metadata</h2><button class="close" value="cancel" formnovalidate aria-label="Close" type="submit">Close</button></div>
       <input id="node-id" type="hidden">
       <label for="node-label-set">Set labels</label><input id="node-label-set" placeholder="admin.region=jp, admin.owner=ops">
       <label for="node-label-remove">Remove labels</label><input id="node-label-remove" placeholder="admin.temporary">
       <label for="node-tag-add">Add tags</label><input id="node-tag-add" placeholder="preferred, gaming">
       <label for="node-tag-remove">Remove tags</label><input id="node-tag-remove" placeholder="draining">
-      <div class="dialog-actions"><button class="button secondary" value="cancel" type="submit">Cancel</button><button id="node-save" class="button primary" value="default" type="submit">Save</button></div>
+      <div class="dialog-actions"><button class="button secondary" value="cancel" formnovalidate type="submit">Cancel</button><button id="node-save" class="button primary" value="default" type="submit">Save</button></div>
     </form>
   </dialog>
 
   <dialog id="subscription-dialog">
     <form id="subscription-form" method="dialog" class="dialog-form">
-      <div class="dialog-head"><h2>New subscription</h2><button class="close" value="cancel" aria-label="Close" type="submit">Close</button></div>
+      <div class="dialog-head"><h2>New subscription</h2><button class="close" value="cancel" formnovalidate aria-label="Close" type="submit">Close</button></div>
       <label for="subscription-id">ID</label><input id="subscription-id" required>
       <label for="subscription-name">Display name</label><input id="subscription-name" required>
       <label for="subscription-type">Source type</label><select id="subscription-type"><option value="auto">Automatic</option><option value="uri">Share links / Base64</option><option value="sing_box">sing-box</option><option value="surge">Surge</option><option value="quantumult">Quantumult X</option><option value="loon">Loon</option><option value="clash">Clash</option><option value="sip008">SIP008</option><option value="static">Static</option></select>
@@ -260,7 +298,7 @@
       <label for="subscription-cache-path">Cache path</label><input id="subscription-cache-path" placeholder="provider-a.snapshot">
       <label for="subscription-cache-age">Cache max age (seconds)</label><input id="subscription-cache-age" type="number" min="60" max="2592000" value="86400">
       <label class="check"><input id="subscription-enabled" type="checkbox" checked> Enabled</label>
-      <div class="dialog-actions"><button class="button secondary" value="cancel" type="submit">Cancel</button><button class="button primary" value="default" type="submit">Create</button></div>
+      <div class="dialog-actions"><button class="button secondary" value="cancel" formnovalidate type="submit">Cancel</button><button class="button primary" value="default" type="submit">Create</button></div>
     </form>
   </dialog>
 

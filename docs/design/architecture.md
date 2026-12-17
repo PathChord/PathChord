@@ -332,6 +332,21 @@ invalidate stale work even if the final configuration has the same values.
 Cache receipts and admission are separate checks. Administrator preferences
 follow stable provider ownership. Only local policy may choose direct routing.
 
+### Client and service ownership
+
+An independent service belongs to its service manager. The desktop client
+attaches read-only over local control and manages its own Ingress through
+a dedicated child process and a private pipe. EOF requests graceful shutdown.
+The renderer can invoke only named operations and cannot choose arbitrary
+file paths or commands. Windows binds proxy recovery to the original account
+and verifies the interactive owner, session and effective settings.
+
+Android freezes profile, scope and rule revision before activation and
+rechecks them after system consent. Clients distinguish capture scope,
+listener readiness and Egress availability. Console reads are scoped to
+the authenticated role and grants, track freshness independently and clear
+prior data on principal changes.
+
 ### Device enrollment and identity rotation
 
 Public requests and connection cards use the same format in files and QR

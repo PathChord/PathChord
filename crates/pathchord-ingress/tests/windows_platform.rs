@@ -145,6 +145,24 @@ fn native_windows_proxy_preserves_types_absence_and_crash_recovery() {
         adapter.apply(&request(kind)).unwrap();
         assert!(journal.is_file());
         assert_applied(&environment, &internet, kind);
+        assert!(adapter.verifies(&request(kind)));
+        let applied = snapshot();
+        let original = std::fs::read(&journal).unwrap();
+        let mut foreign: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        foreign["owner_sid"] = serde_json::json!("S-1-0-0");
+        std::fs::write(&journal, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        let rejected = adapter.recover();
+        let unchanged = snapshot();
+        let retained = journal.is_file();
+        std::fs::write(&journal, original).unwrap();
+        assert!(matches!(
+            rejected,
+            Err(pathchord_ingress::PlatformProxyError::OwnerMismatch)
+        ));
+        assert_eq!(unchanged, applied);
+        assert!(retained);
+        internet.set_u32("ProxyEnable", 0).unwrap();
+        assert!(!adapter.verifies(&request(kind)));
         adapter.restore().unwrap();
         assert!(!journal.exists());
         assert_eq!(snapshot(), expected);

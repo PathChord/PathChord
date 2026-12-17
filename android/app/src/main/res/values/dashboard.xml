@@ -1,7 +1,6 @@
 <resources>
     <string name="built_in">Direct</string>
     <string name="start_hint">Ready to use the selected profile.</string>
-    <string name="live_hint">Routing traffic through the active profile.</string>
     <string name="no_network">Waiting for an available network.</string>
     <string name="apps_short">Apps</string>
     <string name="traffic">Traffic</string>

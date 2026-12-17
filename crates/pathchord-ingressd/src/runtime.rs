@@ -21,6 +21,9 @@ pub struct IngressArgs {
     /// Temporary local identity override for this invocation.
     #[arg(long)]
     pub identity: Option<PathBuf>,
+    /// Stop gracefully when the launching desktop client closes its private pipe.
+    #[arg(long)]
+    pub exit_on_stdin_close: bool,
 }
 
 pub async fn run_ingress_service(
@@ -46,7 +49,26 @@ pub async fn run_ingress_service(
                 None,
             )
         },
-        service_shutdown_signal(),
+        shutdown(args.exit_on_stdin_close),
     )
     .await
+}
+
+async fn shutdown(watch_parent: bool) -> std::io::Result<()> {
+    if !watch_parent {
+        return service_shutdown_signal().await;
+    }
+    // A detached thread avoids blocking the Tokio runtime on a still-open
+    // stdin when an OS shutdown signal wins the race.
+    let (notify, closed) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("desktop-owner".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+            let _ = notify.send(());
+        })?;
+    tokio::select! {
+        result = service_shutdown_signal() => result,
+        _ = closed => Ok(()),
+    }
 }

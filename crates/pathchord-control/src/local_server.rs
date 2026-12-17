@@ -302,7 +302,8 @@ where
 
     pub async fn serve_once(&self) -> Result<(), LocalServerError> {
         let connected = self.listener.accept().await.map_err(LocalServerError::Io)?;
-        serve_connection(connected, Arc::clone(&self.dispatcher)).await
+        let peer = pipe_peer(&connected);
+        serve_connection(connected, Arc::clone(&self.dispatcher), peer).await
     }
 
     pub async fn run(self) -> Result<(), LocalServerError> {
@@ -351,7 +352,8 @@ where
                 Ok(permit) => {
                     tasks.spawn(async move {
                         let _permit = permit;
-                        if let Err(error) = serve_connection(connected, dispatcher).await {
+                        let peer = pipe_peer(&connected);
+                        if let Err(error) = serve_connection(connected, dispatcher, peer).await {
                             diagnostic(error.diagnostic_code());
                         }
                     });
@@ -440,9 +442,44 @@ where
     }
 }
 
+// Only the transport can supply the Windows peer. Never copy this evidence
+// from the wire actor or serialize it into a response, receipt or audit log.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub struct LocalPipePeer {
+    pub process_id: u32,
+    pub session_id: u32,
+    pub accepted: std::time::SystemTime,
+}
+
+#[cfg(windows)]
+fn pipe_peer(
+    stream: &interprocess::os::windows::named_pipe::tokio::PipeStream<
+        pipe_mode::Bytes,
+        pipe_mode::Bytes,
+    >,
+) -> Option<LocalPipePeer> {
+    Some(LocalPipePeer {
+        accepted: std::time::SystemTime::now(),
+        process_id: stream.client_process_id().ok()?,
+        session_id: stream.client_session_id().ok()?,
+    })
+}
+
+#[cfg(windows)]
+tokio::task_local! {
+    static PIPE_PEER: Option<LocalPipePeer>;
+}
+
+#[cfg(windows)]
+pub fn local_pipe_peer() -> Option<LocalPipePeer> {
+    PIPE_PEER.try_with(|peer| *peer).ok().flatten()
+}
+
 async fn serve_connection<S, D>(
     mut stream: S,
     dispatcher: Arc<Mutex<D>>,
+    #[cfg(windows)] peer: Option<LocalPipePeer>,
 ) -> Result<(), LocalServerError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -459,6 +496,8 @@ where
         dispatcher,
         request,
         tokio::time::Instant::now() + CONTROL_DISPATCH_DEADLINE,
+        #[cfg(windows)]
+        peer,
     )
     .await?;
     timeout(
@@ -475,6 +514,7 @@ async fn dispatch_until<D: ManagementDispatcher>(
     dispatcher: Arc<Mutex<D>>,
     request: RequestEnvelope,
     deadline: tokio::time::Instant,
+    #[cfg(windows)] peer: Option<LocalPipePeer>,
 ) -> Result<ResponseEnvelope, LocalServerError> {
     let timed_out = || LocalProtocolError::Deadline("dispatcher_timeout");
     // Only the owner of the dispatcher may start a worker. Requests waiting for
@@ -487,13 +527,17 @@ async fn dispatch_until<D: ManagementDispatcher>(
     // A synchronous commit or a platform operation can occupy the current
     // poll. Keep the socket, its deadline and its permit independent of it.
     let worker = tokio::task::spawn_blocking(move || {
+        let dispatch =
+            dispatcher.dispatch_from(request, pathchord_core::management::ManagementSource::Local);
+        #[cfg(windows)]
+        let dispatch = PIPE_PEER.scope(peer, dispatch);
         runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = &mut cancelled => None,
                 () = tokio::time::sleep_until(deadline) => None,
                 result = pathchord_core::management::dispatch_with_deadline(deadline.into_std(),
-                    dispatcher.dispatch_from(request, pathchord_core::management::ManagementSource::Local)
+                    dispatch
                 ) => Some(result),
             }
         })

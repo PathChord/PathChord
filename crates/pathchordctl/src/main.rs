@@ -21,7 +21,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use getrandom::fill;
 use pathchord_control::{
     Actor, ErrorCode, GenerationExpectation, LocalProtocolError, RequestEnvelope, ResponseEnvelope,
-    read_object, write_object,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -1204,43 +1203,16 @@ async fn call_endpoint(
     request: RequestEnvelope,
     role: Option<Role>,
 ) -> Result<ResponseEnvelope, CliError> {
-    let id = request.request_id.clone();
-    let response = tokio::time::timeout(Duration::from_secs(5), exchange(socket, request))
-        .await
-        .unwrap_or(Err(CliError::Timeout))
-        .map_err(|e| {
+    #[cfg(any(unix, windows))]
+    {
+        pathchord_control::client::call_endpoint(socket,request).await.map_err(|e| {
             CliError::Config(format!(
                 "{}: {e}. Check service state, endpoint permissions and pathchordctl config paths{}",
                 socket.display(), role.map_or_else(String::new, |r|format!(" --role {}", r.name()))
             ))
-        })?;
-    if response.request_id != id || response.api_version != pathchord_control::LOCAL_API_VERSION {
-        return Err(CliError::InvalidResponse);
+        })
     }
-    Ok(response)
-}
-
-#[cfg(unix)]
-async fn exchange(socket: &Path, request: RequestEnvelope) -> Result<ResponseEnvelope, CliError> {
-    let mut stream = tokio::net::UnixStream::connect(socket)
-        .await
-        .map_err(LocalProtocolError::from)?;
-    write_object(&mut stream, &request).await?;
-    Ok(read_object(&mut stream).await?)
-}
-
-#[cfg(windows)]
-async fn exchange(socket: &Path, request: RequestEnvelope) -> Result<ResponseEnvelope, CliError> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    let mut pipe = ClientOptions::new()
-        .open(socket)
-        .map_err(LocalProtocolError::from)?;
-    write_object(&mut pipe, &request).await?;
-    Ok(read_object(&mut pipe).await?)
-}
-
-#[cfg(not(any(unix, windows)))]
-async fn exchange(_socket: &Path, _request: RequestEnvelope) -> Result<ResponseEnvelope, CliError> {
+    #[cfg(not(any(unix, windows)))]
     Err(CliError::UnsupportedTransport {
         platform: std::env::consts::OS,
     })
@@ -1249,6 +1221,8 @@ async fn exchange(_socket: &Path, _request: RequestEnvelope) -> Result<ResponseE
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use pathchord_control::{read_object, write_object};
 
     #[cfg(unix)]
     #[tokio::test]

@@ -30,3 +30,10 @@ config.local.*
 .idea/
 .DS_Store
 Thumbs.db
+
+# Optional desktop client
+/desktop/dist/
+/desktop/node_modules/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
+/desktop/src-tauri/binaries/

@@ -92,6 +92,27 @@ pub(super) fn human(value: &Value, detailed: bool) -> String {
                 let _ = writeln!(out, "{label}: {}", display_value(Some(v)));
             }
         }
+        if !egress && value.get("ingress").is_some() {
+            let health = pathchord_control::client::IngressHealth::read(value);
+            let label = |v| match v {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown",
+            };
+            let ready = match health.active {
+                Some(true) => health.ready,
+                other => other,
+            };
+            let _ = writeln!(out, "Listeners ready: {}", label(ready));
+            let _ = writeln!(out, "Live Egress Path: {}", label(health.connected()));
+            if health.connected().is_none() || ready.is_none() {
+                out.push_str("Observation unavailable or stale. Run pathchordctl describe status for details.\n");
+            } else if ready == Some(false) {
+                out.push_str("Inspect local listeners with pathchordctl get listeners.\n");
+            } else if health.connected() == Some(false) {
+                out.push_str("Direct and Transit Proxy routes can operate without an Egress. For Egress check pathchordctl diagnostics.\n");
+            }
+        }
         if !detailed {
             return out;
         }

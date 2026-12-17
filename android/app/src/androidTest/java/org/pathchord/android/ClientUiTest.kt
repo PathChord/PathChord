@@ -72,7 +72,9 @@ class ClientUiTest {
         // Never modify existing user rules if this runs outside the clean CI emulator.
         assumeTrue(store.routes(profile).isEmpty() && model.rules.isEmpty())
         fun click(tag: String) {
-            ui.onNodeWithTag("routes-list").performScrollToNode(hasTestTag(tag))
+            val detail = ui.onAllNodes(hasTestTag("routes-list-detail")).fetchSemanticsNodes().isNotEmpty()
+            ui.onNodeWithTag(if (tag != "route-add" && detail) "routes-list-detail" else "routes-list")
+                .performScrollToNode(hasTestTag(tag))
             ui.onNodeWithTag(tag).performScrollTo().performClick()
         }
         fun editor(tag: String) {
@@ -121,6 +123,88 @@ class ClientUiTest {
         }
     }
 
+    @Test fun applyingAppScopeReviewsTheImportedProfileAndCancelKeepsRunningVpn() {
+        val app = ui.activity.applicationContext
+        assumeTrue(android.net.VpnService.prepare(app) == null)
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[ClientModel::class.java] }
+        val initial = ProfileSelection(ProfileStore.DEFAULT_ID)
+        val file = java.io.File.createTempFile("candidate", ".yaml", app.cacheDir)
+        try {
+            file.writeBytes(ProfileStore(app).read(initial.id))
+            ui.waitUntil(10_000) { model.routesReady && !model.busy }
+            IngressVpnService.start(app, initial)
+            ui.waitUntil(30_000) { model.active == initial && NativeBridge.running() }
+            ui.runOnIdle { model.importProfile(android.net.Uri.fromFile(file)) }
+            ui.waitUntil(10_000) {
+                model.candidate?.id != initial.id && model.routesReady && !model.busy
+            }
+            val imported = checkNotNull(model.candidate)
+            ui.onNodeWithTag("SETTINGS").performClick()
+            ui.onNodeWithTag("APPS").performScrollTo().performClick()
+            ui.waitUntil(10_000) {
+                !model.busy && ui.onAllNodes(hasTestTag("DENY")).fetchSemanticsNodes().isNotEmpty()
+            }
+            ui.onNodeWithTag("DENY").performScrollTo().performClick()
+            ui.onNodeWithTag("activate").performScrollTo().performClick()
+            ui.waitUntil(10_000) { model.review != null }
+            val review = checkNotNull(model.review)
+            assertEquals(initial, review.previous?.selection)
+            assertEquals(imported.id, review.selection.id)
+            assertEquals(CaptureMode.DENY, review.selection.mode)
+            ui.onNodeWithTag("cancel-activation").performClick()
+            ui.runOnIdle {
+                assertEquals(initial, IngressVpnService.activeSelection)
+                assertEquals(imported.id, model.candidate?.id)
+                assertTrue(NativeBridge.running())
+            }
+        } finally {
+            file.delete()
+            IngressVpnService.stop(app)
+            ui.waitUntil(30_000) { IngressVpnService.owner == null }
+        }
+    }
+
+    @Test fun changedSelectionDuringConsentReopensReviewAndCanBeCancelled() {
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[ClientModel::class.java] }
+        ui.waitUntil(10_000) { model.routesReady && !model.busy }
+        val profile = checkNotNull(model.candidate)
+        val original = ActivationPlan(null, profile, ProfileStore(ui.activity).routeSettings(profile.id))
+        val changed = profile.copy(mode = CaptureMode.ALLOW, packages = setOf("com.example.pending"))
+        var launched = false
+        ui.runOnIdle {
+            model.candidate = changed
+            model.recheck(original) { launched = true }
+        }
+        ui.waitUntil(10_000) { model.review != null }
+        assertEquals(changed, model.review?.selection)
+        ui.onNodeWithTag("cancel-activation").performClick()
+        ui.runOnIdle {
+            assertEquals(changed, model.candidate)
+            assertFalse(launched)
+            assertFalse(NativeBridge.running())
+        }
+    }
+
+    @Test fun unfinishedRuleSurvivesRecreationAndRequiresDiscard() {
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[ClientModel::class.java] }
+        ui.onNodeWithTag("ROUTES").performClick()
+        ui.waitUntil(10_000) { model.routesReady && !model.busy }
+        val before = model.rules
+        ui.onNodeWithTag("routes-list").performScrollToNode(hasTestTag("route-add"))
+        ui.onNodeWithTag("route-add").performClick()
+        ui.onNodeWithTag("route-editor").performScrollToNode(hasTestTag("route-ports"))
+        ui.onNodeWithTag("route-ports").performTextInput("443,")
+        ui.activityRule.scenario.recreate()
+        ui.onNodeWithTag("route-cancel").performClick()
+        ui.onNodeWithTag("keep-rule").performClick()
+        ui.onNodeWithTag("route-editor").performScrollToNode(hasTestTag("route-ports"))
+        ui.onNodeWithText("443,").assertIsDisplayed()
+        ui.onNodeWithTag("route-cancel").performClick()
+        ui.onNodeWithTag("discard-rule").performClick()
+        ui.onNodeWithTag("route-editor").assertDoesNotExist()
+        assertEquals(before, model.rules)
+    }
+
     @Test fun optionalModeRequiresExplicitConsentAndDoesNotPersistTheDraft() {
         val store = NetworkStore(ui.activity.noBackupFilesDir)
         val original = store.read().policy
@@ -130,7 +214,9 @@ class ClientUiTest {
             ui.onAllNodes(hasTestTag("data-screen")).fetchSemanticsNodes().isNotEmpty()
         }
         fun reveal(tag: String) {
-            ui.onNodeWithTag("data-screen").performScrollToNode(hasTestTag(tag))
+            val detail = ui.onAllNodes(hasTestTag("data-screen-detail")).fetchSemanticsNodes().isNotEmpty()
+            ui.onNodeWithTag(if (tag == "save-network" && detail) "data-screen-detail" else "data-screen")
+                .performScrollToNode(hasTestTag(tag))
         }
         reveal("mode-${choice.wire}")
         ui.onNodeWithTag("mode-${choice.wire}").performClick()
@@ -146,10 +232,12 @@ class ClientUiTest {
 
     @Test fun configurationDraftSurvivesRotationWithoutActivatingCapture() {
         ui.onNodeWithTag("OVERVIEW").assertIsDisplayed()
+        ui.onNodeWithTag("SETTINGS").performClick()
         ui.onNodeWithTag("PROFILES").performClick()
         ui.onNodeWithTag("import").assertIsDisplayed()
         ui.onNodeWithTag("NODES").performClick()
         ui.onNodeWithText(ui.activity.getString(R.string.start_to_manage)).assertIsDisplayed()
+        ui.onNodeWithTag("SETTINGS").performClick()
         ui.onNodeWithTag("APPS").performClick()
         ui.waitUntil(10_000) {
             ui.onAllNodes(androidx.compose.ui.test.hasTestTag("ALLOW")).fetchSemanticsNodes().isNotEmpty()

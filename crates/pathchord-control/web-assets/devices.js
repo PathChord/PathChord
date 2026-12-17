@@ -4,13 +4,6 @@ let devices = null;
 let review = null;
 let card = null;
 
-function showGatewayRole(egress) {
-  document.querySelectorAll(".tab").forEach((tab) => {
-    tab.hidden = tab.dataset.view !== "overview" && (egress ? tab.dataset.view !== "devices" : tab.dataset.view === "devices");
-    if (tab.hidden && tab.classList.contains("active")) document.querySelector('[data-view="overview"]').click();
-  });
-}
-
 function resetDevices() {
   devices = review = card = null;
   $("device-dialog").close();
@@ -23,16 +16,8 @@ function resetDevices() {
 }
 
 async function refreshDevices(status, sequence) {
-  const runtime = status.runtime || {};
-  renderStatus({
-    control_plane: {state: "running"},
-    runtime_snapshot: {state: runtime.running ? "running" : "unknown"},
-    data_path_summary: runtime.active_paths > 0 ? "active" : "idle",
-    sessions: runtime.active_sessions, ready_paths: runtime.active_paths,
-    streams: runtime.active_streams, target_connections: runtime.active_target_connections,
-  });
   const generation = status.authorization_generation;
-  $("snapshot-time").textContent = "Egress " + status.egress_id + " · Authorization generation " + generation;
+  const seen = new Set();
   const items = [];
   let token;
   do {
@@ -41,13 +26,16 @@ async function refreshDevices(status, sequence) {
     if (page.observed_generation?.value !== generation) throw new Error("Authorizations changed. Refresh to review.");
     items.push(...page.result.items);
     token = page.result.next_page_token;
+    if (token && (seen.size >= 63 || seen.has(token))) throw new Error(t("Incomplete inventory"));
+    seen.add(token);
   } while (token);
+  $("device-list").inert = $("invite-list").inert = false;
   devices = {id: status.egress_id, permissions: status.device_permissions || {}, generation, items};
   $("device-add").disabled = !devices.permissions.write;
   $("card-open").disabled = !status.egress_public_key;
-  $("device-summary").textContent = devices.id + " · " + items.length + " registered";
+  $("device-summary").textContent = devices.id + " · " + items.length + (chinese ? " 台已登记设备" : " registered");
   renderDevices();
-  const enabled = Boolean(status.pairing_exchange_url);
+  const enabled = canRead("invitations") && Boolean(status.pairing_exchange_url);
   $("invite-panel").hidden = !enabled;
   if (enabled) {
     try {
@@ -59,6 +47,7 @@ async function refreshDevices(status, sequence) {
       if (sequence === state.sequence) $("invite-list").textContent = error.message;
     }
   }
+  return status;
 }
 
 function renderInvitations(items, snapshot) {
@@ -102,12 +91,12 @@ function renderInvitations(items, snapshot) {
       row.append(button);
     }
   }
-  if (!items.length) list.append(deviceElement("p", "No invitations."));
+  if (!items.length) list.append(deviceElement("p", t("No invitations.")));
 }
 
 function deviceElement(tag, value) {
   const element = document.createElement(tag);
-  element.textContent = value;
+  element.textContent = tag === "button" ? t(value) : value;
   return element;
 }
 
@@ -126,15 +115,15 @@ function renderDevices() {
     name.append(deviceElement("strong", item.ingress_id), deviceElement("p", labels));
     const online = item.active_session_count == null ? "Unknown" : item.active_session_count ? "Online" : "Offline";
     const activity = document.createElement("div");
-    activity.append(deviceElement("strong", online + " · " + item.state),
-      deviceElement("p", text(item.active_path_count) + " Paths" + (item.staged_public_key ? " · Rotation pending" : "")));
+    activity.append(deviceElement("strong", t(online) + " · " + t(item.state)),
+      deviceElement("p", text(item.active_path_count) + " " + t("Paths") + (item.staged_public_key ? " · Rotation pending" : "")));
     const open = deviceElement("button", "Details");
     open.className = "button secondary";
     open.onclick = () => openDevice(item);
     row.append(name, activity, open);
     list.append(row);
   }
-  if (!list.childElementCount) list.append(deviceElement("p", "No matching devices."));
+  if (!list.childElementCount) list.append(deviceElement("p", t("No matching devices.")));
 }
 
 function openDevice(item = null, staging = false) {
@@ -143,7 +132,7 @@ function openDevice(item = null, staging = false) {
   const form = $("device-form");
   form.reset();
   review = {item, staging, generation: devices.generation, id: devices.id};
-  $("device-title").textContent = staging ? "Stage replacement" : item ? "Device details" : "Add device";
+  $("device-title").textContent = t(staging ? "Stage replacement" : item ? "Device details" : "Add device");
   $("device-owner").textContent = "Egress " + devices.id + " · Authorization generation " + review.generation;
   $("device-import").hidden = !editing;
   $("device-id").readOnly = Boolean(item);
@@ -157,7 +146,7 @@ function openDevice(item = null, staging = false) {
   info.replaceChildren();
   actions.replaceChildren();
   function field(label, value) {
-    info.append(deviceElement("dt", label), deviceElement("dd", value));
+    info.append(deviceElement("dt", t(label)), deviceElement("dd", value));
   }
   function key(label, pin, evidence) {
     field(label, pin);
@@ -179,15 +168,15 @@ function openDevice(item = null, staging = false) {
   if (editing) action(staging ? "Stage key" : "Enroll", null, "primary");
   else if (devices.permissions.write) {
     if (item.state === "revoked") {
-      if (item.active_session_count === 0 && item.active_path_count === 0) action("Delete", "delete", "danger");
-      else field("Cleanup", "Waiting for confirmed cleanup before deletion.");
+      if (item.cleanup_complete !== false && item.active_session_count === 0 && item.active_path_count === 0) action("Delete", "delete", "danger");
+      else field("Cleanup", t("Waiting for confirmed cleanup before deletion."));
     } else {
       if (devices.permissions.rotation) {
         if (item.staged_public_key) {
           action("Cancel rotation", "cancel-key");
           action("Promote", "promote-key");
         } else action("Stage key", "stage");
-      } else field("Rotation", "Requires bearer-authenticated Web Gateway.");
+      } else field("Rotation", t("Requires bearer-authenticated Web Gateway."));
       if (item.state === "enabled") action("Disable", "disable");
       else action("Enable", "enable");
       action("Revoke", "revoke", "danger");
@@ -215,7 +204,7 @@ async function changeDevice(op) {
     body.egress_id = id;
     if (!item) body.ingress_id = ingress;
   } else {
-    if (!confirm(ingress + " on " + id + "\n" + impacts[op])) return;
+    if (!confirm(ingress + " on " + id + "\n" + t(impacts[op]))) return;
     if (op === "promote-key" || op === "cancel-key") body.staged_public_key = item.staged_public_key;
     if (op === "promote-key" && !(item.staged_activity?.freshness === "fresh" && item.staged_activity.active_session_count > 0)) {
       if (!confirm("No active Session confirmed for " + item.staged_public_key + ". The device may lose access. Promote offline?")) return;
@@ -232,7 +221,7 @@ async function changeDevice(op) {
     if (current !== review) return;
     $("device-dialog").close();
     const cleanup = result.cleanup;
-    $("device-result").textContent = ingress + " · " + op + " completed" +
+    $("device-result").textContent = ingress + " · " + op + (result.cleanup_complete === false ? " · " + t("Cleanup pending") : " · " + t("Completed")) +
       (cleanup ? " · Closed " + Object.entries(cleanup).map(([k,v]) => v + " " + k.replaceAll("_", " ")).join(", ") : "");
     refreshAll(true);
   } catch (error) {

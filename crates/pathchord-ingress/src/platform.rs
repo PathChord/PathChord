@@ -129,6 +129,10 @@ impl PlatformProxyEffect {
 pub enum PlatformProxyError {
     #[error("system proxy is unsupported on this platform")]
     Unsupported,
+    #[error("unverified proxy owner")]
+    OwnerMismatch,
+    #[error("effective proxy settings differ from the requested listener")]
+    EffectMismatch,
     #[error("system proxy endpoint must use a loopback address")]
     NonLoopbackEndpoint,
     #[error("system proxy journal is unavailable: {0}")]
@@ -141,8 +145,25 @@ pub enum PlatformProxyError {
     Injected(String),
 }
 
+/// Relationship to the authenticated caller. Never contains an account name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyOwnerScope {
+    InteractiveUser,
+    Service,
+    Mismatch,
+    Unknown,
+    Unsupported,
+}
+
 /// Applies and exactly restores one platform proxy transaction.
 pub trait PlatformProxyAdapter: std::fmt::Debug + Send + Sync {
+    fn owner_scope(&self) -> ProxyOwnerScope {
+        ProxyOwnerScope::Unknown
+    }
+    fn verifies(&self, _request: &PlatformProxyRequest) -> bool {
+        false
+    }
     fn recover(&self) -> Result<PlatformProxyEffect, PlatformProxyError>;
 
     fn apply(
@@ -156,6 +177,7 @@ pub trait PlatformProxyAdapter: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Default)]
 struct FakePlatformProxyState {
     applied: Option<PlatformProxyRequest>,
+    owner: Option<ProxyOwnerScope>,
     fail_next: Option<String>,
 }
 
@@ -171,6 +193,12 @@ impl FakePlatformProxyAdapter {
         Self::default()
     }
 
+    pub fn set_owner_scope(&self, scope: ProxyOwnerScope) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .owner = Some(scope);
+    }
     pub fn fail_next(&self, message: impl Into<String>) {
         self.state
             .lock()
@@ -196,6 +224,15 @@ impl FakePlatformProxyAdapter {
 }
 
 impl PlatformProxyAdapter for FakePlatformProxyAdapter {
+    fn owner_scope(&self) -> ProxyOwnerScope {
+        self.state.lock().map_or(ProxyOwnerScope::Unknown, |state| {
+            state.owner.unwrap_or(ProxyOwnerScope::InteractiveUser)
+        })
+    }
+    fn verifies(&self, request: &PlatformProxyRequest) -> bool {
+        self.applied().as_ref() == Some(request)
+    }
+
     fn recover(&self) -> Result<PlatformProxyEffect, PlatformProxyError> {
         let mut state = self
             .state
@@ -276,6 +313,7 @@ struct SavedRegistryValue {
 #[cfg(windows)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RegistryJournal {
+    owner_sid: String,
     environment: Vec<(String, Option<SavedRegistryValue>)>,
     internet_settings: Vec<(String, Option<SavedRegistryValue>)>,
 }
@@ -285,7 +323,9 @@ struct RegistryJournal {
 #[derive(Debug)]
 pub struct WindowsSystemProxyAdapter {
     journal_path: PathBuf,
-    operation_lock: Mutex<()>,
+    // A missing journal is only harmless before the first successful apply.
+    recovery_pending: Mutex<bool>,
+    owner: Option<WindowsOwner>,
 }
 
 #[cfg(windows)]
@@ -294,7 +334,8 @@ impl WindowsSystemProxyAdapter {
     pub fn new(journal_path: impl Into<PathBuf>) -> Self {
         Self {
             journal_path: journal_path.into(),
-            operation_lock: Mutex::new(()),
+            recovery_pending: Mutex::new(false),
+            owner: WindowsOwner::current(),
         }
     }
 
@@ -315,6 +356,12 @@ impl WindowsSystemProxyAdapter {
             .create(INTERNET_SETTINGS_KEY)
             .map_err(registry_error)?;
         Ok(RegistryJournal {
+            owner_sid: self
+                .owner
+                .as_ref()
+                .ok_or(PlatformProxyError::OwnerMismatch)?
+                .sid
+                .clone(),
             environment: ENVIRONMENT_VALUES
                 .into_iter()
                 .map(|name| Ok((name.to_owned(), read_registry_value(&environment, name)?)))
@@ -333,20 +380,12 @@ impl WindowsSystemProxyAdapter {
         let internet = windows_registry::CURRENT_USER
             .create(INTERNET_SETTINGS_KEY)
             .map_err(registry_error)?;
-        let authority = socket_authority(request.endpoint);
-        let proxy_url = match request.kind {
-            PlatformProxyKind::Http => format!("http://{authority}"),
-            PlatformProxyKind::Socks5 => format!("socks5://{authority}"),
-        };
+        let (proxy_url, proxy_server) = registry_settings(request);
         for name in ENVIRONMENT_VALUES {
             environment
                 .set_string(name, &proxy_url)
                 .map_err(registry_error)?;
         }
-        let proxy_server = match request.kind {
-            PlatformProxyKind::Http => format!("http={authority};https={authority}"),
-            PlatformProxyKind::Socks5 => format!("socks={authority}"),
-        };
         internet.set_u32("ProxyEnable", 1).map_err(registry_error)?;
         internet
             .set_string("ProxyServer", &proxy_server)
@@ -355,17 +394,86 @@ impl WindowsSystemProxyAdapter {
             .set_string("ProxyOverride", "<local>")
             .map_err(registry_error)?;
         refresh_windows_proxy()?;
+        if !self.effective(request)? {
+            return Err(PlatformProxyError::EffectMismatch);
+        }
         Ok(())
     }
 
-    fn restore_journal(&self) -> Result<PlatformProxyEffect, PlatformProxyError> {
-        if !self.journal_path.exists() {
-            return Ok(PlatformProxyEffect::not_required());
+    fn effective(&self, request: &PlatformProxyRequest) -> Result<bool, PlatformProxyError> {
+        let environment = windows_registry::CURRENT_USER
+            .open(ENVIRONMENT_KEY)
+            .map_err(registry_error)?;
+        let internet = windows_registry::CURRENT_USER
+            .open(INTERNET_SETTINGS_KEY)
+            .map_err(registry_error)?;
+        let (url, server) = registry_settings(request);
+        for name in ENVIRONMENT_VALUES {
+            if environment.get_string(name).map_err(registry_error)? != url {
+                return Ok(false);
+            }
+        }
+        Ok(
+            internet.get_u32("ProxyEnable").map_err(registry_error)? == 1
+                && internet.get_string("ProxyServer").map_err(registry_error)? == server
+                && internet
+                    .get_string("ProxyOverride")
+                    .map_err(registry_error)?
+                    == "<local>",
+        )
+    }
+
+    fn read_journal(&self) -> Result<Option<RegistryJournal>, PlatformProxyError> {
+        if !self
+            .journal_path
+            .try_exists()
+            .map_err(|e| PlatformProxyError::Journal(e.to_string()))?
+        {
+            return Ok(None);
         }
         let encoded = std::fs::read(&self.journal_path)
             .map_err(|error| PlatformProxyError::Journal(error.to_string()))?;
         let journal: RegistryJournal = serde_json::from_slice(&encoded)
             .map_err(|error| PlatformProxyError::Journal(error.to_string()))?;
+        if self
+            .owner
+            .as_ref()
+            .is_none_or(|owner| owner.sid != journal.owner_sid)
+        {
+            return Err(PlatformProxyError::OwnerMismatch);
+        }
+        if !journal
+            .environment
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .eq(ENVIRONMENT_VALUES)
+            || !journal
+                .internet_settings
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .eq(INTERNET_VALUES)
+        {
+            return Err(PlatformProxyError::Journal(
+                "invalid registry inventory".into(),
+            ));
+        }
+        Ok(Some(journal))
+    }
+
+    fn restore_journal(
+        &self,
+        pending: &mut bool,
+    ) -> Result<PlatformProxyEffect, PlatformProxyError> {
+        let Some(journal) = self.read_journal()? else {
+            return if *pending {
+                Err(PlatformProxyError::Journal(
+                    "pending journal is missing".into(),
+                ))
+            } else {
+                Ok(PlatformProxyEffect::not_required())
+            };
+        };
+        *pending = true;
         let environment = windows_registry::CURRENT_USER
             .create(ENVIRONMENT_KEY)
             .map_err(registry_error)?;
@@ -382,8 +490,12 @@ impl WindowsSystemProxyAdapter {
         refresh_windows_proxy()?;
         restore_values(&environment, &journal.environment)?;
         restore_values(&internet, &journal.internet_settings)?;
+        if self.capture()? != journal {
+            return Err(PlatformProxyError::EffectMismatch);
+        }
         std::fs::remove_file(&self.journal_path)
             .map_err(|error| PlatformProxyError::Journal(error.to_string()))?;
+        *pending = false;
         Ok(PlatformProxyEffect::restored())
     }
 }
@@ -398,20 +510,34 @@ impl Default for WindowsSystemProxyAdapter {
 #[cfg(windows)]
 impl Drop for WindowsSystemProxyAdapter {
     fn drop(&mut self) {
-        if let Ok(_guard) = self.operation_lock.lock() {
-            let _ = self.restore_journal();
+        if let Ok(mut pending) = self.recovery_pending.lock() {
+            let _ = self.restore_journal(&mut pending);
         }
     }
 }
 
 #[cfg(windows)]
 impl PlatformProxyAdapter for WindowsSystemProxyAdapter {
+    fn owner_scope(&self) -> ProxyOwnerScope {
+        match &self.owner {
+            None => ProxyOwnerScope::Unknown,
+            Some(owner) if !owner.interactive => ProxyOwnerScope::Service,
+            Some(owner) => owner.pipe_scope(),
+        }
+    }
+    fn verifies(&self, request: &PlatformProxyRequest) -> bool {
+        let Ok(_guard) = self.recovery_pending.lock() else {
+            return false;
+        };
+        matches!(self.read_journal(), Ok(Some(_))) && self.effective(request).unwrap_or(false)
+    }
+
     fn recover(&self) -> Result<PlatformProxyEffect, PlatformProxyError> {
-        let _guard = self
-            .operation_lock
+        let mut pending = self
+            .recovery_pending
             .lock()
             .map_err(|_| PlatformProxyError::Journal("operation lock poisoned".to_owned()))?;
-        self.restore_journal()
+        self.restore_journal(&mut pending)
     }
 
     fn apply(
@@ -421,15 +547,19 @@ impl PlatformProxyAdapter for WindowsSystemProxyAdapter {
         if !request.endpoint.ip().is_loopback() {
             return Err(PlatformProxyError::NonLoopbackEndpoint);
         }
-        let _guard = self
-            .operation_lock
+        let mut pending = self
+            .recovery_pending
             .lock()
             .map_err(|_| PlatformProxyError::Journal("operation lock poisoned".to_owned()))?;
-        self.restore_journal()?;
+        if self.owner.as_ref().is_none_or(|owner| !owner.interactive) {
+            return Err(PlatformProxyError::OwnerMismatch);
+        }
+        self.restore_journal(&mut pending)?;
         let journal = self.capture()?;
         atomic_write_json(&self.journal_path, &journal)?;
+        *pending = true;
         if let Err(error) = self.apply_registry(request) {
-            let _ = self.restore_journal();
+            let _ = self.restore_journal(&mut pending);
             return Err(error);
         }
         Ok(PlatformProxyEffect::applied())
@@ -515,6 +645,116 @@ fn socket_authority(endpoint: SocketAddr) -> String {
 }
 
 #[cfg(windows)]
+fn powershell() -> Option<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    let root = windows_registry::LOCAL_MACHINE
+        .open(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .ok()?
+        .get_string("SystemRoot")
+        .ok()?;
+    let mut command = std::process::Command::new(
+        PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    );
+    command.creation_flags(0x08000000);
+    Some(command)
+}
+
+#[cfg(windows)]
+struct WindowsOwner {
+    sid: String,
+    interactive: bool,
+    session: u32,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for WindowsOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowsOwner")
+            .field("interactive", &self.interactive)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(windows)]
+impl WindowsOwner {
+    fn query(script: &str) -> Option<String> {
+        let output = powershell()?
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+    }
+    fn current() -> Option<Self> {
+        let value = Self::query(
+            r#"
+$ErrorActionPreference='Stop'
+$me=[Security.Principal.WindowsIdentity]::GetCurrent()
+$s=[Diagnostics.Process]::GetCurrentProcess().SessionId
+$desktop=($s -gt 0 -and $me.Groups.Value -contains 'S-1-5-4' -and [Environment]::UserInteractive)
+Write-Output "$($me.User.Value) $s $desktop"
+"#,
+        )?;
+        let mut fields = value.split_whitespace();
+        let sid = fields.next()?.to_owned();
+        if !sid.starts_with("S-1-") {
+            return None;
+        }
+        Some(Self {
+            sid,
+            session: fields.next()?.parse().ok()?,
+            interactive: fields.next()? == "True",
+        })
+    }
+    fn pipe_scope(&self) -> ProxyOwnerScope {
+        let Some(peer) = pathchord_control::local_pipe_peer() else {
+            return ProxyOwnerScope::Unknown;
+        };
+        if peer.session_id != self.session {
+            return ProxyOwnerScope::Mismatch;
+        }
+        let Ok(elapsed) = peer.accepted.duration_since(std::time::UNIX_EPOCH) else {
+            return ProxyOwnerScope::Unknown;
+        };
+        // Only kernel-provided numbers enter the script. Reject PID reuse since accept.
+        let script = format!(
+            r#"
+$ErrorActionPreference='Stop'
+$p=Get-CimInstance Win32_Process -Filter 'ProcessId={}' -OperationTimeoutSec 3
+if ($p.SessionId -ne {} -or ([DateTimeOffset]$p.CreationDate).ToUnixTimeMilliseconds() -gt {}) {{exit 1}}
+$owner=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid -OperationTimeoutSec 3
+if ($owner.ReturnValue -ne 0) {{exit 1}}
+Write-Output $owner.Sid
+"#,
+            peer.process_id,
+            peer.session_id,
+            elapsed.as_millis()
+        );
+        match Self::query(&script) {
+            Some(sid) if sid == self.sid => ProxyOwnerScope::InteractiveUser,
+            Some(_) => ProxyOwnerScope::Mismatch,
+            None => ProxyOwnerScope::Unknown,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn registry_settings(request: &PlatformProxyRequest) -> (String, String) {
+    let authority = socket_authority(request.endpoint);
+    let proxy_url = match request.kind {
+        PlatformProxyKind::Http => format!("http://{authority}"),
+        PlatformProxyKind::Socks5 => format!("socks5://{authority}"),
+    };
+    let proxy_server = match request.kind {
+        PlatformProxyKind::Http => format!("http={authority};https={authority}"),
+        PlatformProxyKind::Socks5 => format!("socks={authority}"),
+    };
+    (proxy_url, proxy_server)
+}
+
+#[cfg(windows)]
 fn refresh_windows_proxy() -> Result<(), PlatformProxyError> {
     const SCRIPT: &str = r#"
 Add-Type -Namespace PathChord -Name WinInet -MemberDefinition '
@@ -525,7 +765,8 @@ $changed = [PathChord.WinInet]::InternetSetOption([System.IntPtr]::Zero, 39, [Sy
 $refresh = [PathChord.WinInet]::InternetSetOption([System.IntPtr]::Zero, 37, [System.IntPtr]::Zero, 0);
 if (-not ($changed -and $refresh)) { exit 1 }
 "#;
-    let output = std::process::Command::new("powershell.exe")
+    let output = powershell()
+        .ok_or(PlatformProxyError::OwnerMismatch)?
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .output()
         .map_err(|error| PlatformProxyError::Refresh(error.to_string()))?;

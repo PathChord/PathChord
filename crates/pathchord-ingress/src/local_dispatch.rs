@@ -1699,7 +1699,24 @@ impl LocalControlDispatcher {
         if let Err(response) = self.require_capability(&request, "status:read") {
             return *response;
         }
-        self.success(request.request_id, self.system_proxy_value())
+        let mut result = self.system_proxy_value();
+        if self.platform == SystemProxyPlatform::Windows {
+            let scope = self.service.proxy_owner();
+            result["owner_scope"] = json!(scope);
+            result["activation_available"] = json!(
+                scope == crate::ProxyOwnerScope::InteractiveUser
+                    && request
+                        .actor
+                        .capabilities
+                        .iter()
+                        .any(|v| v == "system_proxy:write")
+                    && result["restoration_state"] != "failed"
+            );
+            result["effect_verified"] = json!(
+                scope == crate::ProxyOwnerScope::InteractiveUser && self.service.proxy_verified()
+            );
+        }
+        self.success(request.request_id, result)
     }
 
     fn dispatch_system_proxy_enable(&mut self, request: RequestEnvelope) -> ResponseEnvelope {
@@ -1922,6 +1939,9 @@ impl LocalControlDispatcher {
                 "enabled": false,
                 "listener_id": Value::Null,
                 "platform_effect": "unsupported",
+                "owner_scope":"unsupported",
+                "activation_available":false,
+                "effect_verified":false,
                 "environment_applied": false,
                 "operating_system_applied": false,
                 "restoration_state": "not_required",
@@ -4251,6 +4271,35 @@ mod tests {
         assert!(!serialized.contains("token-in-path"));
         assert!(!serialized.contains("secret-query"));
         assert!(!serialized.contains("secret-fragment"));
+    }
+
+    #[test]
+    fn system_proxy_owner_and_effect_evidence_are_independent() {
+        use crate::{FakePlatformProxyAdapter, ProxyOwnerScope};
+        let adapter = Arc::new(FakePlatformProxyAdapter::new());
+        let mut windows = LocalControlDispatcher::with_platform_proxy(
+            SystemProxyPlatform::Windows,
+            adapter.clone(),
+        );
+        let status = |windows: &mut LocalControlDispatcher| {
+            windows
+                .dispatch(request(
+                    "system_proxy.get",
+                    &["status:read", "system_proxy:write"],
+                    json!({}),
+                ))
+                .result
+                .unwrap()
+        };
+        let ready = status(&mut windows);
+        assert_eq!(ready["owner_scope"], "interactive_user");
+        assert_eq!(ready["activation_available"], true);
+        assert_eq!(ready["effect_verified"], false);
+        adapter.set_owner_scope(ProxyOwnerScope::Mismatch);
+        let mismatch = status(&mut windows);
+        assert_eq!(mismatch["owner_scope"], "mismatch");
+        assert_eq!(mismatch["activation_available"], false);
+        assert_eq!(mismatch["effect_verified"], false);
     }
 
     #[test]

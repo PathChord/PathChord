@@ -136,7 +136,8 @@ pub use pathchord_control::{
 pub use platform::WindowsSystemProxyAdapter;
 pub use platform::{
     FakePlatformProxyAdapter, PlatformProxyAdapter, PlatformProxyEffect, PlatformProxyError,
-    PlatformProxyKind, PlatformProxyRequest, ProtectedEndpointSet, UnsupportedPlatformProxyAdapter,
+    PlatformProxyKind, PlatformProxyRequest, ProtectedEndpointSet, ProxyOwnerScope,
+    UnsupportedPlatformProxyAdapter,
 };
 pub use platform_runtime::{
     IngressPlatformConfig, IngressPlatformError, IngressPlatformFactories, IngressPlatformReport,

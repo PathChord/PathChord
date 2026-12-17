@@ -4,6 +4,10 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -33,11 +37,39 @@ import org.pathchord.android.IngressVpnService.Status
 
 internal enum class Page(val title: Int, val icon: Glyph) {
     OVERVIEW(R.string.overview, Glyph.Home),
-    PROFILES(R.string.profiles, Glyph.Profile),
     NODES(R.string.nodes, Glyph.Nodes),
     ROUTES(R.string.routes_title, Glyph.Route),
-    APPS(R.string.apps, Glyph.Apps),
     DATA(R.string.data_tab, Glyph.Data),
+    SETTINGS(R.string.settings, Glyph.Settings),
+    PROFILES(R.string.profiles, Glyph.Profile),
+    APPS(R.string.apps, Glyph.Apps);
+
+    val destination get() = if (this == PROFILES || this == APPS) SETTINGS else this
+}
+
+internal val destinations = Page.entries.filter { it.destination == it }
+
+// Keep each list state at the same call site across width and font-scale changes.
+@Composable
+internal fun AdaptiveLists(
+    expanded: Boolean, tag: String,
+    primary: LazyListScope.() -> Unit, detail: LazyListScope.() -> Unit,
+) {
+    val left = rememberLazyListState()
+    val right = rememberLazyListState()
+    Row(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.weight(1f).testTag(tag), state = left, contentPadding = pageInsets,
+            verticalArrangement = pageSpacing,
+        ) {
+            primary()
+            if (!expanded) detail()
+        }
+        if (expanded) LazyColumn(
+            Modifier.weight(1f).testTag("$tag-detail"), state = right,
+            contentPadding = pageInsets, verticalArrangement = pageSpacing, content = detail,
+        )
+    }
 }
 
 // Reserve enough room for a 320 dp control column plus the wider chart and gutters.
@@ -55,9 +87,10 @@ internal val CaptureMode.label: Int
 internal fun ClientScreen(
     model: ClientModel,
     onImport: () -> Unit,
-    onStart: (ProfileSelection) -> Unit,
+    onStart: (ActivationPlan) -> Unit,
     onStop: () -> Unit,
 ) {
+    val activate: (ProfileSelection) -> Unit = { model.requestActivation(it, onStart) }
     val snack = remember { SnackbarHostState() }
     var page by rememberSaveable { mutableStateOf(Page.OVERVIEW) }
     val pages = rememberSaveableStateHolder()
@@ -74,8 +107,11 @@ internal fun ClientScreen(
             model.message = null
         }
     }
-    BackHandler(page != Page.OVERVIEW) { page = Page.OVERVIEW }
+    BackHandler(page != Page.OVERVIEW) {
+        page = if (page.destination == page) Page.OVERVIEW else Page.SETTINGS
+    }
     PathChordTheme {
+        model.review?.let { plan -> ActivationReview(model, plan) { model.recheck(plan, onStart) } }
         BoxWithConstraints {
             val rail = maxWidth >= 600.dp
             Scaffold(
@@ -86,7 +122,7 @@ internal fun ClientScreen(
                     if (rail) Destinations(true, page) { page = it }
                     BoxWithConstraints(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                         val scale = LocalDensity.current.fontScale
-                        val expanded = page == Page.OVERVIEW && fitsDashboard(maxWidth, scale)
+                        val expanded = fitsDashboard(maxWidth, scale)
                         val compact = maxWidth < 320.dp * scale
                         Column(Modifier.widthIn(max = if (expanded) 1200.dp else 760.dp).fillMaxSize()) {
                             PageHeader(page, model, compact) { page = it }
@@ -95,27 +131,64 @@ internal fun ClientScreen(
                                     LinearProgressIndicator(Modifier.padding(horizontal = 20.dp).fillMaxWidth())
                                 }
                             }
-                            if (model.activationError) {
-                                Text(stringResource(R.string.activation_failed), color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+                            model.activationError?.let { error ->
+                                val removed = error == "package_removed"
+                                val target = if (removed) Page.APPS else Page.OVERVIEW
+                                val reason = when {
+                                    removed -> R.string.review_missing
+                                    error == "review_changed" -> R.string.review_changed
+                                    else -> R.string.review_failed
+                                }
+                                Row(Modifier.padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(stringResource(reason) + " · " + stringResource(if (model.active != null)
+                                        R.string.active else R.string.inactive), color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                    if (page != target) TextButton({ page = target }, Modifier.testTag("repair")) {
+                                        Text(stringResource(target.title))
+                                    }
+                                }
                             }
                             if (page == Page.ROUTES && model.routesPending) {
                                 Box(Modifier.padding(horizontal = 18.dp, vertical = 4.dp)) {
-                                    Activate(model, onStart)
+                                    Activate(model, activate)
                                 }
                             }
                             pages.SaveableStateProvider(page.name) {
                                 when (page) {
-                                    Page.OVERVIEW -> Overview(model, onStart, onStop, compact, expanded) { page = it }
-                                    Page.PROFILES -> Profiles(model, onImport, onStart)
-                                    Page.NODES -> Nodes(model, onStart)
-                                    Page.APPS -> Apps(model, onStart)
-                                    Page.ROUTES -> RoutesScreen(model)
-                                    Page.DATA -> DataScreen(model)
+                                    Page.OVERVIEW -> Overview(model, activate, onStop, compact, expanded) { page = it }
+                                    Page.PROFILES -> Profiles(model, onImport, activate, expanded)
+                                    Page.NODES -> Nodes(model, activate, expanded)
+                                    Page.APPS -> Apps(model, activate, expanded)
+                                    Page.ROUTES -> RoutesScreen(model, expanded)
+                                    Page.DATA -> DataScreen(model, expanded)
+                                    Page.SETTINGS -> Settings(model) { page = it }
                                 }
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Settings(model: ClientModel, select: (Page) -> Unit) {
+    val selected = model.profiles.firstOrNull { it.id == model.candidate?.id }
+    LazyColumn(contentPadding = pageInsets, verticalArrangement = pageSpacing) {
+        item { SectionLabel(stringResource(R.string.review_candidate)) }
+        items(2) { index ->
+            val page = if (index == 0) Page.PROFILES else Page.APPS
+            Panel(Modifier.testTag(page.name).clickable { select(page) }) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Symbol(page.icon)
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(page.title), style = MaterialTheme.typography.titleMedium)
+                        Text(if (page == Page.PROFILES) selected?.let { profileName(it) } ?: "—"
+                            else model.candidate?.scopeSummary() ?: "—",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Symbol(Glyph.Chevron)
                 }
             }
         }
@@ -129,10 +202,10 @@ private fun Destinations(rail: Boolean, page: Page, select: (Page) -> Unit) {
     if (rail) {
         NavigationRail(containerColor = colors.surface, windowInsets = WindowInsets(0)) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(top = 8.dp)) {
-                Page.entries.forEach { tab ->
+                destinations.forEach { tab ->
                     NavigationRailItem(
                         modifier = Modifier.testTag(tab.name),
-                        selected = page == tab, onClick = { select(tab) },
+                        selected = page.destination == tab, onClick = { select(tab) },
                         icon = { Symbol(tab.icon, tint = LocalContentColor.current) },
                         label = { Text(stringResource(tab.title)) },
                         colors = NavigationRailItemDefaults.colors(
@@ -144,10 +217,10 @@ private fun Destinations(rail: Boolean, page: Page, select: (Page) -> Unit) {
         }
     } else {
         NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
-            Page.entries.forEach { tab ->
+            destinations.forEach { tab ->
                 NavigationBarItem(
                     modifier = Modifier.testTag(tab.name),
-                    selected = page == tab, onClick = { select(tab) },
+                    selected = page.destination == tab, onClick = { select(tab) },
                     icon = { Symbol(tab.icon, tint = LocalContentColor.current) },
                     label = { Text(stringResource(tab.title), maxLines = if (largeLabels) 2 else 1,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center, overflow = TextOverflow.Ellipsis) },
@@ -172,6 +245,12 @@ private fun PageHeader(page: Page, model: ClientModel, compact: Boolean, select:
             Image(painterResource(R.drawable.chord_mark), contentDescription = null,
                 modifier = Modifier.size(34.dp).background(Teal, CircleShape).padding(3.dp))
             Spacer(Modifier.width(9.dp))
+        }
+        if (page.destination != page) {
+            val label = stringResource(R.string.settings)
+            IconButton({ select(Page.SETTINGS) }, Modifier.semantics { contentDescription = label }) {
+                Symbol(Glyph.Back)
+            }
         }
         Text(
             if (page == Page.OVERVIEW) "PathChord" else stringResource(page.title),
@@ -206,7 +285,7 @@ internal val Teal = androidx.compose.ui.graphics.Color(0xFF006B60)
 @Composable
 internal fun Activate(model: ClientModel, onStart: (ProfileSelection) -> Unit, highlighted: Boolean = false) {
     val plan = model.candidate
-    val enabled = plan != null && !model.busy && (plan != model.active || model.routesPending) &&
+    val enabled = plan != null && !model.busy && model.routesReady && (plan != model.active || model.routesPending) &&
         model.status != Status.STARTING && model.status != Status.STOPPING &&
         (plan.mode != CaptureMode.ALLOW || plan.packages.isNotEmpty())
     Button(

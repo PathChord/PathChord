@@ -20,7 +20,7 @@ class MainActivity : ComponentActivity() {
         val pending = client.pendingConsent
         client.pendingConsent = null
         if (it.resultCode == RESULT_OK && pending != null) {
-            start(pending)
+            client.recheck(pending, ::start)
         } else {
             client.message = R.string.denied
         }
@@ -47,12 +47,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun start(selection: ProfileSelection) {
+    private fun start(plan: ActivationPlan) {
         if (Build.VERSION.SDK_INT >= 33 && IngressVpnService.status != IngressVpnService.Status.ACTIVE) {
             notification.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         try {
-            IngressVpnService.start(this, selection)
+            IngressVpnService.start(this, plan.selection, plan.routes.revision)
         } catch (_: RuntimeException) {
             client.message = R.string.activation_failed
         }
