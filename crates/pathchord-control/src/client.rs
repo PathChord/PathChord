@@ -23,7 +23,20 @@ pub async fn call_endpoint(
     socket: &Path,
     request: RequestEnvelope,
 ) -> Result<ResponseEnvelope, ClientError> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // WinINet notification and durable restore can outlast a normal status
+    // read. Allow the server's full dispatch and reply budgets for these two
+    // writes to avoid reporting an uncertain outcome during a valid commit.
+    let budget = if cfg!(windows)
+        && matches!(
+            request.operation.as_str(),
+            "system_proxy.enable" | "system_proxy.disable"
+        ) {
+        crate::local_server::CONTROL_DISPATCH_DEADLINE
+            + crate::local_server::CONTROL_RESPONSE_WRITE_DEADLINE
+    } else {
+        Duration::from_secs(5)
+    };
+    tokio::time::timeout(budget, async {
         #[cfg(unix)]
         let mut stream = tokio::net::UnixStream::connect(socket)
             .await

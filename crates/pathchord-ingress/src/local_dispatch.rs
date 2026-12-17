@@ -1872,6 +1872,10 @@ impl LocalControlDispatcher {
             crate::ControlError::IdempotencyConflict { .. } => {
                 (ErrorCode::IdempotencyConflict, "idempotency conflict")
             }
+            crate::ControlError::ProxyOwnerRequired => (
+                ErrorCode::CapabilityDenied,
+                "system proxy requires a matching interactive Windows owner. Use get listeners for manual proxy addresses",
+            ),
             crate::ControlError::PlatformProxy { .. } => (
                 ErrorCode::PersistenceUnavailable,
                 "platform system-proxy operation failed",
@@ -4300,6 +4304,14 @@ mod tests {
         assert_eq!(mismatch["owner_scope"], "mismatch");
         assert_eq!(mismatch["activation_available"], false);
         assert_eq!(mismatch["effect_verified"], false);
+        let denied = windows.dispatch(request(
+            "system_proxy.disable",
+            &["system_proxy:write"],
+            json!({}),
+        ));
+        let error = denied.error.unwrap();
+        assert_eq!(error.code, ErrorCode::CapabilityDenied);
+        assert!(error.message.contains("get listeners"));
     }
 
     #[test]

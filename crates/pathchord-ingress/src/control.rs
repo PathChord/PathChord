@@ -1629,6 +1629,8 @@ pub enum ControlError {
     },
     #[error("runtime observation state is unavailable")]
     ObservationUnavailable,
+    #[error("system proxy requires a matching interactive Windows owner")]
+    ProxyOwnerRequired,
     #[error("platform system-proxy operation failed: {message}")]
     PlatformProxy { message: String },
     #[error("durable Ingress control state is unavailable")]
@@ -2246,9 +2248,7 @@ impl IngressControlService {
 
     fn require_proxy_owner(&self) -> Result<(), ControlError> {
         if self.proxy_owner() != crate::ProxyOwnerScope::InteractiveUser {
-            return Err(ControlError::PlatformProxy {
-                message: "system proxy requires a matching interactive Windows owner".into(),
-            });
+            return Err(ControlError::ProxyOwnerRequired);
         }
         Ok(())
     }
@@ -4846,7 +4846,10 @@ mod tests {
             ProxyOwnerScope::Mismatch,
         ] {
             adapter.set_owner_scope(scope);
-            assert!(enable(&mut service, 1).is_err());
+            assert!(matches!(
+                enable(&mut service, 1),
+                Err(ControlError::ProxyOwnerRequired)
+            ));
             assert!(adapter.applied().is_none());
         }
         adapter.set_owner_scope(ProxyOwnerScope::InteractiveUser);
@@ -4854,7 +4857,10 @@ mod tests {
         assert!(service.proxy_verified());
         let original = adapter.applied();
         adapter.set_owner_scope(ProxyOwnerScope::Mismatch);
-        assert!(disable(&mut service, 3).is_err());
+        assert!(matches!(
+            disable(&mut service, 3),
+            Err(ControlError::ProxyOwnerRequired)
+        ));
         assert_eq!(adapter.applied(), original);
         adapter.set_owner_scope(ProxyOwnerScope::InteractiveUser);
         adapter.fail_next("restoration failed");

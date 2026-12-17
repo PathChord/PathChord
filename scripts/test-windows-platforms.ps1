@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)] [string] $BinDirectory,
     [Parameter(Mandatory = $true)] [string] $ArtifactManifest,
     [Parameter(Mandatory = $true)] [string] $OutputDirectory,
-    [ValidateSet('All', 'Suite', 'Host')] [string] $Phase = 'All',
+    [ValidateSet('All', 'Suite', 'Host', 'InteractiveProxy')] [string] $Phase = 'All',
     [int] $TestThreads = 1,
     [int] $ExecutableTimeoutSeconds = 300
 )
@@ -111,14 +111,25 @@ try {
             Write-Output (ConvertTo-Json -InputObject $entry -Compress)
         }
     }
-    if ($Phase -in @('All', 'Host')) {
+    # SSH and SCM use session zero, which must never activate an interactive
+    # user's proxy. Run the registry test from the logged-in test desktop.
+    $interactive = [Environment]::UserInteractive -and [Diagnostics.Process]::GetCurrentProcess().SessionId -gt 0
+    if ($Phase -eq 'InteractiveProxy') {
+        Assert-Condition $interactive 'Run InteractiveProxy from the disposable guest desktop.'
+    }
+    if ($Phase -in @('All', 'Host') -and -not $interactive) {
+        Write-Warning 'Session zero checks service refusal only. Run -Phase InteractiveProxy separately in the logged-in guest session.'
+    }
+    if ($interactive -and $Phase -in @('All', 'Host', 'InteractiveProxy')) {
         $native = @($artifacts | Where-Object { $_.test -and $_.name -eq 'windows_platform' })
         Assert-Condition ($native.Count -eq 1) 'Missing Windows native registry acceptance executable.'
         $nativeBinary = Join-Path $BinDirectory ([IO.Path]::GetFileName($native[0].path))
         $run = Invoke-Native $nativeBinary @('--ignored', '--exact', 'native_windows_proxy_preserves_types_absence_and_crash_recovery', '--nocapture') 'native-registry-proxy' 120
         Assert-Condition ($run.exit_code -eq 0 -and $run.output -match '1 passed; 0 failed') 'Native registry proxy/recovery acceptance failed.'
         $records.Add([pscustomobject]@{ name = 'native_registry_proxy'; verdict = 'ok'; passed = 1; failed = 0; ignored = 0; exit_code = 0; elapsed_seconds = $run.elapsed_seconds })
+    }
 
+    if ($Phase -in @('All', 'Host')) {
         $probeSource = Join-Path $PSScriptRoot 'windows-token-probe.cs'
         if (-not ('PathChordPackageTokenProbe' -as [type])) {
             Add-Type -Path $probeSource
@@ -216,6 +227,14 @@ spec: {action: direct}
             Start-Service -Name $ownerService
             Wait-Until { try { $null = Invoke-Control $pipe; return $true } catch { return $false } } 'ordinary-user Ingress Named Pipe' 60
             $admin = Invoke-Control $pipe
+            $client = Join-Path $BinDirectory 'pathchordctl.exe'
+            $denial = Invoke-Native $client @('--socket', $pipe, '-o', 'json', 'system-proxy', 'enable', '--listener-id', 'native-http') 'service-proxy-denied' 45
+            # The CLI appends human recovery guidance to stderr. Invoke-Native
+            # combines the two streams, so check the structured code explicitly.
+            Assert-Condition ($denial.exit_code -eq 1 -and $denial.output -match '"code"\s*:\s*"CAPABILITY_DENIED"') 'SCM system proxy activation was not rejected by the ownership guard.'
+            $manual = Invoke-Native $client @('--socket', $pipe, '-o', 'json', 'get', 'listeners') 'service-manual-listener'
+            Assert-Condition ($manual.exit_code -eq 0 -and ($manual.output | ConvertFrom-Json).result.items[0].bind -eq "127.0.0.1:$port") 'Missing manual listener after SCM proxy refusal.'
+            $records.Add([pscustomobject]@{ name = 'service_proxy_refusal_and_manual_listener'; verdict = 'ok'; passed = 1; failed = 0; ignored = 0; exit_code = 0 })
             $nativeProcess = @(Get-CimInstance Win32_Process -Filter "Name='pathchord-ingressd.exe'" | Where-Object { $_.CommandLine -like "*$pipe*" })
             Assert-Condition ($nativeProcess.Count -eq 1) 'Expected one ordinary-user fixture daemon.'
             $actualOwner = Invoke-CimMethod -InputObject $nativeProcess[0] -MethodName GetOwnerSid

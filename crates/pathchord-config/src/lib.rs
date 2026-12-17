@@ -214,6 +214,12 @@ impl ConfigurationSource {
                 continue;
             }
             normalized.push(component);
+            // A Windows drive prefix alone is not a filesystem root. Opening it
+            // can fail for verbatim paths or resolve against the drive's CWD.
+            // Canonicalize as soon as the root component has been appended.
+            if matches!(component, Component::Prefix(_)) {
+                continue;
+            }
             match std::fs::canonicalize(&normalized) {
                 Ok(canonical) => normalized = canonical,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -429,6 +435,13 @@ mod tests {
         );
         let sibling = source.base_directory().join("../private/key");
         source.validate_private_path("identity", &sibling).unwrap();
+        // Real desktop and service profiles also use an existing sibling
+        // directory, canonicalized to a verbatim drive path on Windows.
+        let state = directory.0.join("data");
+        std::fs::create_dir(&state).unwrap();
+        source
+            .validate_private_path("dataDir", &std::fs::canonicalize(state).unwrap())
+            .unwrap();
     }
 
     #[tokio::test]

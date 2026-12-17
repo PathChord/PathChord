@@ -62,8 +62,8 @@ impl<D> LocalControlServer<D> {
 pub const DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS: usize = 64;
 const CONTROL_PREFIX_READ_DEADLINE: Duration = Duration::from_secs(5);
 const CONTROL_PAYLOAD_READ_DEADLINE: Duration = Duration::from_secs(10);
-const CONTROL_DISPATCH_DEADLINE: Duration = Duration::from_secs(30);
-const CONTROL_RESPONSE_WRITE_DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const CONTROL_DISPATCH_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const CONTROL_RESPONSE_WRITE_DEADLINE: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 pub struct LocalControlServer<D = NullManagementDispatcher> {
