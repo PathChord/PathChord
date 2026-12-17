@@ -48,3 +48,12 @@ Graphical clients SHALL support English and Simplified Chinese, light and dark t
 
 - **WHEN** a tablet changes from two panes to one at larger text sizes
 - **THEN** the selected resource and draft remain available with readable actions
+
+### Requirement: Best-effort macOS support
+
+macOS support is best effort. Releases MAY omit macOS packages and desktop functionality. Missing or failed macOS builds or tests SHALL NOT block acceptance or publication for other platforms.
+
+#### Scenario: Optional macOS validation
+
+- **WHEN** macOS validation is unavailable or fails and all required targets pass
+- **THEN** the release can proceed without macOS artifacts or test evidence

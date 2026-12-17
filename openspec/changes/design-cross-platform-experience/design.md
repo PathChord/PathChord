@@ -56,6 +56,7 @@ the gateway and expose administrative workflows during routine use.
 | --- | --- | --- |
 | Windows | Per-user launcher, separate from optional service install | Tray, sign-in preference, Named Pipe, verified proxy account |
 | Linux | Desktop entry alongside optional system service | User socket, tray where available, visible window fallback |
+| macOS (best effort) | Shared desktop client where available | Private user socket and manual listener configuration |
 | Linux and FreeBSD servers | Service manager, CLI, optional Console | No display dependency or desktop autostart |
 
 First launch discovers the selected local endpoint. Show its owner and
@@ -91,7 +92,7 @@ activation and offer manual configuration. Keep an existing owner's recovery
 path available. Check the stored owner, environment, OS settings and effective
 listener before declaring success. Report pending restoration across restart.
 Never grant broader pipe access or let a remote bearer choose a Windows user.
-Linux and FreeBSD present listener copy instructions without activation.
+Linux, FreeBSD and any macOS client present listener copy instructions without activation.
 
 ### Android and tablets
 

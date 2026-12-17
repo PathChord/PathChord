@@ -23,6 +23,9 @@
 
 ## 4. Shared desktop
 
+Only Windows and Linux require desktop validation. macOS testing is optional
+and does not gate acceptance or archival.
+
 - [x] 4.1 Package an offline shell with typed local bridge. Verify renderer isolation, inaccessible endpoints, configuration validation and no implicit gateway.
 - [x] 4.2 Implement first launch, profile import, identity verification and subscriptions. Test denied access, rejected input and preservation of the active graph.
 - [x] 4.3 Implement Overview, Nodes, Routes, Traffic and Settings. Verify listener copy, diagnostics, rule conflicts, restart indications and per-user preferences.

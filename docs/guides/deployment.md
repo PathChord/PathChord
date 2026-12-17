@@ -11,6 +11,9 @@ packet interception or TUN privileges. Linux transparent and TUN examples are
 provided separately and require the platform privileges and routing setup
 described below.
 
+macOS support is best effort. A release may lack macOS packages or native
+test results. Desktop functionality is not guaranteed.
+
 ## Docker on Linux
 
 Run the commands in a repository checkout matching the images, with Docker

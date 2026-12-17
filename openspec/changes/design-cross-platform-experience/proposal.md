@@ -11,7 +11,8 @@ change and how to recover across surfaces.
 ## What Changes
 
 - Give Windows and Linux one desktop Ingress client with native lifecycle
-  adapters. Keep explicit listeners usable without privileged interception.
+  adapters. Support macOS on a best-effort basis without requiring native tests.
+  Keep explicit listeners usable without privileged interception.
 - Retain native Android Compose with compact navigation, adaptive detail panes,
   draft recovery and a single review of pending activation changes.
 - Separate Ingress and Egress Console navigation and data requests. Surface

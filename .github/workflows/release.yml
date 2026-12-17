@@ -49,6 +49,7 @@ jobs:
   build:
     needs: source
     name: ${{ matrix.target }}
+    continue-on-error: ${{ endsWith(matrix.target, '-apple-darwin') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -553,6 +554,13 @@ jobs:
           notes="Built from \`$GITHUB_SHA\` ([workflow run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID))."
           if gh release view nightly >/dev/null 2>&1; then
             gh release upload nightly dist/* --clobber
+            # A skipped macOS package must not leave an older nightly under the same name.
+            assets=$(gh release view nightly --json assets --jq '.assets[].name')
+            for file in pathchord-{ingress,egress}-{x86_64,aarch64}-apple-darwin.tar.gz; do
+              if [[ ! -f "dist/$file" ]] && grep -Fxq "$file" <<< "$assets"; then
+                gh release delete-asset nightly "$file" --yes
+              fi
+            done
             gh release edit nightly --prerelease --latest=false --notes "$notes"
           else
             gh release create nightly dist/* --target "$GITHUB_SHA" \
