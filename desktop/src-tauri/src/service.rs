@@ -259,18 +259,29 @@ impl Host {
         if let Ok(list) = read(&socket, "listeners.list").await {
             view["listeners"] = project(&list, &["id", "kind", "state", "bind", "freshness"]);
         }
-        if let Ok(proxy) = read(&socket, "system_proxy.get").await {
-            for key in [
-                "enabled",
-                "activation_available",
-                "owner_scope",
-                "effect_verified",
-                "restoration_state",
-            ] {
-                view[key] = proxy[key].clone();
-            }
-        }
+        // Periodic observation must not start a Windows identity probe every
+        // five seconds. Only the explicit review can show a verified effect.
+        let proxy = &status["system_proxy"];
+        view["enabled"] = proxy["enabled"].clone();
+        view["restoration_state"] = proxy["restoration_state"].clone();
+        view["owner_scope"] = json!(if cfg!(windows) {
+            "unchecked"
+        } else {
+            "unsupported"
+        });
         Ok(view)
+    }
+
+    pub async fn review_proxy(&self) -> Result<Value> {
+        let socket = &self.owned.as_ref().ok_or("independent")?.endpoint;
+        let proxy = read(socket, "system_proxy.get").await?;
+        Ok(json!({
+            "enabled":proxy["enabled"],
+            "listener_id":proxy["listener_id"],
+            "owner_scope":proxy["owner_scope"],
+            "activation_available":proxy["activation_available"],
+            "effect_verified":proxy["effect_verified"],
+        }))
     }
     pub fn endpoint(&self) -> Result<&Path> {
         self.owned

@@ -136,6 +136,8 @@ pub fn validate(dir: &Path) -> Result<()> {
 }
 
 pub struct Pending {
+    pub pairing: Option<crate::invitation::Pairing>,
+    pub summary: Value,
     pub name: String,
     pub source: String,
     pub token: String,
@@ -162,7 +164,7 @@ impl Host {
             .map(|(id, name)| json!({"id":id,"name":name}))
             .collect())
     }
-    pub fn identity(&self) -> Result<Value> {
+    pub fn public_request(&self) -> Result<String> {
         let key = self.root.join("identity.key");
         let mut ctl = sidecar("pathchordctl")?;
         let file = self.root.join(format!(
@@ -194,7 +196,11 @@ impl Host {
         }
         let data = read(&file);
         let _ = fs::remove_file(file);
-        let data = data?;
+        data
+    }
+
+    pub fn identity(&self) -> Result<Value> {
+        let data = self.public_request()?;
         let qr = qrcodegen::QrCode::encode_binary(data.as_bytes(), qrcodegen::QrCodeEcc::Medium)
             .map_err(|_| "invalid")?;
         let rows = (0..qr.size())
@@ -252,6 +258,21 @@ impl Host {
         }}));
         let source = documents(&items)?;
         let mut summary = inspect(&source)?;
+        self.check_pins(&summary)?;
+        let token = format!("{:032x}", crate::random_id().map_err(|_| "storage")?);
+        summary["token"] = json!(token);
+        summary["name"] = json!(name);
+        self.pending = Some(Pending {
+            pairing: None,
+            summary: summary.clone(),
+            name,
+            source,
+            token,
+        });
+        Ok(summary)
+    }
+
+    pub fn check_pins(&self, summary: &Value) -> Result<()> {
         for id in self.prefs.profiles.keys() {
             let saved = inspect(&read(&self.profile_dir(id)?.join(MANAGED))?)?;
             for peer in summary["peers"].as_array().ok_or("invalid")? {
@@ -263,27 +284,24 @@ impl Host {
                 }
             }
         }
-        let token = format!("{:032x}", crate::random_id().map_err(|_| "storage")?);
-        summary["token"] = json!(token);
-        summary["name"] = json!(name);
-        self.pending = Some(Pending {
-            name,
-            source,
-            token,
-        });
-        Ok(summary)
+        Ok(())
     }
 
     pub async fn save(&mut self, token: String) -> Result<()> {
         if self.owned.is_some() || self.attached.is_some() {
             return Err("stopFirst");
         }
-        let pending = self
+        let review = self
             .pending
-            .take()
+            .as_ref()
             .filter(|p| p.token == token)
             .ok_or("conflict")?;
-        self.identity()?;
+        self.check_pins(&review.summary)?;
+        let identity = self.request_document()?;
+        if let Some(pairing) = &review.pairing {
+            pairing.can_save(&identity)?;
+        }
+        let pending = self.pending.take().ok_or("conflict")?;
         let dir = self.profile_dir(&token)?;
         private_dir(&dir)?;
         let profile = dir.parent().ok_or("storage")?;

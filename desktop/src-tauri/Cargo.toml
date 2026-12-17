@@ -24,6 +24,11 @@ orion = { version="0.18", default-features=false, features= ["zeroize"] }
 pathchord-policy = { path = "../../crates/pathchord-policy" }
 atomic-write-file = "0.3"
 qrcodegen = "1.8"
+png = "0.18"
+quircs = "0.10"
+zeroize = "1"
+base64 = "0.23"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 getrandom = "0.4"
 
 [target.'cfg(unix)'.dependencies]

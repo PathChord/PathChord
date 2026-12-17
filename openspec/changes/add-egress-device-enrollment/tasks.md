@@ -19,7 +19,7 @@
 
 - [x] 3.1 Build the Egress Console device list, detail, file and QR review, connection export and rotation actions. Verify independent state indicators and destructive confirmations against a loopback Egress.
 - [ ] 3.2 Add Android request display, import, scan, independent confirmation and candidate activation. Verify stable IDs, denied camera access, manual fallback and preservation of active settings.
-- [ ] 3.3 Integrate the same flows into the shared desktop client when available. Exercise Windows, Linux and macOS separately with and without camera support.
+- [ ] 3.3 Integrate the same flows into the shared desktop client when available. Exercise Windows and Linux separately with and without camera support.
 - [x] 3.4 Run real local TLS enrollment, staged replacement, cancellation, confirmed promotion, forced offline rotation and revocation. Check both client progress and Egress counts.
 
 ## 4. Optional invitation exchange

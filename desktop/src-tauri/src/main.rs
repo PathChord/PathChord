@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod invitation;
 mod profiles;
+mod qr;
 mod service;
 mod startup;
 
@@ -98,6 +100,16 @@ enum Action {
     },
     Setup,
     Import,
+    Qr,
+    SubmitInvitation {
+        token: String,
+    },
+    CheckInvitation {
+        token: String,
+    },
+    Discard {
+        token: String,
+    },
     Identity,
     Card {
         text: String,
@@ -118,6 +130,7 @@ enum Action {
         revision: u64,
         generation: u64,
     },
+    ReviewProxy,
     Proxy {
         enabled: bool,
         id: String,
@@ -146,14 +159,22 @@ async fn desktop(
         return Err("denied");
     }
     // The native picker is the only file-input capability. No renderer path strings.
-    let imported = if matches!(action, Action::Import) {
+    let png = matches!(action, Action::Qr);
+    let imported = if matches!(action, Action::Import | Action::Qr) {
         let app = window.app_handle().clone();
         Some(
             tauri::async_runtime::spawn_blocking(move || {
                 let path = app
                     .dialog()
                     .file()
-                    .add_filter("PathChord", &["yaml", "yml", "json"])
+                    .add_filter(
+                        "PathChord",
+                        if png {
+                            &["png"][..]
+                        } else {
+                            &["yaml", "yml", "json"][..]
+                        },
+                    )
                     .blocking_pick_file()
                     .ok_or("cancel")?
                     .into_path()
@@ -163,7 +184,11 @@ async fn desktop(
                         .and_then(|s| s.to_str())
                         .unwrap_or("Profile")
                         .to_owned(),
-                    profiles::read(&path)?,
+                    if png {
+                        qr::read(&path)?
+                    } else {
+                        profiles::read(&path)?
+                    },
                 ))
             })
             .await
@@ -172,6 +197,13 @@ async fn desktop(
     } else {
         None
     };
+    if let Action::SubmitInvitation { token } | Action::CheckInvitation { token } = &action {
+        let submit = matches!(action, Action::SubmitInvitation { .. });
+        let exchange = state.host.lock().await.prepare_exchange(token, submit)?;
+        // Let quit, cancellation and local control proceed while HTTPS is pending.
+        let result = exchange.send().await;
+        return state.host.lock().await.finish_exchange(token, result);
+    }
     let mut host = state.host.lock().await;
     match action {
         Action::Status => {
@@ -198,18 +230,23 @@ async fn desktop(
         }
         Action::Identity => return host.identity(),
         Action::Setup => return host.preview("Direct".into(), profiles::DEFAULT.into()),
-        Action::Import => {
+        Action::Import | Action::Qr => {
             let (name, source) = imported.ok_or("file")?;
+            if png
+                || serde_json::from_str::<Value>(&source)
+                    .is_ok_and(|v| matches!(v["kind"].as_str(), Some("invitation" | "connection")))
+            {
+                return host.pairing_preview(&source);
+            }
             return host.preview(name, source);
         }
-        Action::Card { text } => {
-            let Ok(pathchord_policy::pairing::Document::Connection { egress_id, .. }) =
-                pathchord_policy::pairing::Document::decode(text.as_bytes())
-            else {
-                return Err("invalid");
-            };
-            return host.preview(egress_id, text);
+        Action::Card { text } => return host.pairing_preview(&text),
+        Action::Discard { token } => {
+            if host.pending.as_ref().is_some_and(|p| p.token == token) {
+                host.pending = None;
+            }
         }
+        Action::SubmitInvitation { .. } | Action::CheckInvitation { .. } => unreachable!(),
         Action::Save { token } => host.save(token).await?,
         Action::Select { id } => {
             if host.owned.is_some() || host.attached.is_some() {
@@ -230,6 +267,7 @@ async fn desktop(
             revision,
             generation,
         } => host.mutate("refresh", &id, revision, generation).await?,
+        Action::ReviewProxy => return host.review_proxy().await,
         Action::Proxy {
             enabled,
             id,
@@ -408,7 +446,7 @@ mod integration {
                 assert!(endpoint.starts_with(std::env::var_os("XDG_RUNTIME_DIR").unwrap()));
                 std::fs::create_dir_all(endpoint.parent().unwrap()).unwrap();
                 let listener=UnixListener::bind(&endpoint).unwrap();
-                std::fs::set_permissions(&endpoint,std::fs::Permissions::from_mode(0)).unwrap();
+                std::fs::set_permissions(&endpoint,std::fs::Permissions::from_mode(0o000)).unwrap();
                 assert_eq!(host.start().await,Err("denied"));
                 assert!(host.owned.is_none());
                 drop(listener);

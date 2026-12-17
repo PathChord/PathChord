@@ -134,6 +134,12 @@ impl Invitation {
         }
     }
 
+    /// Consume a validated invitation without serializing a private token to the UI.
+    pub fn into_parts(self) -> Result<(Document, String, String), &'static str> {
+        self.validate()?;
+        Ok((self.connection, self.exchange_url, self.token))
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
         if bytes.len() > MAX_BYTES {
             return Err("invitation exceeds 16 KiB");

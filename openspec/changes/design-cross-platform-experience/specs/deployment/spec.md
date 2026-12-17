@@ -4,7 +4,7 @@
 
 ### Requirement: Optional desktop ownership
 
-Windows, Linux and macOS SHALL offer a shared optional Ingress desktop experience. The client SHALL distinguish an independent service from its own per-user process, preserve OS endpoint protections and work without an enabled Web Gateway. Headless Linux and FreeBSD deployments SHALL remain independent of desktop packages.
+Windows and Linux SHALL offer a shared optional Ingress desktop experience. The client SHALL distinguish an independent service from its own per-user process, preserve OS endpoint protections and work without an enabled Web Gateway. Headless Linux and FreeBSD deployments SHALL remain independent of desktop packages.
 
 #### Scenario: Existing service
 
@@ -23,7 +23,7 @@ Windows, Linux and macOS SHALL offer a shared optional Ingress desktop experienc
 
 #### Scenario: No tray available
 
-- **WHEN** the desktop does not provide a tray or menu bar
+- **WHEN** the desktop does not provide a tray
 - **THEN** window controls expose all tray operations and closing cannot strand a hidden window
 
 ### Requirement: Desktop process lifetime

@@ -152,18 +152,16 @@ cannot result in enrollment.
 
 - Dense terminal symbols can fail on narrow screens. Offer compact rendering,
   resize guidance and a lossless file fallback. Verify actual phone scans.
-- Existing records may lack per-key evidence during upgrade. Show unknown
+- Activity snapshots may lack per-key evidence. Show unknown
   and require explicit offline acknowledgment.
 - Concurrent approval and rotation can race. Serialize with authorization
   changes and reject stale reviews. Preserve idempotent recovery.
 - Invitations add reachable infrastructure. Keep the exchange off by default
   and independent of both the control bearer and the TLS data listener.
 
-## Migration Plan
+## Installation and recovery
 
-Deliver additive evidence and rotation controls, offline CLI and files,
-then Console and native pairing. Enable invitations only after isolated
-lifecycle tests. Preserve existing IDs and grants. On rollback disable the
-exchange, invalidate pending invitations, retain authorization state and
-use manual enrollment. Prevent older writers from reopening incompatible
-stores or resurrecting consumed tokens.
+Test fresh deployments with the exchange disabled by default. Verify
+offline pairing independently before enabling remote invitations. If
+the exchange is withdrawn, invalidate outstanding invitations and retain
+approved grants. Manual enrollment remains available.

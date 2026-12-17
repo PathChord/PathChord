@@ -10,7 +10,7 @@ change and how to recover across surfaces.
 
 ## What Changes
 
-- Give Windows, Linux and macOS one desktop Ingress client with native lifecycle
+- Give Windows and Linux one desktop Ingress client with native lifecycle
   adapters. Keep explicit listeners usable without privileged interception.
 - Retain native Android Compose with compact navigation, adaptive detail panes,
   draft recovery and a single review of pending activation changes.

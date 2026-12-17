@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 const { chromium } = createRequire(import.meta.url)("playwright");
-test("desktop review, independent ownership, dark Chinese and stale status", async (t) => {
+async function desktop(t, camera = "absent") {
   const server = createServer((req, res) => {
     const path = req.url === "/" ? "index.html" : req.url.slice(1);
     if (!["index.html", "app.css", "logo.svg", "app.js"].includes(path)) {
@@ -40,7 +40,55 @@ test("desktop review, independent ownership, dark Chinese and stale status", asy
     console.error(e);
     errors.push(e.message);
   });
-  await page.addInitScript(() => {
+  await page.addInitScript((camera) => {
+    delete window.BarcodeDetector;
+    if (camera !== "absent") {
+      window.tracksStopped = 0;
+      window.mediaRequests = 0;
+      window.BarcodeDetector = class {
+        async detect() {
+          return camera === "read" ? [{ rawValue: "private sample" }] : [];
+        }
+      };
+      HTMLVideoElement.prototype.play = async () => {};
+      navigator.mediaDevices.getUserMedia = async () => {
+        window.mediaRequests++;
+        if (camera === "denied")
+          throw new DOMException("denied", "NotAllowedError");
+        const stream = new MediaStream();
+        const track = {
+          stop() {
+            window.tracksStopped++;
+          },
+          addEventListener() {},
+        };
+        stream.getTracks = stream.getVideoTracks = () => [track];
+        return stream;
+      };
+    }
+    window.review = {
+      token: "review-id",
+      name: "office",
+      listeners: 1,
+      subscriptions: 0,
+      nodes: 1,
+      peers: [
+        {
+          name: "office",
+          pin: "verified-server-key",
+          endpoints: ["data.example:443"],
+        },
+      ],
+      invitation: {
+        origin: "https://pair.example",
+        state: "issued",
+        device: "desktop-demo",
+        fingerprint: "local-key",
+      },
+    };
+    window.receipt = [];
+    window.failSubmit = false;
+
     window.fake = {
       owner: "none",
       preferences: {
@@ -57,6 +105,25 @@ test("desktop review, independent ownership, dark Chinese and stale status", asy
         invoke: async (_, { action: a }) => {
           window.calls.push(a.type);
           if (a.type === "status") return structuredClone(window.fake);
+          if (a.type === "reviewProxy") return structuredClone(window.proxy);
+          if (a.type === "proxy") window.mutation = a;
+          if (["card", "qr", "import"].includes(a.type)) {
+            if (window.importError) throw window.importError;
+            return structuredClone(window.review);
+          }
+          if (a.type === "submitInvitation" || a.type === "checkInvitation") {
+            if (a.token !== window.review.token || Object.keys(a).length !== 2)
+              throw "conflict";
+            const state =
+              a.type === "submitInvitation"
+                ? window.failSubmit
+                  ? "exchange"
+                  : "pending"
+                : window.receipt.shift();
+            if (state === "exchange") throw "exchange";
+            window.review.invitation.state = state;
+            return structuredClone(window.review);
+          }
           if (a.type === "setup")
             return {
               token: "demo",
@@ -77,9 +144,14 @@ test("desktop review, independent ownership, dark Chinese and stale status", asy
       },
       event: { listen() {} },
     };
-  });
+  }, camera);
   await page.goto("http://127.0.0.1:" + server.address().port);
   const btn = (name) => page.getByRole("button", { name, exact: true });
+  t.after(() => assert.deepEqual(errors, []));
+  return { btn, page };
+}
+test("desktop review, independent ownership, dark Chinese and stale status", async (t) => {
+  const { btn, page } = await desktop(t);
   await btn("Set up direct profile").click();
   assert.equal(await btn("Save and select").isDisabled(), true);
   await page.getByRole("checkbox").check();
@@ -139,5 +211,218 @@ test("desktop review, independent ownership, dark Chinese and stale status", asy
   await page.locator(".hero h2").getByText("未知").waitFor();
   assert.equal(await page.getByText("127.0.0.1:7890").count(), 0);
   assert.equal(await page.evaluate(() => window.calls.includes("stop")), false);
-  assert.deepEqual(errors, []);
+});
+
+test("invitation review works without camera and never submits or saves implicitly", async (t) => {
+  const { btn, page } = await desktop(t);
+  await btn("Profiles").click();
+  assert.equal(await btn("Scan with camera").count(), 0);
+  await btn("Open QR image (PNG)").click();
+  const dialog = page.getByRole("dialog");
+  for (const value of [
+    "https://pair.example",
+    "desktop-demo",
+    "local-key",
+    "verified-server-key",
+    "data.example:443",
+  ]) {
+    await dialog.getByText(value, { exact: true }).waitFor();
+  }
+  assert.ok(await btn("Submit request").isDisabled());
+  assert.equal(
+    await page.evaluate(() => window.calls.includes("submitInvitation")),
+    false,
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => window.calls.includes("discard"));
+  assert.equal(await dialog.count(), 0);
+  await btn("Paste card or invitation").click();
+  const input = dialog.getByLabel("JSON");
+  await input.fill("private sample");
+  assert.equal(await input.getAttribute("type"), "password");
+  await btn("Review").click();
+  await dialog.getByRole("checkbox").check();
+  assert.equal(await input.count(), 0);
+  await btn("Submit request").click();
+  await btn("Check approval").waitFor();
+  assert.equal(await btn("Save and select").count(), 0);
+  assert.equal(await dialog.getByRole("checkbox").count(), 0);
+  assert.equal(
+    await page.evaluate(() => window.calls.includes("checkInvitation")),
+    false,
+  );
+  await page.evaluate(() => {
+    window.receipt = ["exchange", "pending", "approved"];
+  });
+  await btn("Check approval").click();
+  await dialog
+    .getByRole("alert")
+    .getByText(/Could not check approval/)
+    .waitFor();
+  await btn("Check approval").click();
+  await dialog.getByText(/Waiting for administrator/).waitFor();
+  await btn("Check approval").click();
+  await btn("Save and select").waitFor();
+  assert.equal(await page.evaluate(() => window.calls.includes("save")), false);
+  await btn("Save and select").click();
+  await page.waitForFunction(() => window.calls.includes("save"));
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.calls.filter((s) =>
+        ["submitInvitation", "checkInvitation", "save", "discard"].includes(s),
+      ),
+    ),
+    [
+      "discard",
+      "submitInvitation",
+      "checkInvitation",
+      "checkInvitation",
+      "checkInvitation",
+      "save",
+    ],
+  );
+  assert.ok(
+    !(await page.evaluate(
+      () =>
+        document.body.innerHTML.includes("private sample") ||
+        localStorage.length > 0 ||
+        sessionStorage.length > 0,
+    )),
+  );
+});
+
+test("denied camera falls back to native picker and rejected invitations never save", async (t) => {
+  const { btn, page } = await desktop(t, "denied");
+  await btn("Profiles").click();
+  assert.equal(await page.evaluate(() => window.mediaRequests), 0);
+  await btn("Scan with camera").click();
+  await page.getByText(/Cannot scan with this camera/).waitFor();
+  for (const [state, hint] of [
+    ["rejected", "rejected this request"],
+    ["expired", "invitation expired"],
+    ["cancelled", "cancelled the invitation"],
+  ]) {
+    await page.evaluate((s) => {
+      window.review.invitation.state = "issued";
+      window.receipt = [s];
+    }, state);
+    await btn("Import YAML or JSON").click();
+    await page.getByRole("checkbox").check();
+    await btn("Submit request").click();
+    await btn("Check approval").click();
+    await page.getByText(new RegExp(hint)).waitFor();
+    assert.equal(await btn("Save and select").count(), 0);
+    await btn("Close").click();
+  }
+  assert.equal(await page.evaluate(() => window.calls.includes("save")), false);
+  assert.equal(
+    await page.evaluate(
+      () => window.calls.filter((s) => s === "discard").length,
+    ),
+    3,
+  );
+});
+
+test("camera closes before review and uncertain submit is never retried automatically", async (t) => {
+  const { btn, page } = await desktop(t, "read");
+  await btn("Profiles").click();
+  await btn("Scan with camera").click();
+  await btn("Submit request").waitFor();
+  assert.equal(await page.evaluate(() => window.tracksStopped), 1);
+  await page.evaluate(() => {
+    window.failSubmit = true;
+  });
+  await page.getByRole("checkbox").check();
+  await btn("Submit request").click();
+  await page.getByText(/Submission could not be confirmed/).waitFor();
+  assert.equal(await btn("Submit request").count(), 0);
+  assert.equal(await btn("Check approval").count(), 0);
+  await btn("Close").click();
+  await page.evaluate(() => {
+    window.importError = "pin";
+  });
+  await btn("Open QR image (PNG)").click();
+  await page.getByText(/Conflicting Egress fingerprint/).waitFor();
+  assert.equal(
+    await page.evaluate(
+      () => window.calls.filter((s) => s === "submitInvitation").length,
+    ),
+    1,
+  );
+});
+
+test("camera cancellation releases capture and leaves import available", async (t) => {
+  const { btn, page } = await desktop(t, "idle");
+  await btn("Profiles").click();
+  await btn("Scan with camera").click();
+  await page.getByText(/Looking for a QR code/).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => window.tracksStopped), 1);
+  assert.equal(await page.evaluate(() => window.calls.includes("card")), false);
+  await btn("Open QR image (PNG)").click();
+  await btn("Cancel").click();
+  assert.equal(
+    await page.evaluate(() => window.calls.includes("discard")),
+    true,
+  );
+});
+
+test("Windows checks ownership on demand and gates the proxy mutation", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    Object.assign(window.fake, {
+      owner: "desktop",
+      owner_scope: "unchecked",
+      enabled: false,
+      generation: 4,
+      listeners: {
+        items: [
+          {
+            id: "local",
+            kind: "mixed",
+            bind: "127.0.0.1:7890",
+            state: "available",
+            freshness: "fresh",
+          },
+        ],
+      },
+    });
+    window.proxy = {
+      owner_scope: "mismatch",
+      activation_available: false,
+      enabled: false,
+    };
+  });
+  await btn("Refresh").click();
+  await btn("Check settings").waitFor();
+  assert.equal(
+    await page.evaluate(() => window.calls.includes("reviewProxy")),
+    false,
+  );
+  await btn("Check settings").click();
+  await page.waitForFunction(
+    () => document.getElementById("notice").textContent.length > 0,
+  );
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  await page.evaluate(() => {
+    window.proxy = {
+      owner_scope: "interactive_user",
+      activation_available: true,
+      enabled: false,
+    };
+  });
+  await btn("Check settings").click();
+  await btn("Enable").waitFor();
+  assert.equal(
+    await page.evaluate(() => window.calls.includes("proxy")),
+    false,
+  );
+  await btn("Enable").click();
+  await page.waitForFunction(() => window.mutation !== undefined);
+  assert.deepEqual(await page.evaluate(() => window.mutation), {
+    type: "proxy",
+    enabled: true,
+    id: "local",
+    generation: 4,
+  });
 });

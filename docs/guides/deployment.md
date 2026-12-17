@@ -148,7 +148,7 @@ They default to direct forwarding. Choose one profile per Compose project.
 
 ## Optional desktop client
 
-The Windows, Linux and macOS desktop client uses local control endpoints.
+The desktop client for Windows and Linux uses local control endpoints.
 Install the platform build prerequisites for Tauri 2, Node.js and npm. Build
 both companion executables and the desktop package on the target platform
 from the repository root. Linux requires the development libraries for
@@ -176,13 +176,17 @@ and `pathchord-desktop-ctl` to coexist with independent service packages.
   loopback listeners. The client manages service paths and identity, so omit
   IngressService, external credential references and geodata files. Refresh
   configured subscriptions under **Nodes**. Show the device request QR to an
-  administrator for enrollment. Use JSON if the WebView lacks image scanning.
+  administrator for enrollment. The desktop client can decode a single QR
+  in a PNG locally without camera access. JPEG and live scanning depend on
+  the WebView. Public JSON connection cards remain available.
 - **Routes** edits rules for local profiles only. Copy drafts before reloading
   after a conflict. Check reload status after saving. **Quit** asks to stop
   an owned service. Closing hides the window when a tray is available.
 - Windows offers system proxy activation only for a matching interactive
-  account and pipe caller. Restore prior settings before changing versions.
-  An older journal with no owner is retained and blocks reactivation. Check
+  account and pipe caller. Choose **Check settings** to verify the owner and
+  current effect before confirming the listener. Background refresh does
+  not verify the Windows account. A restoration journal without an owner
+  is retained and blocks reactivation. Check
   proxy settings and environment variables under the original account.
   Use manual proxy addresses on other platforms.
 
@@ -674,6 +678,26 @@ and avoid screenshots, redirection and shared scrollback. Verify the HTTPS
 origin on Android before submitting. Independently verify the pending device
 fingerprint in the Egress Console before approving or rejecting. Invitations
 expire ten minutes after issuance. Issue a new one after cancellation or expiry.
+
+### Submit an invitation from the desktop
+
+1. Stop the desktop-owned service or detach from the independent service.
+   Open **Profiles**. Use **Scan with camera** when supported, **Open QR
+   image (PNG)**, or **Paste card or invitation**. Treat the invitation
+   as private and clear clipboard history after pasting. Keep the client
+   open until approval. Opening the review sends no request.
+2. Verify the HTTPS origin separately from the Egress ID, data endpoints
+   and full Egress fingerprint. Compare the local device ID and fingerprint
+   with the administrator. Confirm the review and choose **Submit request**.
+3. Have the administrator verify both device fields under **Devices** in
+   the Egress Console and approve the pending request. Choose **Check
+   approval**. Retry a failed status check in the same dialog. If submission
+   itself was interrupted, check the outcome with the administrator before
+   requesting another invitation.
+4. After approval choose **Save and select**, then start the profile explicitly.
+   Closing the review discards the local receipt. The administrator can
+   still see and cancel an outstanding request on Egress. A rejected,
+   cancelled or expired invitation cannot save a profile.
 
 ### TLS 1.3 v2 enrollment
 

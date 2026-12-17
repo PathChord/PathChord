@@ -56,7 +56,6 @@ the gateway and expose administrative workflows during routine use.
 | --- | --- | --- |
 | Windows | Per-user launcher, separate from optional service install | Tray, sign-in preference, Named Pipe, verified proxy account |
 | Linux | Desktop entry alongside optional system service | User socket, tray where available, visible window fallback |
-| macOS | App bundle with menu bar and reopenable window | Private user socket, login preference, manual listener address |
 | Linux and FreeBSD servers | Service manager, CLI, optional Console | No display dependency or desktop autostart |
 
 First launch discovers the selected local endpoint. Show its owner and
@@ -77,7 +76,7 @@ saved changes from a required restart. Keep detailed operational tables in
 Console. The tray offers status, open, scope-specific start or stop,
 copy listener and quit. Mirror every action in the window.
 
-Closing hides only when a reachable tray or menu exists. Explicit quit of
+Closing hides only when a tray is available. Explicit quit of
 an owned instance offers to cancel or stop and restore before exit. Closing
 a client attached to an independent service detaches. Show a persistent
 notice if that service remains active. Disable automatic sign-in by default.
@@ -92,7 +91,7 @@ activation and offer manual configuration. Keep an existing owner's recovery
 path available. Check the stored owner, environment, OS settings and effective
 listener before declaring success. Report pending restoration across restart.
 Never grant broader pipe access or let a remote bearer choose a Windows user.
-Linux, FreeBSD and macOS present listener copy instructions without activation.
+Linux and FreeBSD present listener copy instructions without activation.
 
 ### Android and tablets
 
@@ -173,10 +172,11 @@ counter announcements. Return focus to the initiating action after dialogs.
 - An outdated Console can retain stale values. Scope caches per principal,
   label ages and remove inaccessible values immediately.
 
-## Migration Plan
+## Installation and recovery
 
 Ship status isolation and account checks first, then Android review and
-Console layouts. Validate Windows packaging before Linux and macOS. Keep
-desktop installation optional. On rollback restore owned proxy state, stop
+Console layouts. Validate Windows packaging before Linux. Keep
+desktop installation optional. Acceptance targets fresh installations.
+On removal restore owned proxy state, stop
 owned processes, remove login registration and retain user configuration.
 Existing services and CLI remain independently usable.

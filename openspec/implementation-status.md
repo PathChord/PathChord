@@ -19,11 +19,27 @@ A separate native run exercised Simplified Chinese and dark mode. A real
 independent system endpoint prevented a competing launch. Tests covered
 permission denial, redacted projections, profile validation, read-only
 attachment, identity requests, rule conflicts and shutdown. The browser
-fixture used a mock desktop bridge. Windows and macOS packaging, tray hosts
-and desktop assistive technology have no native acceptance evidence here.
-Desktop QR image import depends on WebView barcode support. Public JSON
-cards and request display remain available. Remote invitations are currently
-handled by Android and Egress administration.
+fixture used a mock desktop bridge. Native screen reader checks remain
+open on Windows and Linux.
+
+Another isolated X11 session launched the packaged desktop entry with a KDE
+StatusNotifier watcher and LXQt Panel. The app registered its menu, hid on
+window close while keeping the listener socket, reopened on the menu's
+D-Bus event and removed the socket after confirmed Quit. This verified the
+menu protocol without a physical icon click. In a separate session without a
+tray watcher the close request kept the confirmation dialog visible.
+
+A Linux desktop test decoded a real CLI invitation from a PNG derived from
+its ASCII terminal output. The native bridge used a certificate-verified
+loopback HTTPS endpoint and the Egress administrator independently checked
+the pending device. The bridge queried the receipt before and after approval
+and saved the profile only after explicit confirmation. In a separate X11
+run the native desktop window accepted a pasted invitation, submitted it,
+queried approval and saved the verified pin without the invitation token.
+Six Chromium tests exercised desktop review and proxy controls with a mock
+bridge, including absent and denied camera access. Live camera and JPEG
+intake require WebView support. Physical camera decoding, Windows
+enrollment and public deployment interoperability remain unverified.
 
 The Console discovers gateway capabilities and updates panels separately.
 Chromium fixtures covered partial failures, stale observations, event-stream
@@ -37,9 +53,29 @@ Clippy with warnings denied, and independent role builds. Local proxy owner
 fixtures passed. A disposable FreeBSD 15.1 guest ran both roles as a service account with
 explicit writable state paths. It exercised local status, JSON and YAML,
 listener readiness without an Egress Session, SQLite permissions and SIGTERM
-cleanup. The Windows GNU target compiled the Ingress and control
-tests. Interactive Windows account, registry and recovery behavior still
-requires native verification.
+cleanup. The Windows GNU target compiled the Ingress and control tests.
+
+A disposable Windows 11 Pro build 26300 guest verified system proxy ownership.
+A logged-in user enabled the proxy and verified effective settings. Disable
+and shutdown restored previous registry values including their types and
+absence. Forced process termination preserved the recovery journal. Restart
+restored it before new commands. A foreign journal, a caller from session
+zero and a LocalSystem service could not overwrite the interactive user's
+settings. The service still exposed manual listener addresses. Directory
+validation accepted existing sibling state paths with verbatim drive roots.
+Windows proxy writes allow the full dispatch and response deadlines. Other
+local operations retain the five-second client timeout.
+
+The same isolated Windows desktop ran an unsigned x64 debug NSIS bundle
+under a non-administrator account with WebView2 already installed. A mixed
+NSIS toolchain reported success without installing the application. Rebuilding
+with a matched NSIS 3.11 compiler and stubs resolved this. The installed
+desktop, CLI, Ingress and WebView2 loader hashes all matched the installer.
+The Chinese WebView2 interface added and removed the login registration,
+hid in the tray, reopened the same instance and started, stopped and restarted
+its own child. Confirmed quit released that child. Attaching to an independent
+Ingress stayed read-only and quitting left the service running. The silent
+uninstaller removed all four installed files.
 
 Android debug assembly, instrumentation compilation, 19 JVM tests and lint
 passed with three dependency version warnings. An isolated Android 9 API 28

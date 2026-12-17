@@ -354,7 +354,11 @@ symbols. Each peer retains its own private identity. The recipient verifies
 the peer independently and an Egress administrator explicitly approves
 enrollment. A single-use invitation permits submission only. Approval and
 authorization commit together. Public exchange operations are isolated from
-management credentials. Connection cards carry no routing rules.
+management credentials. Connection cards carry no routing rules. The desktop client binds a review
+to a local device fingerprint and a verified HTTPS origin. Only its native
+bridge holds the receipt. A delayed reply belongs to the originating review.
+Saving a candidate requires approval and a second check of local identity
+and stored Egress pins. Starting the new profile remains a separate action.
 
 One device can have a primary and one staged fingerprint. Runtime activity
 is attributed to the authenticated fingerprint. Cancellation withdraws the

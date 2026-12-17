@@ -319,3 +319,33 @@ canvas {
     width: 16px;
   }
 }
+
+dialog .origin {
+  color: var(--accent);
+  font-weight: 650;
+}
+dialog .private-input,
+dialog video {
+  width: 100%;
+}
+dialog video {
+  max-height: 54vh;
+  object-fit: contain;
+  background: #09171b;
+  border-radius: 12px;
+}
+dialog label:not([hidden]):has(input[type="checkbox"]) {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+dialog [role="alert"]:empty,
+dialog label[hidden] {
+  display: none;
+}
+dialog input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  accent-color: var(--accent);
+}

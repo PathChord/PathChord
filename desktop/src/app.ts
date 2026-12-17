@@ -32,7 +32,16 @@ type Model = {
   reload?: string;
 };
 type Rows = { items: Item[]; more: boolean };
+type Invitation = {
+  origin: string;
+  device: string;
+  fingerprint: string;
+  state:
+    "issued" | "pending" | "approved" | "rejected" | "expired" | "cancelled";
+  expiresAtMs?: number;
+};
 type Preview = {
+  invitation?: Invitation;
   token: string;
   name: string;
   listeners: number;
@@ -99,7 +108,30 @@ function button(text: string, fn: () => unknown, primary = false) {
 }
 function error(reason: unknown) {
   if (reason === "cancel") return;
+  $("notice").textContent = errorText(reason);
+}
+function errorText(reason: unknown) {
   const messages: Record<string, string> = {
+    exchange: t(
+      "Submission could not be confirmed. Check with the administrator before requesting a new invitation.",
+      "无法确认提交结果。请先向管理员核实，再索取新邀请。",
+    ),
+    expired: t(
+      "The invitation expired. Ask for a new one.",
+      "邀请已过期，请向管理员索取新邀请。",
+    ),
+    pending: t(
+      "The request is pending. Check approval before saving.",
+      "申请待审批，请先查询审批结果再保存。",
+    ),
+    identity: t(
+      "Cannot verify the local identity. Restore the original key and import again.",
+      "无法核验本机身份。请恢复原密钥后重新导入。",
+    ),
+    camera: t(
+      "Cannot scan with this camera. Open a PNG image or import the JSON file instead.",
+      "相机不可用。请读取 PNG 二维码图片或导入 JSON 文件。",
+    ),
     storage: t("Cannot read or save private settings.", "无法访问私有设置。"),
     private: t(
       "The client directory must be private to your account.",
@@ -156,12 +188,13 @@ function error(reason: unknown) {
     profile: t("Create or select a profile first.", "请先创建或选择配置。"),
     login: t("Cannot update launch at login.", "无法更改登录启动项。"),
   };
-  $("notice").textContent =
+  return (
     messages[String(reason)] ??
     t(
       "Action failed. Refresh and check service status.",
       "操作失败，请刷新并检查服务状态。",
-    );
+    )
+  );
 }
 function review(
   label: string,
@@ -169,12 +202,14 @@ function review(
   confirm: string,
   fn: () => unknown,
 ) {
+  dialog.oncancel = null;
   $("title").textContent = label;
   $("body").replaceChildren(body);
   const ok = $<HTMLButtonElement>("confirm");
   ok.textContent = confirm;
   ok.disabled = false;
   ok.onclick = () => {
+    dialog.oncancel = null;
     dialog.close();
     void Promise.resolve().then(fn).catch(error);
   };
@@ -328,10 +363,10 @@ function overview(m: Model) {
             "Review the endpoint and selected configuration below before attaching.",
             "连接前请核对下方端点和所选配置来源。",
           )
-        : m.effect_verified && m.enabled
+        : m.enabled
           ? t(
-              "System proxy verified for the interactive user.",
-              "已核验当前用户系统代理。",
+              "System proxy requested. Check its effect under System proxy.",
+              "已请求系统代理，请在系统代理卡片中核验实际状态。",
             )
           : t(
               "Explicit proxy · configure individual apps with a listener address.",
@@ -393,39 +428,74 @@ function overview(m: Model) {
     address.append(
       button(t("Copy address", "复制地址"), () => copy(String(l.bind))),
     );
+  const manual = m.owner_scope === "unsupported" || m.owner === "external";
   const proxy = metric(
     t("System proxy", "系统代理"),
-    m.owner_scope === "unsupported"
+    manual
       ? t("Manual", "手动配置")
-      : m.enabled && m.effect_verified
-        ? t("Enabled", "已启用")
+      : m.enabled
+        ? t("Unverified", "待核验")
         : m.enabled === false
           ? t("Off", "未启用")
           : unknown(),
-    m.owner_scope === "unsupported"
+    manual
       ? t("Copy a listener address", "复制监听地址使用")
-      : String(m.owner_scope ?? unknown()),
+      : t("Windows user settings", "Windows 用户设置"),
   );
-  if (
-    active() &&
-    l &&
-    (m.activation_available || (m.enabled && m.effect_verified))
-  )
+  if (active() && m.owner_scope === "unchecked" && !m.unavailable) {
     proxy.append(
-      button(m.enabled ? t("Restore", "恢复设置") : t("Enable", "启用"), () =>
-        review(
-          t("Change system proxy", "更改系统代理"),
-          p(t("Current Windows user", "当前 Windows 用户") + " · " + l.bind),
-          t("Confirm", "确认"),
-          () =>
-            perform("proxy", {
-              id: l.id,
-              generation: m.generation,
-              enabled: !m.enabled,
-            }),
-        ),
-      ),
+      button(t("Check settings", "核验设置"), async () => {
+        if (busy) return;
+        const started = epoch;
+        busy = true;
+        try {
+          const info = await run<
+            Pick<
+              Model,
+              | "owner_scope"
+              | "enabled"
+              | "activation_available"
+              | "effect_verified"
+            > & { listener_id?: string }
+          >("reviewProxy");
+          if (started !== epoch || dialog.open) return;
+          if (
+            info.owner_scope !== "interactive_user" ||
+            !info.activation_available ||
+            typeof info.enabled !== "boolean"
+          ) {
+            throw "denied";
+          }
+          const current = info.enabled
+            ? m.listeners?.items.find((item) => item.id === info.listener_id)
+            : l;
+          if (!current && !info.enabled) throw "missing";
+          const state = info.enabled
+            ? info.effect_verified
+              ? t("Verified", "已核验")
+              : t("Settings changed or unavailable", "设置已变化或无法核验")
+            : t("Disabled", "已停用");
+          review(
+            t("Change system proxy", "更改系统代理"),
+            group(
+              "stack",
+              p(t("Current Windows user", "当前 Windows 用户") + " · " + state),
+              node("code", String(current?.bind ?? info.listener_id ?? "—")),
+            ),
+            info.enabled ? t("Restore", "恢复设置") : t("Enable", "启用"),
+            () =>
+              perform("proxy", {
+                id: current?.id ?? "",
+                generation: m.generation,
+                enabled: !info.enabled,
+              }),
+          );
+        } finally {
+          busy = false;
+        }
+      }),
     );
+  }
   const path = metric(
     t("Ready Paths", "就绪路径"),
     m.paths,
@@ -475,8 +545,189 @@ function overview(m: Model) {
     ),
   );
 }
+function showInvitation(v: Preview, body: HTMLElement) {
+  const invitation = v.invitation!;
+  const origin = node("code", invitation.origin);
+  origin.className = "origin";
+  body.prepend(
+    group("stack", node("strong", t("Pairing service", "登记服务")), origin),
+  );
+  body.append(
+    group(
+      "stack",
+      node("strong", t("This device", "本机身份")),
+      node("code", invitation.device),
+      node("code", invitation.fingerprint),
+    ),
+  );
+  const verify = node(
+    "label",
+    t(
+      "I independently verified the HTTPS origin, Egress ID, endpoints and full fingerprint.",
+      "我已通过可信渠道核对 HTTPS 来源、Egress ID、端点和完整指纹。",
+    ),
+  );
+  const check = node("input");
+  check.type = "checkbox";
+  verify.prepend(check);
+  const status = node("div");
+  status.setAttribute("role", "status");
+  const feedback = node("div");
+  feedback.setAttribute("role", "alert");
+  body.append(status, verify, feedback);
+  const token = v.token;
+  const ok = $<HTMLButtonElement>("confirm");
+  const cancel = $<HTMLButtonElement>("cancel");
+  let current = invitation,
+    closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    dialog.close();
+    dialog.oncancel = null;
+    cancel.onclick = ok.onclick = null;
+    ok.hidden = false;
+    $("body").replaceChildren();
+  };
+  function discard() {
+    if (closed) return;
+    close();
+    void run("discard", { token }).catch(error);
+  }
+  function render() {
+    const { state, expiresAtMs } = current;
+    const descriptions = {
+      issued: t(
+        "Send only your device ID and public fingerprint to request approval. No request has been sent.",
+        "核对后将向登记服务发送本机 ID 和公开指纹，等待管理员审批。尚未发送请求。",
+      ),
+      pending: t(
+        "Waiting for administrator approval. Closing discards the private receipt on this device. It does not cancel your request on Egress.",
+        "等待管理员审批。关闭后本机会丢弃查询回执，Egress 端的申请仍然有效。",
+      ),
+      approved: t(
+        "Approved. Save the profile, then start it separately to check connectivity.",
+        "已批准。保存配置后，请另行启动并检查连接。",
+      ),
+      rejected: t(
+        "The administrator rejected this request. Contact the administrator before trying again.",
+        "管理员已拒绝申请。请联系管理员核实。",
+      ),
+      expired: t(
+        "The invitation expired. Ask for a new one.",
+        "邀请已过期。请向管理员索取新邀请。",
+      ),
+      cancelled: t(
+        "The administrator cancelled the invitation. Ask for a new one.",
+        "管理员已取消邀请。请向管理员索取新邀请。",
+      ),
+    };
+    status.className =
+      state === "approved"
+        ? "ok"
+        : state === "pending" || state === "issued"
+          ? ""
+          : "warning";
+    status.textContent = descriptions[state];
+    if (state === "pending" && expiresAtMs) {
+      status.append(
+        p(
+          t("Expires ", "有效期至 ") +
+            new Date(expiresAtMs).toLocaleString(zh ? "zh-CN" : "en"),
+        ),
+      );
+    }
+    verify.hidden = state !== "issued";
+    ok.hidden = !["issued", "pending", "approved"].includes(state);
+    ok.disabled = state === "issued" && !check.checked;
+    ok.textContent =
+      state === "issued"
+        ? t("Submit request", "提交申请")
+        : state === "pending"
+          ? t("Check approval", "查询审批结果")
+          : t("Save and select", "保存并选用");
+    cancel.textContent =
+      state === "issued" ? t("Cancel", "取消") : t("Close", "关闭");
+  }
+  $("title").textContent = t("Review invitation", "核对邀请");
+  $("body").replaceChildren(body);
+  cancel.onclick = discard;
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    discard();
+  };
+  check.onchange = () => {
+    ok.disabled = !check.checked;
+  };
+  ok.onclick = async () => {
+    if (closed || ok.disabled || ok.hidden) return;
+    if (current.state === "approved") {
+      close();
+      await perform("save", { token });
+      return;
+    }
+    const submit = current.state === "issued";
+    if (submit && !check.checked) return;
+    ok.disabled = check.disabled = true;
+    feedback.textContent = "";
+    status.textContent = submit
+      ? t("Submitting…", "正在提交…")
+      : t("Checking…", "正在查询…");
+    try {
+      const updated = await run<Preview>(
+        submit ? "submitInvitation" : "checkInvitation",
+        { token },
+      );
+      if (closed) return;
+      const next = updated.invitation;
+      if (
+        !next ||
+        updated.token !== token ||
+        next.origin !== invitation.origin ||
+        next.device !== invitation.device ||
+        next.fingerprint !== invitation.fingerprint ||
+        next.state === "issued"
+      )
+        throw "conflict";
+      current = next;
+      render();
+    } catch (reason) {
+      if (closed) return;
+      render();
+      feedback.className = "warning";
+      if (reason === "exchange" && !submit) {
+        feedback.textContent = t(
+          "Could not check approval. Check your network and try again. Your receipt is still available.",
+          "查询失败，请检查网络后重试。本机仍保留查询回执。",
+        );
+      } else {
+        feedback.textContent = errorText(reason);
+        ok.hidden = verify.hidden = true;
+        status.textContent = "";
+        cancel.textContent = t("Close", "关闭");
+      }
+    }
+    (ok.hidden ? cancel : ok).focus();
+  };
+  render();
+  dialog.showModal();
+}
+
 async function preview(type: string, args: object = {}) {
-  const v = await run<Preview>(type, args);
+  if (busy || dialog.open) return;
+  busy = true;
+  $("notice").textContent = "";
+  const started = epoch;
+  let v: Preview;
+  try {
+    v = await run<Preview>(type, args);
+  } finally {
+    busy = false;
+  }
+  if (started !== epoch || dialog.open) {
+    await run("discard", { token: v.token });
+    return;
+  }
   const body = group(
     "stack",
     p(v.name),
@@ -494,7 +745,7 @@ async function preview(type: string, args: object = {}) {
     );
     if (peer.next) body.append(node("code", peer.next));
   }
-  const card = type === "card";
+  const card = type === "card" || type === "qr" || !!v.invitation;
   if (card)
     body.append(
       p(
@@ -504,6 +755,7 @@ async function preview(type: string, args: object = {}) {
         ),
       ),
     );
+  if (v.invitation) return showInvitation(v, body);
   const label = node(
     "label",
     v.peers.length
@@ -526,6 +778,15 @@ async function preview(type: string, args: object = {}) {
   ok.disabled = true;
   check.onchange = () => {
     ok.disabled = !check.checked;
+  };
+  const discard = () => {
+    dialog.close();
+    void run("discard", { token: v.token }).catch(error);
+  };
+  $("cancel").onclick = discard;
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    discard();
   };
 }
 async function identity() {
@@ -559,6 +820,135 @@ async function identity() {
     () => copy(data.request),
   );
 }
+interface QRDetector {
+  detect(
+    image: ImageBitmap | HTMLVideoElement,
+  ): Promise<{ rawValue: string }[]>;
+}
+function qrDetector() {
+  const ctor = (
+    window as unknown as { BarcodeDetector?: new (opts: object) => QRDetector }
+  ).BarcodeDetector;
+  return ctor;
+}
+
+async function jpeg() {
+  const Detector = qrDetector();
+  if (!Detector) throw "camera";
+  const field = node("input");
+  field.type = "file";
+  field.accept = "image/jpeg";
+  field.onchange = () => {
+    const file = field.files?.[0];
+    if (!file) return;
+    void (async () => {
+      if (file.size > 8 * 1024 * 1024) throw "invalid";
+      const bitmap = await createImageBitmap(file);
+      try {
+        const matches = await new Detector({ formats: ["qr_code"] }).detect(
+          bitmap,
+        );
+        if (matches.length !== 1) throw "invalid";
+        await preview("card", { text: matches[0].rawValue });
+      } finally {
+        bitmap.close();
+      }
+    })().catch(error);
+  };
+  field.click();
+}
+
+// Camera access starts only from this explicit action. Never retain a frame
+// or leave a recording track alive while the review or QR fallback is open.
+async function camera() {
+  const Detector = qrDetector();
+  if (!Detector || !navigator.mediaDevices?.getUserMedia) throw "camera";
+  const video = node("video");
+  video.muted = true;
+  video.playsInline = true;
+  const note = p(
+    t(
+      "Point the camera at one QR code. You will review it before any request is sent.",
+      "请对准一个二维码，识别后先核对信息再提交。",
+    ),
+  );
+  note.setAttribute("role", "status");
+  let closed = false,
+    stream: MediaStream | undefined,
+    timer: number | undefined;
+  const cancel = $("cancel"),
+    ok = $<HTMLButtonElement>("confirm");
+  const onHidden = () => {
+    if (document.hidden) close();
+  };
+  function close() {
+    if (closed) return;
+    closed = true;
+    window.clearTimeout(timer);
+    stream?.getTracks().forEach((track) => track.stop());
+    video.srcObject = null;
+    window.removeEventListener("pagehide", close);
+    document.removeEventListener("visibilitychange", onHidden);
+    ok.hidden = false;
+    cancel.onclick = dialog.oncancel = null;
+    dialog.close();
+    $("body").replaceChildren();
+  }
+  function failed() {
+    if (closed) return;
+    close();
+    error("camera");
+  }
+  $("title").textContent = t("Scan QR code", "扫码登记");
+  $("body").replaceChildren(note, video);
+  ok.hidden = true;
+  cancel.textContent = t("Cancel", "取消");
+  cancel.onclick = close;
+  dialog.oncancel = (event) => {
+    event.preventDefault();
+    close();
+  };
+  window.addEventListener("pagehide", close);
+  document.addEventListener("visibilitychange", onHidden);
+  dialog.showModal();
+  try {
+    const detector = new Detector({ formats: ["qr_code"] });
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "environment" },
+      audio: false,
+    });
+    if (closed) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    stream
+      .getVideoTracks()
+      .forEach((track) =>
+        track.addEventListener("ended", failed, { once: true }),
+      );
+    video.srcObject = stream;
+    await video.play();
+    const read = async () => {
+      if (closed) return;
+      const matches = await detector.detect(video);
+      if (closed) return;
+      if (matches.length === 1) {
+        close();
+        await preview("card", { text: matches[0].rawValue }).catch(error);
+        return;
+      }
+      note.textContent =
+        matches.length > 1
+          ? t("Show only one QR code.", "请一次只展示一个二维码。")
+          : t("Looking for a QR code…", "正在识别二维码…");
+      timer = window.setTimeout(() => void read().catch(failed), 350);
+    };
+    await read();
+  } catch {
+    failed();
+  }
+}
+
 function profiles(m: Model) {
   const locked = m.owner !== "none";
   const rows = m.profiles.map((x) => {
@@ -584,7 +974,7 @@ function profiles(m: Model) {
         : actions(
             button(t("Set up direct", "创建直连配置"), () => preview("setup")),
             button(
-              t("Import YAML or card", "导入 YAML 或连接卡"),
+              t("Import YAML or JSON", "导入 YAML 或 JSON"),
               () => preview("import"),
               true,
             ),
@@ -592,51 +982,56 @@ function profiles(m: Model) {
     ),
   );
   if (m.owner === "external") return;
-  const card = button(t("Paste connection card", "粘贴连接卡"), () => {
-    const field = node("textarea");
+  const card = button(t("Paste card or invitation", "粘贴连接卡或邀请"), () => {
+    const field = node("input");
+    field.type = "password";
+    field.autocomplete = "off";
+    field.spellcheck = false;
+    field.className = "private-input";
     field.setAttribute("aria-label", "JSON");
+    field.placeholder = t("Paste JSON here", "在此粘贴 JSON");
     review(
-      t("Egress connection card", "Egress 连接卡"),
-      field,
+      t("Egress card or invitation", "Egress 连接卡或邀请"),
+      group(
+        "stack",
+        p(
+          t(
+            "Keep invitations private. Clear your clipboard after pasting.",
+            "请妥善保管邀请，粘贴后清空剪贴板。",
+          ),
+        ),
+        field,
+      ),
       t("Review", "核对"),
-      () => preview("card", { text: field.value }),
+      () => {
+        const text = field.value;
+        field.value = "";
+        return preview("card", { text });
+      },
     );
+    const clear = () => {
+      field.value = "";
+      dialog.close();
+    };
+    $("cancel").onclick = clear;
+    dialog.oncancel = (event) => {
+      event.preventDefault();
+      clear();
+    };
+    field.focus();
   });
   card.disabled = locked;
-  const scan = button(t("Read QR image", "读取二维码图片"), () => {
-    const field = node("input");
-    field.type = "file";
-    field.accept = "image/png,image/jpeg";
-    field.onchange = () => {
-      const file = field.files?.[0];
-      if (!file) return;
-      void (async () => {
-        if (file.size > 8 * 1024 * 1024) throw "invalid";
-        const bitmap = await createImageBitmap(file);
-        try {
-          const detector = new (
-            window as unknown as {
-              BarcodeDetector: new (opts: object) => {
-                detect(image: ImageBitmap): Promise<{ rawValue: string }[]>;
-              };
-            }
-          ).BarcodeDetector({ formats: ["qr_code"] });
-          const matches = await detector.detect(bitmap);
-          if (matches.length !== 1) throw "invalid";
-          await preview("card", { text: matches[0].rawValue });
-        } finally {
-          bitmap.close();
-        }
-      })().catch(error);
-    };
-    field.click();
-  });
-  scan.disabled = locked || !("BarcodeDetector" in window);
-  if (!("BarcodeDetector" in window))
-    scan.title = t(
-      "Use the JSON file or paste a card on this WebView.",
-      "当前 WebView 请使用 JSON 文件或粘贴连接卡。",
-    );
+  const scan = button(t("Open QR image (PNG)", "读取二维码图片（PNG）"), () =>
+    preview("qr"),
+  );
+  scan.disabled = locked;
+  const extra: HTMLButtonElement[] = [];
+  if (qrDetector()) {
+    extra.push(button(t("Open JPEG", "读取 JPEG"), jpeg));
+    if (typeof navigator.mediaDevices?.getUserMedia === "function")
+      extra.push(button(t("Scan with camera", "使用相机扫码"), camera));
+  }
+  extra.forEach((action) => (action.disabled = locked));
   screen.append(
     section(
       t("Device enrollment", "设备登记"),
@@ -651,6 +1046,7 @@ function profiles(m: Model) {
         button(t("Show request QR", "显示登记二维码"), identity),
         card,
         scan,
+        ...extra,
       ),
     ),
   );

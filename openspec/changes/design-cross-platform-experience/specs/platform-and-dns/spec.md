@@ -18,14 +18,14 @@ Windows desktop activation SHALL require a verified matching interactive owner a
 
 #### Scenario: Unsupported operating system
 
-- **WHEN** Linux, macOS or FreeBSD exposes only manual listener configuration
+- **WHEN** Linux or FreeBSD exposes only manual listener configuration
 - **THEN** the client identifies manual configuration without presenting a functioning system proxy switch
 
 ### Requirement: Owner evidence and recovery
 
 System proxy reads SHALL distinguish `owner_scope`, `activation_available` and `effect_verified`. The active Windows account and pipe session SHALL be verified locally. The API SHALL omit the SID, account name and process identifier. Recovery SHALL require an exact match to the account recorded before the first mutation.
 
-#### Scenario: Legacy restoration journal
+#### Scenario: Missing restoration owner
 
 - **WHEN** a Windows restoration journal lacks an owner binding
 - **THEN** recovery preserves the journal, reports failure and prevents a new activation without writing the current account's settings
