@@ -44,10 +44,10 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Exercise VPN ownership on Android 9
+      - name: Exercise VPN ownership on Android 14
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 28
+          api-level: 34
           arch: x86_64
           target: google_apis
           disable-animations: true

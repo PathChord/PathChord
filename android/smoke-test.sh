@@ -11,6 +11,10 @@ fi
 package=org.pathchord.android.debug
 adb -s "$serial" install -r -t app/build/outputs/apk/debug/app-debug.apk
 adb -s "$serial" install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+# Keep the Android 13+ notification prompt from taking focus during VPN keyboard tests.
+if (( $(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r') >= 33 )); then
+    adb -s "$serial" shell pm grant "$package" android.permission.POST_NOTIFICATIONS
+fi
 run_case() {
     adb -s "$serial" shell appops set "$package" ACTIVATE_VPN "$1"
     local output
