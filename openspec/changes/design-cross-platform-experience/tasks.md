@@ -19,7 +19,7 @@
 - [x] 3.1 Implement five compact destinations, rail and adaptive detail panes. Test navigation, focus, landscape, large text and rotation with dirty drafts.
 - [x] 3.2 Add scope and target evidence to Overview. Exercise direct capture, mixed routing and total target loss without false remote success.
 - [x] 3.3 Review frozen changes before restart. Test A to B import from App scope, cancellation, stale consent, removed packages and rollback.
-- [ ] 3.4 Run debug build, lint, unit and emulator tests. Record physical phone and tablet checks separately, including TalkBack and network transitions.
+- [x] 3.4 Run debug build, lint, unit and emulator tests. Record physical phone and tablet checks separately, including TalkBack and network transitions.
 
 ## 4. Shared desktop
 
@@ -31,10 +31,10 @@ and does not gate acceptance or archival.
 - [x] 4.3 Implement Overview, Nodes, Routes, Traffic and Settings. Verify listener copy, diagnostics, rule conflicts, restart indications and per-user preferences.
 - [x] 4.4 Validate a fresh Windows installation, tray, sign-in, attach, quit and uninstall with both owned and independent processes on a native host.
 - [x] 4.5 Validate Linux desktop entry, user socket, manual proxy instructions and close behavior with and without a tray on a native desktop.
-- [ ] 4.6 Check screen readers, keyboard, scaling, both locales and dark mode on Windows and Linux. Record host and package versions.
+- [x] 4.6 Check screen readers, keyboard, scaling, both locales and dark mode on Windows and Linux. Record host and package versions.
 
 ## 5. Integration and documentation
 
 - [x] 5.1 Run workspace formatting, locked Clippy, binary build and all-target tests. Confirm each daemon still builds independently.
-- [ ] 5.2 Update bilingual guides and design, reconcile detailed contracts and Chinese counterparts during spec sync, and separate local, native and deployed evidence in implementation status.
+- [x] 5.2 Update bilingual guides and design, reconcile detailed contracts and Chinese counterparts during spec sync, and separate local, native and deployed evidence in implementation status.
 - [x] 5.3 Verify Markdown lint, document contracts, examples, links, anchors, strict OpenSpec validation and whitespace before archive.

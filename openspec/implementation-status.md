@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-17.
+Status snapshot: 2026-12-18 (UTC).
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -19,8 +19,37 @@ A separate native run exercised Simplified Chinese and dark mode. A real
 independent system endpoint prevented a competing launch. Tests covered
 permission denial, redacted projections, profile validation, read-only
 attachment, identity requests, rule conflicts and shutdown. The browser
-fixture used a mock desktop bridge. Native screen reader checks remain
-open on Windows and Linux.
+fixture used a mock desktop bridge.
+
+The following checks used local PathChord 0.2.0 debug builds based on
+`2719932` with working-tree changes. They do not establish interoperability
+with a deployed server.
+
+- **Windows guest.** A fresh Windows Server 2025 Datacenter Evaluation
+  x64 VM (10.0.26100, WebView2 122.0.2365.106) ran the desktop executable,
+  CLI and Ingress built for MSVC without installing the VC++ redistributable.
+  With an Egress profile the 1 MiB main thread stack overflowed. An isolated
+  change to 8 MiB established a Session. The rebuilt Ingress with that
+  reserve then started from the desktop. The local Egress confirmed three
+  Paths and one Session for the enrolled desktop ID, then zero after stop.
+  Keyboard navigation, English and Simplified Chinese, light and dark
+  themes, a 1.5 WebView scale factor and Windows Magnifier were exercised.
+  Narrator 10.0.26100.1 tracked focus from Copy address to Check settings
+  and highlighted the language selector in Simplified Chinese.
+  This verifies the focus indicator only. Spoken words were not recorded.
+- **Linux guest.** An Arch Linux x86_64 VM (7.3.9-zen1-1-zen) exercised
+  keyboard navigation, English, Simplified Chinese, dark mode, a 720 × 500
+  window and GTK scaling at 2×. In a minimal guest without system CA
+  certificates, constructing an unused HTTP subscription client prevented
+  Ingress startup. Lazy initialization allowed the listener to start and
+  stop with and without a CA bundle. An isolated empty-store test verified
+  that HTTP client initialization still fails without usable roots.
+- **Linux host.** An isolated Arch Linux X11 session used WebKitGTK 2.54.5,
+  GTK 3.24.52 and Orca 51.2. Orca reported navigation and enrollment button
+  names over AT-SPI. Speech Dispatcher 0.12.1 and eSpeak NG 1.52.0 produced
+  audio for navigation into a file sink. This was a keyboard and synthesis
+  check, not a human listening assessment. An initial test stopped the accessibility bus too early. A repeat run
+  captured all six navigation labels and the reader shutdown announcement.
 
 Another isolated X11 session launched the packaged desktop entry with a KDE
 StatusNotifier watcher and LXQt Panel. The app registered its menu, hid on
@@ -36,10 +65,13 @@ the pending device. The bridge queried the receipt before and after approval
 and saved the profile only after explicit confirmation. In a separate X11
 run the native desktop window accepted a pasted invitation, submitted it,
 queried approval and saved the verified pin without the invitation token.
-Six Chromium tests exercised desktop review and proxy controls with a mock
-bridge, including absent and denied camera access. Live camera and JPEG
-intake require WebView support. Physical camera decoding, Windows
-enrollment and public deployment interoperability remain unverified.
+The extended Linux loopback test started the approved profile, observed a
+Session and a ready Path, then stopped the owned process. Seven Chromium
+tests exercised review, proxy controls, startup error retention across
+polls and camera handling with a mock bridge. Both native clients accepted
+public cards without a camera. WebView2 did not offer live scanning even
+with a simulated media device. Native live-camera decoding on both desktop
+platforms and public deployment interoperability remain unverified.
 
 The Console discovers gateway capabilities and updates panels separately.
 Chromium fixtures covered partial failures, stale observations, event-stream
@@ -48,8 +80,9 @@ and themes. Local Ingress and Egress binaries served embedded assets during
 a second browser run covering role-specific queries and authorization cleanup.
 Some technical labels and service diagnostics retain English text.
 
-The locked Rust workspace passed 1,480 tests with 115 ignored, formatting,
-Clippy with warnings denied, and independent role builds. Local proxy owner
+The locked Rust workspace passed formatting, Clippy with warnings denied,
+binary builds and all-target tests (115 ignored). Independent role builds
+were checked separately. Local proxy owner
 fixtures passed. A disposable FreeBSD 15.1 guest ran both roles as a service account with
 explicit writable state paths. It exercised local status, JSON and YAML,
 listener readiness without an Egress Session, SQLite permissions and SIGTERM
@@ -77,8 +110,19 @@ its own child. Confirmed quit released that child. Attaching to an independent
 Ingress stayed read-only and quitting left the service running. The silent
 uninstaller removed all four installed files.
 
-Android debug assembly, instrumentation compilation, 19 JVM tests and lint
-passed with three dependency version warnings. An isolated Android 9 API 28
+### Android builds and emulators
+
+The Android 14 API 34 x86_64 Google APIs image on Emulator 37.3.10 passed
+all 27 smoke tests. The disposable runner grants notification permission
+on API 33 and later before testing keyboard focus. It still tests VPN
+consent denial and approval separately. Debug and instrumentation builds,
+19 JVM tests, both native ABI checks and lint passed with nine version
+warnings. The CI image uses API 34. The minimum supported API remains 28.
+The API 28 camera crashed Emulator 37.3.10 at capture. Emulator 35.2.10
+returned a test pattern and allowed QR file recovery. This was an emulator
+comparison, not a physical camera failure.
+
+An isolated Android 9 API 28
 x86_64 emulator completed the smoke script, including profile storage,
 activation consent, draft recreation, network and VPN checks. Additional
 1600 × 1000 emulator runs covered landscape navigation and rule draft
@@ -88,7 +132,12 @@ cancelled the restart. The first profile stayed active. Fixture-based
 route evidence is separate from on-device traffic. The application shows
 aggregate Egress availability and leaves unresolved flow decisions unknown.
 
-### Physical Android tablet and accessibility
+### Physical Android phone and tablet evidence
+
+The [Pixel 7 runs](#pixel-7-physical-device-verification) below cover a
+physical phone and Wi-Fi to LTE handoff on earlier builds. The tablet
+checks below cover TalkBack and Wi-Fi loss. Neither device was retested
+with the current working tree. Phone TalkBack behavior is unverified.
 
 On 2026-12-17 a Lenovo TB-X606F running Android 10 (API 29, arm64-v8a,
 1200 × 1920, 240 dpi, Simplified Chinese) exercised the debug APK from
@@ -152,8 +201,15 @@ Android includes a guided pairing flow with camera preview, file import,
 pin review and separate candidate activation. Kotlin compilation, JVM tests
 and Linux JNI profile tests cover parts of this workflow. The debug APK
 passed JNI export and asset checks for x86_64 and arm64-v8a. The API 28
-profile tests exercise guided enrollment. Physical scanning over SSH and
-full desktop enrollment across operating systems remain unverified.
+profile tests exercise guided enrollment. On API 34 an injected QR camera
+frame reached fingerprint review and explicit save. The loopback Egress
+observed three Paths and one Session after activation and zero after stop.
+On a fresh emulator, denying the system Camera app its camera permission
+returned to the same request. Manual entry reached review with the typed
+fingerprint and endpoint. Cancellation preserved the device ID and the
+Direct profile. The API 28 run also rejected a conflicting pin while the
+existing Session stayed active. Physical phone scans of SSH terminal
+output on both background colors remain unverified.
 
 ## Ingress routing editors
 

@@ -788,6 +788,127 @@ The Android application SHALL support Android API 28 and later on arm64-v8a and 
 - **WHEN** Android revokes VPN access while the user stops the service
 - **THEN** admission stops, pending I/O is cancelled, owned descriptors are closed once, workers terminate and stale callbacks cannot reactivate capture.
 
+### Requirement: Portable public pairing documents
+
+Ingress and Egress SHALL exchange versioned device requests and connection cards through files and QR symbols with identical decoded bytes. Version 1 SHALL use a UTF-8 JSON object bounded to 16 KiB with integer `v` equal to 1, `kind` and `publicKey` containing the case-sensitive unpadded base64url SHA-256 digest of the raw ML-DSA-65 public key.
+
+#### Scenario: Transfer a public identity
+
+- **WHEN** a user exports a pairing file and QR for the same inputs
+- **THEN** both decode to the same public document and neither discloses private key material
+
+### Requirement: Strict pairing fields
+
+A `request` SHALL additionally contain only `ingressId`. A `connection` SHALL additionally contain only `egressId` and a nonempty ordered `endpoints` array of host and port objects. IDs and endpoints SHALL pass existing role validators. Duplicate or unknown fields, malformed values and unsupported versions SHALL fail before any change.
+
+#### Scenario: Headless enrollment
+
+- **WHEN** an administrator imports a request using `pathchordctl enroll add --request-file`
+- **THEN** the administrator reviews the exact device ID and independently verified fingerprint against the selected Egress before the existing explicit enrollment transaction
+
+#### Scenario: Untrusted connection card
+
+- **WHEN** a card contains a new fingerprint for an existing Egress ID
+- **THEN** import reports the conflict and preserves the saved pin and running policy
+
+### Requirement: Printable CLI QR generation
+
+`pathchordctl identity request` and `pathchordctl enroll export` SHALL generate public documents from the local identity and selected active Egress respectively. Each SHALL support explicit `--file PATH` or `--qr`. QR output SHALL render a complete scannable symbol directly to stdout with four light modules of quiet zone on every edge.
+
+#### Scenario: Export without a gateway
+
+- **WHEN** Web Gateway is disabled and the user selects a public export command
+- **THEN** local identity or local control data is sufficient to generate a file or QR without a browser
+
+### Requirement: Printable QR terminal modes
+
+Compact mode SHALL use printable Unicode block characters and spaces. `--ascii` SHALL use only number signs and spaces with two columns per module. Both SHALL support `--invert` and line separators without ANSI sequences, image protocols, labels or diagnostics in the symbol stream.
+
+#### Scenario: SSH session without graphical support
+
+- **WHEN** a user requests either public document with `--qr --ascii` in a sufficiently large terminal
+- **THEN** the rectangular output can be scanned offline and decodes to the same document as file export
+
+#### Scenario: Narrow terminal or excessive payload
+
+- **WHEN** known terminal dimensions cannot fit the selected mode or one symbol cannot contain the document
+- **THEN** the command fails with empty stdout and actionable stderr including file export and required dimensions when calculable
+
+#### Scenario: Redirected public QR
+
+- **WHEN** stdout is redirected with explicit QR mode
+- **THEN** output preserves quiet space and fixed row widths and incompatible structured output or file flags fail before writing
+
+### Requirement: Guided client enrollment
+
+Android and desktop clients SHALL offer request display, file exchange, QR intake and manual entry. They SHALL preserve existing IDs, create stable unique IDs for new guided devices and require independent verification before trusting a new peer. No pairing artifact SHALL contain private identity material.
+
+#### Scenario: Server card arrives first
+
+- **WHEN** a user verifies a server card before Egress approves the device
+- **THEN** the client can save a candidate, show its own request and distinguish authentication and Path readiness without implying approval
+
+#### Scenario: Network timeout
+
+- **WHEN** the test connection times out without an authenticated result
+- **THEN** the client reports connectivity uncertainty without asserting an authorization denial
+
+### Requirement: Optional desktop ownership
+
+Windows and Linux SHALL offer a shared optional Ingress desktop experience. The client SHALL distinguish an independent service from its own per-user process, preserve OS endpoint protections and work without an enabled Web Gateway. Headless Linux and FreeBSD deployments SHALL remain independent of desktop packages.
+
+#### Scenario: Existing service
+
+- **WHEN** a desktop user attaches to an independent service and quits the client
+- **THEN** the service remains running and the user is informed of its continued activity
+
+#### Scenario: Endpoint access denied
+
+- **WHEN** the selected endpoint denies access
+- **THEN** the client offers recovery guidance without launching another process or redirecting the operation
+
+#### Scenario: First launch
+
+- **WHEN** no service exists and a user chooses local setup
+- **THEN** the client validates configuration before starting per-user Ingress and shows the effective listener and routing mode
+
+#### Scenario: No tray available
+
+- **WHEN** the desktop does not provide a tray
+- **THEN** window controls expose all tray operations and closing cannot strand a hidden window
+
+### Requirement: Desktop process lifetime
+
+The Ingress daemon SHALL accept `--exit-on-stdin-close` for supervised launches. EOF on the inherited private stdin pipe SHALL request the same coordinated shutdown as a service stop signal. Without the flag, stdin closure SHALL have no effect. An attachment to an existing service SHALL never obtain this ownership channel.
+
+#### Scenario: Desktop owner exits unexpectedly
+
+- **WHEN** the daemon loses its last private stdin writer during a supervised launch
+- **THEN** the daemon initiates normal shutdown, including proxy restoration and control endpoint cleanup
+
+### Requirement: Accessible navigation and status
+
+Graphical clients SHALL support English and Simplified Chinese, light and dark themes, non-color status cues and accessible action names. Desktop and Console SHALL support keyboard navigation. Human CLI views SHALL distinguish stale, missing and current evidence without changing structured envelopes or automation exit codes.
+
+#### Scenario: Narrow Console
+
+- **WHEN** an operator uses a 390 CSS pixel viewport
+- **THEN** all authorized destinations and row actions remain discoverable without horizontal page scrolling
+
+#### Scenario: Tablet reflow
+
+- **WHEN** a tablet changes from two panes to one at larger text sizes
+- **THEN** the selected resource and draft remain available with readable actions
+
+### Requirement: Best-effort macOS support
+
+macOS support is best effort. Releases MAY omit macOS packages and desktop functionality. Missing or failed macOS builds or tests SHALL NOT block acceptance or publication for other platforms.
+
+#### Scenario: Optional macOS validation
+
+- **WHEN** macOS validation is unavailable or fails and all required targets pass
+- **THEN** the release can proceed without macOS artifacts or test evidence
+
 ## Detailed contract
 
 ### Android service ownership
@@ -805,3 +926,28 @@ Stop and revocation take precedence over pending startup and handoff callbacks.
 The service owns capture state. A recreated activity reads the live generation.
 A persisted selection alone cannot report an active VPN after process death.
 Physical handoffs follow the [platform rules](../platform-and-dns/spec.md#android-vpn-and-physical-networks).
+
+### Pairing payloads and terminal geometry
+
+Public JSON uses exactly `v`, `kind`, `publicKey` and the fields for that kind.
+For `request`, `ingressId` identifies the device. For `connection`, `egressId`
+identifies the server and `endpoints` contains 1 to 32 ordered objects with
+only `host` and integer `port` (1 to 65535). Reject unspecified IP addresses,
+duplicate normalized host and port pairs, and all-zero fingerprints.
+The 43-character fingerprint binds the advertised identity. Import cannot
+replace a stored pin or assign labels, privileges or routing policy.
+
+A guided device persists its platform prefix and 128 random bits encoded
+as lowercase hexadecimal. Reopening a request or renaming a profile MUST
+preserve that identity. Camera failure leaves file and manual entry available.
+Saving a reviewed candidate MUST NOT activate it. Offline cards can precede
+approval. An invitation requires approval before saving.
+
+Encode the exact file bytes in QR Model 2 byte mode with correction M and
+the smallest fitting version. For a symbol width N, let S = N + 8 including
+the quiet zone. ASCII rows have 2S columns and S lines. Compact rows use
+S columns and ceil(S/2) lines, with a light unused half-cell. Preserve
+trailing spaces. Inversion exchanges light and dark modules. Known terminal
+dimensions require one extra column and one extra line. Check capacity and
+size before emitting any bytes. Public documents can use file export if
+the symbol does not fit. Invitations cannot use this public fallback.

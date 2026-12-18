@@ -653,6 +653,127 @@ Android 应用 SHALL 支持 Android API 28 及以上版本的 arm64-v8a 和 x86_
 - **WHEN** 用户停止服务的同时 Android 撤销 VPN 授权
 - **THEN** 服务停止准入、取消待处理 I/O、对每个自有描述符只关闭一次并终止工作任务。过期回调不能重新开启接管。
 
+### Requirement: Portable public pairing documents
+
+Ingress 与 Egress SHALL 通过文件和二维码交换版本化的设备请求和连接卡，两者解码后的字节一致。版本 1 SHALL 使用不超过 16 KiB 的 UTF-8 JSON 对象，包含值为 1 的整数 `v`、`kind` 和 `publicKey`。其中 `publicKey` 为原始 ML-DSA-65 公钥的 SHA-256 摘要，采用区分大小写的无填充 base64url 编码。
+
+#### Scenario: Transfer a public identity
+
+- **WHEN** 用户以相同输入导出配对文件和二维码
+- **THEN** 两者解码后得到相同的公开文档，且均不泄露私钥材料
+
+### Requirement: Strict pairing fields
+
+`request` 的附加字段 SHALL 仅为 `ingressId`。`connection` 的附加字段 SHALL 仅为 `egressId` 和由主机与端口对象组成的非空有序数组 `endpoints`。ID 与端点 SHALL 通过现有的角色校验。重复或未知字段、错误值和不支持的版本 SHALL 在任何更改前被拒绝。
+
+#### Scenario: Headless enrollment
+
+- **WHEN** 管理员使用 `pathchordctl enroll add --request-file` 导入请求
+- **THEN** 管理员先对照选定的 Egress 核对确切设备 ID 和独立验证的指纹，再执行已有的显式登记事务
+
+#### Scenario: Untrusted connection card
+
+- **WHEN** 连接卡为已有的 Egress ID 提供了新指纹
+- **THEN** 导入报告冲突，保留已保存的指纹和运行中的策略
+
+### Requirement: Printable CLI QR generation
+
+`pathchordctl identity request` 和 `pathchordctl enroll export` SHALL 分别依据本地身份和所选运行中 Egress 生成公开文档。两者 SHALL 支持显式指定 `--file PATH` 或 `--qr`。二维码输出 SHALL 直接在标准输出上呈现完整可扫描的符号，四边各留四个浅色模块的静区。
+
+#### Scenario: Export without a gateway
+
+- **WHEN** Web Gateway 已禁用，用户选择公开导出命令
+- **THEN** 只需本地身份或本地控制数据即可生成文件或二维码，无需浏览器
+
+### Requirement: Printable QR terminal modes
+
+紧凑模式 SHALL 使用可打印的 Unicode 块字符与空格。`--ascii` SHALL 只使用井号和空格，每个模块占两列。两种模式都 SHALL 支持 `--invert` 和换行分隔，符号流中不得含 ANSI 序列、图像协议、标签或诊断信息。
+
+#### Scenario: SSH session without graphical support
+
+- **WHEN** 用户在足够大的终端中使用 `--qr --ascii` 请求任一种公开文档
+- **THEN** 矩形输出可离线扫描，解码内容与文件导出一致
+
+#### Scenario: Narrow terminal or excessive payload
+
+- **WHEN** 已知终端尺寸容不下所选模式，或单个符号无法容纳文档
+- **THEN** 命令失败，标准输出为空，标准错误给出文件导出建议和可计算时的所需尺寸
+
+#### Scenario: Redirected public QR
+
+- **WHEN** 显式选择二维码并重定向标准输出
+- **THEN** 输出保留静区和固定行宽，冲突的结构化输出或文件选项在写入前导致失败
+
+### Requirement: Guided client enrollment
+
+Android 和桌面客户端 SHALL 支持展示请求、文件交换、二维码导入和手动输入。客户端 SHALL 保留已有 ID，为新引导配置生成稳定的唯一 ID，并在信任新对端前要求独立验证。任何配对材料都不得包含私有身份材料。
+
+#### Scenario: Server card arrives first
+
+- **WHEN** 用户在 Egress 批准设备前验证了服务端连接卡
+- **THEN** 客户端可保存候选配置、展示自身请求，并区分认证与 Path 就绪状态，不暗示已获批准
+
+#### Scenario: Network timeout
+
+- **WHEN** 连接测试超时且没有经认证的结果
+- **THEN** 客户端报告连接状态不确定，不断言授权被拒
+
+### Requirement: Optional desktop ownership
+
+Windows 和 Linux SHALL 提供可选的共享 Ingress 桌面客户端。客户端 SHALL 区分独立服务与自己管理的每用户进程，保留操作系统的端点保护，并能在未启用 Web Gateway 时工作。Linux 和 FreeBSD 无头部署 SHALL 独立于桌面软件包。
+
+#### Scenario: Existing service
+
+- **WHEN** 桌面用户连接独立服务后退出客户端
+- **THEN** 服务继续运行，客户端告知用户该状态
+
+#### Scenario: Endpoint access denied
+
+- **WHEN** 所选端点拒绝访问
+- **THEN** 客户端提供恢复建议，不启动竞争进程，也不改用其他端点
+
+#### Scenario: First launch
+
+- **WHEN** 不存在服务且用户选择本地设置
+- **THEN** 客户端在启动每用户 Ingress 前校验配置，随后展示实际监听器和路由模式
+
+#### Scenario: No tray available
+
+- **WHEN** 桌面环境没有托盘
+- **THEN** 窗口提供全部托盘操作，关闭窗口不会留下无法访问的隐藏窗口
+
+### Requirement: Desktop process lifetime
+
+Ingress 守护进程 SHALL 接受用于受监督启动的 `--exit-on-stdin-close`。从继承的私有标准输入管道读到 EOF 时 SHALL 请求与服务停止信号相同的协调关停。未指定该标志时，关闭标准输入 SHALL 不产生影响。连接已有服务的客户端 SHALL NOT 获得这一所有权通道。
+
+#### Scenario: Desktop owner exits unexpectedly
+
+- **WHEN** 受监督启动后，守护进程失去私有标准输入管道的最后一个写入端
+- **THEN** 守护进程开始正常关停，包括恢复代理设置并清理控制端点
+
+### Requirement: Accessible navigation and status
+
+图形客户端 SHALL 支持英文和简体中文、浅色和深色主题、不依赖颜色的状态提示以及可访问的操作名称。桌面客户端和 Console SHALL 支持键盘导航。面向用户的 CLI 视图 SHALL 区分过期、缺失和当前证据，保持结构化封装与自动化退出码不变。
+
+#### Scenario: Narrow Console
+
+- **WHEN** 操作员使用宽度为 390 CSS 像素的视口
+- **THEN** 无需页面横向滚动即可发现全部获准的页面和行操作
+
+#### Scenario: Tablet reflow
+
+- **WHEN** 平板因文字放大从双栏切换到单栏
+- **THEN** 所选资源和草稿仍可用，操作文字可读
+
+### Requirement: Best-effort macOS support
+
+macOS 采用尽力支持策略。发行版 MAY 省略 macOS 软件包和桌面功能。缺失或失败的 macOS 构建或测试 SHALL NOT 阻止其他平台验收或发布。
+
+#### Scenario: Optional macOS validation
+
+- **WHEN** macOS 无法验证或验证失败，且所有必需目标均已通过
+- **THEN** 无需 macOS 产物或测试证据即可发布
+
 ## Detailed contract
 
 ### Android 服务所有权
@@ -666,3 +787,21 @@ Android 的 `VpnService` MUST 在获得系统授权并校验资源图后再建�
 停止或撤销授权优先于待处理的启动和切网回调。接管状态由服务维护，
 Activity 重建时读取活动代。进程死亡后，仅凭持久化的配置选择不能报告 VPN 已激活。
 物理网络切换遵循[平台规则](../platform-and-dns/spec.zh-CN.md#android-vpn-与物理网络)。
+
+### 配对载荷与终端尺寸
+
+公开 JSON 只能包含 `v`、`kind`、`publicKey` 及对应类型的字段。`request` 的
+`ingressId` 标识设备。`connection` 的 `egressId` 标识服务端，`endpoints` 含
+1 至 32 个有序对象，每个对象只有 `host` 和整数 `port`（1 至 65535）。
+拒绝未指定 IP 地址、规范化后重复的主机与端口组合以及全零指纹。
+43 字符的指纹绑定所声明的身份。导入不能替换已保存的指纹，也不能分配标签、权限或路由策略。
+
+引导创建的设备持久保存平台前缀和以小写十六进制编码的 128 个随机位。
+重新打开请求或重命名配置 MUST 保留该身份。相机失败后仍可使用文件和手动输入。
+保存已审核的候选配置 MUST NOT 自动激活。离线连接卡可先于批准到达，邀请必须获批后才能保存。
+
+使用 QR Model 2 字节模式、纠错等级 M 及最小可用版本编码文件原始字节。
+设符号宽度为 N，含静区的宽度 S = N + 8。ASCII 模式占 2S 列、S 行。
+紧凑模式占 S 列、ceil(S/2) 行，未使用的半格为浅色。保留行尾空格。反色交换深浅模块。
+终端尺寸已知时须另留一列和一行。输出任何字节前先检查容量和尺寸。
+符号容纳不下时公开文档可改用文件导出，邀请不得使用此公开回退方式。

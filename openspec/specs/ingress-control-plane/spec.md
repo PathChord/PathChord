@@ -323,6 +323,151 @@ GET /api/v1/rules and POST /api/v1/rules/preview SHALL require bearer authentica
 - **WHEN** a bearer-authenticated reader opens the Console without editing enabled
 - **THEN** both representations are available and a replacement is denied
 
+### Requirement: Device evidence and actionable enrollment results
+
+Authorized Egress reads SHALL distinguish enrollment state, current activity and rotation. Detail SHALL expose the primary and optional staged public fingerprints with separate authenticated Session and Path counts and freshness. CLI and Console SHALL distinguish duplicate registration, conflicting identity, revoked records and stale generation using sanitized reasons. Existing manual commands and generation checks SHALL remain available.
+
+#### Scenario: Staged identity not observed
+
+- **WHEN** activity is confirmed only for the original key
+- **THEN** the replacement is shown without confirmed activity even when aggregate counts are positive
+
+#### Scenario: Missing activity source
+
+- **WHEN** the runtime cannot supply current activity
+- **THEN** authorization remains visible to permitted readers and activity is unknown
+
+#### Scenario: Already assigned ID
+
+- **WHEN** a different fingerprint is submitted for an enrolled ID
+- **THEN** the operation reports an identity conflict without changing the record or exposing protected request fields
+
+### Requirement: Egress device administration and key review
+
+The Egress Console SHALL support device search, registration, connection card export, enable, disable, revoke, cleanup-aware deletion and key rotation.
+
+#### Scenario: Review a device
+
+- **WHEN** an authorized administrator selects a device
+- **THEN** the Console separates authorization, connection evidence and rotation controls and shows cleanup impact before withdrawal
+
+### Requirement: Egress key actions
+
+Egress SHALL support local stage, promote and cancel operations and authenticated POST actions at `/api/v1/authorizations/{ingress_id}/stage-key`, `promote-key` and `cancel-key` under the same record path. Writes SHALL enforce authorization capability, generation, idempotency and durable audit. Ingress SHALL expose none of these administrative operations.
+
+#### Scenario: Promotion without fresh proof
+
+- **WHEN** a staged key has no confirmed current Session
+- **THEN** interactive promotion requires explicit offline impact acknowledgment bound to the reviewed key and generation while deliberate local unattended promotion retains its explicit confirmation flag
+
+#### Scenario: Review superseded
+
+- **WHEN** a replacement changes after review
+- **THEN** the old confirmation cannot promote or cancel the newer key
+
+### Requirement: Isolated optional invitation exchange
+
+Egress SHALL keep remote pairing disabled by default and separate bounded HTTPS submission and receipt operations from administration. Creation, cancellation and approval SHALL require authorized administrators. Invitations SHALL carry a verified target connection card, HTTPS exchange address and one-time secret. Secrets SHALL stay out of logs, URLs, ordinary exports and process arguments.
+
+#### Scenario: Remote request
+
+- **WHEN** an invited device submits its public request
+- **THEN** it receives a scoped status receipt without management access or automatic approval
+
+### Requirement: Private terminal invitation display
+
+`pathchordctl enroll invite --qr` SHALL support the same printable compact, ASCII and inverted modes only on an explicit interactive terminal.
+
+#### Scenario: Redirected invitation
+
+- **WHEN** invitation display is redirected
+- **THEN** the CLI refuses before creating an invitation or printing a secret
+
+### Requirement: Independent connection evidence
+
+Clients SHALL distinguish local service or VPN activity, capture scope, target availability and observed flow decisions. They SHALL limit detail to authorized observations and SHALL NOT infer routing from a running service or a ready Path.
+
+#### Scenario: Direct VPN with no Session
+
+- **WHEN** a direct-only profile starts VPN capture without an Egress
+- **THEN** Overview shows active capture and direct routing without a remote connection claim or enrollment warning
+
+#### Scenario: Partially available target
+
+- **WHEN** two of three Paths to a target are ready and no flow observation is available
+- **THEN** the client shows two ready Paths for that target and leaves actual flow routing unknown
+
+### Requirement: Console capability discovery
+
+GET `/api/v1/capabilities` SHALL apply the same authentication, origin and rate constraints as other management reads. The result SHALL expose the service `role`, opaque gateway instance `context`, and permitted `reads` and `writes`. The server SHALL reauthorize each operation independently. A write grant alone cannot establish platform support or interactive ownership.
+
+#### Scenario: Service or identity changes
+
+- **WHEN** the client changes credentials or receives a different context identifier
+- **THEN** old resource values and late responses cannot populate the next view
+
+#### Scenario: Legacy service
+
+- **WHEN** capability discovery is unsupported
+- **THEN** the client attempts only status and does not expose mutation controls
+
+### Requirement: Scoped Console observations
+
+The authenticated Console SHALL request resources by role and grant, update each panel independently and expose last success and freshness. It SHALL invalidate inaccessible data on access loss, reject responses from prior contexts and preserve same-context editor drafts during observation refresh.
+
+#### Scenario: Egress administration
+
+- **WHEN** an authorized Egress operator opens Overview
+- **THEN** Sessions, Paths, capacity and authorization management are reachable without requesting Ingress resources
+
+#### Scenario: Resource timeout
+
+- **WHEN** a capacity read times out during a successful Session refresh
+- **THEN** Sessions update, capacity remains visibly stale with its last success time or unknown without history, and retry is available
+
+#### Scenario: Principal changes
+
+- **WHEN** an earlier request returns after a token change
+- **THEN** no protected values from the previous principal appear in the new view
+
+#### Scenario: Realtime channel ends
+
+- **WHEN** the event stream ends normally or with an error
+- **THEN** the Console marks updates interrupted, retries with bounded backoff and requires fresh reads before clearing affected stale states
+
+### Requirement: Deliberate administrative changes
+
+The Console SHALL show target and consequences before subscription deletion, authorization disable, revoke or deletion. It SHALL distinguish terminal revocation, show returned cleanup results and enforce server-side permissions and eligibility.
+
+#### Scenario: Incomplete cleanup
+
+- **WHEN** revocation succeeds with outstanding cleanup
+- **THEN** the record shows revocation and pending cleanup and deletion remains unavailable until eligible
+
+### Requirement: Android activation review and draft recovery
+
+Android SHALL review all pending changes to a running VPN together from every activation entry point. It SHALL bind confirmation to the reviewed selection, preserve edits across rotation and offer recovery specific to the failed operation.
+
+#### Scenario: Pending profile and application selection
+
+- **WHEN** profile A is running, B is imported and the user applies an application selection
+- **THEN** review identifies A and B, scope, rule changes and interruption before restart and cancellation keeps A running
+
+#### Scenario: Consent outlives review
+
+- **WHEN** a reviewed revision changes before consent returns
+- **THEN** the app requires another review before using the changed selection
+
+#### Scenario: Rotation and discarded edits
+
+- **WHEN** the user rotates while editing a rule and then navigates back
+- **THEN** the draft survives rotation and the user can cancel its discard
+
+#### Scenario: Selected application disappears
+
+- **WHEN** activation fails because a selected package was removed
+- **THEN** the app reports actual VPN state and offers a direct action to repair application scope
+
 ## Detailed contract
 
 This document defines the local control plane used to operate Ingress and the
@@ -546,6 +691,7 @@ The REST query resources are:
 
 ```text
 GET /api/v1/status
+GET /api/v1/capabilities
 GET /api/v1/nodes
 GET /api/v1/nodes/{node_id}
 GET /api/v1/sessions
@@ -555,6 +701,7 @@ GET /api/v1/listeners
 GET /api/v1/subscriptions
 GET /api/v1/authorizations
 GET /api/v1/authorizations/{ingress_id}
+GET /api/v1/invitations
 GET /api/v1/system-proxy
 GET /api/v1/metrics/snapshot
 GET /api/v1/metrics/paths
@@ -596,7 +743,8 @@ subscriptions.delete   subscriptions.enable
 subscriptions.disable  subscriptions.refresh
 authorizations.list    authorizations.get
 authorizations.enroll  authorizations.enable
-authorizations.stage_key  authorizations.promote_key
+authorizations.stage_key  authorizations.promote_key  authorizations.cancel_key
+invite.create  invite.list  invite.approve  invite.reject  invite.cancel
 authorizations.disable authorizations.revoke
 authorizations.delete
 metrics.snapshot       metrics.paths
@@ -712,6 +860,14 @@ POST   /api/v1/authorizations/{ingress_id}/enable
 POST   /api/v1/authorizations/{ingress_id}/disable
 POST   /api/v1/authorizations/{ingress_id}/revoke
 DELETE /api/v1/authorizations/{ingress_id}
+POST   /api/v1/authorizations/{ingress_id}/stage-key
+POST   /api/v1/authorizations/{ingress_id}/promote-key
+POST   /api/v1/authorizations/{ingress_id}/cancel-key
+POST   /api/v1/enrollment/preview
+POST   /api/v1/enrollment/connection-card
+POST   /api/v1/invitations/{id}/approve
+POST   /api/v1/invitations/{id}/reject
+POST   /api/v1/invitations/{id}/cancel
 ```
 
 These REST routes are mounted only when the Web Gateway is attached to the
@@ -726,11 +882,16 @@ as case-sensitive unpadded base64url. The authorization generation belongs
 in the request envelope's `expected_generation` or the REST
 `X-PathChord-Generation` header.
 
-The Egress local operation `authorizations.stage_key` uses both IDs and
-`public_key` to authorize one additional fingerprint.
-`authorizations.promote_key` takes `ingress_id` and withdraws the previous
-fingerprint, terminating its Sessions and invalidating their tickets.
-Both operations preserve the record's authorization state.
+`authorizations.stage_key` uses both IDs and `public_key` to stage one
+additional fingerprint. `authorizations.promote_key` retires the previous
+primary and `authorizations.cancel_key` retires only the staged key. Both
+preserve authorization state, terminate the retired identity's Sessions and
+invalidate its tickets. Reviewed requests bind `ingress_id`,
+`staged_public_key` and the authorization generation. Promotion without fresh
+Session evidence requires `offline_acknowledged` set to true. Legacy local
+unattended promotion retains explicit `--yes`. This exception is unavailable
+over the Web. Preview and connection card export do not mutate authorization.
+
 Enable permits new Paths. Disable
 and revoke both immediately reject new handshakes and terminate matching live
 Paths, Sessions, Streams, UDP Associations, and Egress target connections.
@@ -863,3 +1024,26 @@ envelope; it does not define a second, smaller operation set.
 ### Standalone rule transactions
 
 The standalone Ingress rule API accepts JSON containing exactly one of `rules` (resource array) or `yaml` (multi-document string) for preview and replacement. Replacement also requires `revision`, checked against the complete persisted source under the transaction lock. A stale write returns HTTP 409. The request limit is 64 KiB. A save may change at most two files. Rule documents cannot use aliases. Labels and annotations survive for unchanged identities. Persistence precedes asynchronous activation.
+
+### Role discovery and invitation exchange
+
+`GET /api/v1/capabilities` returns `role`, `context`, `reads` and `writes`.
+Resource results belong to an endpoint, principal, gateway context and
+request sequence. Discard superseded replies. Event stream recovery requires
+new authorized snapshot reads before clearing stale indicators.
+
+Invitation administration belongs only to an Egress with exchange enabled.
+A version 1 invitation contains `v`, `kind` equal to `invitation`,
+`connection`, `exchangeUrl` and `token`. `POST /api/v1/pairing/submit`
+accepts only `token` and the public `request`. `POST /api/v1/pairing/receipt`
+accepts only `receipt`. Successful submission returns a separate status receipt.
+Token and receipt are independently generated 32-byte random values in
+unpadded base64url. The server persists only their SHA-256 digests.
+
+Both exchange endpoints require `application/json`, a body of at most
+16 KiB and a five-second body read limit. Reject query strings and
+`Authorization`, `Origin` or `Cookie` headers. The endpoints share an
+isolated budget of at most 120 requests per minute and eight concurrent
+requests, subject to lower configured gateway limits. A receipt authorizes
+status for its request alone. Approval must match the pending `ingress_id`
+and `public_key`. Neither submission nor receipt confers administrative rights.

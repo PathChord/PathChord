@@ -62,8 +62,8 @@ Egress 的 `host`/`port` 简写与 `endpoints: [{host, port}]` 互斥。主机�
 Listener interface 的 `address`、CIDR、socket address 字符串和字面 HTTP `Host` header 含义不同，
 不得作为远端 endpoint 主机来重命名。
 
-EgressService 的 `web` 可选，只接受 `bind`、`tokenFile`、`allowedOrigins` 和
-`protectedTransport`。省略后仍保持 Web Gateway 默认禁用；子字段默认值、校验限制、origin/token
+EgressService 的 `web` 可选，只接受 `bind`、`tokenFile`、`allowedOrigins`、
+`protectedTransport` 和 `pairingExchangeUrl`。省略后仍保持 Web Gateway 默认禁用；子字段默认值、校验限制、origin/token
 检查和受保护传输要求不变。相对的 `web.tokenFile` 路径按现有私有路径规则相对于选定配置来源解析。
 Web Gateway 沿用已有密钥存储和受保护传输边界。
 
@@ -525,6 +525,20 @@ IngressService.spec.web.editRules SHALL 为可选布尔值，默认为 false。�
 - **WHEN** 操作员启用 editRules 但未设置 tokenFile
 - **THEN** 配置校验拒绝候选配置
 
+### Requirement: Explicit invitation origin
+
+EgressService 仅在同时显式配置 Web 监听地址、私有令牌文件和受保护传输断言时，才 SHALL 接受可选的 `spec.web.pairingExchangeUrl`。该值 SHALL 为规范 HTTPS 来源，不得包含用户信息、查询、片段、非根路径或零端口。省略时 SHALL 禁用邀请签发与交换。IngressService SHALL 拒绝该字段。
+
+#### Scenario: Unprotected exchange
+
+- **WHEN** 配置声明了配对来源，却未声明受保护传输
+- **THEN** 校验在打开任何监听器之前拒绝整个配置
+
+#### Scenario: Existing gateway
+
+- **WHEN** 已有 Egress Web Gateway 启动时未配置配对来源
+- **THEN** 常规管理仍可用，邀请路由不存在
+
 ## Detailed contract
 
 本文档是人工编写 YAML 配置的规范性版本化 schema。[配置规范](../configuration/spec.zh-CN.md)
@@ -651,8 +665,8 @@ EgressService 可选字段 `previousIdentityFingerprint` 是原 TLS 身份的 32
 `EgressService.spec` 接受 `bind` 或 `binds`、`egressId`、`identity`、`authorizationDb`、
 `controlSocket`、`maxWireBandwidthBps`、`maxInboundTargetConnections`、
 `quotaRemaining`、`trafficMultiplierBasisPoints`、
-`remoteDnsOnly` 和可选的 `web` 设置。`web` 接受 `bind`、`tokenFile`、`allowedOrigins` 和
-`protectedTransport`。`bind` 是单项简写，
+`remoteDnsOnly` 和可选的 `web` 设置。`web` 接受 `bind`、`tokenFile`、`allowedOrigins`、
+`protectedTransport` 和 `pairingExchangeUrl`。`bind` 是单项简写，
 `binds` 是 1..=32 个唯一 SocketAddr 的有序列表，两种形式互斥。
 Ingress Path-pool 数量、per-Ingress stream 配额和 Path 安全上限不属于 EgressService 字段，不得写入
 该资源。
@@ -878,3 +892,11 @@ Transit 绑定、引用的 TrafficPolicy 内容、本地密钥、EgressService �
 保留监听能力。所有文件验证通过后才发布一个快照；非法、不完整或重复的候选保留上一份有效
 配置集合。只在启动时加载的字段发生变化时，继续报告需要重启。未被任何 Egress 引用的 TrafficPolicy
 变化不触发 Egress 启动边界；等价默认值和文件/映射顺序变化也不触发重启。
+
+### 邀请来源校验
+
+`EgressService.spec.web.pairingExchangeUrl` 是可选字符串。其值 MUST 与序列化的
+HTTPS 来源相同，末尾最多允许一个可选斜杠。必须提供主机，显式非默认端口是来源的一部分。
+该来源标识公开交换服务，与监听地址分开。必须同时配置 `web.bind`、`web.tokenFile`
+和 `web.protectedTransport: true`。该断言不提供 TLS 终止。Ingress 无对应字段。
+省略时无法创建或交换邀请。

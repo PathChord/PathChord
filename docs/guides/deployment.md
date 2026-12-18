@@ -167,6 +167,11 @@ npm run bundle
 For a custom Cargo output directory, set `PATHCHORD_BIN_DIR` to the absolute
 directory containing both programs. The package uses `pathchord-desktop-ingressd`
 and `pathchord-desktop-ctl` to coexist with independent service packages.
+Build all three from this checkout so MSVC uses the same static runtime.
+Windows still needs WebView2. On Linux, install your distribution’s CA
+certificates before fetching HTTPS subscriptions. If a start fails, check
+the listener address and service ownership before retrying. Use **Refresh**
+after addressing the cause to query current status.
 
 - If an independent Ingress is detected, review the endpoint and selected
   configuration source, then choose **Attach read-only**. Closing the client
@@ -651,6 +656,14 @@ In Android Profiles, display a device request, read a QR image or import the
 card. Independently verify the server fingerprint and endpoints. Review the
 new profile's routing scope, save it and start the VPN separately. Check
 connectivity with the status commands above after enrollment.
+
+If the camera cannot open or the photo is unreadable, keep the same
+request. Choose **Open QR image** for a saved picture, **Import connection
+file** for the public JSON, or **Enter manually** for the ID, fingerprint,
+host and port. Compare the full fingerprint via a separate trusted channel.
+Cancel a conflicting import and ask the administrator to verify the change.
+A saved card or a running VPN alone does not confirm authorization. Check
+for an active Session and ready Paths at the selected Egress.
 
 For rotation, stage the new fingerprint as described below. Use
 `describe enrollment local-ingress` to inspect active Sessions under that

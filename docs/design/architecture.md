@@ -345,7 +345,12 @@ Android freezes profile, scope and rule revision before activation and
 rechecks them after system consent. Clients distinguish capture scope,
 listener readiness and Egress availability. Console reads are scoped to
 the authenticated role and grants, track freshness independently and clear
-prior data on principal changes.
+prior data on principal changes. A resumed event stream triggers fresh
+reads. Background observations cannot approve a change or clear a failed
+start while the service remains stopped. The subscription HTTP client
+initializes its trust store on demand. A missing CA bundle can prevent
+subscription retrieval without blocking a local profile that uses no
+subscription. Peer verification remains mandatory on every Path.
 
 ### Device enrollment and identity rotation
 
@@ -357,8 +362,11 @@ authorization commit together. Public exchange operations are isolated from
 management credentials. Connection cards carry no routing rules. The desktop client binds a review
 to a local device fingerprint and a verified HTTPS origin. Only its native
 bridge holds the receipt. A delayed reply belongs to the originating review.
-Saving a candidate requires approval and a second check of local identity
-and stored Egress pins. Starting the new profile remains a separate action.
+An offline card may be saved before approval. An invitation requires
+approval and a second check of local identity and stored Egress pins before
+saving. Starting either profile remains a separate action. The device ID
+survives retries, profile changes and camera failures. A stored fingerprint
+conflict requires independent resolution outside the import flow.
 
 One device can have a primary and one staged fingerprint. Runtime activity
 is attributed to the authenticated fingerprint. Cancellation withdraws the

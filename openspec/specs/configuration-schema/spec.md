@@ -74,7 +74,7 @@ and object-form Listener binds already use `host`/`port`. Listener interface
 different meanings and MUST NOT be renamed as remote endpoint hosts.
 
 EgressService `web` is optional and accepts only `bind`, `tokenFile`,
-`allowedOrigins`, and `protectedTransport`. Omission retains the existing
+`allowedOrigins`, `protectedTransport`, and `pairingExchangeUrl`. Omission retains the existing
 disabled-by-default Web Gateway behavior; child defaults, validation limits,
 origin/token checks, and protected-transport requirements are unchanged.
 Relative `web.tokenFile` paths resolve from the selected configuration source
@@ -561,6 +561,20 @@ IngressService.spec.web.editRules SHALL be an optional boolean defaulting to fal
 - **WHEN** an operator enables editRules without tokenFile
 - **THEN** configuration validation rejects the candidate
 
+### Requirement: Explicit invitation origin
+
+EgressService SHALL accept optional `spec.web.pairingExchangeUrl` only alongside an explicit Web bind, private token file and protected transport assertion. It SHALL be a canonical HTTPS origin with no user information, query, fragment, non-root path or zero port. Omission SHALL leave invitation issuance and exchange disabled. IngressService SHALL reject the field.
+
+#### Scenario: Unprotected exchange
+
+- **WHEN** a configuration declares a pairing origin without protected transport
+- **THEN** validation rejects the entire configuration before opening a listener
+
+#### Scenario: Existing gateway
+
+- **WHEN** an existing Egress Web Gateway starts without the origin
+- **THEN** ordinary administration remains available and invitation routes are absent
+
 ## Detailed contract
 
 This document is the normative versioned schema for the human-authored YAML
@@ -728,8 +742,8 @@ previous TLS identity fingerprint in unpadded base64url for explicit rotation.
 `authorizationDb`, `controlSocket`, `maxWireBandwidthBps`,
 `maxInboundTargetConnections`, `quotaRemaining`,
 `trafficMultiplierBasisPoints`, `remoteDnsOnly`, and optional `web` settings.
-`web` accepts `bind`, `tokenFile`, `allowedOrigins`, and
-`protectedTransport`. `bind` is a one-element shorthand;
+`web` accepts `bind`, `tokenFile`, `allowedOrigins`,
+`protectedTransport`, and `pairingExchangeUrl`. `bind` is a one-element shorthand;
 `binds` is an ordered list of 1..=32 unique SocketAddr values and the two forms
 are mutually exclusive. Ingress Path-pool counts, per-Ingress stream quotas,
 and Path safety ceilings are not EgressService fields and MUST NOT be authored
@@ -1079,3 +1093,13 @@ rescan. Atomic file replacement and root-directory replacement MUST preserve
 watching. All files pass validation before one snapshot is published; an
 invalid, incomplete, or duplicate candidate retains the last good bundle.
 Startup-only changes continue to report restart required.
+
+### Invitation origin validation
+
+`EgressService.spec.web.pairingExchangeUrl` is an optional string. The value
+MUST match the serialized HTTPS origin, with at most one optional trailing
+slash. The host is required. An explicit non-default port is significant.
+The origin identifies the public exchange, not a listener address. It
+requires `web.bind`, `web.tokenFile` and `web.protectedTransport: true`.
+The assertion does not provide TLS termination. The field has no Ingress
+equivalent. Without it, neither creation nor exchange is available.

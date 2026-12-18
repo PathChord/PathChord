@@ -152,6 +152,34 @@ Android SHALL 默认跟随系统选择，并提供独立于 Transit 选择的冷
 - **WHEN** 目标 IP 没有唯一且仍有效的关联主机名
 - **THEN** 域名条件不匹配，不虚构名称
 
+### Requirement: Verified proxy effect for an interactive user
+
+Windows 桌面激活 SHALL 要求验证交互用户归属匹配且监听器符合条件。客户端 SHALL 分别报告已验证的作用范围与监听器就绪状态，并保留原所有者的日志恢复能力。不支持激活的平台 SHALL 在有监听器时提供可复制的地址，并隐藏或禁用激活操作。
+
+#### Scenario: Service account mismatch
+
+- **WHEN** 连接的 Windows 服务与桌面用户使用不同账号
+- **THEN** 桌面激活不可用，显示原因，尝试激活不会更改代理设置
+
+#### Scenario: Restoration failure
+
+- **WHEN** 无法恢复操作系统设置
+- **THEN** 客户端持续显示恢复状态，在恢复成功前禁止再次激活
+
+#### Scenario: Unsupported operating system
+
+- **WHEN** Linux 或 FreeBSD 仅支持手动配置监听器
+- **THEN** 客户端说明需要手动配置，不提供可操作的系统代理开关
+
+### Requirement: Owner evidence and recovery
+
+系统代理读取 SHALL 区分 `owner_scope`、`activation_available` 和 `effect_verified`。活动 Windows 账号和管道会话 SHALL 在本地验证。API SHALL 省略 SID、账号名和进程标识。恢复 SHALL 要求与首次变更前记录的账号完全匹配。
+
+#### Scenario: Missing restoration owner
+
+- **WHEN** Windows 恢复日志缺少所有者绑定
+- **THEN** 恢复保留日志，报告失败并禁止重新激活，不写入当前账号的设置
+
 ## Detailed contract
 
 本文档定义平台专用监听器契约以及[配置 schema](../configuration-schema/spec.zh-CN.md)引用的独立 DNS
@@ -590,3 +618,11 @@ IPv4/IPv6 选择考虑能力：选定监听器、Transit Proxy 或 Egress 不支
 ### Android 归属识别限制
 
 应用归属条件要求 Android API 29 或更高版本。DNS 证据最多保留 4096 个 IP 地址，每个地址最多四个名称，有效期不超过 DNS TTL 和 300 秒。
+
+### 交互用户代理核验
+
+显式本地 `system_proxy.get` 核验调用者和服务所有者。`activation_available` 要求
+交互用户匹配、具有 `system_proxy:write` 且没有恢复失败。激活还需要符合条件的监听器。
+`effect_verified` 要求所有者匹配且已验证实际生效的设置。监听器就绪或早先写入成功
+均不能证明当前效果。后台轮询不能代替所有者核验。日志缺少所有者或所有者不匹配时，
+禁止写入恢复设置和重新激活，保留日志供原所有者恢复。

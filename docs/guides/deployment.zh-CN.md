@@ -142,6 +142,9 @@ npm run bundle
 
 如果使用自定义 Cargo 输出目录，将 `PATHCHORD_BIN_DIR` 设为包含这两个程序的绝对路径。
 桌面包内使用 `pathchord-desktop-ingressd` 和 `pathchord-desktop-ctl`，可与独立服务包共存。
+在同一份仓库中构建这三个程序，让 MSVC 使用相同的静态运行库。Windows 仍需 WebView2。
+Linux 上通过 HTTPS 获取订阅前，请安装发行版提供的 CA 证书包。
+启动失败时先检查监听地址和服务归属。解决问题后选择 **刷新** 查询当前状态。
 
 - 发现独立 Ingress 时，核对端点和所选配置来源，再选择 **只读连接**。
   关闭客户端不会停止独立服务。访问被拒时，检查账户和端点权限。
@@ -538,6 +541,12 @@ pathchordctl --socket /tmp/pathchord-egress.sock enroll export --endpoint exit.e
 Android 的配置页可以显示设备请求、读取二维码图片或导入连接卡。
 独立核对服务器指纹与地址，确认新配置的路由范围后保存，另行启动 VPN。
 已保存配置或已登记设备不代表已经连通。使用上文状态命令验证。
+
+相机无法打开或照片无法识别时，请继续使用同一份设备请求。
+已有图片时选择 **从图片识别二维码**，已有公开 JSON 时选择 **导入连接配置文件**，
+也可以选择 **手动填写**，输入 ID、指纹、主机和端口。通过另一条可信渠道核对完整指纹。
+若指纹冲突，请取消导入并向管理员核实变更。保存连接卡或运行 VPN 均不能证明已获授权。
+请检查选定的 Egress 上是否已有活动 Session 和就绪的 Path。
 
 轮换时先执行下文的预置操作。通过 `describe enrollment local-ingress`
 检查待提升指纹对应的活跃 Session。新身份未连接时，强制提升会中断旧连接。

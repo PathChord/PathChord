@@ -18,7 +18,7 @@
 ## 3. Graphical clients
 
 - [x] 3.1 Build the Egress Console device list, detail, file and QR review, connection export and rotation actions. Verify independent state indicators and destructive confirmations against a loopback Egress.
-- [ ] 3.2 Add Android request display, import, scan, independent confirmation and candidate activation. Verify stable IDs, denied camera access, manual fallback and preservation of active settings.
+- [x] 3.2 Add Android request display, import, scan, independent confirmation and candidate activation. Verify stable IDs, denied camera access, manual fallback and preservation of active settings.
 - [ ] 3.3 Integrate the same flows into the shared desktop client when available. Exercise Windows and Linux separately with and without camera support.
 - [x] 3.4 Run real local TLS enrollment, staged replacement, cancellation, confirmed promotion, forced offline rotation and revocation. Check both client progress and Egress counts.
 
@@ -31,5 +31,5 @@
 ## 5. Compatibility and release evidence
 
 - [x] 5.1 Validate existing records, disabled states, explicit IDs, headless installs and rollback. Run formatting, locked workspace Clippy, binary builds and all-target tests.
-- [ ] 5.2 Update bilingual deployment and design documents, reconcile detailed contracts and Chinese counterparts during sync, and record local, native and deployed evidence separately.
+- [x] 5.2 Update bilingual deployment and design documents, reconcile detailed contracts and Chinese counterparts during sync, and record local, native and deployed evidence separately.
 - [x] 5.3 Check Markdown lint, documentation examples and contracts, links, anchors, strict OpenSpec validation and whitespace before archive.

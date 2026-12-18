@@ -152,6 +152,34 @@ For device routing Android SHALL look up TCP and UDP ownership using the origina
 - **WHEN** no unique live hostname can be attributed to the target IP
 - **THEN** domain predicates do not match and no name is fabricated
 
+### Requirement: Verified proxy effect for an interactive user
+
+Windows desktop activation SHALL require a verified matching interactive owner and eligible listener. Clients SHALL report verified scope separately from listener readiness and preserve journal recovery under the original owner. Platforms without activation support SHALL offer a copyable listener address when available and omit or disable activation.
+
+#### Scenario: Service account mismatch
+
+- **WHEN** the connected Windows service runs under a different account from the desktop user
+- **THEN** desktop activation is unavailable, the reason is shown and no proxy settings are changed by the attempted desktop action
+
+#### Scenario: Restoration failure
+
+- **WHEN** operating system settings cannot be restored
+- **THEN** the client shows persistent recovery status and blocks another activation until recovery succeeds
+
+#### Scenario: Unsupported operating system
+
+- **WHEN** Linux or FreeBSD exposes only manual listener configuration
+- **THEN** the client identifies manual configuration without presenting a functioning system proxy switch
+
+### Requirement: Owner evidence and recovery
+
+System proxy reads SHALL distinguish `owner_scope`, `activation_available` and `effect_verified`. The active Windows account and pipe session SHALL be verified locally. The API SHALL omit the SID, account name and process identifier. Recovery SHALL require an exact match to the account recorded before the first mutation.
+
+#### Scenario: Missing restoration owner
+
+- **WHEN** a Windows restoration journal lacks an owner binding
+- **THEN** recovery preserves the journal, reports failure and prevents a new activation without writing the current account's settings
+
 ## Detailed contract
 
 This document defines the platform-specific `Listener` and `DNSPolicy` object
@@ -720,3 +748,14 @@ TCP bytes or creating an untracked flow.
 ### Android attribution limits
 
 Owner predicates require Android API 29 or newer. DNS evidence is limited to 4096 IP addresses, four names per address and at most 300 seconds within the DNS TTL.
+
+### Interactive proxy verification
+
+An explicit local `system_proxy.get` checks the caller and service owner.
+`activation_available` requires an interactive match, `system_proxy:write`
+and no failed restoration. Activation also requires an eligible listener.
+`effect_verified` requires a matching owner and verified effective settings.
+Neither a ready listener nor an earlier successful write proves current
+effect. Background polling cannot substitute for this owner check.
+An absent or mismatched journal owner prevents restoration writes and
+reactivation. Preserve the journal for recovery under the original owner.

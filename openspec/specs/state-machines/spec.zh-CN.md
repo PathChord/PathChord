@@ -318,6 +318,34 @@ Session 所有者 SHALL 仅在最后一条就绪 Path 因传输故障意外丢�
 - **WHEN** 满足活跃容量要求后，Path 硬上限内没有空余槽位
 - **THEN** Ingress 报告热备用不可用，不驱逐所需的活跃 Path，也不超出上限。
 
+### Requirement: Withdraw a staged identity independently
+
+每条 Egress 授权 SHALL 最多接受一个与主指纹不同的暂存指纹。提升 SHALL 停用原主指纹。取消 SHALL 仅停用暂存指纹。两种撤回操作都 SHALL 使匹配的票据失效、停止待处理的准入、关闭受影响的 Session 并报告清理结果，保留另一指纹和记录状态。撤销 SHALL 为终态。
+
+#### Scenario: Cancellation with both identities active
+
+- **WHEN** 两个指纹均有活动 Session 时取消暂存指纹
+- **THEN** 仅清退暂存指纹的 Session 及其依赖资源，后续使用该指纹的认证失败
+
+#### Scenario: Revoked during review
+
+- **WHEN** 待处理密钥操作之前已提交撤销
+- **THEN** 提升和取消均无法重新激活该记录
+
+### Requirement: Single-use invitation lifecycle
+
+邀请 SHALL 绑定一个 Egress 和过期时间。只有一次未过期的提交可原子地将已签发状态改为待审批。显式批准已核验的设备 SHALL 原子地提交登记并标记邀请已批准。已签发或待审批时的过期、取消以及待审批时的拒绝均 SHALL 为终态。重启 SHALL 保留消费状态与过期时间。幂等重放 SHALL NOT 产生额外授权。
+
+#### Scenario: Concurrent submissions
+
+- **WHEN** 两台设备同时提交同一邀请
+- **THEN** 最多一个请求进入待审批状态，提交本身不会使任何设备获得访问权
+
+#### Scenario: Expired pending review
+
+- **WHEN** 批准事务提交前已到期
+- **THEN** 批准失败且不创建授权
+
 ## Detailed contract
 
 本文档定义可观察的生命周期状态，以及使状态转换有效的守卫和动作。管理器MAY 在内部
@@ -630,3 +658,16 @@ Session 所有者决定 Path 提交与最后一条就绪 Path 丢失的顺序。
 不能恢复已退役的 Session。没有就绪 Path 时无法补票，失败的加入也会消耗其票据。
 计划轮替时，Ingress 等待新 Path 的就绪确认再关闭最后一条旧就绪 Path。
 票据耗尽时推迟加入，幸存的就绪 Path 继续承载业务并可发送补票请求。
+
+### 邀请与密钥状态转换
+
+每个 Egress 最多允许 128 个未结束的邀请。每个邀请签发后 600 秒到期。
+提交消费令牌，将 `issued` 转为 `pending`，绑定一个设备 ID、指纹及独立回执摘要。
+批准时匹配两个设备字段，在同一事务内提交授权并转为 `approved`。
+拒绝只能从 `pending` 转为 `rejected`。取消或过期会将 `issued` 或 `pending`
+转为 `cancelled` 或 `expired`。终态不能重新打开。重启、重放和批准失败均不能延长
+期限或恢复已消费的令牌。
+
+暂存、提升和取消均保留授权状态。代次过期或暂存指纹不同会中止变更。
+停用指纹时清除其待准入项和票据，仅关闭其 Session 及依赖的 Path、Stream、
+UDP Association 和目标连接。整条记录的禁用或撤销作用于两个身份。

@@ -303,6 +303,151 @@ GET /api/v1/rules 和 POST /api/v1/rules/preview SHALL 要求 bearer 认证和 r
 - **WHEN** 通过 bearer 认证的读者打开未启用编辑的 Console
 - **THEN** 可查看两种形式，替换请求被拒绝
 
+### Requirement: Device evidence and actionable enrollment results
+
+经授权的 Egress 读取 SHALL 区分登记状态、当前活动与轮换。详情 SHALL 分别展示主指纹和可选的暂存公开指纹，以及各自经认证的 Session 和 Path 数量与新鲜度。CLI 和 Console SHALL 使用脱敏原因区分重复登记、身份冲突、已撤销记录和过期代次。原有手动命令与代次检查 SHALL 保留。
+
+#### Scenario: Staged identity not observed
+
+- **WHEN** 只有原密钥的活动得到确认
+- **THEN** 即使汇总数量为正，替换密钥仍显示为未确认活动
+
+#### Scenario: Missing activity source
+
+- **WHEN** 运行时无法提供当前活动
+- **THEN** 获准的读取者仍能查看授权，活动显示为未知
+
+#### Scenario: Already assigned ID
+
+- **WHEN** 为已登记 ID 提交不同的指纹
+- **THEN** 操作报告身份冲突，不改变记录，不暴露受保护的请求字段
+
+### Requirement: Egress device administration and key review
+
+Egress Console SHALL 支持设备搜索、登记、连接卡导出、启用、禁用、撤销、检查清理状态后的删除和密钥轮换。
+
+#### Scenario: Review a device
+
+- **WHEN** 授权管理员选择一台设备
+- **THEN** Console 分开展示授权、连接证据与轮换控制，并在撤回前显示清理影响
+
+### Requirement: Egress key actions
+
+Egress SHALL 支持本地暂存、提升和取消操作，以及同一记录路径下经认证的 POST 操作 `/api/v1/authorizations/{ingress_id}/stage-key`、`promote-key` 和 `cancel-key`。写入 SHALL 强制检查授权能力和代次，保证幂等性并持久审计。Ingress SHALL NOT 提供这些管理操作。
+
+#### Scenario: Promotion without fresh proof
+
+- **WHEN** 暂存密钥没有已确认的当前 Session
+- **THEN** 交互式提升要求显式确认离线影响，确认绑定已核对的密钥和代次，本地无人值守提升仍保留显式确认标志
+
+#### Scenario: Review superseded
+
+- **WHEN** 审核后替换密钥发生变化
+- **THEN** 旧确认无法提升或取消更新的密钥
+
+### Requirement: Isolated optional invitation exchange
+
+Egress SHALL 默认禁用远程配对，并将有界的 HTTPS 提交和回执操作与管理操作隔离。创建、取消和批准 SHALL 要求有权限的管理员。邀请 SHALL 包含经验证的目标连接卡、HTTPS 交换地址和一次性秘密。秘密不得出现在日志、URL、普通导出和进程参数中。
+
+#### Scenario: Remote request
+
+- **WHEN** 受邀设备提交公开请求
+- **THEN** 设备收到仅供查询状态的回执，不获得管理权限或自动批准
+
+### Requirement: Private terminal invitation display
+
+`pathchordctl enroll invite --qr` SHALL 仅在显式交互终端上支持相同的紧凑、ASCII 和反色打印模式。
+
+#### Scenario: Redirected invitation
+
+- **WHEN** 邀请显示被重定向
+- **THEN** CLI 在创建邀请或打印秘密之前拒绝操作
+
+### Requirement: Independent connection evidence
+
+客户端 SHALL 区分本地服务或 VPN 活动、接管范围、目标可用性与观测到的流路由决策。详情 SHALL 仅限获准的观测，且 SHALL NOT 由运行中的服务或就绪的 Path 推断实际路由。
+
+#### Scenario: Direct VPN with no Session
+
+- **WHEN** 仅直连的配置在没有 Egress 时启动 VPN 接管
+- **THEN** 概览显示正在接管和直连路由，不声称已远程连接，也不提示登记
+
+#### Scenario: Partially available target
+
+- **WHEN** 某目标的三条 Path 中两条就绪，且没有流观测
+- **THEN** 客户端展示该目标的两条就绪 Path，实际流路由保持未知
+
+### Requirement: Console capability discovery
+
+GET `/api/v1/capabilities` SHALL 使用与其他管理读取相同的认证、来源和限流约束。结果 SHALL 包含服务 `role`、不透明的网关实例 `context` 及获准的 `reads` 和 `writes`。服务器 SHALL 对每次操作独立重新授权。写权限本身不能证明平台支持或交互用户归属。
+
+#### Scenario: Service or identity changes
+
+- **WHEN** 客户端切换凭据或收到不同的上下文标识
+- **THEN** 旧资源值和迟到的响应均不能填入新视图
+
+#### Scenario: Legacy service
+
+- **WHEN** 服务不支持能力发现
+- **THEN** 客户端仅尝试读取状态，不提供变更控件
+
+### Requirement: Scoped Console observations
+
+经认证的 Console SHALL 根据角色和权限请求资源，独立更新每个面板，显示上次成功时间及新鲜度。访问权丢失时 SHALL 清除无权访问的数据，拒绝旧上下文的响应，并在观测刷新时保留同一上下文中的编辑草稿。
+
+#### Scenario: Egress administration
+
+- **WHEN** 获准的 Egress 操作员打开概览
+- **THEN** 可访问 Session、Path、容量和授权管理，无需请求 Ingress 资源
+
+#### Scenario: Resource timeout
+
+- **WHEN** 容量读取超时且 Session 刷新成功
+- **THEN** Session 正常更新，容量标记过期并显示上次成功时间，无历史时显示未知，并可重试
+
+#### Scenario: Principal changes
+
+- **WHEN** 更换令牌后收到旧请求的响应
+- **THEN** 新视图不显示上一主体的任何受保护值
+
+#### Scenario: Realtime channel ends
+
+- **WHEN** 事件流正常结束或发生错误
+- **THEN** Console 标记实时更新中断，按有界退避重试，在获得新读取前保留相关过期标记
+
+### Requirement: Deliberate administrative changes
+
+删除订阅或禁用、撤销、删除授权前，Console SHALL 显示目标与后果。它 SHALL 区分终态撤销，展示返回的清理结果，并遵守服务器端权限和操作资格检查。
+
+#### Scenario: Incomplete cleanup
+
+- **WHEN** 撤销成功但清理未完成
+- **THEN** 记录显示已撤销和待清理，满足资格前仍不可删除
+
+### Requirement: Android activation review and draft recovery
+
+Android SHALL 在所有激活入口集中审核运行中 VPN 的全部待应用变更。确认 SHALL 绑定已审核的选择，旋转时保留编辑，并为失败的操作提供相应的恢复方式。
+
+#### Scenario: Pending profile and application selection
+
+- **WHEN** 配置 A 运行中，用户导入 B 后确认新的应用范围
+- **THEN** 审核在重启前列出 A、B、范围、规则变更和中断影响，取消后 A 继续运行
+
+#### Scenario: Consent outlives review
+
+- **WHEN** 系统授权返回前已审核的修订发生改变
+- **THEN** 应用要求再次审核后才能使用新选择
+
+#### Scenario: Rotation and discarded edits
+
+- **WHEN** 用户编辑规则时旋转设备，随后返回
+- **THEN** 草稿在旋转后保留，用户可以取消丢弃
+
+#### Scenario: Selected application disappears
+
+- **WHEN** 因所选软件包被移除而激活失败
+- **THEN** 应用报告实际 VPN 状态并提供直接修复应用范围的操作
+
 ## Detailed contract
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
@@ -483,6 +628,7 @@ REST 查询资源如下：
 
 ```text
 GET /api/v1/status
+GET /api/v1/capabilities
 GET /api/v1/nodes
 GET /api/v1/nodes/{node_id}
 GET /api/v1/sessions
@@ -492,6 +638,7 @@ GET /api/v1/listeners
 GET /api/v1/subscriptions
 GET /api/v1/authorizations
 GET /api/v1/authorizations/{ingress_id}
+GET /api/v1/invitations
 GET /api/v1/system-proxy
 GET /api/v1/metrics/snapshot
 GET /api/v1/metrics/paths
@@ -531,7 +678,8 @@ subscriptions.delete   subscriptions.enable
 subscriptions.disable  subscriptions.refresh
 authorizations.list    authorizations.get
 authorizations.enroll  authorizations.enable
-authorizations.stage_key  authorizations.promote_key
+authorizations.stage_key  authorizations.promote_key  authorizations.cancel_key
+invite.create  invite.list  invite.approve  invite.reject  invite.cancel
 authorizations.disable authorizations.revoke
 authorizations.delete
 metrics.snapshot       metrics.paths
@@ -633,6 +781,14 @@ POST   /api/v1/authorizations/{ingress_id}/enable
 POST   /api/v1/authorizations/{ingress_id}/disable
 POST   /api/v1/authorizations/{ingress_id}/revoke
 DELETE /api/v1/authorizations/{ingress_id}
+POST   /api/v1/authorizations/{ingress_id}/stage-key
+POST   /api/v1/authorizations/{ingress_id}/promote-key
+POST   /api/v1/authorizations/{ingress_id}/cancel-key
+POST   /api/v1/enrollment/preview
+POST   /api/v1/enrollment/connection-card
+POST   /api/v1/invitations/{id}/approve
+POST   /api/v1/invitations/{id}/reject
+POST   /api/v1/invitations/{id}/cancel
 ```
 
 这些 REST 路由只在 Web Gateway 连接到 Egress 授权 dispatcher 时挂载。Ingress Web Gateway
@@ -643,9 +799,13 @@ DELETE /api/v1/authorizations/{ingress_id}
 SHA-256 摘要，使用区分大小写的无填充 base64url 编码。授权代次通过请求信封中的
 `expected_generation` 或 REST 请求头 `X-PathChord-Generation` 传递。
 
-Egress 本地操作 `authorizations.stage_key` 使用双方 ID 和 `public_key` 额外授权一个指纹。
-`authorizations.promote_key` 接收 `ingress_id`，撤销旧指纹，终止用它认证的 Session
-并使相关票据失效。两个操作都保留记录的授权状态。
+`authorizations.stage_key` 使用双方 ID 和 `public_key` 暂存一个额外指纹。
+`authorizations.promote_key` 停用原主指纹，`authorizations.cancel_key` 仅停用暂存指纹。
+两者都保留记录的授权状态，终止被停用身份的 Session 并使其票据失效。
+核对后的请求携带 `ingress_id`、`staged_public_key` 和授权代次。无新鲜 Session 证据时，
+提升要求 `offline_acknowledged` 为 true。保留原有本地无人值守提升的显式
+`--yes` 形式，不能通过 Web 使用此例外。预览和连接卡导出不改变授权。
+
 Enable 允许新 Path。
 Disable 和 revoke 都会立即拒绝新握手，并终止匹配的存活 Path、Session、Stream、UDP
 Association 及 Egress 目标连接。Revoke 对该记录身份是终态；delete 只有在存量资源清理完成
@@ -753,3 +913,22 @@ SSE 连接使用独立的有界 client 预算。producer MUST 施加背压，不
 ### 独立服务规则事务
 
 独立 Ingress 规则 API 的预览和替换请求使用 JSON，必须在 `rules`（资源数组）和 `yaml`（多文档字符串）中提供且仅提供一个。替换还要求 `revision`，在事务锁内对照完整持久化来源校验。版本过期时写入返回 HTTP 409。请求上限为 64 KiB，一次保存最多修改两个文件。规则文档禁止使用别名。标识不变时保留标签和注解。持久化后异步激活。
+
+### 角色发现与邀请交换
+
+`GET /api/v1/capabilities` 返回 `role`、`context`、`reads` 和 `writes`。
+资源结果绑定端点、主体、网关上下文和请求序号。上下文变更后丢弃旧响应。
+事件流恢复后必须重新读取获准的快照，不能仅凭重连清除过期标记。
+
+邀请管理仅属于显式启用交换的 Egress。版本 1 邀请对象包含 `v`、值为
+`invitation` 的 `kind`、`connection`、`exchangeUrl` 和 `token`。
+`POST /api/v1/pairing/submit` 仅接受 `token` 与公开的 `request`，
+`POST /api/v1/pairing/receipt` 仅接受 `receipt`。提交成功返回独立状态回执。
+令牌与回执各为独立生成的 32 字节随机值，采用无填充 base64url 编码。
+服务端仅持久保存其 SHA-256 摘要。
+
+这两个交换端点仅接受 `application/json`，正文最多 16 KiB，读取时限 5 秒。
+拒绝查询串及 `Authorization`、`Origin`、`Cookie` 请求头。两端点共享独立预算，
+每分钟最多 120 次请求，并发最多 8 个，网关配置更严格时采用较低限制。
+回执只允许读取相应请求的状态。批准时必须核对待审批记录的 `ingress_id` 和
+`public_key`，提交和回执均不授予管理能力。
