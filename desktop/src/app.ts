@@ -1255,14 +1255,16 @@ function settings(m: Model) {
   if (m.tray)
     screen.append(button(t("Hide in tray", "隐藏到托盘"), () => run("hide")));
 }
-async function refresh() {
+async function refresh(background = false) {
   const seq = ++epoch;
   try {
     const next = await run<Model>("status");
     if (epoch !== seq) return;
+    // Polling must not erase the reason a start or stop action failed.
+    if (!background || model?.owner !== next.owner)
+      $("notice").textContent = "";
     model = next;
     style();
-    $("notice").textContent = "";
     screen.replaceChildren();
     if (page === 0) overview(next);
     else if (page === 1) profiles(next);
@@ -1358,5 +1360,5 @@ setInterval(() => {
     page === 0 &&
     !screen.contains(document.activeElement)
   )
-    void refresh();
+    void refresh(true);
 }, 5000);

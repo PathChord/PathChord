@@ -1,0 +1,4 @@
+# The desktop app bundles the workspace-built CLI and Ingress daemon.
+# All three must start on Windows without a separately installed VC runtime.
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

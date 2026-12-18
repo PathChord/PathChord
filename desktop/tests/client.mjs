@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 const { chromium } = createRequire(import.meta.url)("playwright");
-async function desktop(t, camera = "absent") {
+async function desktop(t, camera = "absent", clock = false) {
   const server = createServer((req, res) => {
     const path = req.url === "/" ? "index.html" : req.url.slice(1);
     if (!["index.html", "app.css", "logo.svg", "app.js"].includes(path)) {
@@ -145,6 +145,7 @@ async function desktop(t, camera = "absent") {
       event: { listen() {} },
     };
   }, camera);
+  if (clock) await page.clock.install();
   await page.goto("http://127.0.0.1:" + server.address().port);
   const btn = (name) => page.getByRole("button", { name, exact: true });
   t.after(() => assert.deepEqual(errors, []));
@@ -425,4 +426,29 @@ test("Windows checks ownership on demand and gates the proxy mutation", async (t
     id: "local",
     generation: 4,
   });
+});
+
+test("automatic status polling preserves startup errors until explicit refresh", async (t) => {
+  const { btn, page } = await desktop(t, "absent", true);
+  await page.evaluate(() => {
+    window.fake.preferences.selected = "demo";
+    window.fake.profiles = [{ id: "demo", name: "Direct" }];
+    const core = window.__TAURI__.core;
+    const invoke = core.invoke;
+    core.invoke = async (command, args) => {
+      if (args.action.type === "start") throw "startup";
+      return invoke(command, args);
+    };
+  });
+  await btn("Refresh").click();
+  await btn("Start local service").click();
+  const notice = page.locator("#notice");
+  await notice.getByText(/Startup failed/).waitFor();
+  const calls = () => page.evaluate(() => window.calls.filter(c => c === "status").length);
+  const before = await calls();
+  await page.clock.fastForward(6000);
+  assert.ok((await calls()) > before);
+  assert.match(await notice.innerText(), /Startup failed/);
+  await btn("Refresh").click();
+  assert.equal(await notice.innerText(), "");
 });

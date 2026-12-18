@@ -460,6 +460,21 @@ fn loopback_invitation() {
         assert_eq!(host.prefs.selected, handle);
         assert!(host.owned.is_none());
         assert_eq!(host.rules().unwrap()["peers"], review["peers"]);
+        host.start().await.unwrap();
+        let connected = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let view = host.state().await.unwrap();
+                if view["sessions"].as_u64().unwrap_or_default() > 0
+                    && view["paths"].as_u64().unwrap_or_default() > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        host.stop().await.unwrap();
+        connected.expect("approved profile did not establish a Session and Path");
     });
     std::fs::remove_dir_all(root).unwrap();
 }

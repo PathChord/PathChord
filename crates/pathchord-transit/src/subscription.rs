@@ -192,7 +192,7 @@ impl SubscriptionCredentialProvider for NoSubscriptionCredentials {
 }
 
 pub struct HttpSubscriptionFetcher {
-    client: Option<reqwest::Client>,
+    client: Option<tokio::sync::OnceCell<reqwest::Client>>,
     credentials: Arc<dyn SubscriptionCredentialProvider>,
 }
 
@@ -212,26 +212,30 @@ impl HttpSubscriptionFetcher {
     pub fn with_credentials(
         credentials: Arc<dyn SubscriptionCredentialProvider>,
     ) -> Result<Self, SubscriptionError> {
-        // The stock connector owns its sockets and cannot protect them.
-        let client = if crate::outbound::required() {
-            None
-        } else {
-            Some(
+        // Never give a protected host a stock connector, even if its
+        // protection guard is subsequently dropped.
+        Ok(Self {
+            client: (!crate::outbound::required()).then(tokio::sync::OnceCell::new),
+            credentials,
+        })
+    }
+
+    // Local profiles need no HTTP trust store. Initialize it on first use
+    // and allow a later retry if the system CA bundle is repaired.
+    async fn http_client(&self) -> Result<&reqwest::Client, SubscriptionError> {
+        self.client
+            .as_ref()
+            .ok_or(SubscriptionError::Fetch)?
+            .get_or_try_init(|| async {
                 reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::limited(5))
                     .user_agent(DEFAULT_SUBSCRIPTION_USER_AGENT)
                     .build()
-                    .map_err(|_| SubscriptionError::Fetch)?,
-            )
-        };
-        Ok(Self {
-            client,
-            credentials,
-        })
+                    .map_err(|_| SubscriptionError::Fetch)
+            })
+            .await
     }
-}
 
-impl HttpSubscriptionFetcher {
     async fn request_document(
         &self,
         request: SubscriptionFetchRequest,
@@ -274,9 +278,8 @@ impl HttpSubscriptionFetcher {
             .map_err(|_| SubscriptionError::Timeout)?;
         }
         let response = self
-            .client
-            .as_ref()
-            .ok_or(SubscriptionError::Fetch)?
+            .http_client()
+            .await?
             .get(parsed)
             .headers(headers)
             .timeout(request.timeout)
@@ -2285,6 +2288,34 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_ca_bundle_does_not_block_unused_subscriptions() {
+        // Isolate the trust store without mutating other parallel tests.
+        const CHILD: &str = "PATHCHORD_TEST_EMPTY_CA_STORE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("missing_ca_bundle_does_not_block_unused_subscriptions")
+                .env(CHILD, "1")
+                .env("SSL_CERT_FILE", "/dev/null")
+                .env("SSL_CERT_DIR", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let fetcher =
+            HttpSubscriptionFetcher::new().expect("unused HTTP client must not require CA roots");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(matches!(
+            runtime.block_on(fetcher.http_client()),
+            Err(SubscriptionError::Fetch)
+        ));
+    }
 
     static TEST_DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 

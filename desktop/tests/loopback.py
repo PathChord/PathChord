@@ -142,7 +142,7 @@ spec:
                    {"ingress_id": item["ingress_id"], "public_key": item["public_key"]})
             client.communicate(b"approved\n", timeout=30)
             assert client.returncode == 0 and manage("authorizations")["items"][0]["state"] == "enabled"
-            print("PASS CLI QR to PNG, desktop review, HTTPS receipt, Egress approval and explicit save")
+            print("PASS CLI QR to PNG, desktop review, HTTPS receipt, Egress approval, explicit save, connected Session and owned shutdown")
         finally:
             for process in (client, daemon):
                 if process and process.poll() is None:
