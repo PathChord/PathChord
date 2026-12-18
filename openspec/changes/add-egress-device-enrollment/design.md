@@ -3,7 +3,7 @@
 ## Context
 
 The [proposal](proposal.md) complements the
-[shared client experience](../design-cross-platform-experience/design.md).
+[shared client experience](../archive/2026-12-19-design-cross-platform-experience/design.md).
 The existing CLI resolves Egress ID and authorization generation, supports
 stage and promote locally and returns a cleanup summary. The Web Gateway
 has authorization CRUD but no key rotation routes. Authorization reads
