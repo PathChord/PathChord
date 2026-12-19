@@ -128,9 +128,18 @@ function errorText(reason: unknown) {
       "Cannot verify the local identity. Restore the original key and import again.",
       "无法核验本机身份。请恢复原密钥后重新导入。",
     ),
+    noQr: t(
+      "No readable QR code. Crop the screenshot around one complete code.",
+      "未识别到二维码。请截取一个完整的二维码后重试。",
+    ),
+    multipleQr: t("Show only one QR code.", "请只保留一个二维码。"),
+    qrImage: t(
+      "Use a PNG or JPEG up to 8 MiB. Crop large screenshots before pasting.",
+      "请使用不超过 8 MiB 的 PNG 或 JPEG 图片。大幅截图请先裁剪。",
+    ),
     camera: t(
-      "Cannot scan with this camera. Open a PNG image or import the JSON file instead.",
-      "相机不可用。请读取 PNG 二维码图片或导入 JSON 文件。",
+      "Cannot scan with this camera. Paste a screenshot or open a QR image.",
+      "相机不可用。请粘贴截图或打开二维码图片。",
     ),
     storage: t("Cannot read or save private settings.", "无法访问私有设置。"),
     private: t(
@@ -713,14 +722,16 @@ function showInvitation(v: Preview, body: HTMLElement) {
   dialog.showModal();
 }
 
-async function preview(type: string, args: object = {}) {
+async function preview(type: string | Blob, args: object = {}) {
   if (busy || dialog.open) return;
   busy = true;
   $("notice").textContent = "";
   const started = epoch;
   let v: Preview;
   try {
-    v = await run<Preview>(type, args);
+    v = typeof type === "string"
+      ? await run<Preview>(type, args)
+      : await scanImage(type);
   } finally {
     busy = false;
   }
@@ -728,6 +739,10 @@ async function preview(type: string, args: object = {}) {
     await run("discard", { token: v.token });
     return;
   }
+  showPreview(v, type === "card" || type === "qr" || type instanceof Blob);
+}
+
+function showPreview(v: Preview, card: boolean) {
   const body = group(
     "stack",
     p(v.name),
@@ -745,8 +760,7 @@ async function preview(type: string, args: object = {}) {
     );
     if (peer.next) body.append(node("code", peer.next));
   }
-  const card = type === "card" || type === "qr" || !!v.invitation;
-  if (card)
+  if (card || v.invitation)
     body.append(
       p(
         t(
@@ -820,49 +834,32 @@ async function identity() {
     () => copy(data.request),
   );
 }
-interface QRDetector {
-  detect(
-    image: ImageBitmap | HTMLVideoElement,
-  ): Promise<{ rawValue: string }[]>;
-}
-function qrDetector() {
-  const ctor = (
-    window as unknown as { BarcodeDetector?: new (opts: object) => QRDetector }
-  ).BarcodeDetector;
-  return ctor;
+async function scanImage(image: Blob) {
+  if (!image.size || image.size > 8 * 1024 * 1024) throw "qrImage";
+  return window.__TAURI__.core.invoke<Preview>(
+    "scan_qr",
+    await image.arrayBuffer(),
+  );
 }
 
-async function jpeg() {
-  const Detector = qrDetector();
-  if (!Detector) throw "camera";
-  const field = node("input");
-  field.type = "file";
-  field.accept = "image/jpeg";
-  field.onchange = () => {
-    const file = field.files?.[0];
-    if (!file) return;
-    void (async () => {
-      if (file.size > 8 * 1024 * 1024) throw "invalid";
-      const bitmap = await createImageBitmap(file);
-      try {
-        const matches = await new Detector({ formats: ["qr_code"] }).detect(
-          bitmap,
-        );
-        if (matches.length !== 1) throw "invalid";
-        await preview("card", { text: matches[0].rawValue });
-      } finally {
-        bitmap.close();
-      }
-    })().catch(error);
-  };
-  field.click();
-}
+// Only consume a user-initiated image paste in Profiles or its paste field.
+// Text stays in the private entry field until the user presses Review.
+document.addEventListener("paste", (event) => {
+  if (page !== 1 || busy || model?.owner !== "none") return;
+  if (dialog.open && event.target !== document.getElementById("pairing-input")) return;
+  const files = event.clipboardData?.files;
+  if (!files?.length || !files[0].type.startsWith("image/")) return;
+  event.preventDefault();
+  if (dialog.open) $("cancel").click();
+  if (files.length !== 1) return error("multipleQr");
+  void preview(files[0]).catch(error);
+});
 
 // Camera access starts only from this explicit action. Never retain a frame
 // or leave a recording track alive while the review or QR fallback is open.
 async function camera() {
-  const Detector = qrDetector();
-  if (!Detector || !navigator.mediaDevices?.getUserMedia) throw "camera";
+  if (busy || dialog.open) return;
+  if (!navigator.mediaDevices?.getUserMedia) throw "camera";
   const video = node("video");
   video.muted = true;
   video.playsInline = true;
@@ -912,7 +909,6 @@ async function camera() {
   document.addEventListener("visibilitychange", onHidden);
   dialog.showModal();
   try {
-    const detector = new Detector({ formats: ["qr_code"] });
     stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: "environment" },
       audio: false,
@@ -930,17 +926,42 @@ async function camera() {
     await video.play();
     const read = async () => {
       if (closed) return;
-      const matches = await detector.detect(video);
+      // Bound each frame and wait for native decoding before asking for another.
+      const scale = Math.min(
+        1,
+        1280 / Math.max(video.videoWidth, video.videoHeight),
+      );
+      const canvas = node("canvas");
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const frame = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve));
+      canvas.width = canvas.height = 0;
       if (closed) return;
-      if (matches.length === 1) {
+      if (!frame) throw "camera";
+      busy = true;
+      try {
+        const v = await scanImage(frame);
+        if (closed) {
+          await run("discard", { token: v.token });
+          return;
+        }
         close();
-        await preview("card", { text: matches[0].rawValue }).catch(error);
+        showPreview(v, true);
         return;
-      }
-      note.textContent =
-        matches.length > 1
-          ? t("Show only one QR code.", "请一次只展示一个二维码。")
+      } catch (reason) {
+        if (closed) return;
+        if (reason !== "noQr" && reason !== "multipleQr") {
+          close();
+          error(reason);
+          return;
+        }
+        note.textContent = reason === "multipleQr"
+          ? errorText(reason)
           : t("Looking for a QR code…", "正在识别二维码…");
+      } finally {
+        busy = false;
+      }
       timer = window.setTimeout(() => void read().catch(failed), 350);
     };
     await read();
@@ -985,11 +1006,12 @@ function profiles(m: Model) {
   const card = button(t("Paste card or invitation", "粘贴连接卡或邀请"), () => {
     const field = node("input");
     field.type = "password";
+    field.id = "pairing-input";
     field.autocomplete = "off";
     field.spellcheck = false;
     field.className = "private-input";
     field.setAttribute("aria-label", "JSON");
-    field.placeholder = t("Paste JSON here", "在此粘贴 JSON");
+    field.placeholder = t("Paste JSON or a screenshot", "粘贴 JSON 或截图");
     review(
       t("Egress card or invitation", "Egress 连接卡或邀请"),
       group(
@@ -1021,17 +1043,25 @@ function profiles(m: Model) {
     field.focus();
   });
   card.disabled = locked;
-  const scan = button(t("Open QR image (PNG)", "读取二维码图片（PNG）"), () =>
+  const image = button(t("Open QR image", "打开二维码图片"), () =>
     preview("qr"),
   );
-  scan.disabled = locked;
-  const extra: HTMLButtonElement[] = [];
-  if (qrDetector()) {
-    extra.push(button(t("Open JPEG", "读取 JPEG"), jpeg));
-    if (typeof navigator.mediaDevices?.getUserMedia === "function")
-      extra.push(button(t("Scan with camera", "使用相机扫码"), camera));
-  }
-  extra.forEach((action) => (action.disabled = locked));
+  image.disabled = locked;
+  const extra = [
+    image,
+    button(t("Show request QR", "显示登记二维码"), identity),
+  ];
+  if (!locked && typeof navigator.mediaDevices?.getUserMedia === "function")
+    extra.push(button(t("Scan with camera", "使用相机扫码"), camera));
+  const more = node("details");
+  more.append(
+    node("summary", t("QR code options", "二维码选项")),
+    p(t(
+      "Open a PNG or JPEG with one QR code.",
+      "打开只含一个二维码的 PNG 或 JPEG 图片。",
+    )),
+    actions(...extra),
+  );
   screen.append(
     section(
       t("Device enrollment", "设备登记"),
@@ -1043,11 +1073,16 @@ function profiles(m: Model) {
         ),
       ),
       actions(
-        button(t("Show request QR", "显示登记二维码"), identity),
+        button(t("Copy request JSON", "复制登记请求 JSON"), async () =>
+          copy(await run<string>("publicRequest")),
+        ),
         card,
-        scan,
-        ...extra,
       ),
+      ...(locked ? [] : [p(t(
+        "You can also paste a QR screenshot here with Ctrl+V.",
+        "也可以在此按 Ctrl+V 粘贴二维码截图。",
+      ))]),
+      more,
     ),
   );
 }

@@ -110,6 +110,7 @@ enum Action {
     Discard {
         token: String,
     },
+    PublicRequest,
     Identity,
     Card {
         text: String,
@@ -143,12 +144,7 @@ enum Action {
     },
 }
 
-#[tauri::command]
-async fn desktop(
-    window: tauri::WebviewWindow,
-    action: Action,
-    state: tauri::State<'_, Desktop>,
-) -> Result<Value> {
+fn check_window(window: &tauri::WebviewWindow) -> Result<()> {
     let url = window.url().map_err(|_| "denied")?;
     if window.label() != "main"
         || !matches!(
@@ -158,8 +154,42 @@ async fn desktop(
     {
         return Err("denied");
     }
+    Ok(())
+}
+
+// Only return the same review as a file import. Decoded invitation secrets
+// never make a round trip back to the renderer.
+#[tauri::command]
+async fn scan_qr(
+    window: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+    state: tauri::State<'_, Desktop>,
+) -> Result<Value> {
+    check_window(&window)?;
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("qrImage");
+    };
+    if data.len() > qr::MAX_FILE as usize {
+        return Err("qrImage");
+    }
+    let bytes = zeroize::Zeroizing::new(data.clone());
+    let text = tauri::async_runtime::spawn_blocking(move || {
+        qr::decode(&bytes).map(zeroize::Zeroizing::new)
+    })
+    .await
+    .map_err(|_| "qrImage")??;
+    state.host.lock().await.pairing_preview(&text)
+}
+
+#[tauri::command]
+async fn desktop(
+    window: tauri::WebviewWindow,
+    action: Action,
+    state: tauri::State<'_, Desktop>,
+) -> Result<Value> {
+    check_window(&window)?;
     // The native picker is the only file-input capability. No renderer path strings.
-    let png = matches!(action, Action::Qr);
+    let qr_image = matches!(action, Action::Qr);
     let imported = if matches!(action, Action::Import | Action::Qr) {
         let app = window.app_handle().clone();
         Some(
@@ -169,8 +199,8 @@ async fn desktop(
                     .file()
                     .add_filter(
                         "PathChord",
-                        if png {
-                            &["png"][..]
+                        if qr_image {
+                            &["png", "jpg", "jpeg"][..]
                         } else {
                             &["yaml", "yml", "json"][..]
                         },
@@ -184,7 +214,7 @@ async fn desktop(
                         .and_then(|s| s.to_str())
                         .unwrap_or("Profile")
                         .to_owned(),
-                    if png {
+                    if qr_image {
                         qr::read(&path)?
                     } else {
                         profiles::read(&path)?
@@ -228,11 +258,12 @@ async fn desktop(
             }
             window.hide().map_err(|_| "tray")?;
         }
+        Action::PublicRequest => return host.public_request().map(Value::String),
         Action::Identity => return host.identity(),
         Action::Setup => return host.preview("Direct".into(), profiles::DEFAULT.into()),
         Action::Import | Action::Qr => {
             let (name, source) = imported.ok_or("file")?;
-            if png
+            if qr_image
                 || serde_json::from_str::<Value>(&source)
                     .is_ok_and(|v| matches!(v["kind"].as_str(), Some("invitation" | "connection")))
             {
@@ -359,7 +390,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![desktop])
+        .invoke_handler(tauri::generate_handler![desktop, scan_qr])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<Desktop>();

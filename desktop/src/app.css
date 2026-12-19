@@ -349,3 +349,9 @@ dialog input[type="checkbox"] {
   height: 20px;
   accent-color: var(--accent);
 }
+
+details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 8px 0;
+}

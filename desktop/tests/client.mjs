@@ -42,27 +42,28 @@ async function desktop(t, camera = "absent", clock = false) {
   });
   await page.addInitScript((camera) => {
     delete window.BarcodeDetector;
-    if (camera !== "absent") {
-      window.tracksStopped = 0;
-      window.mediaRequests = 0;
-      window.BarcodeDetector = class {
-        async detect() {
-          return camera === "read" ? [{ rawValue: "private sample" }] : [];
-        }
-      };
-      HTMLVideoElement.prototype.play = async () => {};
+    window.mediaRequests = 0;
+    window.tracksStopped = 0;
+    if (camera === "absent") {
+      Object.defineProperty(navigator, "mediaDevices", { value: undefined });
+    } else {
       navigator.mediaDevices.getUserMedia = async () => {
         window.mediaRequests++;
         if (camera === "denied")
           throw new DOMException("denied", "NotAllowedError");
-        const stream = new MediaStream();
-        const track = {
-          stop() {
-            window.tracksStopped++;
-          },
-          addEventListener() {},
+        const canvas = document.createElement("canvas");
+        canvas.width = 640;
+        canvas.height = 480;
+        const ctx = canvas.getContext("2d");
+        const stream = canvas.captureStream(10);
+        const paint = setInterval(() => ctx.fillRect(0, 0, 640, 480), 80);
+        const track = stream.getVideoTracks()[0];
+        const stop = track.stop.bind(track);
+        track.stop = () => {
+          clearInterval(paint);
+          window.tracksStopped++;
+          stop();
         };
-        stream.getTracks = stream.getVideoTracks = () => [track];
         return stream;
       };
     }
@@ -102,8 +103,20 @@ async function desktop(t, camera = "absent", clock = false) {
     window.calls = [];
     window.__TAURI__ = {
       core: {
-        invoke: async (_, { action: a }) => {
+        invoke: async (cmd, args) => {
+          if (cmd === "scan_qr") {
+            window.calls.push(cmd);
+            if (!(args instanceof ArrayBuffer) || !args.byteLength)
+              throw "qrImage";
+            if (camera === "idle") throw "noQr";
+            if (camera === "late")
+              await new Promise((resolve) => { window.finishScan = resolve; });
+            if (window.importError) throw window.importError;
+            return structuredClone(window.review);
+          }
+          const a = args.action;
           window.calls.push(a.type);
+          if (a.type === "publicRequest") return JSON.stringify({ kind: "request", ingressId: "desktop-demo" });
           if (a.type === "status") return structuredClone(window.fake);
           if (a.type === "reviewProxy") return structuredClone(window.proxy);
           if (a.type === "proxy") window.mutation = a;
@@ -217,8 +230,9 @@ test("desktop review, independent ownership, dark Chinese and stale status", asy
 test("invitation review works without camera and never submits or saves implicitly", async (t) => {
   const { btn, page } = await desktop(t);
   await btn("Profiles").click();
+  await page.getByText("QR code options").click();
   assert.equal(await btn("Scan with camera").count(), 0);
-  await btn("Open QR image (PNG)").click();
+  await btn("Open QR image").click();
   const dialog = page.getByRole("dialog");
   for (const value of [
     "https://pair.example",
@@ -296,6 +310,7 @@ test("denied camera falls back to native picker and rejected invitations never s
   const { btn, page } = await desktop(t, "denied");
   await btn("Profiles").click();
   assert.equal(await page.evaluate(() => window.mediaRequests), 0);
+  await page.getByText("QR code options").click();
   await btn("Scan with camera").click();
   await page.getByText(/Cannot scan with this camera/).waitFor();
   for (const [state, hint] of [
@@ -327,6 +342,7 @@ test("denied camera falls back to native picker and rejected invitations never s
 test("camera closes before review and uncertain submit is never retried automatically", async (t) => {
   const { btn, page } = await desktop(t, "read");
   await btn("Profiles").click();
+  await page.getByText("QR code options").click();
   await btn("Scan with camera").click();
   await btn("Submit request").waitFor();
   assert.equal(await page.evaluate(() => window.tracksStopped), 1);
@@ -342,7 +358,7 @@ test("camera closes before review and uncertain submit is never retried automati
   await page.evaluate(() => {
     window.importError = "pin";
   });
-  await btn("Open QR image (PNG)").click();
+  await btn("Open QR image").click();
   await page.getByText(/Conflicting Egress fingerprint/).waitFor();
   assert.equal(
     await page.evaluate(
@@ -355,12 +371,13 @@ test("camera closes before review and uncertain submit is never retried automati
 test("camera cancellation releases capture and leaves import available", async (t) => {
   const { btn, page } = await desktop(t, "idle");
   await btn("Profiles").click();
+  await page.getByText("QR code options").click();
   await btn("Scan with camera").click();
   await page.getByText(/Looking for a QR code/).waitFor();
   await page.keyboard.press("Escape");
   assert.equal(await page.evaluate(() => window.tracksStopped), 1);
   assert.equal(await page.evaluate(() => window.calls.includes("card")), false);
-  await btn("Open QR image (PNG)").click();
+  await btn("Open QR image").click();
   await btn("Cancel").click();
   assert.equal(
     await page.evaluate(() => window.calls.includes("discard")),
@@ -451,4 +468,74 @@ test("automatic status polling preserves startup errors until explicit refresh",
   assert.match(await notice.innerText(), /Startup failed/);
   await btn("Refresh").click();
   assert.equal(await notice.innerText(), "");
+});
+
+async function pasteScreenshot(page, size = 100) {
+  await page.evaluate((size) => {
+    const data = new DataTransfer();
+    data.items.add(new File([new Uint8Array(size)], "screen.png", { type: "image/png" }));
+    document.activeElement.dispatchEvent(new ClipboardEvent("paste", {
+      clipboardData: data, bubbles: true, cancelable: true,
+    }));
+  }, size);
+}
+
+test("pasted screenshots use native review only in Profiles and never request a camera", async (t) => {
+  const { btn, page } = await desktop(t);
+  await btn("Profiles").waitFor();
+  await pasteScreenshot(page);
+  await btn("Profiles").click();
+  await btn("Paste card or invitation").waitFor();
+  assert.equal(await btn("Open QR image").count(), 0);
+  await pasteScreenshot(page);
+  await btn("Submit request").waitFor();
+  assert.equal(await btn("Submit request").isDisabled(), true);
+  await pasteScreenshot(page);
+  await btn("Cancel").click();
+  await btn("Paste card or invitation").click();
+  await pasteScreenshot(page);
+  await btn("Submit request").waitFor();
+  assert.deepEqual(await page.evaluate(() => [
+    window.calls.filter((c) => c === "scan_qr").length, window.mediaRequests,
+    window.calls.includes("submitInvitation"), window.calls.includes("save"),
+  ]), [2, 0, false, false]);
+});
+
+test("large and ambiguous screenshots never enter review", async (t) => {
+  const { btn, page } = await desktop(t);
+  await btn("Profiles").click();
+  await btn("Paste card or invitation").waitFor();
+  await pasteScreenshot(page, 8388609);
+  await page.getByText(/8 MiB/).waitFor();
+  assert.equal(await page.evaluate(() => window.calls.includes("scan_qr")), false);
+  await page.evaluate(() => { window.importError = "multipleQr"; });
+  await pasteScreenshot(page);
+  await page.getByText(/Show only one QR code/).waitFor();
+  assert.equal(await page.getByRole("dialog").count(), 0);
+});
+
+test("cancel discards a late native camera review", async (t) => {
+  const { btn, page } = await desktop(t, "late");
+  await btn("Profiles").click();
+  await page.getByText("QR code options").click();
+  await btn("Scan with camera").click();
+  await page.waitForFunction(() => window.finishScan !== undefined);
+  await btn("Cancel").click();
+  await page.evaluate(() => window.finishScan());
+  await page.waitForFunction(() => window.calls.includes("discard"));
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  assert.equal(await page.evaluate(() => window.tracksStopped), 1);
+});
+
+test("request JSON can be copied without opening QR options", async (t) => {
+  const { btn, page } = await desktop(t);
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async (text) => { window.copied = text; };
+  });
+  await btn("Profiles").click();
+  await btn("Copy request JSON").click();
+  await page.getByText("Copied", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => JSON.parse(window.copied).ingressId), "desktop-demo");
+  assert.equal(await page.evaluate(() => window.calls.includes("identity")), false);
+  assert.equal(await btn("Show request QR").count(), 0);
 });

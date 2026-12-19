@@ -25,6 +25,7 @@ pathchord-policy = { path = "../../crates/pathchord-policy" }
 atomic-write-file = "0.3"
 qrcodegen = "1.8"
 png = "0.18"
+jpeg-decoder = { version = "0.3.2", default-features = false }
 quircs = "0.10"
 zeroize = "1"
 base64 = "0.23"

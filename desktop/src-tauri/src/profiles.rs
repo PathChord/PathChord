@@ -112,11 +112,25 @@ fn inspect(s: &str) -> Result<Value> {
         return Err("external");
     }
     CompiledPolicy::compile_with_source(&graph, None).map_err(|_| "invalid")?;
-    Ok(
-        json!({"listeners":cfg.listeners.len(),"subscriptions":cfg.subscriptions.len(),"nodes":cfg.transit_proxies.len(),
-        "peers":cfg.egresses.iter().map(|e|json!({"name":e.id.as_str(),"pin":e.public_key,"next":e.next_public_key,"endpoints":e.endpoints.iter().map(|endpoint|format!("{}:{}",endpoint.host,endpoint.port)).collect::<Vec<_>>()})).collect::<Vec<_>>(),
-        "revision":revision(s)}),
-    )
+    let peers = cfg.egresses.iter().map(|e| {
+        let endpoints = e.endpoints.iter().map(|endpoint| {
+            let host = &endpoint.host;
+            let port = endpoint.port;
+            if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            }
+        }).collect::<Vec<_>>();
+        json!({"name":e.id.as_str(),"pin":e.public_key,"next":e.next_public_key,"endpoints":endpoints})
+    }).collect::<Vec<_>>();
+    Ok(json!({
+        "listeners": cfg.listeners.len(),
+        "subscriptions": cfg.subscriptions.len(),
+        "nodes": cfg.transit_proxies.len(),
+        "peers": peers,
+        "revision": revision(s)
+    }))
 }
 
 pub fn validate(dir: &Path) -> Result<()> {
@@ -395,6 +409,18 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_separates_ipv6_addresses_from_ports() {
+        let profile = include_str!("../../../examples/ingress-egress.yaml").replace(
+            "REPLACE_WITH_EGRESS_PUBLIC_KEY",
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+        );
+        assert_eq!(
+            inspect(&profile).unwrap()["peers"][0]["endpoints"],
+            json!(["127.0.0.1:9443", "[::1]:8443", "egress.example.net:443"])
+        );
+    }
+
     #[test]
     fn private_profile_validation() {
         assert!(inspect(DEFAULT).is_ok());
