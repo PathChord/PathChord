@@ -58,6 +58,9 @@ Conflicts: $other_package, pathchord
 Description: PathChord $role runtime and local management client
  Installs only the $role daemon for a single-role machine.
 EOF
+if [ "$role" = ingress ] && [ "$deb_arch" = amd64 ]; then
+    echo 'Suggests: pathchord-desktop' >> "$stage/DEBIAN/control"
+fi
 printf '/etc/pathchord/%s/%s.yaml\n' "$role" "$role" > "$stage/DEBIAN/conffiles"
 cat > "$stage/DEBIAN/postinst" <<EOF
 #!/bin/sh

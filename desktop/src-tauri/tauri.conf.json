@@ -31,6 +31,10 @@
   "bundle": {
     "active": true,
     "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"],
+    "linux": {
+      "deb": { "provides": ["pathchord-desktop"] },
+      "rpm": { "provides": ["pathchord-desktop"] }
+    },
     "category": "Utility",
     "shortDescription": "Local desktop client for PathChord Ingress",
     "longDescription": "Manage a private Ingress or inspect an existing service through its local control endpoint.",

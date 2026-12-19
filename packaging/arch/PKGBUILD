@@ -17,7 +17,10 @@ arch=('x86_64' 'aarch64' 'armv7h' 'riscv64')
 url='https://github.com/KagurazakaNyaa/PathChord'
 license=('GPL-3.0-only')
 depends=('glibc')
-if [ "$role" = ingress ]; then depends+=('ca-certificates'); fi
+if [ "$role" = ingress ]; then
+    depends+=('ca-certificates')
+    optdepends_x86_64=('pathchord-desktop: graphical Ingress client')
+fi
 makedepends=('cargo')
 conflicts=("pathchord-${other}d" 'pathchord')
 backup=("etc/pathchord/$role/$role.yaml")

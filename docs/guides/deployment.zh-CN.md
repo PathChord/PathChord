@@ -129,6 +129,17 @@ docker compose -f packaging/docker/compose.egress.yaml exec egress pathchordctl 
 
 ## 可选桌面客户端
 
+在 x86_64 桌面上，从发布页选择 `pathchord-desktop-*` 安装包。
+Windows 选 `*-setup.exe`，Debian 或 Ubuntu 选 `.deb`，使用 RPM 的发行版选
+`.rpm`，Arch Linux 选 `.pkg.tar.zst`。安装后从应用菜单启动 **PathChord**。
+桌面包自带私有 Ingress 和命令行工具，无需安装系统服务。
+
+x86_64 的 Ingress 服务包通过 Debian 的 `Suggests` 或 Arch 的 `optdepends`
+将桌面客户端列为可选依赖。使用发布页下载的本地文件时，请单独安装桌面包。
+无界面服务器和 Alpine 用户可只安装服务包。
+
+### 从源码构建
+
 Windows 和 Linux 桌面客户端使用本机控制端点。使用前安装当前平台的
 Tauri 2 构建依赖、Node.js 和 npm。在仓库根目录构建当前平台的两个配套程序和桌面包。
 Linux 需要 WebKitGTK 4.1、GTK 3 和 AppIndicator 开发库。无界面部署可跳过这一步。

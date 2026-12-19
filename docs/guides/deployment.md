@@ -151,6 +151,19 @@ They default to direct forwarding. Choose one profile per Compose project.
 
 ## Optional desktop client
 
+For an x86_64 desktop, choose a `pathchord-desktop-*` release asset.
+Use `*-setup.exe` on Windows, `.deb` on Debian or Ubuntu, `.rpm` on
+RPM-based distributions or `.pkg.tar.zst` on Arch Linux. Launch **PathChord**
+from the application menu. The desktop package includes a private Ingress and
+CLI. No system service is required.
+
+The x86_64 Ingress service package lists the desktop client as optional
+through Debian `Suggests` or Arch `optdepends`. For local release files,
+install the desktop package separately. Headless servers and Alpine users
+can keep the service package alone.
+
+### Build from source
+
 The desktop client for Windows and Linux uses local control endpoints.
 Install the platform build prerequisites for Tauri 2, Node.js and npm. Build
 both companion executables and the desktop package on the target platform

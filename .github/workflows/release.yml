@@ -283,6 +283,11 @@ jobs:
             PATHCHORD_DAEMON_BINARY="$PWD/package-input/pathchord-${ROLE}d" \
             PATHCHORDCTL_BINARY="$PWD/package-input/pathchordctl" \
             sh packaging/debian/build.sh dist
+          if [[ "$ROLE" == ingress ]]; then
+            test "$(dpkg-deb -f dist/*.deb Suggests)" = pathchord-desktop
+          else
+            test -z "$(dpkg-deb -f dist/*.deb Suggests)"
+          fi
       - name: Upload Debian package
         uses: actions/upload-artifact@v7
         with:
@@ -518,10 +523,93 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  package-desktop:
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
+    name: Desktop installers (${{ matrix.runner }})
+    needs: [source, build]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            bundles: deb,rpm,pacman
+    env:
+      PATHCHORD_VERSION: ${{ needs.source.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v8
+        with:
+          name: pathchord-${{ matrix.target }}
+          path: dist-input
+      - name: Install desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libarchive-tools
+      - name: Bundle the GUI with the release Ingress and CLI
+        shell: bash
+        working-directory: desktop
+        run: |
+          package=pathchord-ingress-${{ matrix.target }}
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -e "../dist-input/$package.zip" .
+          else
+            tar -xzf "../dist-input/$package.tar.gz"
+          fi
+          export PATHCHORD_BIN_DIR="$package"
+          printf '{"version":"%s"}\n' "$PATHCHORD_VERSION" > release.json
+          npm ci
+          npm run bundle -- --bundles ${{ matrix.bundles }} --config release.json -- --locked
+      - name: Check and stage Linux desktop packages
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/stage-linux-desktop.sh desktop/src-tauri/target/release/bundle dist
+          test "$(dpkg-deb -f dist/*.deb Provides)" = pathchord-desktop
+          docker run --rm -v "$PWD/desktop/src-tauri/target/release/bundle/pacman:/input:ro" \
+            -v "$PWD/dist:/out" archlinux:base-devel bash -ec '
+              useradd --create-home builder
+              cd /home/builder
+              cp /input/PKGBUILD /input/*.tar.gz .
+              sed -i "s/^pkgname=.*/pkgname=pathchord-desktop/" PKGBUILD
+              su builder -s /bin/bash -c "makepkg --nodeps --noconfirm"
+              cp pathchord-desktop-*.pkg.tar.zst /out/
+            '
+      - name: Check and stage Windows desktop installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = @(Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if ($setup.Count -ne 1) { throw "Expected one NSIS installer" }
+          $files = 7z l -ba $setup[0].FullName
+          if ($LASTEXITCODE) { throw "Cannot inspect NSIS installer" }
+          foreach ($suffix in '', '-ingressd', '-ctl') {
+            $name = "pathchord-desktop$suffix.exe"
+            if (!($files -match ([regex]::Escape($name) + '$'))) { throw "Missing $name" }
+          }
+          New-Item -ItemType Directory dist
+          Copy-Item $setup[0].FullName "dist/pathchord-desktop-$env:PATHCHORD_VERSION-windows-x86_64-setup.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pathchord-desktop-${{ runner.os }}
+          path: dist/pathchord-desktop-*
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Publish release assets
-    needs: [build, container-check, package-debian, package-alpine, package-arch, package-freebsd, package-windows]
+    needs: [build, container-check, package-debian, package-alpine, package-arch, package-freebsd, package-windows, package-desktop]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -529,7 +617,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Download role packages
+      - name: Download release packages
         uses: actions/download-artifact@v8
         with:
           path: dist
