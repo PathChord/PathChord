@@ -30,6 +30,10 @@ pub fn sidecar(name: &str) -> Result<Command> {
         packaged
     };
     path.set_file_name(format!("{packaged}{}", std::env::consts::EXE_SUFFIX));
+    // Portable archives keep the regular role filenames next to the GUI.
+    if !path.is_file() {
+        path.set_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    }
     if !path.is_file() {
         return Err("binary");
     }
@@ -101,8 +105,16 @@ async fn discover() -> Result<(Option<PathBuf>, PathBuf)> {
     let selected = SelectedSource::resolve(&layout, None, None).map_err(|_| "configuration")?;
     let mut paths = layout.socket_candidates;
     let config = selected.path.clone();
-    if config.try_exists().map_err(|_| "denied")? || selected.origin != SourceOrigin::AccountDefault
-    {
+    // Packaged Windows services always use the role pipe. Their ProgramData
+    // resources are private even when the service is stopped or uninstalled.
+    // Explicit sources still need validation, including custom endpoints.
+    let explicit = selected.origin != SourceOrigin::AccountDefault;
+    #[cfg(not(windows))]
+    let packaged = false;
+    #[cfg(windows)]
+    let packaged = std::env::var_os("ProgramData")
+        .is_some_and(|root| config == PathBuf::from(root).join("PathChord/config/ingress"));
+    if explicit || (!packaged && config.try_exists().map_err(|_| "denied")?) {
         let source = selected.bind().await.map_err(|_| "configuration")?;
         let files = source.load().await.map_err(|_| "configuration")?;
         let graph = pathchord_policy::KubeConfig::from_documents(

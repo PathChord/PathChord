@@ -53,12 +53,22 @@ Ingress 服务可执行文件 SHALL 包含其声明的本地监听器、Transit 
 
 ### Requirement: Single-role package deployment
 
-每次独立守护进程软件包安装 SHALL 选择且仅选择一个服务角色，只安装该角色的 daemon、`pathchordctl`、配置和服务定义。Unix 软件包 SHALL 使用本机不可登录的 `pathchord` 账号。相反角色的软件包 SHALL 互斥。角色替换 SHALL 显式执行，软件包生命周期操作 SHALL 保留操作者的配置、身份和授权数据。
+原生软件包 SHALL 只选择一个角色。Unix 服务包 SHALL 使用本机不可登录的 `pathchord` 账号。相反角色的服务包 SHALL 互斥。角色替换 SHALL 显式执行，软件包生命周期操作 SHALL 保留操作者的配置、身份和授权数据。
 
 #### Scenario: Selected role package payload
 
-- **WHEN** 操作者安装 Ingress 或 Egress 角色软件包
-- **THEN** 软件包提供所选 daemon、`pathchordctl`、配置和服务，且不包含另一个角色的 daemon、默认配置或服务定义。
+- **WHEN** 操作者安装原生角色软件包
+- **THEN** 软件包提供所选守护进程和 CLI，不含相反角色，支持桌面的 Windows 和 Linux Ingress 目标随包提供 GUI，无需另装桌面包。
+
+#### Scenario: Optional Windows service
+
+- **WHEN** 操作者按默认选项安装 Windows Ingress
+- **THEN** 仅为当前用户安装，不提权也不注册系统服务。显式选择服务时需要提权，并注册手动启动的服务。
+
+#### Scenario: Portable archive selection
+
+- **WHEN** 针对一种操作系统和 CPU 架构发布便携压缩包
+- **THEN** 包含两个对应的守护进程、一个共享 CLI、许可证以及受支持的 GUI。解压不会将任何角色注册为服务。
 
 #### Scenario: Opposite role package conflict
 

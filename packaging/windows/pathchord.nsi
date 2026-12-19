@@ -57,8 +57,10 @@ Function .onInit
     MessageBox MB_ICONSTOP "This PathChord artifact requires 64-bit Windows." /SD IDOK
     Abort
   ${EndIf}
-  ; NSIS is a 32-bit process. Sysnative selects the actual 64-bit PowerShell.
+  ; Only WOW64 installers need the Sysnative alias. Native NSIS uses System32.
   StrCpy $PowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  IfFileExists "$PowerShell" +2
+    StrCpy $PowerShell "$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
   SetRegView 64
   SetShellVarContext all
   ReadRegStr $0 HKLM "Software\PathChord" "Role"
@@ -103,6 +105,16 @@ Section "PathChord ${APP_ROLE}" SecRuntime
   ExecWait '"$PowerShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\services\install-service.ps1" -Action Prepare -Role ${APP_ROLE}' $0
   StrCmp $0 "0" +2
     Abort "Could not protect the role's private directories."
+!ifdef WINSW_PATH
+  File "WinSW-LICENSE.txt"
+  IfFileExists "$INSTDIR\${DAEMON_NAME}-service.exe" registered
+  File /oname=WinSW.exe "${WINSW_PATH}"
+  ExecWait '"$PowerShell" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\services\install-service.ps1" -Action Install -Role ${APP_ROLE} -WinSW "$INSTDIR\services\WinSW.exe"' $0
+  Delete "$INSTDIR\services\WinSW.exe"
+  StrCmp $0 "0" registered
+    Abort "Could not register the Ingress service."
+  registered:
+!endif
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "Software\PathChord" "Role" "${APP_ROLE}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "PathChord ${APP_ROLE}"

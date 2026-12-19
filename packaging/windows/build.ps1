@@ -9,7 +9,10 @@ param(
     [string] $Version = $env:PATHCHORD_VERSION,
     [string] $DaemonBinary = '',
     [string] $CtlBinary = '',
+    [string] $GuiBinary = $env:PATHCHORD_GUI_BINARY,
+    [string] $WinSW = $env:PATHCHORD_WINSW,
     [string] $OutputDirectory = '',
+    [switch] $ServiceFixture,
     [switch] $SkipBuild
 )
 $ErrorActionPreference = 'Stop'
@@ -31,9 +34,27 @@ foreach ($variable in @('DaemonBinary', 'CtlBinary')) {
 }
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path $repoRoot 'dist' }
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
-$outputFile = Join-Path $OutputDirectory "$name-$Version-windows-x86_64-setup.exe"
+$arch = $Target.Split('-')[0]
+$outputFile = Join-Path $OutputDirectory "$name-$Version-windows-$arch-setup.exe"
 $prefix = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { '/D' } else { '-D' }
-& $MakeNSIS "${prefix}APP_ROLE=$Role" "${prefix}APP_VERSION=$Version" `
-    "${prefix}DAEMON_BINARY_PATH=$DaemonBinary" "${prefix}CTL_BINARY_PATH=$CtlBinary" `
-    "${prefix}OUTPUT_PATH=$outputFile" (Join-Path $PSScriptRoot 'pathchord.nsi')
-if ($LASTEXITCODE -ne 0) { throw 'makensis failed.' }
+$defines = @("${prefix}APP_ROLE=$Role", "${prefix}APP_VERSION=$Version",
+    "${prefix}DAEMON_BINARY_PATH=$DaemonBinary", "${prefix}CTL_BINARY_PATH=$CtlBinary")
+$recipe = Join-Path $PSScriptRoot 'pathchord.nsi'
+if ($Role -eq 'egress' -or $ServiceFixture) {
+    & $MakeNSIS @defines "${prefix}OUTPUT_PATH=$outputFile" $recipe
+    if ($LASTEXITCODE -ne 0) { throw 'makensis failed.' }
+    return
+}
+if (!$GuiBinary -or !$WinSW) { throw 'Ingress requires -GuiBinary and -WinSW.' }
+$gui = (Resolve-Path -LiteralPath $GuiBinary).Path
+$wrapper = (Resolve-Path -LiteralPath $WinSW).Path
+$service = Join-Path ([IO.Path]::GetTempPath()) ("pc-service-" + [guid]::NewGuid() + ".exe")
+try {
+    & $MakeNSIS @defines "${prefix}WINSW_PATH=$wrapper" "${prefix}OUTPUT_PATH=$service" $recipe
+    if ($LASTEXITCODE -ne 0) { throw 'Service component build failed.' }
+    & $MakeNSIS @defines "${prefix}GUI_BINARY_PATH=$gui" "${prefix}SERVICE_INSTALLER=$service" `
+        "${prefix}OUTPUT_PATH=$outputFile" (Join-Path $PSScriptRoot 'ingress.nsi')
+    if ($LASTEXITCODE -ne 0) { throw 'Ingress installer build failed.' }
+} finally {
+    Remove-Item -LiteralPath $service -ErrorAction SilentlyContinue
+}

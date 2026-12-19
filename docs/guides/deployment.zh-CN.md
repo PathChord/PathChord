@@ -129,14 +129,21 @@ docker compose -f packaging/docker/compose.egress.yaml exec egress pathchordctl 
 
 ## 可选桌面客户端
 
-在 x86_64 桌面上，从发布页选择 `pathchord-desktop-*` 安装包。
-Windows 选 `*-setup.exe`，Debian 或 Ubuntu 选 `.deb`，使用 RPM 的发行版选
-`.rpm`，Arch Linux 选 `.pkg.tar.zst`。安装后从应用菜单启动 **PathChord**。
-桌面包自带私有 Ingress 和命令行工具，无需安装系统服务。
+Windows 或 Linux 桌面选择 **Ingress**，落地主机选择 **Egress**。
+Windows 安装程序默认只为当前用户安装 PathChord。普通桌面使用时保持系统服务选项未勾选。
+只有可选的系统组件需要 UAC 确认，注册后为手动启动。
+打开 **PathChord**，创建直连配置并启动本地服务。
 
-x86_64 的 Ingress 服务包通过 Debian 的 `Suggests` 或 Arch 的 `optdepends`
-将桌面客户端列为可选依赖。使用发布页下载的本地文件时，请单独安装桌面包。
-无界面服务器和 Alpine 用户可只安装服务包。
+Linux Ingress 包包含应用菜单入口。使用 GUI 时安装 GTK 3 和 WebKitGTK 4.1，
+使用托盘时安装 AppIndicator 实现。守护进程和 CLI 无需这些库或桌面会话。
+若包管理器提示冲突，先移除旧版独立桌面包，再安装合并后的 Ingress 包。
+
+便携版按操作系统和 CPU 架构选择一个压缩包，例如
+`pathchord-<version>-windows-x86_64.zip` 或
+`pathchord-<version>-linux-aarch64.tar.gz`。解压整个目录后，按需启动其中一个角色。
+两个守护进程共用一个 `pathchordctl`。Windows 和 Linux 的 x86_64、aarch64 版本还包含
+GUI，请将它与上述程序保留在同一目录。Linux 便携版 GUI 需要 glibc，Alpine 请使用原生 APK。
+解压不会注册服务或创建快捷方式。
 
 ### 从源码构建
 

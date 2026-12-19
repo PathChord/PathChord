@@ -1,9 +1,9 @@
 # PathChord packages
 
 For native packages install one role per machine, `pathchord-ingressd` on an Ingress client or
-`pathchord-egressd` on an Egress target host. Each package contains its daemon,
-`pathchordctl`, `pathchord(1)`, its own configuration template and matching
-service definition. The packages conflict with one another and with the former
+`pathchord-egressd` on an Egress target host. Windows and Linux Ingress releases include the desktop client.
+Windows installs the system service only on explicit request. Service components
+include the selected daemon, `pathchordctl`, the manual and role configuration. The packages conflict with one another and with the former
 combined `pathchord` package. Remove the existing package explicitly before
 changing roles; private operator configuration, identities and state are retained.
 
@@ -21,6 +21,7 @@ On FreeBSD, use `sudo pw groupmod pathchord -m USER`.
 | Target | Recipe | Service | Configuration root | Artifact |
 | --- | --- | --- | --- | --- |
 | Debian | `debian/build.sh` | Selected systemd unit | `/etc/pathchord/<role>` | `.deb` |
+| RPM | `rpm/role.spec` | Selected systemd unit | `/etc/pathchord/<role>` | `.rpm` |
 | Alpine | `alpine/APKBUILD`, `alpine/build.sh` | Selected OpenRC script | `/etc/pathchord/<role>` | `.apk` |
 | Arch Linux | `arch/PKGBUILD`, `arch/build.sh` | Selected systemd unit and sysusers/tmpfiles | `/etc/pathchord/<role>` | `.pkg.tar.*` |
 | FreeBSD | `freebsd/Makefile`, `freebsd/build.sh` | Selected rc.d script | `/usr/local/etc/pathchord/<role>` | `.pkg` |
@@ -48,7 +49,15 @@ directory. Egress reads its identity name and authorization database path from
 
 ## Building
 
-Select the role explicitly; omitting it fails before package assembly:
+Portable releases have one directory per OS and architecture with both daemons,
+one CLI, the license and the GUI where supported. The separate role archives
+are intermediate CI inputs for native packages and containers.
+
+For native packages select the role explicitly. Linux release builds set
+`PATHCHORD_GUI_BINARY` to the target desktop executable for Ingress. Use a
+native musl build for Alpine. The RPM recipe consumes the extracted DEB payload
+with RPM lifecycle hooks. Windows Ingress requires the GUI and WinSW inputs
+described in the [Windows build instructions](windows/README.md).
 
 ```sh
 cargo build --locked --release --bin pathchord-ingressd --bin pathchordctl
@@ -56,7 +65,6 @@ make -C packaging ROLE=ingress package-deb
 make -C packaging ROLE=ingress package-alpine
 make -C packaging ROLE=ingress package-arch
 make -C packaging ROLE=ingress package-freebsd
-make -C packaging ROLE=ingress package-windows
 ```
 
 Use `ROLE=egress` and build `pathchord-egressd` plus `pathchordctl` for the
@@ -158,7 +166,7 @@ the account-owned bpffs directory as an administrator. Validate the host's
 OpenRC capability support before starting privileged listeners. Ordinary
 explicit Ingress listeners require no extra capabilities.
 
-Windows installs one selected service definition. The registration script uses
+Windows service setup installs the selected role definition. The registration script uses
 its restricted virtual service account and grants that service SID, SYSTEM and
 Administrators access to the role's private paths. Named Pipe control retains
 owner/administrator/SYSTEM authorization. See the

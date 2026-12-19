@@ -49,12 +49,28 @@ establish a performance ranking for KVM, PVE or a deployed LAN.
 
 ## Cross-platform client experience
 
-The optional desktop package builds separately from the role workspace.
-The release workflow targets x86_64 Windows NSIS and Linux DEB, RPM and
-Arch desktop packages alongside the service packages. Local Linux debug
-bundles contained the GUI, both companion executables and the desktop entry.
-Debian 12 and Arch service packages built with placeholder executables
-confirmed that only Ingress lists the optional desktop dependency. The v0.3.3
+Native Windows and Linux release jobs now include the desktop client in
+Ingress. Portable assembly combines both daemons and a single CLI per OS
+and architecture. Synthetic release inputs covered eight target layouts
+and mismatched CLI rejection. The new release workflow has not run on GitHub.
+
+A Windows 11 Enterprise Evaluation x64 QEMU guest reproduced the v0.3.4
+access error after installing the separate machine component. A local
+unified test installer used a cross-compiled debug client and v0.3.4
+companion binaries. A standard user started a private loopback listener.
+An unelevated administrator installed the client without machine state.
+Explicit service selection prompted for UAC, registered a manual service as
+`NT SERVICE\PathChordIngressd` and left the desktop accessible while stopped.
+A repeated opt-in install returned zero. A separate portable smoke test used
+older local debug role binaries and CLI and opened the GUI from a path
+containing spaces. These are packaging checks, not release binary qualification.
+
+DEB, RPM, Arch and Alpine fixture builds used placeholder role binaries to check
+inventory and optional GUI dependencies. The Alpine APK passed verification
+with a disposable test key. Native ARM64 execution and the full Alpine GUI
+build remain unverified.
+
+The v0.3.3
 release jobs exposed an obsolete sidecar copy on clean Windows and Linux
 runners. After removing it, a clean Linux debug build produced all three
 bundle formats and both staged executables matched their inputs byte for byte.

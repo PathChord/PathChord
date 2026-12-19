@@ -129,13 +129,12 @@ target bridge。
 
 ## 软件包
 
-[`packaging/`](packaging/README.md) 下提供 Debian（`.deb`）、Alpine（`.apk`）、
-Arch Linux（`.pkg.tar.*`）、FreeBSD（`.pkg`）和 Windows NSIS（`.exe`）的原生
-打包配方。每台机器只安装一个角色包；每个包只包含所选 daemon、`pathchordctl`、对应
-服务定义和角色配置。两种角色包互斥，切换角色前需显式移除现有包。构建所选 daemon 和
-`pathchordctl`，并在 `make -C packaging` 中选择 `ROLE=ingress` 或 `ROLE=egress`。正式
-发布和 nightly 构建会将可用的原生软件包与二进制归档及共享的 `SHA256SUMS` 一起附加。
-软件包指南说明所需的原生构建工具以及预编译产物覆盖方式。
+原生安装按角色选择 **Ingress** 或 **Egress**。Windows 和 Linux 的 Ingress 包带有桌面客户端。
+Windows 默认不注册系统服务，Linux 服务和 CLI 无需图形库。
+原生构建方式见[打包配方](packaging/README.md)。
+
+便携版按操作系统和架构归档，每包包含两个守护进程、一个 `pathchordctl` 和许可证，
+支持桌面的目标还包含 GUI。[安装](docs/guides/deployment.zh-CN.md#可选桌面客户端)前请核对发布页的 `SHA256SUMS`。
 
 ## 开发
 

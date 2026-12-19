@@ -17,12 +17,13 @@ arch=('x86_64' 'aarch64' 'armv7h' 'riscv64')
 url='https://github.com/KagurazakaNyaa/PathChord'
 license=('GPL-3.0-only')
 depends=('glibc')
+makedepends=('cargo')
 if [ "$role" = ingress ]; then
     depends+=('ca-certificates' 'iproute2' 'nftables')
     optdepends=('bpf: TC classifier for eBPF listeners')
-    optdepends_x86_64=('pathchord-desktop: graphical Ingress client')
+    optdepends+=('gtk3: desktop' 'webkit2gtk-4.1: desktop' 'libappindicator-gtk3: tray')
+    makedepends+=('npm' 'nodejs' 'webkit2gtk-4.1' 'libappindicator-gtk3' 'librsvg')
 fi
-makedepends=('cargo')
 conflicts=("pathchord-${other}d" 'pathchord')
 backup=("etc/pathchord/$role/$role.yaml")
 install=pathchord.install
@@ -31,6 +32,9 @@ sha256sums=('SKIP')
 build() {
     cd "PathChord-$pkgver"
     cargo build --release --locked --bin "$pkgname" --bin pathchordctl
+    if [ "$role" = ingress ]; then
+        (cd desktop && npm ci && npm run build && cargo build --locked --release --manifest-path src-tauri/Cargo.toml)
+    fi
 }
 package() {
     cd "PathChord-$pkgver"
@@ -41,6 +45,7 @@ package() {
     install -Dm0644 packaging/common/pathchord.1 "$pkgdir/usr/share/man/man1/pathchord.1"
     install -Dm0644 packaging/common/pathchord.zh-CN.1 "$pkgdir/usr/share/man/zh_CN/man1/pathchord.1"
     if [ "$role" = ingress ]; then
+        sh packaging/common/install-desktop.sh "$pkgdir" desktop/src-tauri/target/release/pathchord-desktop assets/pathchord-logo.svg
         template=default-config.yaml
         install -Dm0644 packaging/common/ingress-transparent.conf "$pkgdir/usr/share/pathchord/systemd/transparent.conf"
         install -Dm0644 packaging/common/ingress-ebpf.conf "$pkgdir/usr/share/pathchord/systemd/ebpf.conf"

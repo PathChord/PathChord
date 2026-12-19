@@ -40,6 +40,9 @@ jobs:
       - name: Check native package versions
         run: python3 scripts/check-package-versions.py
 
+      - name: Check portable package layout
+        run: python3 scripts/check-portable-packages.py
+
       - name: Install Rust toolchain
         run: |
           rustup toolchain install 1.100.1 \

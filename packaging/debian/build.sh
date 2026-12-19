@@ -58,8 +58,11 @@ Conflicts: $other_package, pathchord
 Description: PathChord $role runtime and local management client
  Installs only the $role daemon for a single-role machine.
 EOF
-if [ "$role" = ingress ] && [ "$deb_arch" = amd64 ]; then
-    echo 'Suggests: pathchord-desktop, bpftool' >> "$stage/DEBIAN/control"
+if [ "$role" = ingress ] && [ -n "${PATHCHORD_GUI_BINARY:-}" ]; then
+    sh "$root_dir/packaging/common/install-desktop.sh" "$stage" "$PATHCHORD_GUI_BINARY" "$root_dir/assets/pathchord-logo.svg"
+    echo 'Provides: pathchord-desktop' >> "$stage/DEBIAN/control"
+    sed -i '/^Conflicts:/s/$/, path-chord/' "$stage/DEBIAN/control"
+    echo 'Suggests: libgtk-3-0, libwebkit2gtk-4.1-0, libayatana-appindicator3-1, bpftool' >> "$stage/DEBIAN/control"
 elif [ "$role" = ingress ]; then
     echo 'Suggests: bpftool' >> "$stage/DEBIAN/control"
 fi

@@ -249,13 +249,14 @@ jobs:
 
   package-debian:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
-    name: Debian packages
-    needs: [source, build]
-    runs-on: ubuntu-24.04
+    name: Debian and RPM packages
+    needs: [source, build, package-desktop]
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
         role: [ingress, egress]
+        arch: [x86_64, aarch64]
     steps:
       - name: Check out source commit
         uses: actions/checkout@v7
@@ -265,13 +266,18 @@ jobs:
       - name: Download Linux binaries
         uses: actions/download-artifact@v8
         with:
-          name: pathchord-x86_64-unknown-linux-musl
+          name: pathchord-${{ matrix.arch }}-unknown-linux-musl
           path: dist-input
+      - uses: actions/download-artifact@v8
+        if: matrix.role == 'ingress'
+        with:
+          name: gui-linux-${{ matrix.arch }}
+          path: package-input
       - name: Extract selected binaries
         env:
           ROLE: ${{ matrix.role }}
         run: |
-          archive="dist-input/pathchord-$ROLE-x86_64-unknown-linux-musl.tar.gz"
+          archive="dist-input/pathchord-$ROLE-${{ matrix.arch }}-unknown-linux-musl.tar.gz"
           mkdir -p package-input
           tar -xzf "$archive" -C package-input --strip-components=1
       - name: Build Debian package
@@ -279,20 +285,33 @@ jobs:
           ROLE: ${{ matrix.role }}
           PATHCHORD_VERSION: ${{ needs.source.outputs.version }}
         run: |
+          if [[ "$ROLE" == ingress ]]; then
+            export PATHCHORD_GUI_BINARY="$PWD/package-input/pathchord-desktop"
+          fi
           PATHCHORD_ROLE="$ROLE" \
             PATHCHORD_DAEMON_BINARY="$PWD/package-input/pathchord-${ROLE}d" \
             PATHCHORDCTL_BINARY="$PWD/package-input/pathchordctl" \
             sh packaging/debian/build.sh dist
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          dpkg-deb -x dist/*.deb payload
+          rpmbuild -bb --define "_rpmdir $PWD/rpms" --define "payload $PWD/payload" \
+            --define "account $PWD/packaging/arch/pathchord.sysusers" \
+            --define "role $ROLE" --define "release_version $PATHCHORD_VERSION" packaging/rpm/role.spec
+          cp rpms/*/pathchord-*.rpm dist/
           if [[ "$ROLE" == ingress ]]; then
-            test "$(dpkg-deb -f dist/*.deb Suggests)" = pathchord-desktop
+            test -x payload/usr/bin/pathchord-desktop
+            suggestions=$(dpkg-deb -f dist/*.deb Suggests)
+            grep -q webkit <<< "$suggestions"
+            requires=$(rpm -qpR dist/*.rpm)
+            if grep -Ei 'gtk|webkit' <<< "$requires"; then exit 1; fi
           else
-            test -z "$(dpkg-deb -f dist/*.deb Suggests)"
+            test ! -e payload/usr/bin/pathchord-desktop
           fi
-      - name: Upload Debian package
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
-          name: pathchord-native-debian-${{ matrix.role }}
-          path: dist/*.deb
+          name: pathchord-native-debian-rpm-${{ matrix.role }}-${{ matrix.arch }}
+          path: dist/
           if-no-files-found: error
           retention-days: 14
 
@@ -324,6 +343,19 @@ jobs:
           archive="dist-input/pathchord-$ROLE-x86_64-unknown-linux-musl.tar.gz"
           mkdir -p package-input
           tar -xzf "$archive" -C package-input --strip-components=1
+      - name: Build native musl desktop executable without signing credentials
+        if: matrix.role == 'ingress'
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -v "$PWD/package-input:/out" -w /work/desktop alpine:3.25 sh -ec '
+            apk add --no-cache cargo rust build-base linux-headers nodejs npm pkgconf openssl-dev \
+              webkit2gtk-4.1-dev libayatana-appindicator-dev librsvg-dev
+            cp -a /work/. /tmp/build
+            cd /tmp/build/desktop
+            npm ci
+            PATHCHORD_BIN_DIR=../package-input npm run build
+            RUSTFLAGS="-C target-feature=-crt-static" cargo build --locked --release --manifest-path src-tauri/Cargo.toml
+            cp src-tauri/target/release/pathchord-desktop /out/
+          '
       - name: Build Alpine package in a native container
         env:
           ALPINE_SIGNING_PRIVATE_KEY: ${{ secrets.ALPINE_SIGNING_PRIVATE_KEY }}
@@ -348,7 +380,7 @@ jobs:
               cmp "$key.pub" /src/packaging/alpine/pathchord-alpine.rsa.pub
               install -m 0644 "$key.pub" /etc/apk/keys/
               su builder -s /bin/sh -c "PACKAGER_PRIVKEY=$key PATHCHORD_ROLE=$ROLE PATHCHORD_VERSION=$VERSION \
-                PATHCHORD_DAEMON_BINARY=/work/package-input/pathchord-${ROLE}d \
+                PATHCHORD_GUI_BINARY=/work/package-input/pathchord-desktop PATHCHORD_DAEMON_BINARY=/work/package-input/pathchord-${ROLE}d \
                 PATHCHORDCTL_BINARY=/work/package-input/pathchordctl \
                 /work/packaging/alpine/build.sh /out"
               mkdir /home/builder/verify-keys
@@ -369,7 +401,7 @@ jobs:
   package-arch:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Arch Linux packages
-    needs: [source, build]
+    needs: [source, build, package-desktop]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -386,6 +418,11 @@ jobs:
         with:
           name: pathchord-x86_64-unknown-linux-musl
           path: dist-input
+      - uses: actions/download-artifact@v8
+        if: matrix.role == 'ingress'
+        with:
+          name: gui-linux-x86_64
+          path: package-input
       - name: Extract selected binaries
         env:
           ROLE: ${{ matrix.role }}
@@ -409,7 +446,7 @@ jobs:
               cp -a /src /work
               chown -R builder:builder /work
               su builder -s /bin/bash -c "PATHCHORD_ROLE=$ROLE PATHCHORD_VERSION=$VERSION \
-                PATHCHORD_DAEMON_BINARY=/work/package-input/pathchord-${ROLE}d \
+                PATHCHORD_GUI_BINARY=/work/package-input/pathchord-desktop PATHCHORD_DAEMON_BINARY=/work/package-input/pathchord-${ROLE}d \
                 PATHCHORDCTL_BINARY=/work/package-input/pathchordctl \
                 /work/packaging/arch/build.sh /out"
             '
@@ -474,12 +511,13 @@ jobs:
   package-windows:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Windows installers
-    needs: [source, build]
+    needs: [source, build, package-desktop]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
         role: [ingress, egress]
+        arch: [x86_64, aarch64]
     steps:
       - name: Check out source commit
         uses: actions/checkout@v7
@@ -489,14 +527,19 @@ jobs:
       - name: Download Windows binaries
         uses: actions/download-artifact@v8
         with:
-          name: pathchord-x86_64-pc-windows-msvc
+          name: pathchord-${{ matrix.arch }}-pc-windows-msvc
           path: dist-input
+      - uses: actions/download-artifact@v8
+        if: matrix.role == 'ingress'
+        with:
+          name: gui-windows-${{ matrix.arch }}
+          path: gui
       - name: Extract selected binaries
         shell: pwsh
         env:
           ROLE: ${{ matrix.role }}
         run: |
-          $archive = Join-Path $env:GITHUB_WORKSPACE "dist-input/pathchord-$env:ROLE-x86_64-pc-windows-msvc.zip"
+          $archive = Join-Path $env:GITHUB_WORKSPACE "dist-input/pathchord-$env:ROLE-${{ matrix.arch }}-pc-windows-msvc.zip"
           Expand-Archive -LiteralPath $archive -DestinationPath package-input -Force
           $nested = Get-ChildItem package-input -Directory | Select-Object -First 1
           Get-ChildItem $nested.FullName | Move-Item -Destination package-input -Force
@@ -505,6 +548,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nsis
+      - name: Fetch pinned service wrapper
+        if: matrix.role == 'ingress'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${{ matrix.arch }}" == x86_64 ]]; then
+            wrapper=WinSW-x64.exe
+            digest=a2daa6a33a9c2b791ae31d9092e7935c339d1e03e89bfb747618ce2f4e819e20
+          else
+            wrapper=WinSW-net461.exe
+            digest=91bce26b4fa3a7534e7967c1804d7417737b7169014435e5b3b31924bf19f3ee
+          fi
+          gh release download v3.0.0-alpha.11 -R winsw/winsw -p "$wrapper" -O WinSW.exe
+          echo "$digest  WinSW.exe" | sha256sum -c -
       - name: Build Windows installer
         shell: pwsh
         env:
@@ -514,32 +571,29 @@ jobs:
           $daemon = Join-Path $env:GITHUB_WORKSPACE "package-input/pathchord-${env:ROLE}d.exe"
           $ctl = Join-Path $env:GITHUB_WORKSPACE 'package-input/pathchordctl.exe'
           & packaging/windows/build.ps1 -Role $env:ROLE -Version $env:PATHCHORD_VERSION `
+            -Target '${{ matrix.arch }}-pc-windows-msvc' -GuiBinary gui/pathchord-desktop.exe -WinSW WinSW.exe `
             -DaemonBinary $daemon -CtlBinary $ctl -OutputDirectory (Join-Path $env:GITHUB_WORKSPACE 'dist')
       - name: Upload Windows installer
         uses: actions/upload-artifact@v7
         with:
-          name: pathchord-native-windows-${{ matrix.role }}
+          name: pathchord-native-windows-${{ matrix.role }}-${{ matrix.arch }}
           path: dist/*-setup.exe
           if-no-files-found: error
           retention-days: 14
 
   package-desktop:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
-    name: Desktop installers (${{ matrix.runner }})
+    name: Ingress GUI (${{ matrix.platform }}, ${{ matrix.arch }})
     needs: [source, build]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            bundles: nsis
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            bundles: deb,rpm,pacman
-    env:
-      PATHCHORD_VERSION: ${{ needs.source.outputs.version }}
+          - {platform: windows, arch: x86_64, runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {platform: windows, arch: aarch64, runner: windows-2025, target: aarch64-pc-windows-msvc}
+          - {platform: linux, arch: x86_64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {platform: linux, arch: aarch64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -556,60 +610,39 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libarchive-tools
-      - name: Bundle the GUI with the release Ingress and CLI
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Build GUI for native and portable Ingress
         shell: bash
         working-directory: desktop
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          package=pathchord-ingress-${{ matrix.target }}
+          package=pathchord-ingress-$TARGET
           if [[ "$RUNNER_OS" == Windows ]]; then
             python -m zipfile -e "../dist-input/$package.zip" .
+            rustup target add "$TARGET"
+            suffix=.exe
           else
             tar -xzf "../dist-input/$package.tar.gz"
+            TARGET=${TARGET%musl}gnu
+            suffix=
           fi
-          export PATHCHORD_BIN_DIR="$package"
-          printf '{"version":"%s"}\n' "$PATHCHORD_VERSION" > release.json
           npm ci
-          npm run bundle -- --bundles ${{ matrix.bundles }} --config release.json -- --locked
-      - name: Check and stage Linux desktop packages
-        if: runner.os == 'Linux'
-        run: |
-          bash scripts/stage-linux-desktop.sh desktop/src-tauri/target/release/bundle dist
-          test "$(dpkg-deb -f dist/*.deb Provides)" = pathchord-desktop
-          docker run --rm -v "$PWD/desktop/src-tauri/target/release/bundle/pacman:/input:ro" \
-            -v "$PWD/dist:/out" archlinux:base-devel bash -ec '
-              useradd --create-home builder
-              cd /home/builder
-              cp /input/PKGBUILD /input/*.tar.gz .
-              sed -i "s/^pkgname=.*/pkgname=pathchord-desktop/" PKGBUILD
-              su builder -s /bin/bash -c "makepkg --nodeps --noconfirm"
-              cp pathchord-desktop-*.pkg.tar.zst /out/
-            '
-      - name: Check and stage Windows desktop installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $setup = @(Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*-setup.exe)
-          if ($setup.Count -ne 1) { throw "Expected one NSIS installer" }
-          $files = 7z l -ba $setup[0].FullName
-          if ($LASTEXITCODE) { throw "Cannot inspect NSIS installer" }
-          foreach ($suffix in '', '-ingressd', '-ctl') {
-            $name = "pathchord-desktop$suffix.exe"
-            if (!($files -match ([regex]::Escape($name) + '$'))) { throw "Missing $name" }
-          }
-          New-Item -ItemType Directory dist
-          Copy-Item $setup[0].FullName "dist/pathchord-desktop-$env:PATHCHORD_VERSION-windows-x86_64-setup.exe"
+          PATHCHORD_BIN_DIR="$package" TAURI_ENV_TARGET_TRIPLE="$TARGET" npm run build
+          cargo build --locked --release --manifest-path src-tauri/Cargo.toml --target "$TARGET"
+          mkdir gui
+          cp "src-tauri/target/$TARGET/release/pathchord-desktop$suffix" gui/
       - uses: actions/upload-artifact@v7
         with:
-          name: pathchord-desktop-${{ runner.os }}
-          path: dist/pathchord-desktop-*
+          name: gui-${{ matrix.platform }}-${{ matrix.arch }}
+          path: desktop/gui/
           if-no-files-found: error
           retention-days: 14
 
   publish:
     if: github.event_name != 'workflow_dispatch' || !inputs.verify_only
     name: Publish release assets
-    needs: [build, container-check, package-debian, package-alpine, package-arch, package-freebsd, package-windows, package-desktop]
+    needs: [source, build, container-check, package-debian, package-alpine, package-arch, package-freebsd, package-windows, package-desktop]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -617,6 +650,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.source.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: gui-input
+          pattern: gui-*
       - name: Download release packages
         uses: actions/download-artifact@v8
         with:
@@ -624,6 +665,17 @@ jobs:
           pattern: pathchord-*
           merge-multiple: true
 
+      - name: Group portable binaries by platform and architecture
+        env:
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          mkdir portable
+          mv dist/*-unknown-*.tar.gz dist/*-pc-windows-msvc.zip portable/
+          for file in dist/*-apple-darwin.tar.gz; do
+            if [[ -f "$file" ]]; then mv "$file" portable/; fi
+          done
+          mv gui-input/gui-* portable/
+          python3 scripts/portable-packages.py portable dist "$VERSION"
       - name: Generate SHA-256 checksums
         working-directory: dist
         run: |
@@ -644,7 +696,7 @@ jobs:
             gh release upload nightly dist/* --clobber
             # A skipped macOS package must not leave an older nightly under the same name.
             assets=$(gh release view nightly --json assets --jq '.assets[].name')
-            for file in pathchord-{ingress,egress}-{x86_64,aarch64}-apple-darwin.tar.gz; do
+            for file in pathchord-${{ needs.source.outputs.version }}-macos-{x86_64,aarch64}.tar.gz; do
               if [[ ! -f "dist/$file" ]] && grep -Fxq "$file" <<< "$assets"; then
                 gh release delete-asset nightly "$file" --yes
               fi

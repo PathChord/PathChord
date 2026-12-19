@@ -266,7 +266,7 @@ try {
         foreach ($currentRole in @('ingress', 'egress')) {
             foreach ($version in @('0.1.0', '0.1.1')) {
                 $build = Join-Path $RepoRoot 'packaging\windows\build.ps1'
-                $arguments = @('-NoLogo', '-NoProfile', '-File', $build, '-Role', $currentRole, '-Version', $version, '-SkipBuild', '-MakeNSIS', $MakeNSIS,
+                $arguments = @('-NoLogo', '-NoProfile', '-File', $build, '-Role', $currentRole, '-Version', $version, '-SkipBuild', '-ServiceFixture', '-MakeNSIS', $MakeNSIS,
                     '-DaemonBinary', (Join-Path $BinDirectory "pathchord-${currentRole}d.exe"), '-CtlBinary', (Join-Path $BinDirectory 'pathchordctl.exe'), '-OutputDirectory', $Installers)
                 Invoke-Native (Join-Path $PSHOME 'pwsh.exe') $arguments "build-$currentRole-$version" -TimeoutSeconds 600 | Out-Null
             }

@@ -27,6 +27,10 @@ d /etc/pathchord/$role 0750 root pathchord - -
 d /var/lib/pathchord-$role 0700 pathchord pathchord - -
 d /run/pathchord 0750 pathchord pathchord - -
 EOF
+if [ "$role" = ingress ] && [ -n "${PATHCHORD_GUI_BINARY:-}" ]; then
+    cp "$PATHCHORD_GUI_BINARY" "$work/src/gui"
+    cp "$root_dir/assets/pathchord-logo.svg" "$work/src/icon.svg"
+fi
 cat > "$work/PKGBUILD" <<'EOF'
 pkgname=__PACKAGE__
 pkgver=__VERSION__
@@ -37,10 +41,12 @@ url='https://github.com/KagurazakaNyaa/PathChord'
 license=('GPL-3.0-only')
 depends=('glibc' __CERTIFICATES__)
 if [ '__ROLE__' = ingress ]; then optdepends=('bpf: TC classifier for eBPF listeners'); fi
-if [ '__ROLE__' = ingress ] && [ '__ARCH__' = x86_64 ]; then
-    optdepends+=('pathchord-desktop: graphical Ingress client')
-fi
 conflicts=('__OTHER__' 'pathchord')
+if [ -f "$startdir/src/gui" ]; then
+    optdepends+=('gtk3: desktop' 'webkit2gtk-4.1: desktop' 'libappindicator-gtk3: tray')
+    conflicts+=('path-chord-bin')
+    provides=('pathchord-desktop')
+fi
 backup=('etc/pathchord/__ROLE__/__ROLE__.yaml')
 install=pathchord.install
 options=('!debug')
@@ -59,6 +65,9 @@ package() {
     install -Dm0644 "$srcdir/common/pathchord.sysusers" "$pkgdir/usr/lib/sysusers.d/pathchord.conf"
     install -Dm0644 "$srcdir/common/pathchord.tmpfiles" "$pkgdir/usr/lib/tmpfiles.d/pathchord.conf"
     if [ '__ROLE__' = ingress ]; then
+        if [ -f "$srcdir/gui" ]; then
+            sh "$srcdir/common/install-desktop.sh" "$pkgdir" "$srcdir/gui" "$srcdir/icon.svg"
+        fi
         install -Dm0644 "$srcdir/common/ingress-transparent.conf" "$pkgdir/usr/share/pathchord/systemd/transparent.conf"
         install -Dm0644 "$srcdir/common/ingress-ebpf.conf" "$pkgdir/usr/share/pathchord/systemd/ebpf.conf"
     fi

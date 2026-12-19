@@ -64,12 +64,22 @@ runtime components.
 
 ### Requirement: Single-role package deployment
 
-Each standalone daemon package installation SHALL select exactly one service role and install only its daemon, `pathchordctl`, configuration, and service definitions. Unix packages SHALL use the local non-login `pathchord` account. Opposite-role packages SHALL be mutually exclusive. Role replacement SHALL be explicit, and package lifecycle operations SHALL preserve operator-owned configuration, identities, and authorization data.
+Native packages SHALL select exactly one role. Unix service packages SHALL use the local non-login `pathchord` account. Opposite-role service packages SHALL be mutually exclusive. Role replacement SHALL be explicit, and package lifecycle operations SHALL preserve operator-owned configuration, identities, and authorization data.
 
 #### Scenario: Selected role package payload
 
-- **WHEN** an operator installs an Ingress or Egress role package
-- **THEN** it supplies the selected daemon, `pathchordctl`, configuration and service, and contains no daemon, default configuration, or service definition for the other role.
+- **WHEN** an operator installs a native role package
+- **THEN** it supplies the selected daemon and CLI, excludes the opposite role and includes the GUI on supported Windows and Linux Ingress targets without a separate desktop package.
+
+#### Scenario: Optional Windows service
+
+- **WHEN** an operator installs Windows Ingress with default options
+- **THEN** installation is per user without elevation or machine service registration. Explicit service selection requires elevation and registers a manual-start service.
+
+#### Scenario: Portable archive selection
+
+- **WHEN** a portable archive is published for an OS and CPU architecture
+- **THEN** it contains both matching daemons, one shared CLI, the license and the GUI where supported. Extraction registers neither role as a service.
 
 #### Scenario: Opposite role package conflict
 

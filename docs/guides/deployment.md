@@ -151,16 +151,25 @@ They default to direct forwarding. Choose one profile per Compose project.
 
 ## Optional desktop client
 
-For an x86_64 desktop, choose a `pathchord-desktop-*` release asset.
-Use `*-setup.exe` on Windows, `.deb` on Debian or Ubuntu, `.rpm` on
-RPM-based distributions or `.pkg.tar.zst` on Arch Linux. Launch **PathChord**
-from the application menu. The desktop package includes a private Ingress and
-CLI. No system service is required.
+Choose **Ingress** for the Windows or Linux desktop, or **Egress** for the
+remote host. Windows Setup installs PathChord for the current user. Leave
+system service registration unchecked for normal desktop use. Only the
+optional machine component requires UAC approval. It uses manual startup.
+Launch **PathChord**, create a direct profile and start the local service.
 
-The x86_64 Ingress service package lists the desktop client as optional
-through Debian `Suggests` or Arch `optdepends`. For local release files,
-install the desktop package separately. Headless servers and Alpine users
-can keep the service package alone.
+On Linux the Ingress package includes the application menu entry. Install
+GTK 3 and WebKitGTK 4.1 for the GUI and an AppIndicator implementation for
+the tray. The daemon and CLI work without these libraries or a graphical
+session. Remove an older standalone desktop package before installing the
+combined Ingress package if the package manager reports a conflict.
+
+For portable use, select one archive by OS and CPU architecture, such as
+`pathchord-<version>-windows-x86_64.zip` or
+`pathchord-<version>-linux-aarch64.tar.gz`. Extract the whole directory.
+Both daemons share one `pathchordctl`. Start only the desired role. Keep
+the GUI alongside these binaries on Windows and Linux x86_64 or aarch64.
+The Linux portable GUI requires glibc. Use the native APK on Alpine.
+Extraction does not register services or create shortcuts.
 
 ### Build from source
 

@@ -163,17 +163,14 @@ Egress/Transit route.
 
 ## Packages
 
-Native package recipes are kept under [`packaging/`](packaging/README.md) for
-Debian (`.deb`), Alpine (`.apk`), Arch Linux (`.pkg.tar.*`), FreeBSD (`.pkg`),
-and Windows NSIS (`.exe`). A machine installs one role package: each carries
-only its selected daemon, `pathchordctl`, matching service definition and
-role-specific configuration. Role packages are mutually exclusive; remove the
-installed role explicitly before switching. Published releases and nightly
-builds attach the available native packages alongside the binary archives and a
-shared `SHA256SUMS` file. Build the selected daemon together with
-`pathchordctl` and select `ROLE=ingress` or `ROLE=egress` with `make -C
-packaging`; the package guide documents native host tools and precompiled
-artifact overrides.
+Choose **Ingress** or **Egress** for a native installation. Windows and
+Linux Ingress include the desktop client. Windows service registration is
+opt-in. Linux services and the CLI work without desktop libraries.
+See the [package recipes](packaging/README.md) for native builds.
+
+Portable archives are organized by OS and architecture. Each contains both
+daemons, one `pathchordctl`, the license and the GUI on supported targets.
+Check the release `SHA256SUMS` before [installation](docs/guides/deployment.md#optional-desktop-client).
 
 ## Development
 

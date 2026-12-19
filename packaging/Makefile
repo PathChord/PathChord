@@ -15,7 +15,7 @@ CTL_BINARY ?= $(if $(PATHCHORDCTL_BINARY),$(PATHCHORDCTL_BINARY),$(ROOT)/target/
 help:
 	@printf '%s\n' 'Select ROLE=ingress or ROLE=egress.' \
 	  'make ROLE=ingress package-deb|package-alpine|package-arch|package-freebsd|package-windows' \
-	  'Only the selected daemon and pathchordctl are packaged.'
+	  'Ingress desktop builds use PATHCHORD_GUI_BINARY and Windows requires PATHCHORD_WINSW.'
 version:
 	@"$(ROOT)/packaging/version.sh"
 check-role:

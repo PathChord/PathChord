@@ -3,12 +3,13 @@
 Build the selected profile from a Windows PowerShell prompt with Rust and NSIS:
 
 ```powershell
-pwsh -File packaging\windows\build.ps1 -Role ingress
+pwsh -File packaging\windows\build.ps1 -Role ingress -GuiBinary .\desktop\src-tauri\target\release\pathchord-desktop.exe -WinSW .\WinSW-x64.exe
 pwsh -File packaging\windows\build.ps1 -Role egress
 ```
 
-Each installer contains only the selected daemon, `pathchordctl`, the manual,
-matching service XML and role configuration. `-SkipBuild -DaemonBinary <path>
+Each installer contains one role. The Ingress client requires WebView2.
+Build the GUI first with the [desktop prerequisites](../../docs/guides/deployment.md#build-from-source)
+and use a WinSW binary appropriate for the target. `-SkipBuild -DaemonBinary <path>
 -CtlBinary <path>` uses matching prebuilt Windows executables. The installer
 name includes the selected role and Cargo workspace version.
 
@@ -17,8 +18,14 @@ writing files or changing ACLs. To change roles, uninstall the current profile
 and run the other installer. `%ProgramData%\PathChord` operator configuration,
 identity, credential and authorization state is preserved on removal.
 
-WinSW is an explicit dependency and is not redistributed. Obtain and audit an
-approved WinSW binary, copy it to `%ProgramFiles%\PathChord\winsw.exe`, then
+Ingress Setup installs the current user's desktop client, CLI and private
+daemon without elevation. The optional service component includes a pinned
+WinSW build and its license. Select it on the components page or pass
+`/S /Service` for unattended selection. UAC approval is still required. The
+service has a separate machine uninstaller and starts manually. Removing
+the per-user client leaves that service and its state intact.
+
+For Egress obtain and audit an approved WinSW binary, copy it to `%ProgramFiles%\PathChord\winsw.exe`, then
 register the selected role from an elevated PowerShell prompt:
 
 ```powershell

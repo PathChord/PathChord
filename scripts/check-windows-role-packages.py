@@ -29,6 +29,8 @@ def main():
             command = ['makensis', '-WX', '-V2', '-DAPP_ROLE=' + role, '-DAPP_VERSION=0.1.0',
                        '-DDAEMON_BINARY_PATH=' + str(fixture), '-DCTL_BINARY_PATH=' + str(fixture),
                        '-DOUTPUT_PATH=' + str(installer), str(ROOT / 'packaging/windows/pathchord.nsi')]
+            if role == 'ingress':
+                command.insert(3, '-DWINSW_PATH=' + str(fixture))
             compiled = subprocess.run(command, check=True, capture_output=True, text=True)
             (output / (role + '-compile.log')).write_text(compiled.stdout + compiled.stderr)
             listing = subprocess.check_output(['7z', 'l', str(installer)], text=True)
@@ -39,6 +41,18 @@ def main():
             for forbidden in (f'pathchord-{other}d.exe', f'pathchord-{other}d.xml', f'{other}.yaml'):
                 if forbidden in listing:
                     raise AssertionError('opposite-role payload: ' + forbidden)
+            if role == 'ingress':
+                client = output / 'unified-ingress.exe'
+                subprocess.run(command[:3] + [
+                    '-DAPP_VERSION=0.1.0', '-DDAEMON_BINARY_PATH=' + str(fixture),
+                    '-DCTL_BINARY_PATH=' + str(fixture), '-DGUI_BINARY_PATH=' + str(fixture),
+                    '-DSERVICE_INSTALLER=' + str(installer), '-DOUTPUT_PATH=' + str(client),
+                    str(ROOT / 'packaging/windows/ingress.nsi')], check=True)
+                inventory = subprocess.check_output(['7z', 'l', str(client)], text=True)
+                for name in ('pathchord-desktop.exe', 'pathchord-desktop-ctl.exe',
+                             'pathchord-desktop-ingressd.exe', 'service.exe'):
+                    if name not in inventory:
+                        raise AssertionError('missing Ingress component: ' + name)
             print(role + ': NSIS syntax and payload branch passed with synthetic PE inputs')
         missing = subprocess.run(['makensis', '-V2', '-DDAEMON_BINARY_PATH=' + str(fixture),
                                   '-DCTL_BINARY_PATH=' + str(fixture),

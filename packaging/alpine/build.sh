@@ -24,6 +24,11 @@ cp "$root_dir/packaging/common/$template" "$work/role.yaml"
 for hook in pre-install pre-upgrade post-install post-upgrade pre-deinstall; do
     cp "$root_dir/packaging/alpine/pathchord.$hook" "$work/$package_name.$hook"
 done
+if [ "$role" = ingress ] && [ -n "${PATHCHORD_GUI_BINARY:-}" ]; then
+    cp "$PATHCHORD_GUI_BINARY" "$work/gui"
+    cp "$root_dir/assets/pathchord-logo.svg" "$work/icon.svg"
+    cp "$root_dir/packaging/common/install-desktop.sh" "$work/"
+fi
 cat > "$work/APKBUILD" <<'EOF'
 pkgname=__PACKAGE__
 pkgver=__VERSION__
@@ -39,10 +44,17 @@ pkgusers="pathchord"
 pkggroups="pathchord"
 install="$pkgname.pre-install $pkgname.pre-upgrade $pkgname.post-install $pkgname.post-upgrade $pkgname.pre-deinstall"
 source="$pkgname pathchordctl LICENSE pathchord.1 pathchord.zh-CN.1 setup-layout.sh role.yaml role.initd"
+if [ -f "$startdir/gui" ]; then
+    source="$source gui icon.svg install-desktop.sh"
+    options="$options !tracedeps"
+fi
 sha256sums="SKIP"
 package() {
     install -Dm0755 "$srcdir/$pkgname" "$pkgdir/usr/bin/$pkgname"
     install -Dm0755 "$srcdir/pathchordctl" "$pkgdir/usr/bin/pathchordctl"
+    if [ -f "$srcdir/gui" ]; then
+        sh "$srcdir/install-desktop.sh" "$pkgdir" "$srcdir/gui" "$srcdir/icon.svg"
+    fi
     install -Dm0755 "$srcdir/setup-layout.sh" "$pkgdir/usr/libexec/pathchord-setup-layout"
     install -Dm0644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm0644 "$srcdir/pathchord.1" "$pkgdir/usr/share/man/man1/pathchord.1"
