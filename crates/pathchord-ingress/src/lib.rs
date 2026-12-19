@@ -35,6 +35,8 @@ mod http_forward;
 #[cfg(target_os = "linux")]
 mod linux_ebpf;
 #[cfg(target_os = "linux")]
+mod linux_nft;
+#[cfg(target_os = "linux")]
 mod linux_routing;
 #[cfg(target_os = "linux")]
 mod linux_tproxy_udp;

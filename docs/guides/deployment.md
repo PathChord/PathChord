@@ -540,6 +540,25 @@ support, and privileged network administration at runtime. It is intentionally
 interface-bound and requires `allowedSources`; use the ordinary TPROXY backend
 when the host cannot provide those capabilities.
 
+For managed delivery, start with [the gateway example](../../examples/ingress-kernel-routing.yaml).
+Set the LAN interface, source ranges, fixed port, unused mark and route table.
+The example permits NTP to documentation addresses and rejects other ordinary
+flows. Replace those addresses and configure your proxy policy before deployment.
+A bare address in `allowedSources`, `sourceNetworks`, `targetNetworks` or
+`targetHosts` denotes a single host (`/32` or `/128`). Keep domain and IP
+alternatives in one `targetHosts` list. Separate match fields must all match.
+
+With `kernelRouting: true`, both backends require nftables with TPROXY, FIB,
+conntrack and UDP timeout support. The default backend requires no BPF tools.
+Use `backend: ebpf` for the bundled TC classifier. Provide forwarding,
+return routes or NAT and firewall protection for the listener port. From a
+console, remove overlapping delivery rules before starting Ingress. Inspect
+`kernel_routing.direct_packets` and `kernel_routing.intercepted_packets` in
+the listener list after a test connection. Counters reset on table replacement.
+Stop Ingress before reverting to administrator rules. If cleanup reports a
+conflict, compare the private platform journal with `nft -a list ruleset`
+before removing any objects manually.
+
 The [`ingress-tun.yaml`](../../examples/ingress-tun.yaml) example creates a
 `PathChord` TUN interface at `198.18.0.1/30` with MTU 1500 and carries TCP and
 UDP packets through the same policy and fallback route. The account running

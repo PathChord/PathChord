@@ -637,6 +637,28 @@ fn v6_mask(prefix: u8) -> u128 {
 }
 
 impl GeoIpMatcher {
+    pub(crate) fn positive_prefixes(
+        &self,
+        remaining: &mut usize,
+    ) -> Option<impl Iterator<Item = (IpAddr, u8)> + '_> {
+        if self.0.inverse {
+            return None;
+        }
+        *remaining = remaining.checked_sub(self.0.v4.len() + self.0.v6.len())?;
+        Some(
+            self.0
+                .v4
+                .iter()
+                .map(|&(ip, len)| (IpAddr::V4(ip.into()), len))
+                .chain(
+                    self.0
+                        .v6
+                        .iter()
+                        .map(|&(ip, len)| (IpAddr::V6(ip.into()), len)),
+                ),
+        )
+    }
+
     #[must_use]
     pub fn matches(&self, target: Option<IpAddr>) -> bool {
         let Some(target) = target else {

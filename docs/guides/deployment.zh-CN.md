@@ -440,6 +440,19 @@ TCP/UDP 数据包设置现有 TPROXY 策略路由所需的标记；透明 listen
 BPF/BTF 内核支持和网络管理特权。该后端刻意绑定单个接口并要求 `allowedSources`；主机无法提供这些
 能力时应使用普通 TPROXY 后端。
 
+启用自动接管时，从[网关示例](../../examples/ingress-kernel-routing.yaml)开始。
+设置 LAN 接口、来源网段、固定端口、未占用的标记和路由表。示例仅允许向文档地址发送 NTP，
+其他普通流量默认拒绝。部署前请替换地址并配置代理策略。`allowedSources`、`sourceNetworks`、
+`targetNetworks` 和 `targetHosts` 中的裸 IP 都表示单台主机（`/32` 或 `/128`）。
+域名与 IP 二选一时请写在同一个 `targetHosts` 列表里，不同匹配字段必须同时满足。
+
+开启 `kernelRouting: true` 后，两个后端都需要 nftables 以及内核的 TPROXY、FIB、
+conntrack 和 UDP 超时支持。默认后端无需 BPF 工具。使用 `backend: ebpf` 可启用内置 TC 分类器。
+请配置转发、回程路由或 NAT，并用防火墙保护监听端口。从控制台移除重叠的投递规则后再启动 Ingress。
+测试连接后，在监听器列表中检查 `kernel_routing.direct_packets` 和
+`kernel_routing.intercepted_packets`。替换表时计数器会重置。回滚时先停止 Ingress，再恢复管理员规则。
+如果清理时报告冲突，请先对照私有平台日志和 `nft -a list ruleset` 核实归属，再手动清理。
+
 [`ingress-tun.yaml`](../../examples/ingress-tun.yaml) 示例创建名为 `PathChord`、地址为
 `198.18.0.1/30`、MTU 为 1500 的 TUN 接口，并通过相同的策略和 fallback 路由承载 TCP 与 UDP
 数据包。运行 Ingress 的账号必须有权限创建和配置 TUN 设备。把所需的主机路由添加到该接口，

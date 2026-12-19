@@ -36,8 +36,9 @@ arch=('__ARCH__')
 url='https://github.com/KagurazakaNyaa/PathChord'
 license=('GPL-3.0-only')
 depends=('glibc' __CERTIFICATES__)
+if [ '__ROLE__' = ingress ]; then optdepends=('bpf: TC classifier for eBPF listeners'); fi
 if [ '__ROLE__' = ingress ] && [ '__ARCH__' = x86_64 ]; then
-    optdepends=('pathchord-desktop: graphical Ingress client')
+    optdepends+=('pathchord-desktop: graphical Ingress client')
 fi
 conflicts=('__OTHER__' 'pathchord')
 backup=('etc/pathchord/__ROLE__/__ROLE__.yaml')
@@ -63,7 +64,7 @@ package() {
     fi
 }
 EOF
-if [ "$role" = ingress ]; then certificates="'ca-certificates'"; else certificates=; fi
+if [ "$role" = ingress ]; then certificates="'ca-certificates' 'iproute2' 'nftables'"; else certificates=; fi
 sed -i -e "s/__CERTIFICATES__/$certificates/g" -e "s/__PACKAGE__/$package_name/g" -e "s/__OTHER__/$other_package/g" \
     -e "s/__ROLE__/$role/g" -e "s/__VERSION__/$version/g" -e "s/__ARCH__/$arch/g" "$work/PKGBUILD"
 (cd "$work" && makepkg --nodeps --force --noconfirm)

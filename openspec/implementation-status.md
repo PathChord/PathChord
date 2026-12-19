@@ -8,6 +8,45 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Managed Linux gateway routing
+
+Ingress accepts opt-in `kernelRouting` on Linux TPROXY listeners. The
+[example](../examples/ingress-kernel-routing.yaml) uses ordinary nftables.
+The optional embedded TC classifier checks source prefixes and protocol.
+Both backends evaluate ordered Direct candidates in nftables after defragmentation
+and DNAT. Inverse GeoIP sets, exhausted compilation budgets and ambiguous
+predicates conservatively retain userspace handling. The listener list reports
+packet counters for the current table. A rejected control transaction restores
+the prior policy. If final activation fails after durable commit, new flows
+remain on the interception path and Ingress logs the failure.
+
+The [QEMU test](../scripts/test-qemu-kernel-routing.sh) used x86_64 TCG,
+Linux 7.3.9-zen1-1-zen, a veth client and real nftables traces. Separate runs
+without BPF tools and with bpftool 7.8.0 exercised dual-stack interception,
+Direct selection, DNS handling, local and protected destinations, DNAT,
+fragmentation, foreign marks, mixed listener coexistence, TCP pinning, UDP
+expiry, GeoIP replacement, rejected and repeated updates, journal recovery
+after simulated process loss and preservation of externally modified tables.
+The same two-vCPU QEMU TCG guest ran the debug platform runtime with
+tracing disabled for a separate IPv4 TCP comparison. Each mode sent three
+8 MiB transfers through veth interfaces between client and sink namespaces.
+The sink verified every byte before acknowledging each transfer. Userspace
+Direct evaluated the compiled fallback policy and opened a real TCP socket
+through the test dialer. Both managed modes used the same Direct fallback.
+
+| Mode | Median Mbit/s | Median guest busy ticks per transfer | Listener opens across three transfers |
+|---|---:|---:|---:|
+| Userspace Direct | 201.21 | 47 | 3 |
+| Managed nftables | 221.13 | 34 | 0 |
+| Managed TC and nftables | 212.94 | 35 | 0 |
+
+Elapsed time includes launching the client, connection setup and verification.
+Busy ticks sum user, nice, system, IRQ, softirq and steal time from the guest's
+aggregate `/proc/stat` CPU line. They include the sink and client. Both managed
+modes reported zero intercepted packets. This isolated VM comparison satisfies
+gateway acceptance. Three fixed-order trials under software emulation cannot
+establish a performance ranking for KVM, PVE or a deployed LAN.
+
 ## Cross-platform client experience
 
 The optional desktop package builds separately from the role workspace.

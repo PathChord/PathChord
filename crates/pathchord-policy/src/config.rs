@@ -251,8 +251,12 @@ pub struct FlowMatchSpec {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<String>"))]
     listener_refs: BTreeSet<ListenerId>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_networks")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<String>"))]
     source_networks: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_networks")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<String>"))]
+    target_networks: Vec<String>,
     #[serde(default)]
     authentication_identities: BTreeSet<String>,
     #[serde(default)]
@@ -265,6 +269,16 @@ pub struct FlowMatchSpec {
     target_geo_ips: Option<Vec<String>>,
     #[serde(default)]
     target_ports: BTreeSet<u16>,
+}
+
+fn deserialize_networks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let mut values = Vec::<String>::deserialize(d)?;
+    for value in &mut values {
+        if let Ok(ip) = value.parse::<IpAddr>() {
+            *value = format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 });
+        }
+    }
+    Ok(values)
 }
 
 fn deserialize_geodata_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
@@ -281,6 +295,7 @@ impl From<FlowMatchSpec> for FlowMatch {
             protocols: value.protocols,
             listener_ids: value.listener_refs,
             source_networks: value.source_networks,
+            target_networks: value.target_networks,
             authentication_identities: value.authentication_identities,
             process_executables: value.process_executables,
             target_hosts: value.target_hosts,
@@ -474,10 +489,14 @@ pub struct ListenerSpec {
     platform: String,
     #[serde(default)]
     bind: Option<BindSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_networks")]
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<String>"))]
     allowed_sources: Vec<String>,
     #[serde(default)]
     backend: TransparentBackend,
+    #[serde(default, deserialize_with = "deserialize_kernel_routing")]
+    #[cfg_attr(feature = "schema", schemars(with = "bool"))]
+    kernel_routing: Option<bool>,
     #[serde(default = "default_authentication_value")]
     authentication: AuthenticationValue,
     #[serde(default)]
@@ -1272,6 +1291,7 @@ impl KubeConfig {
                         allowed_sources: value.spec.allowed_sources,
                         authentication,
                         backend: value.spec.backend,
+                        kernel_routing: value.spec.kernel_routing.unwrap_or(false),
                         credentials_ref,
                         mark: value.spec.mark,
                         route_table: value.spec.route_table,
@@ -1801,6 +1821,7 @@ fn validate_resource_set(
         ));
     }
     let mut rule_orders = HashSet::new();
+    let mut captures = Vec::new();
     let mut geo_site_namespaces = HashSet::new();
     let mut geo_ip_namespaces = HashSet::new();
     for resource in resources {
@@ -1964,6 +1985,9 @@ fn validate_resource_set(
             }
             KubeResource::Listener(value) => {
                 validate_listener_spec(value)?;
+                if value.spec.kernel_routing == Some(true) {
+                    collect_capture_ranges(value, &mut captures)?;
+                }
             }
             _ => {}
         }
@@ -1996,6 +2020,26 @@ fn validate_resource_set(
                 reason: "subscriptionRef is required for non-static proxy source".into(),
             });
         }
+    }
+    captures.sort_unstable_by_key(|r| (r.scope, r.start));
+    let mut active: Option<&CaptureRange> = None;
+    for range in &captures {
+        if let Some(previous) = active
+            && previous.scope == range.scope
+            && previous.end >= range.start
+        {
+            if !std::ptr::eq(previous.owner, range.owner) {
+                return Err(invalid_spec(
+                    "Listener",
+                    &range.owner.metadata.name,
+                    "kernelRouting capture overlaps another listener",
+                ));
+            }
+            if previous.end >= range.end {
+                continue;
+            }
+        }
+        active = Some(range);
     }
     Ok(())
 }
@@ -2456,6 +2500,70 @@ fn validate_traffic_policy_spec(value: &Resource<TrafficPolicySpec>) -> Result<(
     Ok(())
 }
 
+fn deserialize_kernel_routing<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d).map(Some)
+}
+
+struct CaptureRange<'a> {
+    scope: (&'a str, FlowProtocol, bool),
+    start: u128,
+    end: u128,
+    owner: &'a Resource<ListenerSpec>,
+}
+
+fn collect_capture_ranges<'a>(
+    owner: &'a Resource<ListenerSpec>,
+    out: &mut Vec<CaptureRange<'a>>,
+) -> Result<(), ConfigError> {
+    use crate::compiled::Network;
+    let spec = &owner.spec;
+    let invalid = |reason| invalid_spec("Listener", &owner.metadata.name, reason);
+    let interface = spec
+        .interface
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| invalid("kernelRouting requires an interface"))?;
+    if spec.mark == Some(0) {
+        return Err(invalid("kernelRouting requires a nonzero mark"));
+    }
+    let family = spec
+        .bind
+        .as_ref()
+        .and_then(|bind| parse_bind(bind).ok())
+        .and_then(|endpoint| endpoint.host.parse::<IpAddr>().ok());
+    let before = out.len();
+    for source in &spec.allowed_sources {
+        let (v4, start, end) =
+            match Network::parse(source).ok_or_else(|| invalid("invalid allowedSources"))? {
+                Network::V4 { network, mask } => {
+                    (true, u128::from(network), u128::from(network | !mask))
+                }
+                Network::V6 { network, mask } => (false, network, network | !mask),
+            };
+        if family.is_some_and(|ip| ip.is_ipv4() != v4) {
+            continue;
+        }
+        for protocol in [FlowProtocol::Tcp, FlowProtocol::Udp] {
+            if spec.protocols.is_empty() || spec.protocols.contains(&protocol) {
+                out.push(CaptureRange {
+                    scope: (interface, protocol, v4),
+                    start,
+                    end,
+                    owner,
+                });
+            }
+        }
+    }
+    if before == out.len() {
+        return Err(invalid(
+            "kernelRouting requires allowedSources matching the bind family",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_listener_spec(value: &Resource<ListenerSpec>) -> Result<(), ConfigError> {
     let kind = value.kind.as_str();
     let name = value.metadata.name.as_str();
@@ -2470,6 +2578,15 @@ fn validate_listener_spec(value: &Resource<ListenerSpec>) -> Result<(), ConfigEr
         ));
     }
     validate_listener_kind_for_platform(value, &value.spec.platform)?;
+    if value.spec.kernel_routing.is_some()
+        && (value.spec.kind != ListenerKind::Tproxy || value.spec.platform != "linux")
+    {
+        return Err(invalid_spec(
+            kind,
+            name,
+            "kernelRouting requires a Linux tproxy listener",
+        ));
+    }
     if value.spec.backend == TransparentBackend::Ebpf
         && (!matches!(value.spec.kind, ListenerKind::Tproxy) || value.spec.platform != "linux")
     {
@@ -2691,6 +2808,12 @@ fn validate_flow_match(
             ));
         }
     }
+    for host in &matches.target_hosts {
+        if host.contains('/') {
+            validate_cidr(host)
+                .map_err(|reason| invalid_spec(kind, name, format!("targetHosts: {reason}")))?;
+        }
+    }
     validate_tag_set("flowTags", &matches.flow_tags)
         .map_err(|reason| invalid_spec(kind, name, reason))?;
     if matches.target_ports.contains(&0) {
@@ -2725,16 +2848,21 @@ fn validate_flow_match(
             }
         }
     }
-    if matches.source_networks.len() > 10_000 {
-        return Err(invalid_spec(
-            kind,
-            name,
-            "sourceNetworks has too many entries",
-        ));
-    }
-    for network in &matches.source_networks {
-        validate_cidr(network)
-            .map_err(|reason| invalid_spec(kind, name, format!("sourceNetworks: {reason}")))?;
+    for (field, networks) in [
+        ("sourceNetworks", &matches.source_networks),
+        ("targetNetworks", &matches.target_networks),
+    ] {
+        if networks.len() > 10_000 {
+            return Err(invalid_spec(
+                kind,
+                name,
+                format!("{field} has too many entries"),
+            ));
+        }
+        for network in networks {
+            validate_cidr(network)
+                .map_err(|reason| invalid_spec(kind, name, format!("{field}: {reason}")))?;
+        }
     }
     Ok(())
 }
@@ -4497,6 +4625,96 @@ spec: {{order: {}, require: {{labels: {{region: jp}}}}}}
     }
 
     #[test]
+    fn kernel_routing_requires_explicit_linux_capture_scope() {
+        let fields = "  bind: 0.0.0.0:15001\n  mark: 1\n  routeTable: 100\n";
+        let base = platform_listener_yaml("tproxy", "linux", fields);
+        for suffix in ["", "  kernelRouting: false\n"] {
+            let parsed = KubeConfig::from_yaml(&format!("{base}{suffix}")).unwrap();
+            #[cfg(target_os = "linux")]
+            assert!(
+                parsed
+                    .into_policy_config()
+                    .unwrap()
+                    .listeners
+                    .iter()
+                    .all(|l| !l.kernel_routing)
+            );
+            #[cfg(not(target_os = "linux"))]
+            drop(parsed);
+        }
+        let managed = format!(
+            "{base}  kernelRouting: true\n  interface: lan0\n  allowedSources: [192.168.1.0/24]\n"
+        );
+        for invalid in [
+            managed.replace("  interface: lan0\n", ""),
+            managed.replace("[192.168.1.0/24]", "[]"),
+            managed.replace("mark: 1", "mark: 0"),
+            managed.replace("platform: linux", "platform: any"),
+            managed.replace("kernelRouting: true", "kernelRouting: null"),
+            platform_listener_yaml(
+                "http",
+                "linux",
+                "  bind: 127.0.0.1:9000\n  kernelRouting: false\n",
+            ),
+        ] {
+            assert!(KubeConfig::from_yaml(&invalid).is_err(), "{invalid}");
+        }
+        for backend in ["tproxy", "ebpf"] {
+            let parsed =
+                KubeConfig::from_yaml(&format!("{managed}  backend: {backend}\n")).unwrap();
+            #[cfg(target_os = "linux")]
+            assert!(
+                parsed
+                    .into_policy_config()
+                    .unwrap()
+                    .listeners
+                    .iter()
+                    .any(|l| l.kernel_routing)
+            );
+            #[cfg(not(target_os = "linux"))]
+            drop(parsed);
+        }
+    }
+
+    #[test]
+    fn kernel_routing_detects_nested_ranges_only_in_shared_scopes() {
+        let first = platform_listener_yaml(
+            "tproxy",
+            "linux",
+            "  bind: 0.0.0.0:15001\n  mark: 1\n  routeTable: 100\n  kernelRouting: true\n  interface: lan0\n  allowedSources: [10.1.0.0/16, 10.1.0.0/24]\n  protocols: [tcp]\n",
+        );
+        let second = first
+            .strip_prefix(VALID)
+            .unwrap()
+            .replace("platform-listener", "second")
+            .replace("15001", "15002")
+            .replace("10.1.0.0/16, 10.1.0.0/24", "10.1.2.5/24");
+        for (input, valid) in [
+            (second.clone(), false),
+            (second.replace("lan0", "lan1"), true),
+            (second.replace("[tcp]", "[udp]"), true),
+            (second.replace("10.1.", "10.2."), true),
+            (second.replace("protocols: [tcp]", "protocols: []"), false),
+        ] {
+            assert_eq!(
+                KubeConfig::from_yaml(&format!("{first}{input}")).is_ok(),
+                valid
+            );
+        }
+        let ipv6 = format!("{first}{second}")
+            .replace("0.0.0.0:15001", "\"[::]:15001\"")
+            .replace("0.0.0.0:15002", "\"[::]:15002\"")
+            .replace("10.1.0.0/16, 10.1.0.0/24", "\"::/0\"")
+            .replace("10.1.2.5/24", "2001:db8::1/128");
+        assert!(
+            KubeConfig::from_yaml(&ipv6)
+                .unwrap_err()
+                .to_string()
+                .contains("overlaps")
+        );
+    }
+
+    #[test]
     fn ebpf_backend_requires_linux_interface_and_source_bounds() {
         let input = platform_listener_yaml(
             "tproxy",
@@ -4809,6 +5027,41 @@ spec: {{order: {}, require: {{labels: {{region: jp}}}}}}
         );
         let error = KubeConfig::from_yaml(&input).unwrap_err().to_string();
         assert!(error.contains("bind is required"));
+    }
+
+    #[test]
+    fn bare_addresses_normalize_in_network_lists() {
+        let input = format!(
+            "{VALID}\n---\napiVersion: pathchord.io/v1\nkind: ProxyRule\nmetadata: {{name: singles}}\nspec:\n  order: 999\n  match: {{sourceNetworks: [192.0.2.1], targetNetworks: ['2001:db8::1']}}\n  proxy: direct"
+        );
+        let input = input.replace(
+            "      bind: 127.0.0.1:8080\n",
+            "      bind: 127.0.0.1:8080\n      allowedSources: [192.0.2.1, '2001:db8::1']\n",
+        );
+        let config = KubeConfig::from_yaml(&input)
+            .unwrap()
+            .into_policy_config()
+            .unwrap();
+        let rule = config
+            .proxy_rules
+            .iter()
+            .find(|r| r.id.as_str() == "singles")
+            .unwrap();
+        assert_eq!(rule.matches.source_networks, ["192.0.2.1/32"]);
+        assert_eq!(rule.matches.target_networks, ["2001:db8::1/128"]);
+        assert!(
+            config
+                .listeners
+                .iter()
+                .any(|l| l.allowed_sources == ["192.0.2.1/32", "2001:db8::1/128"])
+        );
+        for field in ["targetHosts", "sourceNetworks", "targetNetworks"] {
+            let invalid = input.replace(
+                "sourceNetworks: [192.0.2.1], targetNetworks: ['2001:db8::1']",
+                &format!("{field}: [192.0.2.1/33]"),
+            );
+            assert!(KubeConfig::from_yaml(&invalid).is_err());
+        }
     }
 
     #[test]

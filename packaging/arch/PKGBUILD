@@ -18,7 +18,8 @@ url='https://github.com/KagurazakaNyaa/PathChord'
 license=('GPL-3.0-only')
 depends=('glibc')
 if [ "$role" = ingress ]; then
-    depends+=('ca-certificates')
+    depends+=('ca-certificates' 'iproute2' 'nftables')
+    optdepends=('bpf: TC classifier for eBPF listeners')
     optdepends_x86_64=('pathchord-desktop: graphical Ingress client')
 fi
 makedepends=('cargo')

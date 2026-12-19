@@ -58,6 +58,17 @@ impl LinuxEbpfInterception {
         mark: u32,
         priority: u32,
     ) -> Result<Self, LinuxEbpfError> {
+        Self::attach_inner(data_dir, listener_id, interface, mark, priority, None)
+    }
+
+    pub(crate) fn attach_inner(
+        data_dir: &Path,
+        listener_id: &str,
+        interface: &str,
+        mark: u32,
+        priority: u32,
+        managed: Option<&pathchord_policy::ListenerConfig>,
+    ) -> Result<Self, LinuxEbpfError> {
         validate_interface(interface)?;
         if mark == 0 {
             return Err(LinuxEbpfError::InvalidConfig(
@@ -146,14 +157,19 @@ impl LinuxEbpfInterception {
             }
         })?;
         backend.pin_owned = true;
-        if let Err(error) = backend.load_and_attach(&object_path, mark) {
+        if let Err(error) = backend.load_and_attach(&object_path, mark, managed) {
             let _ = backend.detach();
             return Err(error);
         }
         Ok(backend)
     }
 
-    fn load_and_attach(&mut self, object: &Path, mark: u32) -> Result<(), LinuxEbpfError> {
+    fn load_and_attach(
+        &mut self,
+        object: &Path,
+        mark: u32,
+        managed: Option<&pathchord_policy::ListenerConfig>,
+    ) -> Result<(), LinuxEbpfError> {
         let pin_dir = path_text(&self.pin_dir)?;
         run_command(
             "bpftool",
@@ -194,22 +210,33 @@ impl LinuxEbpfInterception {
         }
         self.write_journal()?;
         let map_path = self.pin_dir.join("pathchord_config_map");
-        let mark_bytes = mark.to_le_bytes();
-        let mark_hex = mark_bytes.map(|byte| format!("{byte:02x}"));
-        let mut map_args = vec![
-            "map",
-            "update",
-            "pinned",
-            path_text(&map_path)?,
-            "key",
-            "hex",
-        ];
-        map_args.extend(["00", "00", "00", "00"]);
-        map_args.push("value");
-        map_args.push("hex");
-        map_args.extend(mark_hex.iter().map(String::as_str));
-        map_args.push("any");
-        run_command("bpftool", map_args)?;
+        if let Some(listener) = managed {
+            use pathchord_policy::FlowProtocol;
+            let mask = u32::from(listener.protocols.contains(&FlowProtocol::Tcp))
+                | (u32::from(listener.protocols.contains(&FlowProtocol::Udp)) << 1);
+            let sources = self.pin_dir.join("pc_sources");
+            for cidr in &listener.allowed_sources {
+                let invalid = || LinuxEbpfError::InvalidConfig("invalid source prefix".into());
+                let (ip, len) = cidr.split_once('/').ok_or_else(invalid)?;
+                let len = len.parse::<u32>().map_err(|_| invalid())?;
+                let mut key = [0u8; 21];
+                match ip.parse::<std::net::IpAddr>().map_err(|_| invalid())? {
+                    std::net::IpAddr::V4(ip) if len <= 32 => {
+                        key[4] = 4;
+                        key[5..9].copy_from_slice(&ip.octets());
+                    }
+                    std::net::IpAddr::V6(ip) if len <= 128 => {
+                        key[4] = 6;
+                        key[5..].copy_from_slice(&ip.octets());
+                    }
+                    _ => return Err(invalid()),
+                }
+                key[..4].copy_from_slice(&(len + 8).to_ne_bytes());
+                update_map(&sources, &key, mask)?;
+            }
+            update_map(&map_path, &1u32.to_ne_bytes(), 1)?;
+        }
+        update_map(&map_path, &0u32.to_ne_bytes(), mark)?;
         // Existing clsact is shared administrator state. Inspect its kind
         // instead of depending on localized EEXIST wording from tc/netlink.
         let qdiscs = query_json("tc", &["-json", "qdisc", "show", "dev", &self.interface])?;
@@ -407,6 +434,16 @@ fn owns_filter_inventory(filters: &[Value], program_id: u32) -> bool {
             && options.get("direct-action").and_then(Value::as_bool) == Some(true)
     });
     matching && instances == 1
+}
+
+fn update_map(path: &Path, key: &[u8], value: u32) -> Result<(), LinuxEbpfError> {
+    let mut args = ["map", "update", "pinned", path_text(path)?, "key", "hex"]
+        .map(str::to_owned)
+        .to_vec();
+    args.extend(key.iter().map(|b| format!("{b:02x}")));
+    args.extend(["value".into(), "hex".into()]);
+    args.extend(value.to_ne_bytes().map(|b| format!("{b:02x}")));
+    run_command("bpftool", args)
 }
 
 fn path_text(path: &Path) -> Result<&str, LinuxEbpfError> {

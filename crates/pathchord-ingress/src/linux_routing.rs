@@ -602,7 +602,10 @@ fn value_mark(value: Option<&Value>) -> Option<u32> {
         .or_else(|| value.parse().ok())
 }
 
-fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), LinuxRoutingError> {
+pub(crate) fn atomic_write_json<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), LinuxRoutingError> {
     use std::io::Write as _;
 
     let parent = path

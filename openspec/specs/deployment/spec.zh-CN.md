@@ -774,7 +774,35 @@ macOS 采用尽力支持策略。发行版 MAY 省略 macOS 软件包和桌面�
 - **WHEN** macOS 无法验证或验证失败，且所有必需目标均已通过
 - **THEN** 无需 macOS 产物或测试证据即可发布
 
+### Requirement: Owned transparent delivery
+
+Ingress 必须为托管监听器自动安装 nftables TPROXY 规则和策略路由。eBPF 后端使用内置 TC 程序和托管映射。两种模式均要求 nftables TPROXY 支持和网络管理权限。缺少依赖或出现所有权冲突时，Ingress 必须在就绪前报告，禁止静默切换后端。
+
+#### Scenario: Resource cleanup
+
+- **WHEN** Ingress 安装托管对象
+- **THEN** 必须在修改前记录所有权，回滚、重启恢复及关停时只能移除仍匹配的自有资源。
+
+#### Scenario: Plain gateway
+
+- **WHEN** 普通托管 TPROXY 监听器在支持的网关上启动
+- **THEN** 无需管理员编写包过滤脚本或安装 BPF 工具即可投递接管的 TCP 和 UDP。
+
+#### Scenario: Failed replacement
+
+- **WHEN** 暂存更新在激活前失败
+- **THEN** 上一完整版本继续生效，回收暂存对象。
+
+#### Scenario: Foreign modification
+
+- **WHEN** 记录在日志中的表或 TC 挂载被外部替换
+- **THEN** 恢复时保留替换对象并报告冲突。
+
 ## Detailed contract
+
+### Linux 托管投递
+
+启用 `kernelRouting` 时，主机必须支持 nftables、TPROXY、FIB、连接跟踪和 UDP 超时对象。Ingress 必须先登记并检查停用的表，再以原子事务启用接管。转发、NAT 和常规防火墙规则仍由管理员管理。
 
 ### Android 服务所有权
 

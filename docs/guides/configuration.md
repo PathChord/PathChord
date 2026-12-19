@@ -190,7 +190,7 @@ that supplies only a hostname does not acquire a GeoIP match through a DNS
 lookup; a flow that supplies only an IP does not acquire a geosite match.
 Values within one match field are alternatives, while different populated match
 fields are combined. Use separate ordered rules when either a hostname set or
-an IP set should select the route. `targetHosts` retains exact-match behavior.
+an IP set should select the route. `targetHosts` matches domain names exactly and accepts IP prefixes. A bare IP matches one host.
 
 Keep database files outside a scanned configuration directory or use an
 unscanned extension such as `.dat`. Resolve relative database paths against the

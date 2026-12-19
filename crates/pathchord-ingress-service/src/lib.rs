@@ -579,6 +579,12 @@ async fn run(
     });
     let mut platform_config = IngressPlatformConfig::new(data_dir.join("platform"));
     platform_config.dns = dns_runtime.clone();
+    #[cfg(target_os = "linux")]
+    if data_plane.device_routing().is_none()
+        && policy_config.listeners.iter().any(|l| l.kernel_routing)
+    {
+        platform_config.kernel_policy = Some(reload_handle.clone());
+    }
     let mut runtime = IngressPlatformRuntime::bind_with_factories(
         platform_config,
         &policy_config.listeners,
@@ -1808,6 +1814,7 @@ mod tests {
                 allowed_sources: Vec::new(),
                 authentication: AuthenticationMode::Required,
                 backend: Default::default(),
+                kernel_routing: false,
                 credentials_ref: Some("listener-users".to_owned()),
                 flow_tags: std::collections::BTreeSet::new(),
                 process_metadata: pathchord_policy::ProcessMetadataRequest::default(),

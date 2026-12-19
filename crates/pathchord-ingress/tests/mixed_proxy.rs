@@ -158,6 +158,7 @@ impl Proxy {
                 AuthenticationMode::Disabled
             },
             backend: Default::default(),
+            kernel_routing: false,
             credentials_ref: authentication_required.then(|| "mixed-users".to_owned()),
             mark: None,
             route_table: None,

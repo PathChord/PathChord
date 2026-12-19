@@ -31,7 +31,7 @@ ENTRYPOINT ["pathchord-egressd"]
 
 FROM base AS ingress
 USER root
-RUN apk add --no-cache iproute2
+RUN apk add --no-cache iproute2 iproute2-tc nftables bpftool
 USER 10001:10001
 HEALTHCHECK --interval=15s --timeout=5s --start-period=5s CMD ["pathchordctl", "--role", "ingress", "is-ready"]
 ENTRYPOINT ["pathchord-ingressd"]

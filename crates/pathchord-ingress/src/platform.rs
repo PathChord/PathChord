@@ -16,6 +16,8 @@ use crate::ListenerId;
 /// feed back into transparent interception.
 #[derive(Debug, Clone, Default)]
 pub struct ProtectedEndpointSet {
+    #[cfg(target_os = "linux")]
+    gateway: Arc<Mutex<std::sync::Weak<Mutex<crate::linux_nft::Gateway>>>>,
     state: Arc<RwLock<ProtectedEndpointState>>,
 }
 
@@ -27,6 +29,19 @@ struct ProtectedEndpointState {
 }
 
 impl ProtectedEndpointSet {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kernel_counters(&self) -> std::collections::BTreeMap<ListenerId, [u64; 2]> {
+        self.gateway
+            .lock()
+            .unwrap()
+            .upgrade()
+            .and_then(|gateway| gateway.lock().unwrap().counters().ok())
+            .unwrap_or_default()
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attach_gateway(&self, gateway: &crate::linux_nft::SharedGateway) {
+        *self.gateway.lock().unwrap() = Arc::downgrade(gateway);
+    }
     pub fn replace(&self, endpoints: impl IntoIterator<Item = SocketAddr>) {
         self.publish(endpoints.into_iter().collect(), false, None);
     }
@@ -39,6 +54,21 @@ impl ProtectedEndpointSet {
         resolution_pending: bool,
         ipv4_wildcard_port: Option<u16>,
     ) {
+        #[cfg(target_os = "linux")]
+        let resolution_pending = if let Some(gateway) = self.gateway.lock().unwrap().upgrade() {
+            let mut gateway = gateway.lock().unwrap();
+            match gateway.protect(&endpoints, resolution_pending) {
+                Ok(()) => resolution_pending,
+                Err(error) => {
+                    // Removing capture here would forward even rejected flows.
+                    // Retain the last owned table and block new userspace flows.
+                    eprintln!("kernelRouting endpoint publication failed: {error}");
+                    true
+                }
+            }
+        } else {
+            resolution_pending
+        };
         *self
             .state
             .write()

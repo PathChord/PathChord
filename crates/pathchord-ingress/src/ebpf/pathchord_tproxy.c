@@ -21,8 +21,54 @@ struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__type(key, __u32);
 	__type(value, __u32);
-	__uint(max_entries, 1);
+	__uint(max_entries, 2);
 } pathchord_config_map SEC(".maps");
+
+/* The family byte is part of the prefix. Keep v4 and v6 in separate
+ * subtrees, including their respective default routes. */
+struct source_key {
+    __u32 prefixlen;
+    __u8 family;
+    __u8 address[16];
+} __attribute__((packed));
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(max_entries, 65536);
+    __type(key, struct source_key);
+    __type(value, __u32);
+} pc_sources SEC(".maps");
+
+static __always_inline int source_candidate(struct __sk_buff *skb, __u16 protocol,
+                                            __u8 transport)
+{
+    struct source_key key = {};
+    if (protocol == bpf_htons(ETH_P_IP)) {
+        __u16 fragment = 0;
+        if (bpf_skb_load_bytes(skb, ETH_HLEN + offsetof(struct iphdr, frag_off),
+                               &fragment, sizeof(fragment)) < 0 ||
+            (fragment & bpf_htons(0x3fff)))
+            return 0;
+        key.prefixlen = 40;
+        key.family = 4;
+        if (bpf_skb_load_bytes(skb, ETH_HLEN + offsetof(struct iphdr, saddr),
+                               key.address, 4) < 0)
+            return 0;
+    } else {
+        __u8 next = 0;
+        if (bpf_skb_load_bytes(skb, ETH_HLEN + offsetof(struct ipv6hdr, nexthdr),
+                               &next, 1) < 0 || next != transport)
+            return 0;
+        key.prefixlen = 136;
+        key.family = 6;
+        if (bpf_skb_load_bytes(skb, ETH_HLEN + offsetof(struct ipv6hdr, saddr),
+                               key.address, 16) < 0)
+            return 0;
+    }
+    __u32 *mask = bpf_map_lookup_elem(&pc_sources, &key);
+    return mask && (*mask & (transport == IPPROTO_TCP ? 1 : 2));
+}
 
 static __always_inline int mark_transport(struct __sk_buff *skb, __u32 mark)
 {
@@ -52,6 +98,10 @@ static __always_inline int mark_transport(struct __sk_buff *skb, __u32 mark)
 		return TC_ACT_OK;
 	}
 	if (transport != IPPROTO_TCP && transport != IPPROTO_UDP)
+		return TC_ACT_OK;
+	__u32 mode_key = 1;
+	__u32 *managed = bpf_map_lookup_elem(&pathchord_config_map, &mode_key);
+	if (managed && *managed && !source_candidate(skb, protocol, transport))
 		return TC_ACT_OK;
 	skb->mark = mark;
 	return TC_ACT_OK;

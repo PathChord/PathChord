@@ -1,0 +1,43 @@
+apiVersion: pathchord.io/v1
+kind: Listener
+metadata:
+  name: linux-gateway
+spec:
+  type: tproxy
+  backend: tproxy
+  kernelRouting: true
+  platform: linux
+  bind: 0.0.0.0:15001
+  interface: lan0
+  allowedSources: [192.168.1.0/24]
+  mark: 1
+  routeTable: 100
+  protocols: [tcp, udp]
+---
+apiVersion: pathchord.io/v1
+kind: DNSPolicy
+metadata:
+  name: dns
+spec:
+  defaultRoute: local
+  local:
+    servers: [9.9.9.9:53]
+---
+apiVersion: pathchord.io/v1
+kind: FallbackPolicy
+metadata:
+  name: fallback
+spec:
+  action: reject
+---
+apiVersion: pathchord.io/v1
+kind: ProxyRule
+metadata:
+  name: direct-ntp
+spec:
+  order: 1
+  match:
+    protocols: [udp]
+    targetNetworks: [198.51.100.1, 203.0.113.0/24]
+    targetPorts: [123]
+  proxy: direct

@@ -180,6 +180,30 @@ Windows 桌面激活 SHALL 要求验证交互用户归属匹配且监听器符�
 - **WHEN** Windows 恢复日志缺少所有者绑定
 - **THEN** 恢复保留日志，报告失败并禁止重新激活，不写入当前账号的设置
 
+### Requirement: Policy-equivalent managed forwarding
+
+托管 Ingress 必须限定 LAN 接口、来源、地址族和协议，保留外部标记、本机投递和受保护端点绕行。两种后端必须支持可确定的来源和目标 CIDR、GeoIP 网段、传输协议和端口的内核 Direct。只有按有序策略和全部必要检查确定为 Direct 的流量才能绕过监听器，其他符合接管条件的流量必须保留原目标并交给 TPROXY。
+
+#### Scenario: Monitoring delivery
+
+- **WHEN** 管理员查看托管监听器统计
+- **THEN** Ingress 必须按监听器提供 Direct 和接管的聚合计数。
+
+#### Scenario: Direct LAN traffic
+
+- **WHEN** 首条决定性规则要求转发的 UDP 123 端口流量直连，且全部必要检查通过
+- **THEN** 报文按主机正常路径转发，不设置接管标记或创建用户态关联。
+
+#### Scenario: Earlier policy may win
+
+- **WHEN** 前置域名规则可能在 GeoIP Direct 规则之前要求代理
+- **THEN** 内核将流量交给 Ingress 判断。
+
+#### Scenario: Policy publication
+
+- **WHEN** 策略或地理数据更新
+- **THEN** 新流量使用同一个完整版本，已有 TCP 连接和活动 UDP 关联保持投递路径直至到期或关闭。
+
 ## Detailed contract
 
 本文档定义平台专用监听器契约以及[配置 schema](../configuration-schema/spec.zh-CN.md)引用的独立 DNS
@@ -409,6 +433,8 @@ spec:
 `mark` 是无符号 32 位包标记，`routeTable` 是 `1..=4294967295` 的整数；两者对 `tproxy` 都必填。
 适配器保留原始目标地址和端口，并使用内核透明套接字元数据。TCP 和 UDP 按 `protocols` 独立准入，
 默认值为 `[tcp, udp]`。
+
+启用 `spec.kernelRouting` 时，TC 仅标记来源与协议候选。nftables 在重组和目的地址转换后复核接管范围和有序策略。临时标记不得授予 Direct 权限，路由前必须清除或替换。UDP 53 必须交由 DNS 策略处理。监听器列表的 `kernel_routing.direct_packets` 和 `kernel_routing.intercepted_packets` 统计当前表的报文数。以下打标说明适用于默认未托管模式。
 
 可选的 `spec.backend: ebpf` 选择 Linux TC classifier 后端。它要求 `platform: linux`、ingress
 `spec.interface` 和非空的 `allowedSources`。classifier 为该接口进入的 TCP/UDP 数据包设置标记，

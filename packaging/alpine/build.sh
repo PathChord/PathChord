@@ -54,7 +54,7 @@ package() {
     install -Dm0755 "$srcdir/role.initd" "$pkgdir/etc/init.d/$pkgname"
 }
 EOF
-if [ "$role" = ingress ]; then certificates=ca-certificates; else certificates=; fi
+if [ "$role" = ingress ]; then certificates="ca-certificates iproute2 nftables"; else certificates=; fi
 sed -i -e "s/__CERTIFICATES__/$certificates/g" -e "s/__PACKAGE__/$package_name/g" -e "s/__OTHER__/$other_package/g" \
     -e "s/__ROLE__/$role/g" -e "s/__VERSION__/$version/g" -e "s/__ARCH__/$arch/g" "$work/APKBUILD"
 (cd "$work" && SRCDEST="$work" abuild checksum && SRCDEST="$work" abuild -P "$work/packages" -d -r)

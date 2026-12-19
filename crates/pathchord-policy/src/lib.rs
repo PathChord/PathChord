@@ -29,8 +29,8 @@ pub use transit_options::{
 
 pub use compiled::{
     CompileError, CompiledPolicy, DeviceRouteError, DeviceRoutes, DeviceRule, EgressRouteCandidate,
-    EgressRoutePlan, EgressRuntimeStatus, Evaluation, ProxyRoutePlan, RejectReason, RoutePlan,
-    RuntimeCatalog, RuntimeNodeState, TransitCandidate, TransitProxyRuntimeStatus,
+    EgressRoutePlan, EgressRuntimeStatus, Evaluation, PacketRule, ProxyRoutePlan, RejectReason,
+    RoutePlan, RuntimeCatalog, RuntimeNodeState, TransitCandidate, TransitProxyRuntimeStatus,
 };
 pub use config::{
     ConfigError, KubeConfig, KubeResource, ObjectMeta, decode_resource_yaml, resource_objects,
@@ -486,6 +486,8 @@ pub struct FlowMatch {
     pub protocols: BTreeSet<FlowProtocol>,
     pub listener_ids: BTreeSet<ListenerId>,
     pub source_networks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_networks: Vec<String>,
     pub authentication_identities: BTreeSet<String>,
     pub process_executables: BTreeSet<String>,
     pub target_hosts: BTreeSet<String>,
@@ -622,6 +624,8 @@ pub struct ListenerConfig {
     pub allowed_sources: Vec<String>,
     pub authentication: AuthenticationMode,
     pub backend: TransparentBackend,
+    #[serde(default)]
+    pub kernel_routing: bool,
     /// Opaque local secret reference; never contains credential material.
     pub credentials_ref: Option<String>,
     pub mark: Option<u32>,

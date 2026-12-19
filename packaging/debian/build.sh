@@ -30,7 +30,7 @@ gzip -n -9 "$stage/usr/share/man/man1/pathchord.1"
 gzip -n -9 "$stage/usr/share/man/zh_CN/man1/pathchord.1"
 install -m0644 "$root_dir/packaging/debian/$package_name.service" "$stage/usr/lib/systemd/system/$package_name.service"
 if [ "$role" = ingress ]; then
-    dependencies="libc6, adduser, ca-certificates"
+    dependencies="libc6, adduser, ca-certificates, iproute2, nftables"
     template=default-config.yaml
     install -d "$stage/usr/share/pathchord/systemd"
     install -m0644 "$root_dir/packaging/common/ingress-transparent.conf" "$stage/usr/share/pathchord/systemd/transparent.conf"
@@ -59,7 +59,9 @@ Description: PathChord $role runtime and local management client
  Installs only the $role daemon for a single-role machine.
 EOF
 if [ "$role" = ingress ] && [ "$deb_arch" = amd64 ]; then
-    echo 'Suggests: pathchord-desktop' >> "$stage/DEBIAN/control"
+    echo 'Suggests: pathchord-desktop, bpftool' >> "$stage/DEBIAN/control"
+elif [ "$role" = ingress ]; then
+    echo 'Suggests: bpftool' >> "$stage/DEBIAN/control"
 fi
 printf '/etc/pathchord/%s/%s.yaml\n' "$role" "$role" > "$stage/DEBIAN/conffiles"
 cat > "$stage/DEBIAN/postinst" <<EOF

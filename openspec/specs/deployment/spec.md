@@ -909,7 +909,35 @@ macOS support is best effort. Releases MAY omit macOS packages and desktop funct
 - **WHEN** macOS validation is unavailable or fails and all required targets pass
 - **THEN** the release can proceed without macOS artifacts or test evidence
 
+### Requirement: Owned transparent delivery
+
+For managed listeners Ingress SHALL install nftables TPROXY delivery and policy routes automatically, using bundled TC code and managed maps for the eBPF backend. Both modes MUST require nftables TPROXY support and network administration privileges. Ingress MUST report missing prerequisites or ownership conflicts before readiness without silently switching backends.
+
+#### Scenario: Resource cleanup
+
+- **WHEN** Ingress installs managed objects
+- **THEN** it MUST journal ownership before mutation and remove only still-matching owned resources during rollback, restart recovery and shutdown.
+
+#### Scenario: Plain gateway
+
+- **WHEN** a managed ordinary TPROXY listener starts on a supported gateway
+- **THEN** it delivers intercepted TCP and UDP without administrator packet-filter scripts or BPF tools.
+
+#### Scenario: Failed replacement
+
+- **WHEN** a staged update fails before activation
+- **THEN** the previous complete generation remains active and staged objects are reclaimed.
+
+#### Scenario: Foreign modification
+
+- **WHEN** a journaled table or TC attachment has been replaced externally
+- **THEN** recovery preserves the replacement and reports a conflict.
+
 ## Detailed contract
+
+### Managed Linux delivery
+
+With `kernelRouting`, hosts MUST support nftables, TPROXY, FIB, connection tracking and UDP timeout objects. Ingress MUST journal and verify a dormant table before activating capture in an atomic transaction. Administrators retain ownership of forwarding, NAT and general firewall rules.
 
 ### Android service ownership
 

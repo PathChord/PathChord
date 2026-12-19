@@ -6,6 +6,12 @@
 
 Standalone daemons support Linux, Windows, and FreeBSD. All three platforms MUST support ordinary HTTP forwarding, HTTP CONNECT, SOCKS4/4a/5 CONNECT, and SOCKS5 UDP ASSOCIATE listeners. Linux supports TPROXY and REDIRECT and MAY support TUN; Windows supports TUN and system-proxy integration through a control-plane listener selection. FreeBSD MUST NOT expose TPROXY, REDIRECT, or TUN listeners in the v1 platform contract. All three platforms share the policy, node, transport security, Session, and multipath cores.
 
+On Linux, managed TPROXY derives kernel Direct decisions from the same
+ordered policy snapshot as Ingress. TC can identify candidate sources.
+The prerouting hook checks the final packet tuple and protected endpoints.
+Ambiguous matches enter Ingress. Connection tracking keeps established flows
+on their selected delivery path across policy updates.
+
 The system supports TCP, UDP, and independent DNS. Fake-IP, general ICMP forwarding, multicast proxying, and arbitrary IP tunneling are outside the protocol scope.
 
 ### Android VPN ownership

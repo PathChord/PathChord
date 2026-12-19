@@ -18,7 +18,9 @@ use crate::{
 };
 
 mod device;
+mod packet;
 pub use device::{DeviceRouteError, DeviceRoutes, DeviceRule};
+pub use packet::PacketRule;
 
 /// Runtime state that controls whether a configured node can admit new work.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,6 +174,8 @@ pub enum Evaluation {
 pub enum CompileError {
     #[error("rule {rule_id} contains invalid source network {network}")]
     InvalidSourceNetwork { rule_id: String, network: String },
+    #[error("rule {rule_id} contains invalid target network {network}")]
+    InvalidTargetNetwork { rule_id: String, network: String },
     #[error("rule {rule_id} contains an empty selector")]
     EmptySelector { rule_id: String },
     #[error("geodata database {database}{set_label} {reason}", set_label = set.as_ref().map(|s| format!(" set {s}")).unwrap_or_default())]
@@ -202,6 +206,9 @@ struct CompiledMatch {
     namespace: String,
     source: FlowMatch,
     source_networks: Vec<Network>,
+    target_networks: Vec<Network>,
+    host_networks: Vec<Network>,
+    host_names: Vec<String>,
     geo_sites: Vec<GeoSiteMatcher>,
     geo_ips: Vec<GeoIpMatcher>,
 }
@@ -222,10 +229,37 @@ impl CompiledMatch {
                 })
             })
             .collect::<Result<_, _>>()?;
+        let target_networks = source
+            .target_networks
+            .iter()
+            .map(|value| {
+                Network::parse(value).ok_or_else(|| CompileError::InvalidTargetNetwork {
+                    rule_id: rule_id.as_str().to_owned(),
+                    network: value.clone(),
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        let mut host_names = Vec::new();
+        let mut host_networks = Vec::new();
+        for host in &source.target_hosts {
+            if let Some(network) = Network::parse(host) {
+                host_networks.push(network);
+            } else if host.contains('/') {
+                return Err(CompileError::InvalidTargetNetwork {
+                    rule_id: rule_id.as_str().to_owned(),
+                    network: host.clone(),
+                });
+            } else {
+                host_names.push(host.clone());
+            }
+        }
         Ok(Self {
             namespace: rule_id.namespace().to_owned(),
             source: source.clone(),
             source_networks,
+            target_networks,
+            host_names,
+            host_networks,
             geo_sites: source
                 .target_geo_sites
                 .iter()
@@ -286,11 +320,13 @@ impl CompiledMatch {
                     .and_then(|process| process.executable.as_ref())
                     .is_some_and(|executable| self.source.process_executables.contains(executable)))
             && (self.source.target_hosts.is_empty()
-                || self
-                    .source
-                    .target_hosts
-                    .iter()
-                    .any(|candidate| target_host_matches(candidate, &context.target.host)))
+                || match &context.target.host {
+                    TargetHost::Hostname(name) => self
+                        .host_names
+                        .iter()
+                        .any(|host| host.eq_ignore_ascii_case(name)),
+                    TargetHost::Ip(ip) => self.host_networks.iter().any(|net| net.contains(*ip)),
+                })
             && (self.geo_sites.is_empty()
                 || match &context.target.host {
                     TargetHost::Hostname(hostname) => self
@@ -299,6 +335,8 @@ impl CompiledMatch {
                         .any(|matcher| matcher.matches(hostname)),
                     TargetHost::Ip(_) => false,
                 })
+            && (self.target_networks.is_empty()
+                || matches!(&context.target.host, TargetHost::Ip(ip) if self.target_networks.iter().any(|net| net.contains(*ip))))
             && (self.geo_ips.is_empty()
                 || match &context.target.host {
                     TargetHost::Ip(ip) => self
@@ -1034,28 +1072,25 @@ const fn egress_supports(capabilities: &Capabilities, protocol: FlowProtocol) ->
     }
 }
 
-fn target_host_matches(candidate: &str, target: &crate::TargetHost) -> bool {
-    match target {
-        crate::TargetHost::Hostname(hostname) => candidate.eq_ignore_ascii_case(hostname),
-        crate::TargetHost::Ip(address) => candidate == address.to_string(),
-    }
-}
-
 fn weighted_score(weight: u32, runtime_score: u64) -> u64 {
     u64::from(weight).saturating_mul(runtime_score)
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Network {
+pub(crate) enum Network {
     V4 { network: u32, mask: u32 },
     V6 { network: u128, mask: u128 },
 }
 
 impl Network {
-    fn parse(value: &str) -> Option<Self> {
-        let (address, prefix) = value.split_once('/')?;
-        let address = address.parse::<IpAddr>().ok()?;
-        let prefix = prefix.parse::<u8>().ok()?;
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let (address, prefix) = match value.split_once('/') {
+            Some((ip, prefix)) => (ip.parse::<IpAddr>().ok()?, prefix.parse::<u8>().ok()?),
+            None => {
+                let ip = value.parse::<IpAddr>().ok()?;
+                (ip, if ip.is_ipv4() { 32 } else { 128 })
+            }
+        };
         match address {
             IpAddr::V4(address) if prefix <= 32 => {
                 let mask = prefix_mask_u32(prefix);
@@ -1593,6 +1628,36 @@ mod tests {
                 }
             ));
         }
+        let mut gateway = config.clone();
+        gateway.proxy_rules[0].select = ProxySelection::Direct;
+        gateway.egress_rules[0].matches.target_ports.insert(443);
+        let snapshot = ValidatedPolicySnapshot::new(Generation::new(2), gateway).unwrap();
+        let gateway = CompiledPolicy::compile_with_source(&snapshot, Some(&dir)).unwrap();
+        let mut flow = context();
+        let rules = gateway.packet_rules(&flow.listener_id, 4);
+        assert_eq!(rules.len(), 2);
+        assert!(!rules[0].direct);
+        assert!(rules[1].direct);
+        assert_eq!(rules[1].geo_ips, vec![("192.0.2.0".parse().unwrap(), 24)]);
+        assert_eq!(gateway.packet_rules(&flow.listener_id, 3), rules[..1]);
+        assert!(gateway.packet_rules(&flow.listener_id, 1).is_empty());
+        for port in [80, 443] {
+            flow.target.port = port;
+            for octet in 0..=255 {
+                flow.target.host = TargetHost::Ip([192, 0, 2, octet].into());
+                let decision = rules
+                    .iter()
+                    .find(|r| r.ports.is_empty() || r.ports.contains(&port))
+                    .unwrap();
+                assert_eq!(decision.direct, port == 80);
+                if decision.direct {
+                    assert!(matches!(
+                        gateway.evaluate(&flow, &runtime),
+                        Evaluation::Direct { .. }
+                    ));
+                }
+            }
+        }
         let mut invalid = config;
         invalid.egress_rules[0].matches.target_geo_sites = BTreeSet::from(["missing".into()]);
         let snapshot = ValidatedPolicySnapshot::new(Generation::new(2), invalid).unwrap();
@@ -1893,6 +1958,77 @@ spec: {action: direct}
             panic!("expected an Egress route");
         };
         assert_eq!(route.egress_rule_id.as_str(), "second-rule");
+    }
+
+    #[test]
+    fn mixed_host_literals_and_networks_are_alternatives() {
+        let matcher = CompiledMatch::compile(
+            &RuleId::new("mixed"),
+            &FlowMatch {
+                target_hosts: [
+                    "www.example.test",
+                    "192.0.2.1",
+                    "2001:0db8::1",
+                    "203.0.113.0/24",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+                ..Default::default()
+            },
+            &CompiledGeodata::default(),
+        )
+        .unwrap();
+        let mut flow = context();
+        assert!(matcher.matches(&flow));
+        for (ip, expected) in [
+            ("192.0.2.1", true),
+            ("192.0.2.2", false),
+            ("2001:db8::1", true),
+            ("2001:db8::2", false),
+            ("203.0.113.65", true),
+        ] {
+            flow.target.host = TargetHost::Ip(ip.parse().unwrap());
+            assert_eq!(matcher.matches(&flow), expected);
+        }
+    }
+
+    #[test]
+    fn target_networks_require_literal_ips_and_intersect_ports() {
+        let policy = compile(PolicyConfig {
+            proxy_rules: vec![ProxyRule {
+                id: RuleId::new("lan"),
+                matches: FlowMatch {
+                    target_networks: vec!["192.0.2.7/24".into(), "2001:db8::/32".into()],
+                    target_ports: BTreeSet::from([443]),
+                    ..Default::default()
+                },
+                require: Selector::default(),
+                select: ProxySelection::Direct,
+            }],
+            fallback: Some(FallbackAction::Reject),
+            ..Default::default()
+        });
+        let mut flow = context();
+        let direct = |flow: &PolicyContext| {
+            matches!(
+                policy.evaluate(flow, &RuntimeCatalog::default()),
+                Evaluation::Direct { .. }
+            )
+        };
+        assert!(!direct(&flow));
+        for (ip, expected) in [
+            ("192.0.2.1", true),
+            ("192.0.3.1", false),
+            ("2001:db8::1", true),
+            ("2001:db9::1", false),
+        ] {
+            flow.target.host = TargetHost::Ip(ip.parse().unwrap());
+            flow.target.port = 443;
+            assert_eq!(direct(&flow), expected);
+            flow.target.port = 80;
+            assert!(!direct(&flow));
+        }
     }
 
     #[test]

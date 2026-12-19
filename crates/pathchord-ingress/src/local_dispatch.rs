@@ -444,6 +444,8 @@ impl LocalControlDispatcher {
         };
         let observations = self.service.observation_snapshot();
         let resolution_pending = self.protected_endpoints.resolution_pending();
+        #[cfg(target_os = "linux")]
+        let counters = self.protected_endpoints.kernel_counters();
         let items: Vec<_> = self
             .service
             .listeners()
@@ -456,6 +458,11 @@ impl LocalControlDispatcher {
                     resolution_pending,
                 );
                 let mut value = listener_value(&descriptor, generation, observation);
+                #[cfg(target_os = "linux")]
+                if let Some([direct, intercept]) = counters.get(&descriptor.id) {
+                    value["kernel_routing"] =
+                        json!({"direct_packets":direct,"intercepted_packets":intercept});
+                }
                 value["freshness"] =
                     json!(format!("{:?}", observations.listener_state).to_ascii_lowercase());
                 value

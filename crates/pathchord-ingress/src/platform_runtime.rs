@@ -35,6 +35,8 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct IngressPlatformConfig {
+    #[cfg(target_os = "linux")]
+    pub kernel_policy: Option<crate::ConfigReloadHandle>,
     pub data_dir: PathBuf,
     pub dns: Option<Arc<crate::DnsRuntime>>,
     pub listener_runtime: ListenerRuntimeConfig,
@@ -51,6 +53,8 @@ impl IngressPlatformConfig {
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            kernel_policy: None,
             data_dir: data_dir.into(),
             dns: None,
             listener_runtime: ListenerRuntimeConfig::default(),
@@ -85,6 +89,9 @@ impl IngressPlatformConfig {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum IngressPlatformError {
+    #[cfg(target_os = "linux")]
+    #[error("managed Linux packet delivery failed: {0}")]
+    KernelRouting(String),
     #[error("platform runtime configuration is invalid: {0}")]
     InvalidConfig(String),
     #[error("listener {listener_id} is unsupported on {platform}")]
@@ -223,6 +230,8 @@ struct UdpRuntimeEntry {
 }
 
 pub struct IngressPlatformRuntime {
+    #[cfg(target_os = "linux")]
+    delivery: crate::linux_nft::SharedGateway,
     config: IngressPlatformConfig,
     inventory: Vec<ListenerDescriptor>,
     event_sender: Option<crate::ListenerRuntimeEventSender>,
@@ -354,6 +363,31 @@ impl IngressPlatformRuntime {
         config.validate()?;
         validate_listener_platforms(listeners)?;
         preflight_listeners(&config, listeners)?;
+        #[cfg(target_os = "linux")]
+        let delivery = {
+            let mut scopes = Vec::new();
+            for listener in listeners.iter().filter(|l| l.kernel_routing) {
+                scopes.push((listener.clone(), listener_socket_addr(listener)?));
+            }
+            let policy = config
+                .kernel_policy
+                .as_ref()
+                .map(|handle| handle.snapshot())
+                .transpose()
+                .map_err(|e| IngressPlatformError::InvalidConfig(e.to_string()))?
+                .map(|s| s.compiled);
+            let snapshot = crate::linux_nft::Snapshot {
+                policy,
+                protected: protected.snapshot(),
+                pending: protected.resolution_pending(),
+                udp_seconds: config.udp_idle_timeout.as_secs(),
+                cookie: 0,
+            };
+            Arc::new(std::sync::Mutex::new(
+                crate::linux_nft::Gateway::prepare(&config.data_dir, scopes, snapshot)
+                    .map_err(IngressPlatformError::KernelRouting)?,
+            ))
+        };
         let inventory = listeners
             .iter()
             .map(listener_descriptor)
@@ -484,12 +518,18 @@ impl IngressPlatformRuntime {
                             let mark = listener.mark.ok_or_else(|| {
                                 invalid_listener(listener, "eBPF mark is missing")
                             })?;
-                            let backend = match LinuxEbpfInterception::attach(
+                            let mark = if listener.kernel_routing {
+                                delivery.lock().unwrap().hint()
+                            } else {
+                                mark
+                            };
+                            let backend = match LinuxEbpfInterception::attach_inner(
                                 &config.data_dir,
                                 listener.id.as_str(),
                                 interface,
                                 mark,
                                 priority,
+                                listener.kernel_routing.then_some(listener),
                             ) {
                                 Ok(backend) => backend,
                                 Err(error) => {
@@ -650,7 +690,23 @@ impl IngressPlatformRuntime {
                 "no runnable listeners are configured".to_owned(),
             ));
         }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = delivery.lock().unwrap().publish() {
+            if let Some(rollback) = restore_routes(&routes) {
+                return Err(rollback);
+            }
+            return Err(IngressPlatformError::KernelRouting(error));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            protected.attach_gateway(&delivery);
+            if let Some(handle) = &config.kernel_policy {
+                handle.attach_gateway(&delivery);
+            }
+        }
         let mut runtime = Self {
+            #[cfg(target_os = "linux")]
+            delivery,
             config,
             inventory,
             event_sender: None,
@@ -784,6 +840,10 @@ impl IngressPlatformRuntime {
                     None => {}
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.delivery.lock().unwrap().shutdown() {
+            first_error.get_or_insert(IngressPlatformError::KernelRouting(error));
         }
         let _ = cancel.send(true);
         let drain = async {
@@ -1320,6 +1380,7 @@ mod tests {
             allowed_sources: Vec::new(),
             authentication: AuthenticationMode::Disabled,
             backend: Default::default(),
+            kernel_routing: false,
             credentials_ref: None,
             flow_tags: BTreeSet::new(),
             process_metadata: pathchord_policy::ProcessMetadataRequest::default(),
@@ -1498,6 +1559,9 @@ mod tests {
         config.listener_runtime.max_connections = crate::control::MAX_CONNECTION_OBSERVATIONS + 1;
         assert!(config.validate().is_err());
     }
+
+    #[cfg(target_os = "linux")]
+    mod kernel_tests;
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

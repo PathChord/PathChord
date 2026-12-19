@@ -117,6 +117,8 @@ pub struct ConfigReloadHandle {
 }
 
 struct ReloadData {
+    #[cfg(target_os = "linux")]
+    gateway: std::sync::Weak<std::sync::Mutex<crate::linux_nft::Gateway>>,
     active: ReloadSnapshot,
     source_dir: Option<PathBuf>,
     status: ReloadStatus,
@@ -135,6 +137,10 @@ impl std::fmt::Debug for ConfigReloadHandle {
 }
 
 impl ConfigReloadHandle {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attach_gateway(&self, gateway: &crate::linux_nft::SharedGateway) {
+        self.state.write().unwrap().gateway = Arc::downgrade(gateway);
+    }
     pub fn from_yaml(input: &str, generation: u64) -> Result<Self, ReloadError> {
         Self::from_documents([input], generation)
     }
@@ -167,6 +173,8 @@ impl ConfigReloadHandle {
             })?;
         Ok(Self {
             state: Arc::new(RwLock::new(ReloadData {
+                #[cfg(target_os = "linux")]
+                gateway: Default::default(),
                 active,
                 source_dir,
                 status: ReloadStatus {
@@ -279,7 +287,18 @@ impl ConfigReloadHandle {
         else {
             return Ok(None);
         };
-        let result = durable_commit(&candidate.config)?;
+        let commit = || durable_commit(&candidate.config);
+        #[cfg(target_os = "linux")]
+        let result = if let Some(gateway) = state.gateway.upgrade() {
+            gateway
+                .lock()
+                .unwrap()
+                .commit_policy(candidate.compiled.clone(), commit)?
+        } else {
+            commit()?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = commit()?;
         state.active = state.pending.take().expect("candidate checked under lock");
         state.status = ReloadStatus {
             state: ReloadState::Applied,
@@ -991,6 +1010,10 @@ fn compile_diagnostic(error: CompileError) -> ReloadDiagnostic {
             resource_field("Rule", &rule_id, "spec.match.sourceNetworks"),
             "configuration policy compilation failed",
         ),
+        CompileError::InvalidTargetNetwork { rule_id, .. } => (
+            resource_field("Rule", &rule_id, "spec.match.targetNetworks"),
+            "configuration policy compilation failed",
+        ),
         CompileError::EmptySelector { rule_id } => (
             resource_field("Rule", &rule_id, "spec.selector"),
             "configuration policy compilation failed",
@@ -1110,6 +1133,8 @@ fn spec_error_field(kind: &str, reason: &str) -> &'static str {
         ("processMetadata", "spec.processMetadata"),
         ("flowTags", "spec.flowTags"),
         ("credentialsRef", "spec.credentialsRef"),
+        ("targetHosts", "spec.match.targetHosts"),
+        ("targetNetworks", "spec.match.targetNetworks"),
         ("sourceNetworks", "spec.match.sourceNetworks"),
         ("egressSelector", "spec.egressSelector"),
         ("catchAll", "spec.catchAll"),
@@ -1117,6 +1142,7 @@ fn spec_error_field(kind: &str, reason: &str) -> &'static str {
         ("protocol", "spec.protocol"),
         ("platform", "spec.platform"),
         ("backend", "spec.backend"),
+        ("kernelRouting", "spec.kernelRouting"),
         ("mtu", "spec.mtu"),
         ("weight", "spec.weight"),
         ("publicKey", "spec.publicKey"),

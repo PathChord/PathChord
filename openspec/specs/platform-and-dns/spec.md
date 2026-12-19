@@ -180,6 +180,30 @@ System proxy reads SHALL distinguish `owner_scope`, `activation_available` and `
 - **WHEN** a Windows restoration journal lacks an owner binding
 - **THEN** recovery preserves the journal, reports failure and prevents a new activation without writing the current account's settings
 
+### Requirement: Policy-equivalent managed forwarding
+
+Managed Ingress SHALL scope interception to configured LAN interfaces, sources, address families and protocols, preserving foreign marks, local delivery and protected endpoint bypass. Both backends MUST support kernel Direct for unambiguous source and destination CIDRs, GeoIP networks, transport and port matches. Only flows proven Direct under ordered policy and all mandatory checks MAY bypass the listener. All other eligible flows MUST reach TPROXY with original destination intact.
+
+#### Scenario: Monitoring delivery
+
+- **WHEN** an operator inspects managed listener statistics
+- **THEN** Ingress SHALL expose aggregate Direct and interception counters per listener.
+
+#### Scenario: Direct LAN traffic
+
+- **WHEN** the first decisive rule sends forwarded UDP port 123 directly and all mandatory checks pass
+- **THEN** packets follow normal host forwarding without an interception mark or userspace association.
+
+#### Scenario: Earlier policy may win
+
+- **WHEN** an earlier domain rule could require a proxy before a matching GeoIP Direct rule
+- **THEN** the kernel sends the flow to Ingress for evaluation.
+
+#### Scenario: Policy publication
+
+- **WHEN** policy or geodata changes
+- **THEN** new flows use one coherent generation and established TCP flows and live UDP associations retain their delivery path until expiry or close.
+
 ## Detailed contract
 
 This document defines the platform-specific `Listener` and `DNSPolicy` object
@@ -485,6 +509,8 @@ spec:
 original destination address and port and uses the kernel's transparent socket
 metadata. TCP and UDP are admitted independently according to `protocols`,
 which defaults to `[tcp, udp]`.
+
+With `spec.kernelRouting`, TC marks source and transport candidates only. nftables rechecks scope and ordered policy after reassembly and destination translation. Transient marks MUST NOT authorize Direct and MUST be cleared or replaced before routing. UDP port 53 remains subject to DNS policy. Listener inventory fields `kernel_routing.direct_packets` and `kernel_routing.intercepted_packets` count packets for the current table. The marking description below applies to default unmanaged operation.
 
 The optional `spec.backend: ebpf` selects the Linux TC classifier backend. It
 requires `platform: linux`, an ingress `spec.interface`, and non-empty

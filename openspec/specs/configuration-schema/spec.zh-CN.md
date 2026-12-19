@@ -539,6 +539,38 @@ EgressService 仅在同时显式配置 Web 监听地址、私有令牌文件和�
 - **WHEN** 已有 Egress Web Gateway 启动时未配置配对来源
 - **THEN** 常规管理仍可用，邀请路由不存在
 
+### Requirement: Managed kernel routing opt-in
+
+Listener 的 `spec.kernelRouting` 必须是布尔值，默认为 false，仅适用于 Linux 的 `type: tproxy` 及 `tproxy` 或 `ebpf` 后端。启用时必须提供非空的 `interface`、非空的 `allowedSources` CIDR 列表和非零接管标记。同一接口、地址族和协议下，不同托管监听器的来源范围不得重叠。
+
+#### Scenario: Existing deployment
+
+- **WHEN** Linux TPROXY 监听器省略该字段或显式设为 false
+- **THEN** 管理员继续负责包过滤，后端行为保持不变。
+
+#### Scenario: Unbounded capture
+
+- **WHEN** 托管接管缺少来源范围或接口
+- **THEN** 必须在修改主机前拒绝配置。
+
+### Requirement: Destination network matching
+
+规则的 `targetNetworks` 最多接受 10000 个 IPv4 或 IPv6 CIDR。空列表或省略表示不限制。非空时，目标 IP 字面量必须命中其中任一前缀，并且必须满足其他匹配字段。该条件不得触发域名解析。
+
+#### Scenario: Literal address inside the network
+
+- **WHEN** TCP 规则指定 `targetNetworks: [192.0.2.0/24]` 和端口 443
+- **THEN** 匹配 192.0.2.1 的 443 端口，排除同一地址的 80 端口和未解析的主机名。
+
+### Requirement: Host prefixes for single addresses
+
+Ingress 必须将 `allowedSources`、`sourceNetworks`、`targetNetworks` 和 `targetHosts` 中的裸 IPv4、IPv6 地址分别解释为 /32、/128。`targetHosts` 内域名和 IP 前缀按或关系匹配。显式前缀无效时必须拒绝配置。套接字端点和 TUN 接口前缀保留原格式。
+
+#### Scenario: Mixed host alternatives
+
+- **WHEN** 规则在 `targetHosts` 中列出域名和裸 IPv6 地址
+- **THEN** 两者可独立命中，相邻 IPv6 地址不匹配。
+
 ## Detailed contract
 
 本文档是人工编写 YAML 配置的规范性版本化 schema。[配置规范](../configuration/spec.zh-CN.md)
@@ -788,7 +820,7 @@ namespace 中。归一化后重复的引用无效。同一字段中的值为 OR�
 
 规则是资源，顺序由 `spec.order` 整数决定；同序号必须拒绝。`EgressRule` 和 `ProxyRule`
 都可以有可选的 `spec.match`。显式提供 `match: {}` 必须拒绝；只有确实需要显式全匹配规则时才省略 `match`。字段之间为 AND，同一字段
-中的多个值为 OR。支持 `flowTags`、`protocols`、`listenerRefs`、`sourceNetworks`、
+中的多个值为 OR。支持 `flowTags`、`protocols`、`listenerRefs`、`sourceNetworks`、`targetNetworks`、
 `authenticationIdentities`、`processExecutables`、`targetHosts`、`targetGeoSites`、
 `targetGeoIps` 和 `targetPorts`。
 
@@ -828,6 +860,8 @@ tags 会复制到每个接收的 flow；平台无法安全获取的进程事实�
 SOCKS4/4a，不得降级 verifier。HTTP 监听器支持普通 `http://` 转发和 CONNECT，并对每个请求独立
 认证和求值策略。消息 framing、限制、凭据/头字段过滤和升级行为遵循
 [HTTP 和 SOCKS 契约](../platform-and-dns/spec.zh-CN.md#http-和-socks-监听器)。
+
+`spec.kernelRouting` 默认关闭。启用时要求 `platform: linux`、固定监听端口、明确接口、与监听地址族匹配的来源网段和非零标记。端口与接口必须在启动前检查。以下打标行为适用于未托管模式。
 
 `spec.backend` 默认值为 `tproxy`。`backend: ebpf` 仅适用于 Linux 的 `type: tproxy`，必须使用
 `platform: linux`、非空的 ingress `interface` 和至少一个 `allowedSources` CIDR。它在该接口上为

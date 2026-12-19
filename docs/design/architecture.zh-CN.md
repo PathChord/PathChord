@@ -6,6 +6,10 @@
 
 独立守护进程支持 Linux、Windows 和 FreeBSD。三个平台都必须支持普通 HTTP 转发、HTTP CONNECT、SOCKS4/4a/5 CONNECT 和 SOCKS5 UDP ASSOCIATE 监听器。Linux 支持 TPROXY、REDIRECT，可以支持 TUN；Windows 通过控制面选择监听器来提供 TUN 和系统代理集成。v1 平台契约禁止 FreeBSD 暴露 TPROXY、REDIRECT 或 TUN 监听器。三个平台共享策略、节点、传输安全、Session 和多路径核心。
 
+在 Linux 上，托管的 TPROXY 从 Ingress 使用的同一份有序策略快照推导内核 Direct 决策。
+TC 可以筛选候选来源，prerouting 钩子检查最终报文元组和受保护端点。无法确定的匹配交由 Ingress 处理。
+连接跟踪在策略更新时保持已有流量的投递路径。
+
 系统支持 TCP、UDP 和独立 DNS。Fake-IP、通用 ICMP 转发、组播代理和任意 IP 隧道不在协议范围内。
 
 ### Android VPN 所有权

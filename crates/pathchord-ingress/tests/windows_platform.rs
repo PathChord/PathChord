@@ -352,6 +352,7 @@ mod ipv6 {
             allowed_sources: vec!["::1/128".to_owned()],
             authentication: AuthenticationMode::Required,
             backend: Default::default(),
+            kernel_routing: false,
             credentials_ref: Some("native-fixture".to_owned()),
             mark: None,
             route_table: None,
