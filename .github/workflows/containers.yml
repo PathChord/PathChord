@@ -208,7 +208,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
       - name: Install registry client
-        run: GOBIN="$RUNNER_TEMP" go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+        run: GOBIN="$RUNNER_TEMP" go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
       - name: Authenticate to GHCR
         env:
           GH_TOKEN: ${{ github.token }}

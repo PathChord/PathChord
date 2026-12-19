@@ -19,7 +19,7 @@ serde_json.workspace = true
 pathchord-path = { path = "../pathchord-path" }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs_unstable", "pem", "zeroize"] }
 zeroize.workspace = true
-jni = "=0.22.4"
+jni = "=0.22.5"
 nix = { workspace = true, features = ["fs"] }
 pathchord-ingress = { path = "../pathchord-ingress" }
 pathchord-ingress-service = { path = "../pathchord-ingress-service" }

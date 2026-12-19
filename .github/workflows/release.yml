@@ -330,7 +330,7 @@ jobs:
           printf '%s\n' "$ALPINE_SIGNING_PRIVATE_KEY" | docker run --rm -i \
             -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
             -e ROLE="$ROLE" -e VERSION="$PATHCHORD_VERSION" \
-            alpine:3.24 sh -ec '
+            alpine:3.25 sh -ec '
               apk add --no-cache alpine-sdk
               adduser -D builder
               addgroup builder abuild

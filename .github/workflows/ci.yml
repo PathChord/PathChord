@@ -106,16 +106,21 @@ jobs:
         working-directory: crates/pathchord-transit/tests/fixtures/gecko-relay
         run: go build -mod=readonly -o "$RUNNER_TEMP/pathchord-gecko-relay" .
 
-      - name: Download test-only sing-box peer
+      - name: Download test-only sing-box peers
         run: |
-          curl --fail --silent --show-error --location \
-            https://github.com/SagerNet/sing-box/releases/download/v1.14.7/sing-box-1.14.7-linux-amd64.tar.gz \
-            --output /tmp/sing-box.tar.gz
-          mkdir -p /tmp/sing-box
-          tar -xzf /tmp/sing-box.tar.gz --strip-components=1 -C /tmp/sing-box
+          # 1.14.8 through 1.14.10 truncate the 16 KiB TUIC stream echo by two bytes.
+          for version in 1.14.10 1.14.7; do
+            dest="$RUNNER_TEMP/sing-box-$version"
+            mkdir -p "$dest"
+            curl --fail --silent --show-error --location --retry 3 \
+              "https://github.com/SagerNet/sing-box/releases/download/v$version/sing-box-$version-linux-amd64.tar.gz" \
+              --output "$dest.tar.gz"
+            tar -xzf "$dest.tar.gz" --strip-components=1 -C "$dest"
+          done
 
       - name: Run PathChord client against sing-box servers
         env:
-          PATHCHORD_TEST_SING_BOX: /tmp/sing-box/sing-box
+          PATHCHORD_TEST_SING_BOX: ${{ runner.temp }}/sing-box-1.14.10/sing-box
+          PATHCHORD_TEST_TUIC_STREAM_PEER: ${{ runner.temp }}/sing-box-1.14.7/sing-box
           PATHCHORD_TEST_GECKO_RELAY: ${{ runner.temp }}/pathchord-gecko-relay
         run: scripts/test-with-sing-box.sh

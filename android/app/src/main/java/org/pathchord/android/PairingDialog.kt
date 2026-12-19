@@ -72,7 +72,7 @@ internal fun PairingDialog(model: ClientModel) {
             if (card != null) {
                 val invite = card.invitation
                 val save = invite == null || invite.state == "approved"
-                if (save || invite?.state == null || invite.state == "pending") {
+                if (save || invite.state == null || invite.state == "pending") {
                     Button(
                         onClick = { if (save) model.confirmCard(card) else model.updateExchange(card) },
                         enabled = (verified || invite?.state != null) && !model.busy,
@@ -80,7 +80,7 @@ internal fun PairingDialog(model: ClientModel) {
                     ) {
                         Text(stringResource(when {
                             save -> R.string.pair_save
-                            invite?.state == "pending" -> R.string.pair_refresh
+                            invite.state == "pending" -> R.string.pair_refresh
                             else -> R.string.pair_submit
                         }))
                     }

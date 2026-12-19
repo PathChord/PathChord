@@ -59,7 +59,7 @@ services:
 
   # Replace the idle application image and command together.
   application:
-    image: ${PATHCHORD_APPLICATION_IMAGE:-alpine:3.24}
+    image: ${PATHCHORD_APPLICATION_IMAGE:-alpine:3.25}
     command: ["sleep", "infinity"]
     user: "10002:10002"
     network_mode: service:ingress

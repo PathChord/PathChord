@@ -168,8 +168,8 @@ internal class PhysicalNetworks(
         }
         val returning = wifi != null && standby && plan?.primary?.link?.kind == "cellular" &&
             current(Slot.CELLULAR)?.let { !it.roaming || policy.allowRoaming } == true
-        if (returning && pendingWifi != wifi?.network) {
-            pendingWifi = wifi?.network
+        if (returning && pendingWifi != wifi.network) {
+            pendingWifi = wifi.network
             val token = pendingWifi
             main.postDelayed({
                 if (pendingWifi == token && !closed) {

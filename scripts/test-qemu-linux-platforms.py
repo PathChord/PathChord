@@ -17,7 +17,7 @@ import subprocess
 import tarfile
 import time
 
-from qemu_lab import DEFAULT_CACHE, Lab, QEMU_ROOT, ROOT
+from qemu_lab import ALPINE_IMAGE, DEFAULT_CACHE, Lab, QEMU_ROOT, ROOT
 
 
 def main():
@@ -52,7 +52,7 @@ def main():
         command = ["docker", "run", "--rm", "--network", "host"]
         if options.apk_address:
             command.extend(["--add-host", "dl-cdn.alpinelinux.org:" + options.apk_address])
-        command.extend(["--mount", f"type=bind,src={apk_cache},dst=/packages", "alpine:3.24", "sh", "-ec",
+        command.extend(["--mount", f"type=bind,src={apk_cache},dst=/packages", ALPINE_IMAGE, "sh", "-ec",
                         "apk update && apk fetch --recursive --output /packages nftables bpftool tcpdump"])
         with (output / "apk-fetch.log").open("w") as log:
             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=240)

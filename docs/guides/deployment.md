@@ -220,7 +220,7 @@ tools and platform tools on PATH. Set `ANDROID_HOME` to that SDK. Run from the
 repository root. The native build must precede APK assembly.
 
 ```sh
-sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+sdkmanager 'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;30.0.16248370'
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk --locked --version 4.1.2
 scripts/build-android.sh

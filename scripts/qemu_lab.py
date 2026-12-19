@@ -28,7 +28,9 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 QEMU_ROOT = Path(os.environ.get("PATHCHORD_QEMU_ROOT", "/data/pathchord-qemu")).expanduser()
 QEMU_RUNS = QEMU_ROOT / "runs"
-DEFAULT_CACHE = QEMU_ROOT / "linux-rootfs"
+ALPINE_VERSION = "3.25"
+ALPINE_IMAGE = f"alpine:{ALPINE_VERSION}"
+DEFAULT_CACHE = QEMU_ROOT / f"linux-rootfs-{ALPINE_VERSION}"
 PACKAGES = (
     "linux-virt", "openssh", "python3", "curl", "iproute2", "iproute2-tc",
     "openssl", "cpio", "ca-certificates", "openrc", "apk-tools", "shadow",
@@ -70,7 +72,7 @@ def new_run_directory(prefix: str) -> Path:
     return Path(tempfile.mkdtemp(prefix=f"{prefix}-", dir=QEMU_RUNS))
 
 
-def prepare(cache: Path, image: str = "alpine:3.24") -> None:
+def prepare(cache: Path, image: str = ALPINE_IMAGE) -> None:
     """Cache a rootfs, including its matching kernel and loadable modules."""
     cache.mkdir(parents=True, exist_ok=True)
     rootfs = cache / "rootfs"

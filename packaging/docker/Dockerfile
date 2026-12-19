@@ -1,5 +1,5 @@
 # The build context contains one release archive and its expected SHA-256.
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS unpack
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS unpack
 ARG TARGETARCH
 ARG ROLE
 COPY package.tar.gz SHA256SUMS /tmp/
@@ -14,7 +14,7 @@ RUN set -eu; \
     chmod 755 /payload/*; \
     cp "$dir/LICENSE" /LICENSE
 
-FROM alpine:3.24 AS base
+FROM alpine:3.25 AS base
 ARG ROLE
 RUN addgroup -S -g 10001 pathchord && \
     adduser -S -D -H -s /sbin/nologin -u 10001 -G pathchord pathchord && \

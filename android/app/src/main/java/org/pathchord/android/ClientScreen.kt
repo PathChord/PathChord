@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -111,10 +112,11 @@ internal fun ClientScreen(
             snapshotFlow { page }.collectLatest { model.observe(it) }
         }
     }
-    val context = LocalContext.current
-    LaunchedEffect(model.message) {
-        model.message?.let {
-            snack.showSnackbar(context.getString(it))
+    val resources = LocalResources.current
+    val message = model.message
+    LaunchedEffect(message, resources) {
+        if (message != null) {
+            snack.showSnackbar(resources.getString(message))
             model.message = null
         }
     }
@@ -359,7 +361,7 @@ internal fun Activate(
     Button(
         onClick = {
             if (enabled) {
-                if (stop) onStop?.invoke() else plan?.let(onStart)
+                if (stop) onStop() else plan?.let(onStart)
             }
         },
         modifier = Modifier.then(if (highlighted) Modifier else Modifier.fillMaxWidth())

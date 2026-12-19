@@ -1,4 +1,5 @@
 # The desktop app bundles the workspace-built CLI and Ingress daemon.
-# All three must start on Windows without a separately installed VC runtime.
+# Cargo owns CRT selection for all three. Disable Tauri's extra linker
+# directives in tauri.conf.json to avoid conflicting UCRT defaults.
 [target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]

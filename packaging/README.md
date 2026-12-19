@@ -119,7 +119,7 @@ index with a different digest cannot replace an existing exact version
 through this workflow. Restrict other registry writers separately.
 
 Exercise the policy and recovery path locally with Python 3, Docker Buildx
-and `crane` v0.20.6 on PATH. The latter two commands start disposable
+and `crane` v0.22.1 on PATH. The latter two commands start disposable
 loopback registries and use synthetic manifests.
 
 ```sh

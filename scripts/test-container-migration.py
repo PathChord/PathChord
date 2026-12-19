@@ -37,7 +37,7 @@ def images(stack, assets, directory, project, role):
     archive = f"pathchord-{role}-x86_64-unknown-linux-musl.tar.gz"
     shutil.copy(ROOT / "packaging/alpine/pathchord-alpine.rsa.pub", context)
     shutil.copy(assets / apk, context)
-    (context / "Dockerfile").write_text(f"""FROM alpine:3.24
+    (context / "Dockerfile").write_text(f"""FROM alpine:3.25
 COPY pathchord-alpine.rsa.pub /etc/apk/keys/
 COPY {apk} /tmp/
 RUN apk add --no-cache /tmp/{apk}
@@ -110,7 +110,7 @@ def exercise(stack, directory, assets):
     def helper(role, command, data=""):
         config, state = volumes[role]
         args = ["docker", "run", "--rm", "-i", "--network", "none", "-v", f"{config}:/config",
-                "-v", f"{state}:/state", "-v", f"{backup}:/backup", "alpine:3.24",
+                "-v", f"{state}:/state", "-v", f"{backup}:/backup", "alpine:3.25",
                 "sh", "-ec", command]
         return subprocess.run(args, check=True, input=data, capture_output=True,
                               text=True, timeout=30).stdout.strip()

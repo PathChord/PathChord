@@ -179,7 +179,7 @@ Linux 上通过 HTTPS 获取订阅前，请安装发行版提供的 CA 证书包
 将 `ANDROID_HOME` 指向该 SDK。在仓库根目录执行以下命令，先构建原生库，再组装 APK。
 
 ```sh
-sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+sdkmanager 'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;30.0.16248370'
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk --locked --version 4.1.2
 scripts/build-android.sh

@@ -29,7 +29,9 @@ if [ -n "${PATHCHORD_TEST_GECKO_RELAY:-}" ]; then
 fi
 cargo test --locked -p pathchord-transit --test socks5_uot_external -- --ignored "$@"
 cargo test --locked -p pathchord-transit --test shadowsocks_uot_external -- --ignored "$@"
-cargo test --locked -p pathchord-transit --test tuic_udp_over_stream_external -- --ignored "$@"
+# Preserve the full 16 KiB boundary check when newer peers truncate the reply.
+PATHCHORD_TEST_SING_BOX="${PATHCHORD_TEST_TUIC_STREAM_PEER:-$PATHCHORD_TEST_SING_BOX}" \
+    cargo test --locked -p pathchord-transit --test tuic_udp_over_stream_external -- --ignored "$@"
 cargo test --locked -p pathchord-transit --test sing_mux_external -- --ignored "$@"
 cargo test --locked -p pathchord-transit --test tls_fingerprint_external -- --ignored "$@"
 cargo test --locked -p pathchord-transit --test vless_packetaddr_external -- --ignored direct_tls_packetaddr_preserves_tcp_and_udp "$@"
