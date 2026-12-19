@@ -15,8 +15,10 @@ The release workflow targets x86_64 Windows NSIS and Linux DEB, RPM and
 Arch desktop packages alongside the service packages. Local Linux debug
 bundles contained the GUI, both companion executables and the desktop entry.
 Debian 12 and Arch service packages built with placeholder executables
-confirmed that only Ingress lists the optional desktop dependency. The new
-release workflow and Windows release installer have not been exercised here.
+confirmed that only Ingress lists the optional desktop dependency. The v0.3.3
+release jobs exposed an obsolete sidecar copy on clean Windows and Linux
+runners. After removing it, a clean Linux debug build produced all three
+bundle formats and both staged executables matched their inputs byte for byte.
 A Linux x86_64 debug Debian bundle was extracted and exercised in an
 isolated X11 session with a private home, network and runtime directory.
 The packaged application created and started a direct profile, displayed a
