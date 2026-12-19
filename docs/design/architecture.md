@@ -368,6 +368,14 @@ saving. Starting either profile remains a separate action. The device ID
 survives retries, profile changes and camera failures. A stored fingerprint
 conflict requires independent resolution outside the import flow.
 
+The desktop client prioritizes public request JSON, file import and pasted
+cards. An explicit image paste, a selected PNG or JPEG, and optional camera
+frames share a local native decoder. The client accepts only a single QR
+symbol and passes it through the same pairing review as text. The renderer
+receives the reviewed fields and a local handle, never an invitation secret
+decoded by the native bridge. Camera support is independent of clipboard and
+file access. The client never monitors the clipboard or captures the screen.
+
 One device can have a primary and one staged fingerprint. Runtime activity
 is attributed to the authenticated fingerprint. Cancellation withdraws the
 staged identity alone. Promotion withdraws the former primary alone.

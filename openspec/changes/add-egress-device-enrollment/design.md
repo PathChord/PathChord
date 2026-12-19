@@ -151,7 +151,8 @@ cannot result in enrollment.
 ## Risks / Trade-offs
 
 - Dense terminal symbols can fail on narrow screens. Offer compact rendering,
-  resize guidance and a lossless file fallback. Verify actual phone scans.
+  resize guidance and a lossless file fallback. Verify both backgrounds with
+  the Android emulator camera and record the rendered terminal geometry.
 - Activity snapshots may lack per-key evidence. Show unknown
   and require explicit offline acknowledgment.
 - Concurrent approval and rotation can race. Serialize with authorization

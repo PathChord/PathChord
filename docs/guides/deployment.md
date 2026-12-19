@@ -183,10 +183,17 @@ after addressing the cause to query current status.
   Independently verify Egress fingerprints and addresses. Use explicit
   loopback listeners. The client manages service paths and identity, so omit
   IngressService, external credential references and geodata files. Refresh
-  configured subscriptions under **Nodes**. Show the device request QR to an
-  administrator for enrollment. The desktop client can decode a single QR
-  in a PNG locally without camera access. JPEG and live scanning depend on
-  the WebView. Public JSON connection cards remain available.
+  configured subscriptions under **Nodes**.
+- In **Profiles**, use **Copy request JSON** to send the public device request
+  to the administrator. Use **Paste card or invitation** for the returned
+  JSON, or **Import YAML or JSON** for a connection file. Verify the full
+  fingerprint separately before saving. Start the selected profile explicitly.
+- For a public card received as an image, paste a screenshot with Ctrl+V
+  on **Profiles** or choose **QR code options** → **Open QR image**.
+  Use a PNG or JPEG up to 8 MiB, at most 4096 pixels per side and
+  4096 × 2160 pixels in total. Crop around one complete code with its
+  margin. Decoding runs locally. Only **Scan with camera** requires
+  WebView camera support. No camera is required for file or paste input.
 - **Routes** edits rules for local profiles only. Copy drafts before reloading
   after a conflict. Check reload status after saving. **Quit** asks to stop
   an owned service. Closing hides the window when a tray is available.
@@ -698,8 +705,9 @@ expire ten minutes after issuance. Issue a new one after cancellation or expiry.
 ### Submit an invitation from the desktop
 
 1. Stop the desktop-owned service or detach from the independent service.
-   Open **Profiles**. Use **Scan with camera** when supported, **Open QR
-   image (PNG)**, or **Paste card or invitation**. Treat the invitation
+   Open **Profiles** and choose **Paste card or invitation**. If you have
+   a private QR image, use **QR code options** → **Open QR image**.
+   Avoid saving or sharing screenshots of invitations. Treat the invitation
    as private and clear clipboard history after pasting. Keep the client
    open until approval. Opening the review sends no request.
 2. Verify the HTTPS origin separately from the Egress ID, data endpoints

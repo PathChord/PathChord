@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-18 (UTC).
+Status snapshot: 2026-12-19 (UTC).
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -66,12 +66,29 @@ and saved the profile only after explicit confirmation. In a separate X11
 run the native desktop window accepted a pasted invitation, submitted it,
 queried approval and saved the verified pin without the invitation token.
 The extended Linux loopback test started the approved profile, observed a
-Session and a ready Path, then stopped the owned process. Seven Chromium
-tests exercised review, proxy controls, startup error retention across
-polls and camera handling with a mock bridge. Both native clients accepted
-public cards without a camera. WebView2 did not offer live scanning even
-with a simulated media device. Native live-camera decoding on both desktop
-platforms and public deployment interoperability remain unverified.
+Session and a ready Path, then stopped the owned process. Eleven Chromium
+tests with a mock bridge cover review, proxy controls, startup error
+retention, explicit image paste, oversize and ambiguous images, JSON
+copy, denied camera access and cancellation during native decoding.
+
+The desktop client prioritizes JSON and keeps QR actions in a disclosure.
+The native decoder handles selected PNG and JPEG files, pasted images
+and optional video frames without the WebView BarcodeDetector API. On
+Linux, Ctrl+V from an isolated X11 clipboard and a JPEG selected through
+the native picker both reached fingerprint review with saving disabled.
+A separate test build supplied a synthetic canvas MediaStream to WebKitGTK.
+With the GStreamer good plugins available, a frame carrying a remote
+terminal code reached the same native review. This checks the video
+and decoder path, not physical capture or device permissions.
+
+A fresh offline Windows Server 2025 x64 guest ran the MSVC debug desktop
+with WebView2. Ctrl+V accepted a public terminal QR image and the native
+file picker decoded a JPEG. A separate WebView2 file-backed media stream
+reached the same review. Linux and Windows displayed the IPv6 endpoint
+with square brackets after a formatting fix. The review required manual
+confirmation. No hardware camera, camera driver or remote approval was
+required for the screenshot and file checks. Eight desktop Rust tests,
+two isolated integration tests and the real loopback invitation test passed.
 
 The Console discovers gateway capabilities and updates panels separately.
 Chromium fixtures covered partial failures, stale observations, event-stream
@@ -208,8 +225,45 @@ On a fresh emulator, denying the system Camera app its camera permission
 returned to the same request. Manual entry reached review with the typed
 fingerprint and endpoint. Cancellation preserved the device ID and the
 Direct profile. The API 28 run also rejected a conflicting pin while the
-existing Session stayed active. Physical phone scans of SSH terminal
-output on both background colors remain unverified.
+existing Session stayed active. The separate SSH checks below used the emulator
+camera. No physical camera was used.
+
+### Remote enrollment checks
+
+Two isolated Alpine 3.24.4 x86_64 hosts in Canada and Japan ran temporary
+musl Egress builds with independent identities, authorization stores and
+control sockets. Both used the service account. The installed daemons and
+their databases were left in place.
+
+- **Terminal to Android.** Each SSH pseudo-terminal was set to 160 columns
+  and 90 rows. The CLI emitted compact Unicode QR output in normal and
+  inverted modes. A renderer used Noto Sans Mono at 20 px with 12 × 24 px
+  cells, light and dark backgrounds and a 19 px baseline. An initial
+  inverted capture failed with a one-pixel baseline offset. The Android
+  14 Google APIs x86_64 Pixel 5 emulator (37.3.10) photographed the
+  rendered frames through its image-backed camera. All four reviews matched
+  the Egress ID, full fingerprint and endpoint from the corresponding
+  public files. This is separate from automatic matrix decoding.
+- **Canada.** The Linux desktop pasted the public JSON, confirmed the
+  fingerprint and started the approved device. Its IPv6 connection had
+  three Paths and one Session. Separate Ingress runs with the same device
+  reached HTTPS 200 through the explicit proxy over IPv4 and IPv6. Android
+  imported the IPv4 card as a file and established three Paths and one
+  Session. Stopping capture returned the device counts to zero.
+- **Japan.** The Linux desktop pasted the dark terminal image, reviewed
+  and saved the card. The temporary IPv6 port was not permitted by the
+  host input policy during the initial run. An independently enrolled
+  Ingress on the host established three Paths and one Session. On
+  2026-12-19 the host allowed TCP 17443 on its specific IPv6 address.
+  A fresh isolated Egress exported its connection card over authenticated
+  SSH. A remote Ingress using that single endpoint established two active
+  Paths and one Session. An HTTPS request to `example.org` through its
+  local HTTP proxy returned 200. The Egress reported zero active Paths
+  and Sessions after shutdown. This does not test the IPv4 mapping.
+
+Both test services had zero active Paths and Sessions before removal.
+The original control endpoints remained responsive. No remote invitation
+exchange or production upgrade was performed.
 
 ## Ingress routing editors
 

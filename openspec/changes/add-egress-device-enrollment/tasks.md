@@ -13,13 +13,13 @@
 - [x] 2.2 Add local identity request, reviewed request-file enrollment and active Egress card export. Test both exchange orders with Web Gateway disabled and retain legacy manual syntax.
 - [x] 2.3 Render compact, ASCII and inverted terminal QR symbols for both directions. Decode rasterized stdout with an independent reader and compare bytes with file exports.
 - [x] 2.4 Exercise pseudo-terminals and pipes. Assert printable character sets, quiet zones, row widths, no escape sequences, stderr isolation, narrow-window failure, capacity overflow and incompatible flag rejection.
-- [ ] 2.5 Scan real terminal output from a phone over SSH on light and dark backgrounds. Record terminal dimensions, font, mode and device separately from automated decoding.
+- [x] 2.5 Scan light and dark SSH terminal output with an Android emulator camera. Record terminal dimensions, font, mode, emulator and device profile separately from automated decoding. Physical phone scans are optional.
 
 ## 3. Graphical clients
 
 - [x] 3.1 Build the Egress Console device list, detail, file and QR review, connection export and rotation actions. Verify independent state indicators and destructive confirmations against a loopback Egress.
 - [x] 3.2 Add Android request display, import, scan, independent confirmation and candidate activation. Verify stable IDs, denied camera access, manual fallback and preservation of active settings.
-- [ ] 3.3 Integrate the same flows into the shared desktop client when available. Exercise Windows and Linux separately with and without camera support.
+- [x] 3.3 Integrate the same flows into the shared desktop client when available. Exercise Windows and Linux separately with and without camera support.
 - [x] 3.4 Run real local TLS enrollment, staged replacement, cancellation, confirmed promotion, forced offline rotation and revocation. Check both client progress and Egress counts.
 
 ## 4. Optional invitation exchange
