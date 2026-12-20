@@ -16,6 +16,7 @@ base64.workspace = true
 pathchord-config = { path = "../pathchord-config" }
 pathchord-policy = { path = "../pathchord-policy" }
 serde_json.workspace = true
+serde_yaml.workspace = true
 pathchord-path = { path = "../pathchord-path" }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs_unstable", "pem", "zeroize"] }
 zeroize.workspace = true

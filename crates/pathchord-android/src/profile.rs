@@ -90,3 +90,85 @@ fn private_identity_round_trips_and_rejects_an_unrelated_key() {
     wrong.extend_from_slice(&second[mixed(&second)..]);
     assert!(parse_identity(&wrong).is_none());
 }
+
+const _: NativeMethod = native_method! {
+    java_type="org.pathchord.android.NativeBridge",
+    extern fn edit_profile(input:jbyte[], structured:jboolean) -> JString,
+};
+
+// Both modes use the same literal checks and document expansion as admission.
+// Return only locations on errors. Parser messages can include provider URLs.
+fn editor_document(input: &[u8], structured: bool) -> Option<serde_json::Value> {
+    use serde_json::{Value, json};
+    if input.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let rows: Vec<Value> = if structured {
+        serde_json::from_slice(input).ok()?
+    } else {
+        match pathchord_policy::resource_objects(std::str::from_utf8(input).ok()?) {
+            Ok(objects) => objects
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .ok()?,
+            Err(pathchord_policy::ConfigError::Yaml(error)) => {
+                return Some(json!({"line":error.location().map(|l|l.line())}));
+            }
+            Err(_) => return None,
+        }
+    };
+    if rows.is_empty()
+        || rows.iter().any(|r| {
+            !r["kind"].is_string() || !r["metadata"]["name"].is_string() || !r["spec"].is_object()
+        })
+    {
+        return None;
+    }
+    let yaml = rows
+        .iter()
+        .map(serde_yaml::to_string)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?
+        .join("\n---\n");
+    if yaml.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let reparsed = pathchord_policy::resource_objects(&yaml).ok()?;
+    if serde_json::to_value(reparsed).ok()? != Value::Array(rows.clone()) {
+        return None;
+    }
+    Some(
+        json!({"yaml":yaml,"rows":rows,"valid":AndroidProfile::preflight(yaml.as_bytes()).is_ok()}),
+    )
+}
+fn edit_profile<'a>(
+    env: &mut Env<'a>,
+    _: JObject,
+    input: JByteArray,
+    structured: bool,
+) -> Result<JString<'a>> {
+    let bytes = Zeroizing::new(env.convert_byte_array(input)?);
+    env.new_string(
+        editor_document(&bytes, structured)
+            .unwrap_or_else(|| serde_json::json!({}))
+            .to_string(),
+    )
+}
+#[test]
+fn editor_round_trip_preserves_tun_and_rejects_invalid_mtu() {
+    let input = include_bytes!("../../../examples/ingress-tun.yaml");
+    let view = editor_document(input, false).unwrap();
+    assert_eq!(view["valid"], true);
+    let mut rows = view["rows"].clone();
+    assert_eq!(
+        editor_document(rows.to_string().as_bytes(), true).unwrap(),
+        view
+    );
+    rows[0]["spec"]["mtu"] = serde_json::json!(100);
+    assert_eq!(
+        editor_document(rows.to_string().as_bytes(), true).unwrap()["valid"],
+        false
+    );
+    assert!(editor_document(b"kind: [", false).unwrap()["line"].is_number());
+}

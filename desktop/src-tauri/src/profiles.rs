@@ -80,6 +80,9 @@ fn revision(s: &str) -> String {
 }
 
 fn inspect(s: &str) -> Result<Value> {
+    inspect_at(s, None)
+}
+fn inspect_at(s: &str, dir: Option<&Path>) -> Result<Value> {
     if s.len() > MAX_CONFIGURATION_BYTES as usize {
         return Err("invalid");
     }
@@ -87,15 +90,39 @@ fn inspect(s: &str) -> Result<Value> {
         .and_then(|g| g.into_validated_snapshot(Generation::new(1)))
         .map_err(|_| "invalid")?;
     let cfg = graph.config();
-    if !cfg.geo_site_databases.is_empty()
-        || !cfg.geo_ip_databases.is_empty()
-        || cfg.listeners.is_empty()
+    for path in cfg
+        .geo_site_databases
+        .iter()
+        .map(|g| &g.path)
+        .chain(cfg.geo_ip_databases.iter().map(|g| &g.path))
+    {
+        let name = path
+            .strip_prefix("../geo-")
+            .and_then(|s| s.strip_suffix(".dat"))
+            .ok_or("external")?;
+        if name.len() != 32
+            || !name.bytes().all(|b| b.is_ascii_hexdigit())
+            || !dir.is_some_and(|d| d.join(path).symlink_metadata().is_ok_and(|m| m.is_file()))
+        {
+            return Err("external");
+        }
+    }
+    if cfg.listeners.is_empty()
         || cfg.listeners.iter().any(|l| {
-            !l.bind.as_ref().is_some_and(|a| {
+            use pathchord_policy::ListenerKind;
+            let loopback = l.bind.as_ref().is_some_and(|a| {
                 a.host
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|ip| ip.is_loopback())
-            }) || l.credentials_ref.is_some()
+            });
+            let allowed = match l.kind {
+                ListenerKind::Tun => dir.is_some() && cfg!(any(windows, target_os = "linux")),
+                ListenerKind::Tproxy | ListenerKind::Redirect => {
+                    dir.is_some() && cfg!(target_os = "linux") && loopback
+                }
+                _ => loopback,
+            };
+            !allowed || l.credentials_ref.is_some()
         })
         || cfg.subscriptions.iter().any(|p| {
             p.source.credentials_ref.is_some()
@@ -111,7 +138,7 @@ fn inspect(s: &str) -> Result<Value> {
     {
         return Err("external");
     }
-    CompiledPolicy::compile_with_source(&graph, None).map_err(|_| "invalid")?;
+    CompiledPolicy::compile_with_source(&graph, dir).map_err(|_| "invalid")?;
     let peers = cfg.egresses.iter().map(|e| {
         let endpoints = e.endpoints.iter().map(|endpoint| {
             let host = &endpoint.host;
@@ -133,9 +160,19 @@ fn inspect(s: &str) -> Result<Value> {
     }))
 }
 
+pub fn needs_network_admin(dir: &Path) -> Result<bool> {
+    Ok(objects(&read(&dir.join(MANAGED))?)?.iter().any(|row| {
+        row["kind"] == "Listener"
+            && matches!(
+                row["spec"]["type"].as_str(),
+                Some("tun" | "tproxy" | "redirect")
+            )
+    }))
+}
+
 pub fn validate(dir: &Path) -> Result<()> {
     let source = read(&dir.join(MANAGED))?;
-    inspect(&source)?;
+    inspect_at(&source, Some(dir))?;
     let status = sidecar("pathchordctl")?
         .arg("--config-dir")
         .arg(dir)
@@ -288,7 +325,8 @@ impl Host {
 
     pub fn check_pins(&self, summary: &Value) -> Result<()> {
         for id in self.prefs.profiles.keys() {
-            let saved = inspect(&read(&self.profile_dir(id)?.join(MANAGED))?)?;
+            let dir = self.profile_dir(id)?;
+            let saved = inspect_at(&read(&dir.join(MANAGED))?, Some(&dir))?;
             for peer in summary["peers"].as_array().ok_or("invalid")? {
                 if saved["peers"].as_array().is_some_and(|rows| {
                     rows.iter()
@@ -352,7 +390,7 @@ impl Host {
                 row
             })
             .collect::<Vec<_>>();
-        let mut view = inspect(&s)?;
+        let mut view = inspect_at(&s, Some(&self.directory()?))?;
         view["yaml"] = json!(documents(&rules)?);
         Ok(view)
     }
@@ -392,8 +430,16 @@ impl Host {
         }
         rows.retain(|v| !is_rule(v));
         rows.extend(rules);
-        let after = documents(&rows)?;
-        inspect(&after)?;
+        let mut after = documents(&rows)?;
+        after.push('\n');
+        for line in before
+            .lines()
+            .filter(|line| line.starts_with(editor::DISABLED))
+        {
+            after.push_str(line);
+            after.push('\n');
+        }
+        inspect_at(&after, Some(&dir))?;
         SourceTransaction::begin(dir)
             .await
             .map_err(|_| "storage")?

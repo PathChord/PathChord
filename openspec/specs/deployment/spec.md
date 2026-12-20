@@ -957,6 +957,15 @@ For managed listeners Ingress SHALL install nftables TPROXY delivery and policy 
 - **WHEN** a journaled table or TC attachment has been replaced externally
 - **THEN** recovery preserves the replacement and reports a conflict.
 
+### Requirement: Client feature alignment
+
+Clients SHALL preserve platform ownership, expose measured traffic and support validated local editing.
+
+#### Scenario: External service
+
+- **WHEN** a desktop attaches to an independent service
+- **THEN** node actions remain unavailable
+
 ## Detailed contract
 
 ### Managed Linux delivery

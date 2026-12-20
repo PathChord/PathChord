@@ -25,6 +25,30 @@ struct Preferences {
     language: String,
     theme: String,
     login: bool,
+    #[serde(default)]
+    links: Option<Links>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Links {
+    mode: String,
+    primary: String,
+    secondary: String,
+}
+fn interfaces() -> Vec<String> {
+    getifaddrs::getifaddrs()
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            i.flags.contains(getifaddrs::InterfaceFlags::UP)
+                && i.address
+                    .ip_addr()
+                    .is_some_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        })
+        .map(|i| i.name)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 struct Host {
@@ -53,6 +77,7 @@ impl Host {
                 language: "auto".into(),
                 theme: "auto".into(),
                 login: false,
+                links: None,
             }
         };
         let mut h = Self {
@@ -117,6 +142,22 @@ enum Action {
     },
     Save {
         token: String,
+    },
+    Payload,
+    Probe {
+        generation: u64,
+    },
+    Prefer {
+        generation: u64,
+        id: String,
+    },
+    PickGeo {
+        site: bool,
+        revision: String,
+    },
+    PickProcess,
+    SetLinks {
+        links: Option<Links>,
     },
     OpenProfile,
     ParseProfile {
@@ -202,6 +243,31 @@ async fn desktop(
 ) -> Result<Value> {
     check_window(&window)?;
     // The native picker is the only file-input capability. No renderer path strings.
+    if matches!(action, Action::PickGeo { .. } | Action::PickProcess) {
+        let app = window.app_handle().clone();
+        let path = tauri::async_runtime::spawn_blocking(move || {
+            app.dialog()
+                .file()
+                .blocking_pick_file()
+                .ok_or("cancel")?
+                .into_path()
+                .map_err(|_| "file")
+        })
+        .await
+        .map_err(|_| "file")??;
+        if let Action::PickGeo { site, revision } = action {
+            return state.host.lock().await.import_geo(&path, site, &revision);
+        }
+        if !path.is_file() {
+            return Err("file");
+        }
+        // netsock reports the Windows image filename, Linux reports /proc/PID/exe.
+        #[cfg(windows)]
+        let executable = path.file_name().ok_or("file")?;
+        #[cfg(not(windows))]
+        let executable = std::fs::canonicalize(path).map_err(|_| "file")?;
+        return Ok(json!(executable.to_str().ok_or("file")?));
+    }
     let qr_image = matches!(action, Action::Qr);
     let imported = if matches!(action, Action::Import | Action::Qr) {
         let app = window.app_handle().clone();
@@ -249,8 +315,34 @@ async fn desktop(
     }
     let mut host = state.host.lock().await;
     match action {
+        Action::SetLinks { links } => {
+            if host.owned.is_some() || host.attached.is_some() {
+                return Err("stopFirst");
+            }
+            if let Some(ref pair) = links {
+                let names = interfaces();
+                if pair.primary == pair.secondary
+                    || !names.contains(&pair.primary)
+                    || !names.contains(&pair.secondary)
+                    || !matches!(pair.mode.as_str(), "hot" | "cold" | "aggregate")
+                {
+                    return Err("invalid");
+                }
+            }
+            let mut prefs = host.prefs.clone();
+            prefs.links = links;
+            host.store(prefs)?;
+        }
         Action::Status => {
             let mut value = host.state().await?;
+            value["interfaces"] = json!(interfaces());
+            value["platform"] = json!(std::env::consts::OS);
+            if host.attached.is_none()
+                && host.owned.is_none()
+                && let Ok(dir) = host.directory()
+            {
+                value["networkAdmin"] = json!(profiles::needs_network_admin(&dir).unwrap_or(false));
+            }
             value["tray"] = json!(state.tray.load(Ordering::Acquire));
             return Ok(value);
         }
@@ -303,6 +395,13 @@ async fn desktop(
             prefs.selected = id;
             host.store(prefs)?;
         }
+        Action::PickGeo { .. } | Action::PickProcess => unreachable!(),
+        Action::Payload => return host.payload().await,
+        Action::Probe { generation } => host
+            .mutate("probe", "", 0, generation)
+            .await
+            .map_err(|e| if e == "control" { "probePolicy" } else { e })?,
+        Action::Prefer { generation, id } => host.mutate("prefer", &id, 0, generation).await?,
         Action::OpenProfile => return host.open_profile(),
         Action::ParseProfile { draft } => return host.parse_profile(draft),
         Action::CheckProfile { revision, draft } => return host.check_profile(&revision, draft),
@@ -480,6 +579,8 @@ mod integration {
             let key = profile["revision"].as_str().unwrap();
             let mut rows = profile["rows"].clone();
             rows[0]["metadata"]["name"] = json!("edited-listener");
+            rows.as_array_mut().unwrap().push(json!({"apiVersion":"pathchord.io/v1","kind":"ProxyRule","desktopDisabled":true,"metadata":{"name":"paused"},"spec":{"order":10,"catchAll":true,"select":"any"}}));
+            rows.as_array_mut().unwrap().push(json!({"apiVersion":"pathchord.io/v1","kind":"TransitProxy","metadata":{"name":"manual"},"spec":{"protocol":"socks5","host":"127.0.0.1","port":1080}}));
             let review = host.check_profile(key, rows).unwrap();
             host.apply_profile(key, review["yaml"].as_str().unwrap().into(), false).await.unwrap();
             assert!(host.owned.is_none());
@@ -515,6 +616,15 @@ mod integration {
             host.start().await.unwrap();
             let view = host.state().await.unwrap();
             assert_eq!(view["owner"], "desktop");
+            assert_eq!(host.open_profile().unwrap()["rows"].as_array().unwrap().last().unwrap()["desktopDisabled"],true);
+            assert_eq!(view["payload"]["up"],0);
+            assert!(host.payload().await.unwrap()["items"].is_array());
+            let generation = view["generation"].as_u64().unwrap();
+            assert_eq!(host.mutate("probe","",0,generation).await,Err("control"));
+            assert_eq!(host.mutate("prefer","manual",0,generation+1).await,Err("conflict"));
+            host.mutate("prefer","manual",0,generation).await.unwrap();
+            assert_eq!(host.inventory("nodes").await.unwrap()["items"][0]["preferred"],true);
+            host.mutate("prefer","",0,generation).await.unwrap();
             assert_eq!(
                 view["listeners"]["items"][0]["bind"],
                 format!("127.0.0.1:{port}")
@@ -526,6 +636,7 @@ mod integration {
             let target = occupied.local_addr().unwrap().to_string();
             let updated = edit["yaml"].as_str().unwrap()
                 .replace(&format!("127.0.0.1:{port}"), &target);
+            let updated = format!("{updated}\n---\napiVersion: pathchord.io/v1\nkind: NodeProbePolicy\nmetadata: {{name: probe}}\nspec: {{target: {{host: 127.0.0.1, port: 9}}, intervalSeconds: 3600}}");
             let checked = host.check_profile(key, json!(updated)).unwrap();
             let yaml = checked["yaml"].as_str().unwrap().to_owned();
             assert_eq!(host.apply_profile(key, yaml.clone(), true).await, Err("restored"));
@@ -535,6 +646,8 @@ mod integration {
             host.apply_profile(key, yaml, true).await.unwrap();
             assert_ne!(host.open_profile().unwrap()["revision"], edit["revision"]);
             assert_eq!(host.state().await.unwrap()["listeners"]["items"][0]["bind"], target);
+            let generation=host.state().await.unwrap()["generation"].as_u64().unwrap();
+            host.mutate("probe","",0,generation).await.unwrap();
             let selected = host.prefs.selected.clone();
             let invalid = format!("{}\n---\napiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {{name: conflict}}\nspec: {{controlSocket: /tmp/other}}",profiles::DEFAULT);
             assert_eq!(host.preview("foreign".into(),invalid),Err("external"));

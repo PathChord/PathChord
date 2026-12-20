@@ -8,6 +8,22 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Client feature alignment
+
+Desktop now displays TCP and UDP payload samples, active route identifiers and
+EgressRule and ProxyRule decisions. Local control supports generation-checked
+probe and preference actions. Chromium covered filtering, ordering, disabled
+copies, process and Geo selectors and interface controls. Linux process tests
+covered preference changes and disabled rule persistence. A loopback test
+exercised two source addresses and simulated link loss. Physical dual-interface
+failover, systemd authorization and native Windows elevation remain unverified.
+Linux QEMU exercised TUN creation and release plus three nftables tests.
+Windows x64 cross-checks and NSIS fixture tests do not demonstrate driver startup.
+
+The Android 14 x86_64 emulator ran the editor mode switch and review, encrypted
+copy, route preservation and VPN smoke tests. The debug APK contains both
+arm64-v8a and x86_64. The editor uses a separate encrypted copy for recovery.
+
 ## Desktop profile editing
 
 The desktop edits a selected private profile through linked resource forms and
@@ -1246,8 +1262,8 @@ TPROXY, REDIRECT, transparent UDP interception, and TUN integration are wired
 into the Ingress platform runtime with configuration, rollback, protected
 endpoint handling, source restrictions, and bounded TCP/UDP flow supervision.
 The privileged Linux QEMU matrix passed route ownership, TUN forwarding and
-optional eBPF checks. Wintun packaging and native Windows TUN validation
-remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
+optional eBPF checks. Windows packaging stages pinned Wintun DLLs. Native Windows TUN validation
+remains pending. FreeBSD rejects transparent and TUN listeners during preflight.
 
 ## Implemented
 
@@ -1680,7 +1696,7 @@ remain pending. FreeBSD rejects transparent and TUN listeners during preflight.
 - Linux transparent and TUN forwarding, TC/eBPF interception, route ownership,
   foreign mark/filter preservation, crash recovery and ordinary TPROXY fallback
   have passed the disposable QEMU kernel matrix. Route cleanup remains journal
-  owned. Wintun packaging and native Windows TUN validation are deferred.
+  owned. Native Windows TUN validation remains pending.
 - Protocols outside the registered native set remain
   unavailable with node diagnostics. Further native implementations need
   protocol-specific interoperability fixtures.

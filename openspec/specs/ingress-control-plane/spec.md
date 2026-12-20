@@ -468,6 +468,15 @@ Android SHALL review all pending changes to a running VPN together from every ac
 - **WHEN** activation fails because a selected package was removed
 - **THEN** the app reports actual VPN state and offers a direct action to repair application scope
 
+### Requirement: Local node actions
+
+Local preference and probe operations SHALL require nodes:write and the observed configuration generation. Preferences SHALL only reorder admitted ordinary proxy candidates.
+
+#### Scenario: Probe policy absent
+
+- **WHEN** no probe target has been configured
+- **THEN** requesting a probe fails without opening a connection
+
 ## Detailed contract
 
 This document defines the local control plane used to operate Ingress and the
@@ -733,6 +742,8 @@ to the same operations:
 status.get
 nodes.list             nodes.get
 nodes.patch_labels     nodes.patch_tags
+nodes.prefer           nodes.probe
+payload.get
 sessions.list          sessions.get
 connections.list
 listeners.list         listeners.get
@@ -752,6 +763,13 @@ metrics.streams         events.subscribe
 system_proxy.get        system_proxy.enable
 system_proxy.disable
 ```
+
+Local payload.get requires metrics:read. It returns successful TCP and UDP
+payload bytes since startup, bounded live route evidence and decision counts,
+omitting destinations and credentials. nodes.prefer takes node_id or
+null to clear. nodes.probe accepts an empty object and reuses the configured
+target and batch limits. Both mutations are local, generation checked and
+process scoped. Preference cannot bypass routing or capability constraints.
 
 Node patch bodies are complete operations, not arbitrary JSON merge patches:
 

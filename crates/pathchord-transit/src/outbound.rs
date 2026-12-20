@@ -113,12 +113,28 @@ pub async fn connect_tcp(address: SocketAddr) -> io::Result<TcpStream> {
     };
     #[cfg(unix)]
     unix::prepare(&socket)?;
+    if let Some(ip) = network::source(address.is_ipv4())? {
+        socket.bind(SocketAddr::new(ip, 0))?;
+    }
     let lease = Lease::bind(&socket)?;
     Ok(TcpStream(socket.connect(address).await?, lease))
 }
 
 pub async fn bind_udp(bind: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket> {
-    let socket = tokio::net::UdpSocket::bind(bind).await?;
+    let socket = if network_plan().is_some() {
+        let mut addr = tokio::net::lookup_host(bind)
+            .await?
+            .next()
+            .ok_or_else(|| io::Error::other("no bind address"))?;
+        if addr.ip().is_unspecified()
+            && let Some(ip) = network::source(addr.is_ipv4())?
+        {
+            addr.set_ip(ip);
+        }
+        tokio::net::UdpSocket::bind(addr).await?
+    } else {
+        tokio::net::UdpSocket::bind(bind).await?
+    };
     #[cfg(unix)]
     unix::prepare(&socket)?;
     let lease = Lease::bind(&socket)?;
@@ -141,6 +157,12 @@ pub(crate) async fn connect_udp(host: &str, port: u16) -> io::Result<UdpSocket> 
 }
 
 pub(crate) fn bind_quic(bind: SocketAddr) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+    let mut bind = bind;
+    if bind.ip().is_unspecified()
+        && let Some(ip) = network::source(bind.is_ipv4())?
+    {
+        bind.set_ip(ip);
+    }
     let socket = std::net::UdpSocket::bind(bind)?;
     #[cfg(unix)]
     unix::prepare(&socket)?;

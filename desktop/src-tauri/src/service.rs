@@ -59,6 +59,8 @@ async fn exchange(
     let capability = match operation {
         "listeners.list" => "listeners:read",
         "nodes.list" => "nodes:read",
+        "nodes.probe" | "nodes.prefer" => "nodes:write",
+        "payload.get" => "metrics:read",
         "connections.list" | "metrics.snapshot" => "metrics:read",
         "subscriptions.refresh" => "subscriptions:write",
         "system_proxy.enable" | "system_proxy.disable" => "system_proxy:write",
@@ -70,7 +72,11 @@ async fn exchange(
         request_id: format!("{id:032x}"),
         actor: Actor {
             id: "desktop".into(),
-            capabilities: vec![capability.into()],
+            capabilities: if operation == "status.get" {
+                vec![capability.into(), "metrics:read".into()]
+            } else {
+                vec![capability.into()]
+            },
         },
         expected_generation: generation.map(|value| GenerationExpectation {
             scope: "configuration".into(),
@@ -137,6 +143,54 @@ async fn discover() -> Result<(Option<PathBuf>, PathBuf)> {
     Ok((None, config))
 }
 
+fn daemon_command(network_admin: bool, links: Option<&str>) -> Result<Command> {
+    let mut command = sidecar("pathchord-ingressd")?;
+    // A system manager may authenticate with polkit. Never launch a portable
+    // binary with capabilities or elevate the webview. The user still owns
+    // configuration, the control socket and the lifetime pipe.
+    #[cfg(target_os = "linux")]
+    if network_admin && !nix::unistd::Uid::effective().is_root() {
+        use std::os::unix::fs::MetadataExt;
+        let installed = Path::new("/usr/bin/pathchord-ingressd");
+        if std::fs::canonicalize(command.get_program()).ok().as_deref() != Some(installed)
+            || !installed
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+            || !Path::new("/run/systemd/system").is_dir()
+        {
+            return Err("networkAdmin");
+        }
+        let mut unit = Command::new("/usr/bin/systemd-run");
+        unit.args([
+            "--system",
+            "--pipe",
+            "--wait",
+            "--collect",
+            "--quiet",
+            "--expand-environment=no",
+            "--property=NoNewPrivileges=yes",
+            "--property=AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW",
+            "--property=CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW",
+        ])
+        .arg(format!("--uid={}", nix::unistd::Uid::effective().as_raw()))
+        .arg(format!("--gid={}", nix::unistd::Gid::effective().as_raw()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        if let Some(links) = links {
+            unit.arg(format!("--setenv=PATHCHORD_DESKTOP_LINKS={links}"));
+        }
+        unit.arg("--").arg(installed);
+        return Ok(unit);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = network_admin;
+    command.env_remove("PATHCHORD_DESKTOP_LINKS");
+    if let Some(links) = links {
+        command.env("PATHCHORD_DESKTOP_LINKS", links);
+    }
+    Ok(command)
+}
+
 pub struct Owned {
     pub child: Child,
     pub endpoint: PathBuf,
@@ -157,7 +211,16 @@ impl Host {
         {
             return Err("existing");
         }
-        let child = sidecar("pathchord-ingressd")?
+        let network_admin = profiles::needs_network_admin(&dir)?;
+        let links = self
+            .prefs
+            .links
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| "invalid")?;
+        let mut command = daemon_command(network_admin, links.as_deref())?;
+        let child = command
             .arg("-C")
             .arg(&dir)
             .arg("--socket")
@@ -170,7 +233,7 @@ impl Host {
             child,
             endpoint: endpoint.clone(),
         });
-        for _ in 0..60 {
+        for _ in 0..if network_admin { 900 } else { 60 } {
             tokio::time::sleep(Duration::from_millis(100)).await;
             self.reap()?;
             if self.owned.is_none() {
@@ -182,6 +245,9 @@ impl Host {
                 }
                 return Err("incompatible");
             }
+        }
+        if self.owned.is_some() {
+            let _ = self.stop().await;
         }
         Err("timeout")
     }
@@ -257,6 +323,15 @@ impl Host {
             }
         };
         let health = IngressHealth::read(&status);
+        for k in ["up", "down"] {
+            if let Some(n) = status["payload"][k].as_u64() {
+                view["payload"][k] = json!(n);
+            }
+        }
+        if let Some(mode) = status["link_mode"].as_str() {
+            view["linkMode"] = json!(mode);
+        }
+        view["uptime"] = status["ingress"]["uptime_seconds"].clone();
         view["ready"] = json!(health.ready);
         view["connected"] = json!(health.connected());
         view["sessions"] = json!(health.sessions);
@@ -311,6 +386,11 @@ impl Host {
                     "name",
                     "protocol",
                     "observed.state",
+                    "observed.rtt_ms",
+                    "eligible",
+                    "preferred",
+                    "generation",
+                    "source.subscription",
                     "observed.diagnostic.code",
                 ],
             ),
@@ -335,6 +415,11 @@ impl Host {
                 "connections.list",
                 &[
                     "connection_id",
+                    "stream_id",
+                    "opened_at",
+                    "closed_at",
+                    "close_reason",
+                    "target_kind",
                     "state",
                     "protocol",
                     "session_id",
@@ -346,8 +431,47 @@ impl Host {
             ),
             _ => return Err("invalid"),
         };
-        let list = read(self.endpoint()?, operation).await?;
+        let mut list = read(self.endpoint()?, operation).await?;
+        if kind == "nodes" {
+            for _ in 0..40 {
+                let Some(token) = list["next_page_token"].as_str().filter(|t| !t.is_empty()) else {
+                    break;
+                };
+                let mut next = exchange(
+                    self.endpoint()?,
+                    operation,
+                    json!({"page_token":token}),
+                    None,
+                )
+                .await?
+                .ok_or("missing")?;
+                list["items"]
+                    .as_array_mut()
+                    .ok_or("control")?
+                    .append(next["items"].as_array_mut().ok_or("control")?);
+                list["next_page_token"] = next["next_page_token"].take();
+            }
+        }
         Ok(project(&list, fields))
+    }
+    pub async fn payload(&self) -> Result<Value> {
+        let value = read(self.endpoint()?, "payload.get").await?;
+        let mut view = project(
+            &value,
+            &["id", "listener", "protocol", "route", "up", "down"],
+        );
+        view["more"] = json!(value["more"] == true);
+        if let Some(hits) = value["hits"].as_object() {
+            view["hits"] = Value::Object(
+                hits.iter()
+                    .filter(|(k, v)| {
+                        v.is_u64() && (k.starts_with("EgressRule/") || k.starts_with("ProxyRule/"))
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
+        }
+        Ok(view)
     }
     pub async fn mutate(
         &self,
@@ -358,6 +482,11 @@ impl Host {
     ) -> Result<()> {
         let socket = &self.owned.as_ref().ok_or("independent")?.endpoint;
         let (op, body) = match action {
+            "probe" => ("nodes.probe", json!({})),
+            "prefer" => (
+                "nodes.prefer",
+                json!({"node_id":(!id.is_empty()).then_some(id)}),
+            ),
             "refresh" => (
                 "subscriptions.refresh",
                 json!({"id":id,"revision":revision}),

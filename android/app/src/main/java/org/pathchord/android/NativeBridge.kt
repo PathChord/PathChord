@@ -17,6 +17,7 @@ internal object NativeBridge {
     external fun routeInventory(yaml: ByteArray): String
     external fun generateIdentity(): ByteArray
     external fun fingerprint(identity: ByteArray): String
+    external fun editProfile(input: ByteArray, structured: Boolean): String
     external fun validateProfile(yaml: ByteArray): Boolean
     external fun requiresIdentity(yaml: ByteArray): Boolean
     external fun manage(request: String): String

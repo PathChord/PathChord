@@ -63,6 +63,10 @@ struct Update {
 
 pub trait NetworkHost: Send + Sync + 'static {
     fn bind(&self, fd: i32, id: NetworkId) -> bool;
+    /// Optional desktop source binding, before the socket is connected.
+    fn source(&self, _id: NetworkId, _ipv4: bool) -> io::Result<Option<IpAddr>> {
+        Ok(None)
+    }
     fn resolve(&self, host: &str, id: NetworkId) -> io::Result<Vec<IpAddr>>;
     fn persist(&self, epoch: u64, used: u64, settle: bool) -> bool;
 }
@@ -406,6 +410,18 @@ impl Lease {
     #[cfg(unix)]
     pub(super) fn bind(socket: &impl std::os::fd::AsFd) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
+        Self::attach(
+            socket2::SockRef::from(socket),
+            Some(socket.as_fd().as_raw_fd()),
+        )
+    }
+
+    #[cfg(windows)]
+    pub(super) fn bind(socket: &impl std::os::windows::io::AsSocket) -> io::Result<Self> {
+        Self::attach(socket2::SockRef::from(socket), None)
+    }
+
+    fn attach(socket: socket2::SockRef<'_>, fd: Option<i32>) -> io::Result<Self> {
         let Some(m) = manager() else {
             if cfg!(target_os = "android") {
                 return Err(denied());
@@ -413,13 +429,20 @@ impl Lease {
             return Ok(Self(None));
         };
         let id = current_network().ok_or_else(denied)?;
+        if !socket.local_addr()?.as_socket().is_some_and(|addr| {
+            m.host
+                .source(id, addr.is_ipv4())
+                .is_ok_and(|source| source.is_none_or(|ip| ip == addr.ip()))
+        }) {
+            return Err(denied());
+        }
         let b = Arc::new(Binding {
             manager: m.clone(),
             id,
-            close: socket2::SockRef::from(socket).try_clone()?,
+            close: socket.try_clone()?,
             revoked: false.into(),
         });
-        if !b.allowed(*m.plan.borrow()) || !m.host.bind(socket.as_fd().as_raw_fd(), id) {
+        if !b.allowed(*m.plan.borrow()) || fd.is_some_and(|fd| !m.host.bind(fd, id)) {
             return Err(denied());
         }
         let mut state = m.lock();
@@ -429,11 +452,6 @@ impl Lease {
         state.sockets.retain(|s| s.strong_count() > 0);
         state.sockets.push(Arc::downgrade(&b));
         Ok(Self(Some(b)))
-    }
-
-    #[cfg(not(unix))]
-    pub(super) fn bind(_: &impl Sized) -> io::Result<Self> {
-        Ok(Self(None))
     }
 
     // The closure performs one nonblocking syscall. Do not hold the ledger
@@ -488,6 +506,13 @@ impl Lease {
         }
         Ok(outcome)
     }
+}
+
+pub(super) fn source(ipv4: bool) -> io::Result<Option<IpAddr>> {
+    let Some(m) = manager() else {
+        return Ok(None);
+    };
+    m.host.source(current_network().ok_or_else(denied)?, ipv4)
 }
 
 pub async fn lookup_host(

@@ -281,6 +281,31 @@ internal class ClientModel(private val app: Application) : AndroidViewModel(app)
         message = R.string.usage_reset
     }
 
+    var editingProfile by mutableStateOf<EditorSource?>(null)
+        private set
+
+    fun editProfile(info: ProfileInfo) = action(R.string.import_failed) {
+        editingProfile = withContext(Dispatchers.IO) {
+            val bytes = store.read(info.id)
+            try { EditorSource(info, bytes.decodeToString()) } finally { bytes.fill(0) }
+        }
+    }
+
+    fun closeEditor() { if (!busy) editingProfile = null }
+
+    fun saveCopy(source: EditorSource, name: String, yaml: String) = action(R.string.import_failed) {
+        check(source === editingProfile)
+        val (added, available) = withContext(Dispatchers.IO) {
+            val bytes = yaml.toByteArray()
+            try { store.importProfile(name, bytes, source.info.id) to store.profiles() }
+            finally { bytes.fill(0) }
+        }
+        profiles = available
+        candidate = candidate?.copy(id = added.id) ?: ProfileSelection(added.id)
+        editingProfile = null
+        message = R.string.import_ok
+    }
+
     fun importProfile(uri: Uri) = action(R.string.import_failed) {
         val (added, available) = withContext(Dispatchers.IO) {
             val resolver = app.contentResolver

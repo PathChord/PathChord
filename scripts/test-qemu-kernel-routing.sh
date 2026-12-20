@@ -24,7 +24,7 @@ cp -L --parents /lib64/ld-linux-x86-64.so.2 "$work"
 ln -s kmod "$work/bin/modprobe"
 mkdir -p "$work/lib/modules/$version"
 cp /lib/modules/"$version"/modules.* "$work/lib/modules/$version/"
-for mod in nft_tproxy nft_fib_inet nft_ct nf_conntrack nft_chain_nat nft_nat nf_tables veth sch_ingress cls_bpf;do
+for mod in tun nft_tproxy nft_fib_inet nft_ct nf_conntrack nft_chain_nat nft_nat nf_tables veth sch_ingress cls_bpf;do
  modprobe -S "$version" --show-depends "$mod" |awk '/^insmod/{print $2}'|xargs -r cp --parents -t "$work"
 done
 cat >"$work/init" <<'INIT'
@@ -34,8 +34,10 @@ mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
 uname -a
-for mod in nft_tproxy nft_fib_inet nft_ct nf_conntrack nft_chain_nat nft_nat nf_tables veth sch_ingress cls_bpf;do modprobe "$mod";done
+for mod in tun nft_tproxy nft_fib_inet nft_ct nf_conntrack nft_chain_nat nft_nat nf_tables veth sch_ingress cls_bpf;do modprobe "$mod";done
 ip link set lo up
+/test desktop_tun_create_and_release --ignored --nocapture
+echo "TUN_EXIT=$?"
 if [ -x /usr/bin/bpftool ];then mount -t bpf bpf /sys/fs/bpf; export PATHCHORD_TEST_TC=1; bpftool version;fi
 ip netns add client
 ip link add lan0 type veth peer name eth0 netns client
@@ -82,6 +84,7 @@ chmod +x "$work/init"
 timeout 240 qemu-system-x86_64 -accel tcg -cpu max -m 1024 -smp 2 -display none -serial stdio -nodefaults -no-reboot -kernel "$kernel" -initrd "$work.cpio" -append 'console=ttyS0 quiet panic=1 nokaslr' > "$work.log" 2>&1
 grep -v "^trace id" "$work.log"
 grep -q "trace id" "$work.log"
+grep -q '^TUN_EXIT=0' "$work.log"
 grep -q '^TEST_EXIT=0' "$work.log"
 grep -q 'test result: ok. [1-9]' "$work.log"
 

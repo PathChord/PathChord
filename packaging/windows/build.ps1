@@ -46,6 +46,20 @@ if ($Role -eq 'egress' -or $ServiceFixture) {
     return
 }
 if (!$GuiBinary -or !$WinSW) { throw 'Ingress requires -GuiBinary and -WinSW.' }
+$driverDir = Split-Path -Parent $DaemonBinary
+if (!(Test-Path -LiteralPath (Join-Path $driverDir 'wintun.dll'))) {
+    & python (Join-Path $repoRoot 'scripts/stage-wintun.py') $Target $driverDir
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to stage Wintun.' }
+}
+$hash = switch ($arch) {
+    'x86_64' { 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce' }
+    'aarch64' { 'f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80' }
+    default { throw 'Unsupported Wintun architecture.' }
+}
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $driverDir 'wintun.dll')).Hash -ne $hash) {
+    throw 'Wrong Wintun binary.'
+}
+$defines += "${prefix}WINTUN_DIR=$driverDir"
 $gui = (Resolve-Path -LiteralPath $GuiBinary).Path
 $wrapper = (Resolve-Path -LiteralPath $WinSW).Path
 $service = Join-Path ([IO.Path]::GetTempPath()) ("pc-service-" + [guid]::NewGuid() + ".exe")

@@ -1,8 +1,12 @@
 import { editProfile } from "./editor.js";
 export { node, group, actions, button, section, t, run, review, errorText };
 export type { Preview };
+export function platform() {
+  return model?.platform;
+}
 type Item = Record<string, string | number | boolean>;
 type Prefs = {
+  links?: { mode: string; primary: string; secondary: string };
   theme: string;
   language: string;
   login: boolean;
@@ -10,6 +14,12 @@ type Prefs = {
   device: string;
 };
 type Model = {
+  interfaces?: string[];
+  linkMode?: string;
+  platform?: string;
+  networkAdmin?: boolean;
+  payload?: { up: number; down: number };
+  uptime?: number;
   owner: "none" | "desktop" | "external";
   preferences: Prefs;
   profiles: { id: string; name: string }[];
@@ -39,7 +49,12 @@ type Invitation = {
   device: string;
   fingerprint: string;
   state:
-    "issued" | "pending" | "approved" | "rejected" | "expired" | "cancelled";
+    | "issued"
+    | "pending"
+    | "approved"
+    | "rejected"
+    | "expired"
+    | "cancelled";
   expiresAtMs?: number;
 };
 type Preview = {
@@ -115,6 +130,14 @@ function error(reason: unknown) {
 }
 function errorText(reason: unknown) {
   const messages: Record<string, string> = {
+    networkAdmin: t(
+      "Use the installed Ingress package on a systemd host with network authorization.",
+      "需要在 systemd 主机上安装 Ingress 软件包并获得网络授权。",
+    ),
+    probePolicy: t(
+      "Set a probe target in Profiles → Edit profile → Node probes first.",
+      "请先在配置 → 编辑配置 → 节点探测中设置探测目标。",
+    ),
     privateField: t(
       "Replace protected fields before renaming or redirecting this resource.",
       "重命名或更改目标前，请替换该资源的受保护字段。",
@@ -277,6 +300,10 @@ function navigate(next: number) {
     )
   )
     return;
+  if (![0, 4].includes(next)) {
+    previous = undefined;
+    rates = [];
+  }
   editing = false;
   draft = undefined;
   page = next;
@@ -356,7 +383,246 @@ function toggle() {
   else if (model.owner === "external") void perform("detach");
   else if (model.endpoint) void perform("attach");
   else if (!model.preferences.selected) void preview("setup").catch(error);
+  else if (model.networkAdmin)
+    review(
+      t("Start network capture?", "启动网络接管？"),
+      p(
+        t(
+          "This profile needs network privileges. Linux may request authorization. Windows requires a provisioned Wintun driver and device permissions. Host routing remains administrator-managed.",
+          "此配置需要网络权限。Linux 可能请求授权，Windows 需要 Wintun 驱动和设备权限。主机路由仍由管理员配置。",
+        ),
+      ),
+      t("Start", "启动"),
+      () => perform("start"),
+    );
   else void perform("start");
+}
+function volume(bytes: number) {
+  const i = Math.min(4, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
+  return (
+    (bytes / 1024 ** i).toFixed(i ? 1 : 0) +
+    " " +
+    ["B", "KiB", "MiB", "GiB", "TiB"][i]
+  );
+}
+type Sample = {
+  time: number;
+  up: number;
+  down: number;
+  owner: string;
+  uptime: number;
+};
+let previous: Sample | undefined;
+let rates: { time: number; up: number; down: number }[] = [];
+function chart(m: Model) {
+  const time = performance.now();
+  const owner = [m.owner, m.endpoint, m.preferences.selected].join("/");
+  const last = previous;
+  previous = m.payload
+    ? { ...m.payload, time, owner, uptime: m.uptime ?? 0 }
+    : undefined;
+  if (
+    !previous ||
+    !last ||
+    owner !== last.owner ||
+    previous.uptime < last.uptime ||
+    time - last.time > 11000 ||
+    previous.up < last.up ||
+    previous.down < last.down
+  )
+    rates = [];
+  else if (time > last.time) {
+    const elapsed = (time - last.time) / 1000;
+    rates = rates.filter((r) => time - r.time <= 30000);
+    rates.push({
+      time,
+      up: (previous.up - last.up) / elapsed,
+      down: (previous.down - last.down) / elapsed,
+    });
+  }
+  if (!previous) return;
+  const current = rates.at(-1);
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 600 80");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("rates");
+  const peak = Math.max(1, ...rates.flatMap((r) => [r.up, r.down]));
+  const legend = group("actions");
+  for (const k of ["up", "down"] as const) {
+    const line = document.createElementNS(svg.namespaceURI, "polyline");
+    line.setAttribute(
+      "points",
+      rates
+        .map((r) =>
+          [600 - (time - r.time) / 50, 76 - (r[k] / peak) * 72].join(","),
+        )
+        .join(" "),
+    );
+    line.setAttribute("class", k);
+    svg.append(line);
+    legend.append(
+      node(
+        "strong",
+        (k === "up" ? "↑ " : "↓ ") +
+          (current ? volume(current[k]) + "/s" : "—") +
+          " · " +
+          volume(previous[k]),
+        k,
+      ),
+    );
+  }
+  screen.append(
+    section(
+      t("Payload · last 30 seconds", "应用流量 · 最近 30 秒"),
+      legend,
+      svg,
+    ),
+  );
+}
+let search = "",
+  health = "",
+  sort = "name";
+function nodeList(panel: HTMLElement, list: Rows, m: Model) {
+  const input = node("input");
+  input.type = "search";
+  input.placeholder = t("Search nodes or providers", "搜索节点或订阅");
+  input.value = search;
+  input.setAttribute("aria-label", input.placeholder);
+  const filter = node("select"),
+    order = node("select");
+  filter.setAttribute("aria-label", t("Health", "健康状态"));
+  order.setAttribute("aria-label", t("Sort", "排序"));
+  for (const [v, label] of [
+    ["", t("All", "全部")],
+    ["up", t("Up", "正常")],
+    ["down", t("Down", "离线")],
+    ["degraded", t("Degraded", "降级")],
+    ["unknown", unknown()],
+    ["eligible", t("Eligible", "可用")],
+  ])
+    filter.add(new Option(label, v));
+  for (const [v, label] of [
+    ["name", t("Name", "名称")],
+    ["latency", t("Latency", "延迟")],
+    ["protocol", t("Protocol", "协议")],
+  ])
+    order.add(new Option(label, v));
+  filter.value = health;
+  order.value = sort;
+  const tools = actions(input, filter, order),
+    body = group("stack");
+  if (m.owner === "desktop")
+    tools.append(
+      button(t("Probe nodes", "探测节点"), () =>
+        perform(
+          "probe",
+          { generation: m.generation },
+          t(
+            "Probe queued. Refresh to see results.",
+            "已请求探测，请刷新查看结果。",
+          ),
+        ),
+      ),
+    );
+  panel.append(tools, body);
+  const latency = (r: Item) => Number(r["observed.rtt_ms"] ?? Infinity);
+  function draw() {
+    search = input.value;
+    health = filter.value;
+    sort = order.value;
+    const visible = list.items
+      .filter(
+        (r) =>
+          (!health ||
+            (health === "eligible"
+              ? r.eligible
+              : r["observed.state"] === health)) &&
+          [r.id, r.name, r.protocol, r["source.subscription"]]
+            .join(" ")
+            .toLowerCase()
+            .includes(search.toLowerCase()),
+      )
+      .sort(
+        (a, b) =>
+          (sort === "latency"
+            ? latency(a) - latency(b)
+            : String(a[sort]).localeCompare(String(b[sort]))) ||
+          String(a.id).localeCompare(String(b.id)),
+      );
+    body.replaceChildren(p(visible.length + " / " + list.items.length));
+    for (const r of visible) {
+      const row = group(
+        "line",
+        node("strong", String(r.id)),
+        p(
+          [
+            r.protocol,
+            r["source.subscription"],
+            r["observed.state"],
+            Number.isFinite(latency(r)) ? latency(r) + " ms" : "—",
+            r["observed.diagnostic.code"],
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        ),
+      );
+      if (m.owner === "desktop") {
+        const b = button(
+          r.preferred
+            ? t("Clear preference", "取消偏好")
+            : t("Prefer", "设为偏好"),
+          () =>
+            perform("prefer", {
+              id: r.preferred ? "" : r.id,
+              generation: r.generation,
+            }),
+          !!r.preferred,
+        );
+        b.disabled = !r.preferred && !r.eligible;
+        row.append(b);
+      }
+      body.append(row);
+    }
+    if (list.more)
+      body.append(p(t("Showing a partial inventory.", "列表未全部加载。")));
+  }
+  input.oninput = filter.onchange = order.onchange = draw;
+  draw();
+}
+async function liveFlows(seq: number) {
+  try {
+    const data = await run<Rows & { hits: Record<string, number> }>("payload");
+    if (seq !== epoch || !data) return;
+    const panel = section(t("Live routes", "实时路由"));
+    for (const item of data.items)
+      panel.append(
+        group(
+          "line",
+          node(
+            "code",
+            "#" + item.id + " · " + item.listener + " · " + item.protocol,
+          ),
+          node("strong", String(item.route)),
+          p("↑ " + volume(Number(item.up)) + " ↓ " + volume(Number(item.down))),
+        ),
+      );
+    if (!data.items.length)
+      panel.append(p(t("No active flows", "暂无活动流量")));
+    if (data.more) panel.append(p(t("Partial list", "仅显示部分连接")));
+    screen.append(panel);
+    if (data.hits)
+      screen.append(
+        section(
+          t("Rule matches since start", "启动后规则命中"),
+          ...Object.entries(data.hits).map(([id, n]) =>
+            group("line", node("code", id), node("strong", String(n))),
+          ),
+        ),
+      );
+  } catch {
+    if (seq === epoch)
+      screen.append(p(t("Live routes unavailable", "实时路由不可用")));
+  }
 }
 function overview(m: Model) {
   const found = m.owner === "none" && m.endpoint;
@@ -749,9 +1015,10 @@ async function preview(type: string | Blob, args: object = {}) {
   const started = epoch;
   let v: Preview;
   try {
-    v = typeof type === "string"
-      ? await run<Preview>(type, args)
-      : await scanImage(type);
+    v =
+      typeof type === "string"
+        ? await run<Preview>(type, args)
+        : await scanImage(type);
   } finally {
     busy = false;
   }
@@ -955,8 +1222,12 @@ async function camera() {
       const canvas = node("canvas");
       canvas.width = Math.round(video.videoWidth * scale);
       canvas.height = Math.round(video.videoHeight * scale);
-      canvas.getContext("2d")!.drawImage(video, 0, 0, canvas.width, canvas.height);
-      const frame = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve));
+      canvas
+        .getContext("2d")!
+        .drawImage(video, 0, 0, canvas.width, canvas.height);
+      const frame = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve),
+      );
       canvas.width = canvas.height = 0;
       if (closed) return;
       if (!frame) throw "camera";
@@ -977,9 +1248,10 @@ async function camera() {
           error(reason);
           return;
         }
-        note.textContent = reason === "multipleQr"
-          ? errorText(reason)
-          : t("Looking for a QR code…", "正在识别二维码…");
+        note.textContent =
+          reason === "multipleQr"
+            ? errorText(reason)
+            : t("Looking for a QR code…", "正在识别二维码…");
       } finally {
         busy = false;
       }
@@ -991,6 +1263,39 @@ async function camera() {
   }
 }
 
+async function openEditor(m: Model, name: string, routesOnly: boolean) {
+  if (
+    draft &&
+    !confirm(t("Discard your unsaved rule changes?", "放弃未保存的规则修改？"))
+  )
+    return;
+  const seq = ++epoch;
+  const panel = await editProfile(
+    name,
+    m.owner === "desktop",
+    () => navigate(page),
+    async () => {
+      editing = false;
+      await refresh();
+      $("notice").textContent =
+        m.owner === "desktop"
+          ? t(
+              "Profile applied. Local Ingress restarted.",
+              "配置已应用，本地 Ingress 已重启。",
+            )
+          : t(
+              "Saved. Start Ingress to use the profile.",
+              "已保存，启动 Ingress 后生效。",
+            );
+    },
+    routesOnly,
+  );
+  if (seq !== epoch) return;
+  draft = undefined;
+  editing = true;
+  $("notice").textContent = "";
+  screen.replaceChildren(panel);
+}
 function profiles(m: Model) {
   const locked = m.owner !== "none";
   const rows = m.profiles.map((x) => {
@@ -1006,30 +1311,7 @@ function profiles(m: Model) {
         button(
           t("Edit profile", "编辑配置"),
           async () => {
-            const seq = ++epoch;
-            const panel = await editProfile(
-              x.name,
-              m.owner === "desktop",
-              () => navigate(page),
-              async () => {
-                editing = false;
-                await refresh();
-                $("notice").textContent =
-                  m.owner === "desktop"
-                    ? t(
-                        "Profile applied. Local Ingress restarted.",
-                        "配置已应用，本地 Ingress 已重启。",
-                      )
-                    : t(
-                        "Saved. Start Ingress to use the profile.",
-                        "已保存，启动 Ingress 后生效。",
-                      );
-              },
-            );
-            if (seq !== epoch) return;
-            editing = true;
-            $("notice").textContent = "";
-            screen.replaceChildren(panel);
+            await openEditor(m, x.name, false);
           },
           true,
         ),
@@ -1111,10 +1393,12 @@ function profiles(m: Model) {
   const more = node("details");
   more.append(
     node("summary", t("QR code options", "二维码选项")),
-    p(t(
-      "Open a PNG or JPEG with one QR code.",
-      "打开只含一个二维码的 PNG 或 JPEG 图片。",
-    )),
+    p(
+      t(
+        "Open a PNG or JPEG with one QR code.",
+        "打开只含一个二维码的 PNG 或 JPEG 图片。",
+      ),
+    ),
     actions(...extra),
   );
   screen.append(
@@ -1133,10 +1417,16 @@ function profiles(m: Model) {
         ),
         card,
       ),
-      ...(locked ? [] : [p(t(
-        "You can also paste a QR screenshot here with Ctrl+V.",
-        "也可以在此按 Ctrl+V 粘贴二维码截图。",
-      ))]),
+      ...(locked
+        ? []
+        : [
+            p(
+              t(
+                "You can also paste a QR screenshot here with Ctrl+V.",
+                "也可以在此按 Ctrl+V 粘贴二维码截图。",
+              ),
+            ),
+          ]),
       more,
     ),
   );
@@ -1148,6 +1438,7 @@ async function resources(m: Model, seq: number, kind: string, name: string) {
     const list = await run<Rows>("inventory", { kind });
     if (seq !== epoch) return;
     panel.lastChild?.remove();
+    if (kind === "nodes") return nodeList(panel, list, m);
     if (!list.items.length) panel.append(p(t("No records", "暂无记录")));
     for (const item of list.items) {
       const row = group(
@@ -1173,6 +1464,21 @@ async function resources(m: Model, seq: number, kind: string, name: string) {
           ),
         );
       }
+      if (kind === "connections")
+        row.append(
+          p(
+            [
+              item.listener_id,
+              item.target_kind,
+              item.opened_at,
+              item.closed_at,
+              item.close_reason,
+              item.stream_id,
+            ]
+              .filter((v) => v != null)
+              .join(" · "),
+          ),
+        );
       if (kind === "connections")
         row.append(
           p(
@@ -1270,6 +1576,11 @@ async function rules(m: Model, seq: number) {
   screen.append(
     section(
       t("Profile rules", "配置路由"),
+      button(
+        t("Visual routing editor", "可视化分流编辑"),
+        () => openEditor(m, t("Routing", "分流"), true),
+        true,
+      ),
       p(
         t(
           "Only EgressRule, ProxyRule and FallbackPolicy documents.",
@@ -1295,6 +1606,7 @@ function settings(m: Model) {
   ) {
     const label = node("label", name),
       field = node("select");
+    field.setAttribute("aria-label", name);
     values.forEach((v, i) =>
       field.add(new Option(labels[i], v, false, current === v)),
     );
@@ -1342,6 +1654,88 @@ function settings(m: Model) {
       ),
     ),
   );
+  if (m.interfaces && m.owner !== "external") {
+    const links = prefs.links;
+    const modes = ["system", "cold", "hot", "aggregate"];
+    const labels = zh
+      ? ["系统默认", "冷备用", "热备用", "聚合"]
+      : ["System", "Cold standby", "Hot standby", "Aggregate"];
+    const mode = choice(
+      t("Network mode", "网络模式"),
+      modes,
+      labels,
+      links?.mode ?? "system",
+    );
+    const names = [
+      ...new Set([
+        "",
+        ...m.interfaces,
+        links?.primary ?? "",
+        links?.secondary ?? "",
+      ]),
+    ];
+    const selectLink = (label: string, current: string) =>
+      choice(
+        label,
+        names,
+        names.map((n) => n || "—"),
+        current,
+      );
+    const first = selectLink(t("Primary", "主网卡"), links?.primary ?? ""),
+      second = selectLink(t("Secondary", "备用网卡"), links?.secondary ?? "");
+    const apply = button(t("Save network mode", "保存网络模式"), () => {
+      const next =
+        mode.field.value === "system"
+          ? null
+          : {
+              mode: mode.field.value,
+              primary: first.field.value,
+              secondary: second.field.value,
+            };
+      if (next)
+        review(
+          t("Allow both interfaces?", "允许使用两张网卡？"),
+          p(
+            t(
+              "Both interfaces may incur data charges. DNS uses the system resolver.",
+              "两张网卡都可能产生流量费用。域名解析使用系统解析器。",
+            ),
+          ),
+          t("Confirm", "确认"),
+          () => perform("setLinks", { links: next }),
+        );
+      else void perform("setLinks", { links: null });
+    });
+    const update = () => {
+      mode.field.disabled = m.owner !== "none";
+      first.field.disabled = second.field.disabled =
+        mode.field.disabled || mode.field.value === "system";
+      apply.disabled =
+        mode.field.disabled ||
+        (!first.field.disabled &&
+          (!first.field.value ||
+            !second.field.value ||
+            first.field.value === second.field.value));
+    };
+    mode.field.onchange = first.field.onchange = second.field.onchange = update;
+    update();
+    screen.append(
+      section(
+        t("Egress network selection", "Egress 网卡选择"),
+        p(
+          t(
+            "Stop Ingress before changing source addresses. Aggregation requires multiple usable Paths.",
+            "修改源地址前请停止 Ingress。聚合需要多条可用路径。",
+          ),
+        ),
+        mode.label,
+        first.label,
+        second.label,
+        p(t("Runtime", "运行状态") + " · " + (m.linkMode ?? "—")),
+        apply,
+      ),
+    );
+  }
   if (m.tray)
     screen.append(button(t("Hide in tray", "隐藏到托盘"), () => run("hide")));
 }
@@ -1356,8 +1750,10 @@ async function refresh(background = false) {
     model = next;
     style();
     screen.replaceChildren();
-    if (page === 0) overview(next);
-    else if (page === 1) profiles(next);
+    if (page === 0) {
+      overview(next);
+      chart(next);
+    } else if (page === 1) profiles(next);
     else if (page === 5) settings(next);
     else if (page === 3) await rules(next, seq);
     else if (next.owner === "none" || next.unavailable)
@@ -1385,6 +1781,9 @@ async function refresh(background = false) {
           ),
         ),
       );
+      chart(next);
+      await liveFlows(seq);
+      if (seq !== epoch) return;
       await resources(
         next,
         seq,
@@ -1447,7 +1846,7 @@ setInterval(() => {
     !busy &&
     !dialog.open &&
     !document.hidden &&
-    page === 0 &&
+    (page === 0 || page === 4) &&
     !screen.contains(document.activeElement)
   )
     void refresh(true);

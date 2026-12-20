@@ -26,6 +26,10 @@ def check(root):
                 daemon = f"pathchord-{role}d{ext}"
                 for filename in ("LICENSE", "pathchordctl" + ext, daemon):
                     (folder / filename).write_text("license" if filename == "LICENSE" else target)
+                if windows and role == "ingress":
+                    for filename in ("wintun.dll", "Wintun-LICENSE.txt"):
+                        (folder / filename).write_text(target)
+                        files[filename] = target
                 files[daemon] = target
                 shutil.make_archive(str(folder), "zip" if windows else "gztar", root, name)
                 shutil.rmtree(folder)

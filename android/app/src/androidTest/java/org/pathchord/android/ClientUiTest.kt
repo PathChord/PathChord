@@ -33,6 +33,17 @@ import org.junit.Test
 class ClientUiTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
+    @Test fun profileEditorSwitchesViewsWithoutActivatingVpn() {
+        ui.onNodeWithTag("shortcut-Profile").performScrollTo().performClick()
+        ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("profile-edit")).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("profile-edit").performScrollTo().performClick()
+        ui.waitUntil(10_000) { ui.onAllNodes(hasTestTag("editor-yaml")).fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithTag("editor-yaml").performClick()
+        ui.onNodeWithText(ui.activity.getString(R.string.editor_form)).assertIsDisplayed()
+        ui.onNodeWithText(ui.activity.getString(R.string.editor_review)).performClick()
+        ui.onNodeWithText(ui.activity.getString(R.string.editor_save)).assertIsNotEnabled()
+    }
+
     @Test fun overviewKeepsControlsBesideTrafficOnlyWhenBothColumnsFit() {
         val metrics = ui.activity.resources.displayMetrics
         val width = metrics.widthPixels / metrics.density

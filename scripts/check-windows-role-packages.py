@@ -30,6 +30,9 @@ def main():
                        '-DDAEMON_BINARY_PATH=' + str(fixture), '-DCTL_BINARY_PATH=' + str(fixture),
                        '-DOUTPUT_PATH=' + str(installer), str(ROOT / 'packaging/windows/pathchord.nsi')]
             if role == 'ingress':
+                (output / 'wintun.dll').write_bytes(fixture.read_bytes())
+                (output / 'Wintun-LICENSE.txt').write_text('fixture')
+                command.insert(3, '-DWINTUN_DIR=' + str(output))
                 command.insert(3, '-DWINSW_PATH=' + str(fixture))
             compiled = subprocess.run(command, check=True, capture_output=True, text=True)
             (output / (role + '-compile.log')).write_text(compiled.stdout + compiled.stderr)
@@ -44,13 +47,13 @@ def main():
             if role == 'ingress':
                 client = output / 'unified-ingress.exe'
                 subprocess.run(command[:3] + [
-                    '-DAPP_VERSION=0.1.0', '-DDAEMON_BINARY_PATH=' + str(fixture),
+                    '-DWINTUN_DIR=' + str(output), '-DAPP_VERSION=0.1.0', '-DDAEMON_BINARY_PATH=' + str(fixture),
                     '-DCTL_BINARY_PATH=' + str(fixture), '-DGUI_BINARY_PATH=' + str(fixture),
                     '-DSERVICE_INSTALLER=' + str(installer), '-DOUTPUT_PATH=' + str(client),
                     str(ROOT / 'packaging/windows/ingress.nsi')], check=True)
                 inventory = subprocess.check_output(['7z', 'l', str(client)], text=True)
                 for name in ('pathchord-desktop.exe', 'pathchord-desktop-ctl.exe',
-                             'pathchord-desktop-ingressd.exe', 'service.exe'):
+                             'pathchord-desktop-ingressd.exe', 'service.exe', 'wintun.dll', 'Wintun-LICENSE.txt'):
                     if name not in inventory:
                         raise AssertionError('missing Ingress component: ' + name)
             print(role + ': NSIS syntax and payload branch passed with synthetic PE inputs')

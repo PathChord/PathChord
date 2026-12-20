@@ -448,6 +448,15 @@ Android SHALL 在所有激活入口集中审核运行中 VPN 的全部待应用�
 - **WHEN** 因所选软件包被移除而激活失败
 - **THEN** 应用报告实际 VPN 状态并提供直接修复应用范围的操作
 
+### Requirement: Local node actions
+
+本地节点偏好和探测操作必须要求 nodes:write 权限和观测到的配置版本。偏好只能调整普通代理策略已允许的候选顺序。
+
+#### Scenario: Probe policy absent
+
+- **WHEN** 尚未配置探测目标
+- **THEN** 探测请求失败且不会建立连接
+
 ## Detailed contract
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
@@ -668,6 +677,8 @@ quota.*      provider quota metadata
 status.get
 nodes.list             nodes.get
 nodes.patch_labels     nodes.patch_tags
+nodes.prefer           nodes.probe
+payload.get
 sessions.list          sessions.get
 connections.list
 listeners.list         listeners.get
@@ -687,6 +698,12 @@ metrics.streams         events.subscribe
 system_proxy.get        system_proxy.enable
 system_proxy.disable
 ```
+
+本地 payload.get 要求 metrics:read 权限。它返回本次运行成功读写的 TCP、UDP
+应用字节、有限数量的活动出口及规则决策计数，省略目标和凭据。
+nodes.prefer 接受 node_id，传入 null 取消偏好。nodes.probe 只接受空对象，
+复用已配置探测目标与批次限制。这两项仅适用于本地控制，要求配置代数相符，
+不跨进程重启保留。偏好不能绕过路由或能力限制。
 
 节点 patch 正文是完整操作，不是任意 JSON merge patch：
 

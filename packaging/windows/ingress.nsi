@@ -35,6 +35,10 @@ Section "$(Desktop)" Client
   File /oname=pathchord-desktop-ingressd.exe "${DAEMON_BINARY_PATH}"
   File /oname=pathchord-desktop-ctl.exe "${CTL_BINARY_PATH}"
   File "..\..\LICENSE"
+!ifdef WINTUN_DIR
+  File "${WINTUN_DIR}\wintun.dll"
+  File "${WINTUN_DIR}\Wintun-LICENSE.txt"
+!endif
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\PathChord.lnk" "$INSTDIR\pathchord-desktop.exe"
   CreateShortcut "$DESKTOP\PathChord.lnk" "$INSTDIR\pathchord-desktop.exe"
@@ -88,6 +92,10 @@ Section "Uninstall"
   Delete "$INSTDIR\pathchord-desktop-ingressd.exe"
   Delete "$INSTDIR\pathchord-desktop-ctl.exe"
   Delete "$INSTDIR\LICENSE"
+!ifdef WINTUN_DIR
+  Delete "$INSTDIR\wintun.dll"
+  Delete "$INSTDIR\Wintun-LICENSE.txt"
+!endif
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PathChord"

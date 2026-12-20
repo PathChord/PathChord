@@ -594,6 +594,8 @@ pub struct IngressDataPlane {
     retired_paths: Mutex<JoinSet<()>>,
     probes: Mutex<crate::node_probe::ProbeStore>,
     probe_running: Mutex<()>,
+    pub(crate) payload: Arc<crate::payload::Payload>,
+    probe_request: tokio::sync::Notify,
     preferred_proxy: std::sync::RwLock<Option<TransitProxyId>>,
     device_routing: Option<crate::DeviceRouting>,
 }
@@ -731,6 +733,8 @@ impl IngressDataPlane {
             retired_paths: Mutex::new(JoinSet::new()),
             probes: Mutex::new(probes),
             probe_running: Mutex::new(()),
+            payload: Arc::default(),
+            probe_request: Default::default(),
             preferred_proxy: std::sync::RwLock::default(),
             device_routing: None,
             diagnostics: Arc::new(
@@ -1202,7 +1206,7 @@ impl IngressDataPlane {
         loop {
             let online = async {
                 loop {
-                    timer.tick().await;
+                    tokio::select! {_ = timer.tick()=>{}, _ = self.probe_request.notified()=>{}}
                     self.probe_transits().await;
                 }
             };
@@ -2526,6 +2530,37 @@ impl IngressDataPlane {
             .unwrap_or_else(|e| e.into_inner()) = id;
     }
 
+    pub(crate) fn request_probe(&self) -> bool {
+        if self
+            .probes
+            .try_lock()
+            .is_ok_and(|p| p.config.borrow().is_some())
+        {
+            self.probe_request.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+    pub(crate) fn preferred(&self) -> Option<TransitProxyId> {
+        self.preferred_proxy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub(crate) fn eligible(&self, id: &TransitProxyId) -> bool {
+        self.transit_adapters
+            .try_read()
+            .is_ok_and(|a| a.contains_key(id))
+            && self.runtime.try_read().is_ok_and(|runtime| {
+                runtime.transit_proxy(id).is_some_and(|n| {
+                    matches!(
+                        n.state,
+                        RuntimeNodeState::Ready | RuntimeNodeState::Degraded
+                    )
+                })
+            })
+    }
     pub fn set_device_routing(&mut self, routes: crate::DeviceRouting) {
         self.device_routing = Some(routes);
     }
@@ -2544,10 +2579,20 @@ impl IngressDataPlane {
         };
         let runtime = self.runtime.read().await;
         let compiled = self.compiled.read().await;
-        match matched {
+        let result = match matched {
             Some(rule) => compiled.evaluate_device(context, &runtime, rule),
             None => self.prefer_proxy(compiled.evaluate(context, &runtime)),
+        };
+        match &result {
+            Evaluation::Route(RoutePlan::Egress(plan)) => self
+                .payload
+                .hit(format!("EgressRule/{}", plan.egress_rule_id.as_str())),
+            Evaluation::Route(RoutePlan::Proxy(plan)) => self
+                .payload
+                .hit(format!("ProxyRule/{}", plan.proxy_rule_id.as_str())),
+            _ => {}
         }
+        result
     }
 
     fn prefer_proxy(&self, mut evaluation: Evaluation) -> Evaluation {
@@ -2603,7 +2648,10 @@ impl IngressDataPlane {
         let evaluation = self.route_flow(&policy_context).await;
         self.log_policy("tcp", &evaluation);
         match evaluation {
-            Evaluation::Direct { .. } => self.connect_direct(&policy_context).await,
+            Evaluation::Direct { .. } => self.connect_direct(&policy_context).await.map(|stream| {
+                self.payload
+                    .tcp(stream, context.listener_id.as_str(), "direct".into())
+            }),
             Evaluation::Reject { .. } => Err(DataPlaneError::PolicyRejected),
             Evaluation::Route(RoutePlan::Proxy(route)) => {
                 self.connect_proxy(&route, &policy_context).await
@@ -2638,7 +2686,13 @@ impl IngressDataPlane {
                         )
                         .await
                     {
-                        Ok(stream) => return Ok(Box::new(stream) as BoxedLocalConnection),
+                        Ok(stream) => {
+                            return Ok(self.payload.tcp(
+                                Box::new(stream),
+                                context.listener_id.as_str(),
+                                format!("Egress/{}", candidate.egress_id.as_str()),
+                            ));
+                        }
                         Err(error) if retryable_pre_admission_stream_error(&error) => {
                             last_error = Some(error);
                         }
@@ -2683,9 +2737,11 @@ impl IngressDataPlane {
                         destination: transit_target(&policy_context)?,
                     })
                     .await?;
-                return Ok(Box::new(crate::udp_flow::TransitUdpFlowHandle::new(
-                    datagram,
-                )));
+                return Ok(self.payload.udp(
+                    Box::new(crate::udp_flow::TransitUdpFlowHandle::new(datagram)),
+                    context.listener_id.as_str(),
+                    "direct".into(),
+                ));
             }
             Evaluation::Route(RoutePlan::Proxy(route)) => {
                 return self.connect_proxy_udp(&route, &policy_context).await;
@@ -2720,7 +2776,13 @@ impl IngressDataPlane {
                 )
                 .await
             {
-                Ok(handle) => return Ok(Box::new(handle)),
+                Ok(handle) => {
+                    return Ok(self.payload.udp(
+                        Box::new(handle),
+                        context.listener_id.as_str(),
+                        format!("Egress/{}", candidate.egress_id.as_str()),
+                    ));
+                }
                 Err(error) if retryable_pre_admission_udp_error(&error) => {
                     last_error = Some(error);
                 }
@@ -2915,7 +2977,13 @@ impl IngressDataPlane {
             )
             .await
             {
-                Ok(Ok(stream)) => return Ok(Box::new(stream) as BoxedLocalConnection),
+                Ok(Ok(stream)) => {
+                    return Ok(self.payload.tcp(
+                        Box::new(stream),
+                        context.listener_id.as_str(),
+                        format!("Proxy/{}", id.as_str()),
+                    ));
+                }
                 Ok(Err(error)) => last_error = error.into(),
                 Err(_) => {
                     last_error = TransitError::Connection("connection timed out".into()).into();
@@ -2980,9 +3048,11 @@ impl IngressDataPlane {
             .await
             {
                 Ok(Ok(datagram)) => {
-                    return Ok(Box::new(crate::udp_flow::TransitUdpFlowHandle::new(
-                        datagram,
-                    )));
+                    return Ok(self.payload.udp(
+                        Box::new(crate::udp_flow::TransitUdpFlowHandle::new(datagram)),
+                        context.listener_id.as_str(),
+                        format!("Proxy/{}", id.as_str()),
+                    ));
                 }
                 Ok(Err(error)) => last_error = error.into(),
                 Err(_) => {
@@ -5520,6 +5590,11 @@ mod tests {
         let mut echoed = [0_u8; 4];
         stream.read_exact(&mut echoed).await.expect("echo");
         assert_eq!(&echoed, b"ping");
+        assert_eq!(
+            plane.payload.snapshot(false),
+            serde_json::json!({"up":4,"down":4})
+        );
+        assert_eq!(plane.payload.snapshot(true)["items"][0]["route"], "direct");
         target.await.expect("target task");
         assert_eq!(plane.snapshot().await.sessions, 0);
     }
@@ -5549,6 +5624,11 @@ mod tests {
         }
         handle.close().await.unwrap();
         task.await.unwrap();
+        assert_eq!(
+            plane.payload.snapshot(false),
+            serde_json::json!({"up":10,"down":10})
+        );
+        assert_eq!(plane.payload.snapshot(true)["items"], serde_json::json!([]));
         assert_eq!(plane.snapshot().await.sessions, 0);
     }
 

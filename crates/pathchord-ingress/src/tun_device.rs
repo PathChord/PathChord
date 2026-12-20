@@ -107,6 +107,18 @@ impl TunRsPacketDevice {
         let mut builder = tun_rs::DeviceBuilder::new()
             .name(config.name.clone())
             .mtu(config.mtu);
+        #[cfg(windows)]
+        {
+            let driver = std::env::current_exe()
+                .map_err(|e| PacketDeviceError::Io(e.to_string()))?
+                .with_file_name("wintun.dll");
+            builder = builder.wintun_file(
+                driver
+                    .to_str()
+                    .ok_or(PacketDeviceError::InvalidName)?
+                    .to_owned(),
+            );
+        }
         builder = match config.address {
             IpAddr::V4(address) => builder.ipv4(address, config.prefix, None),
             IpAddr::V6(address) => builder.ipv6(address, config.prefix),
@@ -277,6 +289,26 @@ mod tests {
             packet.reverse();
             Ok(vec![packet])
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires a disposable QEMU network namespace with /dev/net/tun"]
+    async fn desktop_tun_create_and_release() {
+        let config = TunDeviceConfig::parse("PathChord", "198.18.0.1/30", 1500).unwrap();
+        let link = std::path::Path::new("/sys/class/net/PathChord");
+        assert!(!link.exists());
+        let device = TunRsPacketDevice::create(&config).unwrap();
+        assert!(link.exists());
+        assert_eq!(device.mtu(), 1500);
+        drop(device);
+        for _ in 0..50 {
+            if !link.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("TUN remained after owner exit");
     }
 
     #[test]

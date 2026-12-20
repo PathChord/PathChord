@@ -38,7 +38,10 @@ def assemble(inputs, output, version, platform, target):
             else:
                 with tarfile.open(archive) as bundle:
                     bundle.extractall(work, filter="data")
-            for filename in (f"pathchord-{role}d{ext}", "pathchordctl" + ext, "LICENSE"):
+            files = [f"pathchord-{role}d{ext}", "pathchordctl" + ext, "LICENSE"]
+            if windows and role == "ingress":
+                files.extend(["wintun.dll", "Wintun-LICENSE.txt"])
+            for filename in files:
                 source = Path(work) / package / filename
                 dest = root / filename
                 if dest.exists():

@@ -48,6 +48,7 @@ use pathchord_transit::{
 use thiserror::Error;
 use tokio::sync::oneshot;
 mod android_profile;
+mod desktop_network;
 mod web_rules;
 pub use android_profile::AndroidProfile;
 mod management;
@@ -160,7 +161,9 @@ pub async fn run_daemon(
     ready: impl FnOnce(),
     stop: impl Future<Output = std::io::Result<()>>,
 ) -> Result<(), ServiceError> {
-    Box::pin(run(
+    let links = desktop_network::Links::start()
+        .map_err(|_| ServiceError::Observation("invalid desktop network selection".into()))?;
+    let daemon = Box::pin(run(
         source,
         Host::Daemon {
             layout,
@@ -170,8 +173,12 @@ pub async fn run_daemon(
         None,
         ready,
         stop,
-    ))
-    .await
+    ));
+    if let Some(links) = links {
+        tokio::select! {result=daemon=>result,()=links.watch()=>Err(ServiceError::Observation("network watcher stopped".into()))}
+    } else {
+        daemon.await
+    }
 }
 
 fn embedded_tun(config: &PolicyConfig) -> Result<TunDeviceConfig, ServiceError> {

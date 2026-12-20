@@ -822,6 +822,15 @@ Ingress 必须为托管监听器自动安装 nftables TPROXY 规则和策略路�
 - **WHEN** 记录在日志中的表或 TC 挂载被外部替换
 - **THEN** 恢复时保留替换对象并报告冲突。
 
+### Requirement: Client feature alignment
+
+客户端必须遵守平台所有权约束，显示实测流量并支持通过校验的本机配置编辑。
+
+#### Scenario: External service
+
+- **WHEN** 桌面端连接独立服务
+- **THEN** 不允许执行节点管理操作
+
 ## Detailed contract
 
 ### Linux 托管投递

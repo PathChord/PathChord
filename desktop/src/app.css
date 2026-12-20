@@ -505,3 +505,30 @@ details > summary {
   border-top: 1px solid var(--edge);
   padding-block: 12px;
 }
+.rates {
+  width: 100%;
+  max-height: 130px;
+  display: block;
+  margin-top: 12px;
+  background: var(--bg);
+  border-radius: 10px;
+}
+.rates polyline {
+  stroke: currentColor;
+  stroke-width: 2;
+  fill: none;
+  stroke-linejoin: round;
+}
+.up {
+  color: var(--accent);
+}
+.down {
+  color: var(--warn);
+}
+.actions input[type="search"] {
+  min-width: 0;
+  max-width: 100%;
+}
+.edit-list [draggable="true"] {
+  cursor: grab;
+}

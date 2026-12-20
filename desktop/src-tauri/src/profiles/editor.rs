@@ -1,6 +1,7 @@
 use super::*;
 use pathchord_policy::ConfigError;
 
+pub(super) const DISABLED: &str = "# pathchord-disabled-rule ";
 const KEEP: &str = "<keep-private>";
 
 // Do not project existing provider tokens, annotations or private transport headers.
@@ -60,13 +61,31 @@ fn restore(original: &[Value], mut rows: Vec<Value>) -> Result<String> {
                 old.pointer(path).ok_or("privateField")?.clone();
         }
     }
+    let mut comments = String::new();
+    for row in &mut rows {
+        if row.get("desktopDisabled").is_some() {
+            if row["desktopDisabled"] != true
+                || !matches!(row["kind"].as_str(), Some("ProxyRule" | "EgressRule"))
+            {
+                return Err("invalid");
+            }
+            row.as_object_mut()
+                .ok_or("invalid")?
+                .remove("desktopDisabled");
+            comments.push_str(DISABLED);
+            comments.push_str(&row.to_string());
+            comments.push('\n');
+            *row = Value::Null;
+        }
+    }
+    rows.retain(|v| !v.is_null());
     rows.extend(
         original
             .iter()
             .filter(|r| r["kind"] == "IngressService")
             .cloned(),
     );
-    documents(&rows)
+    Ok(documents(&rows)? + "\n" + &comments)
 }
 // The WebView represents integers as IEEE-754 doubles. Refuse lossy drafts.
 fn safe_numbers(value: &Value) -> bool {
@@ -109,10 +128,60 @@ impl Host {
         let key = format!("{}-{}", self.prefs.selected, revision(&before));
         Ok((before, key))
     }
+    pub fn import_geo(&self, path: &Path, site: bool, revision: &str) -> Result<Value> {
+        use pathchord_policy::geodata::{GeoIpDatabase, GeoSiteDatabase, MAX_DATABASE_BYTES};
+        use std::io::Write;
+        if self.edit_source()?.1 != revision {
+            return Err("conflict");
+        }
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= MAX_DATABASE_BYTES as u64)
+        {
+            return Err("file");
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|f| {
+                f.take(MAX_DATABASE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|_| "file")?;
+        if site {
+            GeoSiteDatabase::decode(&bytes).map_err(|_| "invalid")?;
+        } else {
+            GeoIpDatabase::decode(&bytes).map_err(|_| "invalid")?;
+        }
+        let file = format!(
+            "../geo-{:032x}.dat",
+            crate::random_id().map_err(|_| "storage")?
+        );
+        let mut dest =
+            fs::File::create_new(self.directory()?.join(&file)).map_err(|_| "storage")?;
+        dest.write_all(&bytes)
+            .and_then(|_| dest.sync_all())
+            .map_err(|_| "storage")?;
+        Ok(json!(file))
+    }
+    fn editor_rows(before: &str) -> Result<Vec<Value>> {
+        let mut rows = objects(before)?;
+        for line in before
+            .lines()
+            .filter_map(|line| line.strip_prefix(DISABLED))
+        {
+            let mut row: Value = serde_json::from_str(line).map_err(|_| "invalid")?;
+            if !matches!(row["kind"].as_str(), Some("ProxyRule" | "EgressRule")) {
+                return Err("invalid");
+            }
+            row["desktopDisabled"] = json!(true);
+            rows.push(row);
+        }
+        Ok(rows)
+    }
     pub fn open_profile(&self) -> Result<Value> {
         let (before, key) = self.edit_source()?;
-        inspect(&before)?;
-        let mut view = render(project(objects(&before)?))?;
+        inspect_at(&before, Some(&self.directory()?))?;
+        let mut view = render(project(Self::editor_rows(&before)?))?;
         view["revision"] = json!(key);
         Ok(view)
     }
@@ -143,8 +212,8 @@ impl Host {
         if expected != key {
             return Err("conflict");
         }
-        let after = restore(&objects(&before)?, rows)?;
-        let summary = inspect(&after)?;
+        let after = restore(&Self::editor_rows(&before)?, rows)?;
+        let summary = inspect_at(&after, Some(&self.directory()?))?;
         self.check_pins(&summary)?;
         Ok((before, after, summary))
     }
@@ -227,6 +296,23 @@ mod tests {
             Err("external")
         );
     }
+    #[test]
+    fn platform_presets_require_managed_edit_and_geo_paths_stay_private() {
+        let tun = include_str!("../../../../examples/ingress-tun.yaml");
+        assert_eq!(inspect(tun), Err("external"));
+        assert!(inspect_at(tun, Some(Path::new("."))).is_ok());
+        let geo = format!(
+            "{DEFAULT}\n---\napiVersion: pathchord.io/v1\nkind: GeoIpDatabase\nmetadata: {{name: addresses}}\nspec: {{path: /tmp/external.dat}}\n"
+        );
+        assert_eq!(inspect_at(&geo, Some(Path::new("."))), Err("external"));
+        #[cfg(target_os = "linux")]
+        {
+            let tproxy = include_str!("../../../../examples/ingress-tproxy.yaml")
+                .replace("0.0.0.0", "127.0.0.1");
+            assert!(inspect_at(&tproxy, Some(Path::new("."))).is_ok());
+            assert_eq!(inspect(&tproxy), Err("external"));
+        }
+    }
     #[tokio::test]
     async fn checks_revision_syntax_and_graph_before_writing() {
         let root =
@@ -248,6 +334,22 @@ mod tests {
                 .await,
             Err("external")
         );
+        // V2Fly GeoIP set "test" with 192.0.2.0/24.
+        let file = root.join("fixture.dat");
+        fs::write(
+            &file,
+            [
+                10, 16, 10, 4, 116, 101, 115, 116, 18, 8, 10, 4, 192, 0, 2, 0, 16, 24,
+            ],
+        )
+        .unwrap();
+        assert_eq!(host.import_geo(&file, false, "stale"), Err("conflict"));
+        let path = host.import_geo(&file, false, key).unwrap();
+        let mut draft = view["rows"].clone();
+        let rows = draft.as_array_mut().unwrap();
+        rows.push(json!({"apiVersion":"pathchord.io/v1","kind":"GeoIpDatabase","metadata":{"name":"ips"},"spec":{"path":path}}));
+        rows.push(json!({"apiVersion":"pathchord.io/v1","kind":"ProxyRule","metadata":{"name":"match"},"spec":{"order":10,"match":{"targetGeoIps":["test"]},"select":"any"}}));
+        assert!(host.check_profile(key, draft).is_ok());
         assert_eq!(read(&dir.join(MANAGED)).unwrap(), DEFAULT);
         host.attached = Some(dir);
         assert_eq!(host.open_profile(), Err("independent"));

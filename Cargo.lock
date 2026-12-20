@@ -2126,6 +2126,7 @@ dependencies = [
  "base64",
  "jni",
  "nix 0.32.0",
+ "noyalib-serde-yaml",
  "pathchord-config",
  "pathchord-ingress",
  "pathchord-ingress-service",

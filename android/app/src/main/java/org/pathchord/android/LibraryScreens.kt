@@ -92,6 +92,7 @@ private fun rememberEntryFocus(): @Composable () -> Modifier {
 @Composable
 internal fun Profiles(model: ClientModel, onImport: () -> Unit, onStart: (ProfileSelection) -> Unit, expanded: Boolean) {
     PairingDialog(model)
+    model.editingProfile?.let { source -> key(source) { ProfileEditor(model, source) } }
     val focusEntry = rememberEntryFocus()
     AdaptiveLists(expanded, "profiles-list", primary = {
         item {
@@ -135,6 +136,9 @@ internal fun Profiles(model: ClientModel, onImport: () -> Unit, onStart: (Profil
                         }
                     }
                     RadioButton(selected = selected, onClick = null)
+                }
+                if (selected) TextButton(onClick = { model.editProfile(profile) }, enabled = !model.busy, modifier = Modifier.testTag("profile-edit")) {
+                    Text(stringResource(R.string.editor_open))
                 }
                 if (profile.id == ProfileStore.DEFAULT_ID) Detail(stringResource(R.string.profile_notice))
             }

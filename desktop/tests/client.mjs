@@ -722,3 +722,182 @@ test("Chinese profile editor supports routing conditions and highlights YAML", a
     true,
   );
 });
+
+test("traffic, preference and link controls respect live ownership", async (t) => {
+  const { btn, page } = await desktop(t);
+  await page.evaluate(() => {
+    Object.assign(window.fake, {
+      owner: "desktop",
+      platform: "linux",
+      generation: 7,
+      interfaces: ["eth0", "wlan0"],
+      payload: { up: 1024, down: 2048 },
+      uptime: 10,
+    });
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "inventory")
+        return {
+          items:
+            a.kind === "nodes"
+              ? [
+                  {
+                    id: "fast",
+                    name: "fast",
+                    generation: 7,
+                    protocol: "http",
+                    "observed.state": "up",
+                    "observed.rtt_ms": 11,
+                    eligible: true,
+                  },
+                  {
+                    id: "dead",
+                    name: "dead",
+                    protocol: "socks5",
+                    "observed.state": "down",
+                    eligible: false,
+                  },
+                ]
+              : [],
+        };
+      if (a.type === "payload")
+        return {
+          items: [
+            {
+              id: 1,
+              listener: "proxy",
+              protocol: "tcp",
+              route: "Proxy/fast",
+              up: 20,
+              down: 80,
+            },
+          ],
+          hits: { "ProxyRule/office": 2 },
+        };
+      if (["prefer", "probe", "setLinks"].includes(a.type)) {
+        window.lastAction = a;
+        return;
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Refresh").click();
+  await page.locator(".rates").waitFor();
+  await page.evaluate(() => {
+    window.fake.payload.up += 1024;
+  });
+  await btn("Traffic").click();
+  await page.getByText("Proxy/fast", { exact: true }).waitFor();
+  await page.getByText("ProxyRule/office").waitFor();
+  assert.match(await page.locator("strong.up").innerText(), /\/s/);
+  await btn("Nodes").click();
+  await page.getByLabel("Sort", { exact: true }).selectOption("latency");
+  assert.equal(await page.locator(".line strong").first().innerText(), "fast");
+  if (process.env.NODES_SCREENSHOT)
+    await page.screenshot({
+      path: process.env.NODES_SCREENSHOT,
+      fullPage: true,
+    });
+  await page.getByRole("searchbox").fill("dead");
+  assert.equal(await btn("Prefer").isDisabled(), true);
+  await page.getByRole("searchbox").fill("fast");
+  await btn("Prefer").click();
+  assert.deepEqual(await page.evaluate(() => window.lastAction), {
+    type: "prefer",
+    id: "fast",
+    generation: 7,
+  });
+  await btn("Probe nodes").click();
+  await page.getByText(/Probe queued/).waitFor();
+  await btn("Settings").click();
+  assert.equal(
+    await page.getByLabel("Network mode", { exact: true }).isDisabled(),
+    true,
+  );
+  await page.evaluate(() => {
+    window.fake.owner = "none";
+  });
+  await btn("Refresh").click();
+  await page
+    .getByLabel("Network mode", { exact: true })
+    .selectOption("aggregate");
+  await page.getByLabel("Primary", { exact: true }).selectOption("eth0");
+  await page.getByLabel("Secondary", { exact: true }).selectOption("wlan0");
+  if (process.env.LINKS_SCREENSHOT)
+    await page.screenshot({
+      path: process.env.LINKS_SCREENSHOT,
+      fullPage: true,
+    });
+  await btn("Save network mode").click();
+  await btn("Confirm").click();
+  assert.deepEqual(await page.evaluate(() => window.lastAction.links), {
+    mode: "aggregate",
+    primary: "eth0",
+    secondary: "wlan0",
+  });
+  await page.evaluate(() => (window.fake.owner = "external"));
+  await btn("Nodes").click();
+  await page.getByRole("searchbox").waitFor();
+  assert.equal(await btn("Prefer").count(), 0);
+  assert.equal(await btn("Probe nodes").count(), 0);
+});
+
+test("visual routing maintains rule order, disabled copies and picked conditions", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    window.fake.preferences.selected = "local";
+    window.fake.platform = "linux";
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "rules") return { yaml: "", revision: "1" };
+      if (a.type === "openProfile")
+        return {
+          revision: "1",
+          rows: [
+            {
+              kind: "Listener",
+              metadata: { name: "local" },
+              spec: { type: "mixed" },
+            },
+            {
+              kind: "ProxyRule",
+              metadata: { name: "test" },
+              spec: { order: 10, catchAll: true, select: "any" },
+            },
+          ],
+        };
+      if (a.type === "pickProcess") return "/usr/bin/client";
+      if (a.type === "pickGeo") return "../geo-test.dat";
+      if (a.type === "parseProfile") {
+        window.edited = a.draft;
+        return { rows: a.draft, yaml: "kind: Listener" };
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Routes").click();
+  await btn("Visual routing editor").click();
+  await btn("Duplicate").click();
+  await btn("Up").click();
+  await btn("Enable").click();
+  await page.getByLabel("Match field").selectOption("processExecutables");
+  await btn("Add condition").click();
+  if (process.env.ROUTES_SCREENSHOT)
+    await page.screenshot({
+      path: process.env.ROUTES_SCREENSHOT,
+      fullPage: true,
+    });
+  await btn("Disable").click();
+  await btn("Import / update GeoIP").click();
+  await btn("Full profile YAML").click();
+  await page.getByLabel("Profile YAML").waitFor();
+  const rows = await page.evaluate(() => window.edited);
+  assert.equal(rows[0].kind, "Listener");
+  assert.equal(rows[1].desktopDisabled, true);
+  assert.equal(rows[1].spec.order, 10);
+  assert.equal(rows[2].spec.order, 20);
+  assert.deepEqual(rows[1].spec.match.processExecutables, ["/usr/bin/client"]);
+  assert.equal(rows[3].kind, "GeoIpDatabase");
+});

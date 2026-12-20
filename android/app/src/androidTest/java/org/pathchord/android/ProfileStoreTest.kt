@@ -37,6 +37,25 @@ class ProfileStoreTest {
         }
     }
 
+    @Test fun editorCopyKeepsOriginalRulesAndRunningSelection() {
+        val original = example.copyOf()
+        val rule = DeviceRule(ports = listOf(443))
+        store.saveRules(builtin.id, listOf(rule))
+        assertTrue(store.activate(builtin, { true }))
+        val view = org.json.JSONObject(NativeBridge.editProfile(original, false))
+        assertTrue(view.getBoolean("valid"))
+        val rows = view.getJSONArray("rows")
+        rows.getJSONObject(2).getJSONObject("spec").put("action", "reject")
+        val review = org.json.JSONObject(NativeBridge.editProfile(rows.toString().toByteArray(), true))
+        assertTrue(review.getBoolean("valid"))
+        val next = store.importProfile("Edited", review.getString("yaml").toByteArray(), builtin.id)
+        assertEquals(listOf(rule), store.routes(next.id))
+        assertEquals(builtin, store.active())
+        assertArrayEquals(original, store.read(builtin.id))
+        assertTrue(store.read(next.id).decodeToString().contains("reject"))
+        assertFalse(File(directory, next.id).readText().contains("reject"))
+    }
+
     @Test fun guidedPairingPreservesIdentityPinsAndActiveSelection() {
         val id = store.pairingId()
         assertTrue(id.matches(Regex("android-[0-9a-f]{32}")))

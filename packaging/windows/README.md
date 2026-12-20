@@ -7,6 +7,11 @@ pwsh -File packaging\windows\build.ps1 -Role ingress -GuiBinary .\desktop\src-ta
 pwsh -File packaging\windows\build.ps1 -Role egress
 ```
 
+Windows Ingress Setup and Portable include the matching Wintun 0.14.1 DLL and
+its redistribution license. Build with Python 3.11 or newer and the locked
+Cargo dependency cache, or place the verified DLL and Wintun-LICENSE.txt
+beside the prebuilt Ingress executable. TUN still requires device permissions.
+
 Each installer contains one role. The Ingress client requires WebView2.
 Build the GUI first with the [desktop prerequisites](../../docs/guides/deployment.md#build-from-source)
 and use a WinSW binary appropriate for the target. `-SkipBuild -DaemonBinary <path>

@@ -160,7 +160,7 @@ internal class ProfileStore(
         }
     }
 
-    fun importProfile(name: String, yaml: ByteArray): ProfileInfo {
+    fun importProfile(name: String, yaml: ByteArray, copyRulesFrom: String? = null): ProfileInfo {
         val label = name.trim()
         require(label.length in 1..128 && label.none {
             it.isISOControl() || it.category == CharCategory.FORMAT
@@ -169,11 +169,24 @@ internal class ProfileStore(
         val profile = ProfileInfo(UUID.randomUUID().toString(), label)
         synchronized(files) {
             val updated = index().put(profile.id, label)
-            write(profile.id, yaml)
+            val created = mutableListOf<String>()
             try {
+                fun stage(key: String, data: ByteArray) {
+                    write(key, data)
+                    created.add(key)
+                }
+                stage(profile.id, yaml)
+                if (copyRulesFrom != null) {
+                    val settings = routeSettings(copyRulesFrom)
+                    for (key in listOf(settings.ip, settings.site).filter { it.isNotEmpty() }) {
+                        val bytes = geoBytes(copyRulesFrom, key)
+                        try { stage("geo-${profile.id}-$key", bytes) } finally { bytes.fill(0) }
+                    }
+                    stage("routes-${profile.id}", settings.copy(revision = UUID.randomUUID().toString()).encode())
+                }
                 write("profiles", updated.toString().toByteArray())
             } catch (e: Exception) {
-                record(profile.id).delete()
+                created.forEach { record(it).delete() }
                 throw e
             }
         }

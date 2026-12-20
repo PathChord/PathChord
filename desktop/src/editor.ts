@@ -1,4 +1,5 @@
 import {
+  platform,
   node,
   group,
   actions,
@@ -18,6 +19,7 @@ type Resource = {
   metadata: Fields;
   spec: Fields;
   apiVersion: string;
+  desktopDisabled?: boolean;
 };
 type View = Pick<Preview, "revision" | "yaml" | "peers"> & {
   rows: Resource[];
@@ -28,7 +30,52 @@ type View = Pick<Preview, "revision" | "yaml" | "peers"> & {
 // Templates seed common resources. Keep the complete resource tree, including
 // optional fields unknown to the templates, when editing individual leaves.
 function templates(): Record<string, [string, Fields]> {
+  const presets: Record<string, [string, Fields]> = {};
+  if (platform() === "linux" || platform() === "windows")
+    presets.Tun = [
+      t("TUN adapter", "TUN 虚拟网卡"),
+      {
+        type: "tun",
+        platform: platform()!,
+        interface: "PathChord",
+        address: "198.18.0.1/30",
+        mtu: 1500,
+        protocols: ["tcp", "udp"],
+      },
+    ];
+  if (platform() === "linux") {
+    presets.Tproxy = [
+      "Linux TPROXY",
+      {
+        type: "tproxy",
+        platform: "linux",
+        bind: "127.0.0.1:15001",
+        mark: 1,
+        routeTable: 100,
+        protocols: ["tcp", "udp"],
+      },
+    ];
+    presets.Redirect = [
+      "Linux REDIRECT",
+      {
+        type: "redirect",
+        platform: "linux",
+        bind: "127.0.0.1:15002",
+        protocols: ["tcp"],
+      },
+    ];
+  }
   return {
+    ...presets,
+    NodeProbePolicy: [
+      t("Node probes", "节点探测"),
+      {
+        target: { host: "", port: 443 },
+        intervalSeconds: 30,
+        timeoutSeconds: 5,
+        maxConcurrency: 8,
+      },
+    ],
     Listener: [
       t("Listeners", "入站监听"),
       {
@@ -101,6 +148,10 @@ function fields(
     sourceNetworks: "来源网段",
     listenerRefs: "监听器名称",
     flowTags: "流量标签",
+    targetGeoSites: "GeoSite 集合",
+    targetGeoIps: "GeoIP 集合",
+    target: "探测目标",
+    maxConcurrency: "最大并发",
     processExecutables: "进程路径",
     authenticationIdentities: "认证身份",
     cache: "缓存",
@@ -187,7 +238,9 @@ function fields(
       wrap.append(node("strong", label), fields(value, kind, redraw, full));
     } else {
       const choices =
-        full === "type" && kind === "Listener"
+        full === "type" &&
+        kind === "Listener" &&
+        !["tun", "tproxy", "redirect"].includes(String(value))
           ? ["mixed", "socks5", "http"]
           : full === "platform" && kind === "Listener"
             ? ["any", "linux", "windows", "freebsd"]
@@ -252,6 +305,8 @@ function fields(
     match.setAttribute("aria-label", t("Match field", "匹配字段"));
     for (const key of [
       "targetHosts",
+      "targetGeoSites",
+      "targetGeoIps",
       "targetPorts",
       "protocols",
       "targetNetworks",
@@ -266,17 +321,22 @@ function fields(
     box.append(
       actions(
         match,
-        button(t("Add condition", "添加条件"), () => {
+        button(t("Add condition", "添加条件"), async () => {
+          const executable =
+            match.value === "processExecutables"
+              ? await run<string>("pickProcess")
+              : undefined;
           const spec = (entries.match ??= {});
           if (typeof spec !== "object" || Array.isArray(spec)) throw "invalid";
           const values = (spec[match.value] ??= []);
           if (!Array.isArray(values)) throw "invalid";
           values.push(
-            match.value === "targetPorts"
-              ? 443
-              : match.value === "protocols"
-                ? "tcp"
-                : "",
+            executable ??
+              (match.value === "targetPorts"
+                ? 443
+                : match.value === "protocols"
+                  ? "tcp"
+                  : ""),
           );
           entries.catchAll = false;
           redraw();
@@ -371,12 +431,29 @@ export async function editProfile(
   running: boolean,
   close: () => void,
   saved: () => Promise<void>,
+  routesOnly = false,
 ) {
   const original = await run<View>("openProfile");
   const revision = original.revision;
+  const hits = running
+    ? (
+        await run<{ hits: Record<string, number> }>("payload").catch(
+          () => undefined,
+        )
+      )?.hits
+    : undefined;
   let rows = structuredClone(original.rows),
     advanced = false,
     index = 0;
+  const isRoute = (r: Resource) =>
+    [
+      "EgressRule",
+      "ProxyRule",
+      "FallbackPolicy",
+      "GeoSiteDatabase",
+      "GeoIpDatabase",
+    ].includes(r.kind);
+  if (routesOnly) index = rows.findIndex(isRoute);
   const input = node("textarea"),
     content = group("edit-content"),
     notice = node("p");
@@ -404,6 +481,7 @@ export async function editProfile(
     notice,
     actions(button(t("Back", "返回"), close), check, save),
   );
+  if (routesOnly) yaml.textContent = t("Full profile YAML", "完整配置 YAML");
   panel.className = "profile-editor";
   panel.oninput = () => (notice.textContent = "");
   function draw() {
@@ -418,23 +496,63 @@ export async function editProfile(
       return;
     }
     const kinds = templates();
+    if (routesOnly)
+      for (const k of Object.keys(kinds))
+        if (!["EgressRule", "ProxyRule", "FallbackPolicy"].includes(k))
+          delete kinds[k];
     const list = group("edit-list");
     const add = node("select");
     add.setAttribute("aria-label", t("Resource type", "资源类型"));
     for (const [kind, [label]] of Object.entries(kinds))
       add.add(new Option(label, kind));
     index = Math.max(0, Math.min(rows.length - 1, index));
+    const rule = (r: Resource) => ["EgressRule", "ProxyRule"].includes(r.kind);
+    function move(i: number, j: number) {
+      const from = rows[i],
+        to = rows[j];
+      if (!from || !to || !rule(from) || !rule(to) || from.kind !== to.kind)
+        return;
+      const ordered = rows
+        .filter((r) => r.kind === from.kind)
+        .sort((a, b) => Number(a.spec.order) - Number(b.spec.order));
+      const dest = ordered.indexOf(to);
+      ordered.splice(ordered.indexOf(from), 1);
+      ordered.splice(dest, 0, from);
+      ordered.forEach((r, k) => (r.spec.order = (k + 1) * 10));
+      rows = rows.map((r) => (r.kind === from.kind ? ordered.shift()! : r));
+      index = rows.indexOf(from);
+      draw();
+    }
+    if (routesOnly && (!rows[index] || !isRoute(rows[index])))
+      index = rows.findIndex(isRoute);
     rows.forEach((row, i) => {
+      if (routesOnly && !isRoute(row)) return;
       const b = button(
         (Object.hasOwn(kinds, row.kind) ? kinds[row.kind][0] : row.kind) +
           " · " +
-          row.metadata.name,
+          row.metadata.name +
+          (rule(row)
+            ? " · " +
+              row.spec.order +
+              (row.desktopDisabled ? t(" (off)", "（停用）") : "")
+            : ""),
         () => {
           index = i;
           draw();
         },
       );
       b.setAttribute("aria-pressed", String(i === index));
+      if (rule(row)) {
+        b.draggable = true;
+        b.ondragstart = (e) =>
+          e.dataTransfer?.setData("application/x-pathchord-rule", String(i));
+        b.ondragover = (e) => e.preventDefault();
+        b.ondrop = (e) => {
+          e.preventDefault();
+          const from = e.dataTransfer?.getData("application/x-pathchord-rule");
+          if (from) move(Number(from), i);
+        };
+      }
       list.append(b);
     });
     list.append(
@@ -458,7 +576,9 @@ export async function editProfile(
             spec.order = Number(spec.order) + 10;
         index =
           rows.push({
-            kind,
+            kind: ["Tun", "Tproxy", "Redirect"].includes(kind)
+              ? "Listener"
+              : kind,
             apiVersion: "pathchord.io/v1",
             metadata: { name: id },
             spec,
@@ -466,11 +586,120 @@ export async function editProfile(
         draw();
       }),
     );
+    for (const site of [true, false]) {
+      const kind = site ? "GeoSiteDatabase" : "GeoIpDatabase";
+      list.append(
+        button(
+          t("Import / update ", "导入或更新 ") + (site ? "GeoSite" : "GeoIP"),
+          async () => {
+            const path = await run<string>("pickGeo", { site, revision });
+            index = rows.findIndex((r) => r.kind === kind);
+            if (index < 0)
+              index =
+                rows.push({
+                  kind,
+                  apiVersion: "pathchord.io/v1",
+                  metadata: { name: site ? "sites" : "addresses" },
+                  spec: { path },
+                }) - 1;
+            else rows[index].spec.path = path;
+            draw();
+          },
+        ),
+      );
+    }
     const row = rows[index];
     const detail = group("edit-detail");
     if (row) {
+      detail.append(node("h3", row.kind));
+      if (rule(row)) {
+        const ordered = rows
+          .filter((r) => r.kind === row.kind)
+          .sort((a, b) => Number(a.spec.order) - Number(b.spec.order));
+        const pos = ordered.indexOf(row);
+        const up = button(t("Up", "上移"), () =>
+            move(index, rows.indexOf(ordered[pos - 1])),
+          ),
+          down = button(t("Down", "下移"), () =>
+            move(index, rows.indexOf(ordered[pos + 1])),
+          );
+        up.disabled = pos <= 0;
+        down.disabled = pos === ordered.length - 1;
+        const copy = button(t("Duplicate", "复制规则"), () => {
+          const clone = structuredClone(row);
+          let n = 1;
+          do {
+            clone.metadata.name = "copy-" + n++;
+          } while (rows.some((r) => r.metadata.name === clone.metadata.name));
+          clone.spec.order =
+            Math.max(...ordered.map((r) => Number(r.spec.order))) + 10;
+          clone.desktopDisabled = true;
+          index = rows.push(clone) - 1;
+          draw();
+        });
+        detail.append(
+          actions(
+            up,
+            down,
+            copy,
+            button(
+              row.desktopDisabled ? t("Enable", "启用") : t("Disable", "停用"),
+              () => {
+                if (row.desktopDisabled) delete row.desktopDisabled;
+                else row.desktopDisabled = true;
+                draw();
+              },
+            ),
+          ),
+        );
+        if (hits) {
+          const ns = String(row.metadata.namespace ?? "default");
+          const key =
+            ns === "default"
+              ? String(row.metadata.name)
+              : "@" +
+                new TextEncoder().encode(ns).length +
+                ":" +
+                ns +
+                "/" +
+                row.metadata.name;
+          detail.append(
+            node(
+              "small",
+              t("Matches since start", "启动后命中") +
+                " · " +
+                (hits[row.kind + "/" + key] ?? 0),
+            ),
+          );
+        }
+      }
+      if (
+        row.kind === "Listener" &&
+        ["tun", "tproxy", "redirect"].includes(String(row.spec.type))
+      )
+        detail.append(
+          node(
+            "p",
+            t(
+              "Requires network privileges and OS routing. Windows TUN requires Wintun. Creating an adapter alone does not reroute applications.",
+              "需要网络权限和系统路由。Windows TUN 还需要 Wintun。仅创建网卡不会接管应用流量。",
+            ),
+          ),
+        );
+      if (row.kind === "Listener")
+        detail.append(
+          button(
+            t("Collect executable for routing", "为分流采集进程路径"),
+            () => {
+              row.spec.processMetadata = {
+                ...(row.spec.processMetadata as Fields),
+                executable: true,
+              };
+              draw();
+            },
+          ),
+        );
       detail.append(
-        node("h3", row.kind),
         fields(row.metadata, row.kind, draw, "metadata"),
         fields(row.spec, row.kind, draw),
         button(t("Remove resource", "删除资源"), () => {

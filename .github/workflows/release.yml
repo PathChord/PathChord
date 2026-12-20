@@ -182,6 +182,9 @@ jobs:
             cp ../LICENSE "$package/"
             if [[ "$RUNNER_OS" == Windows ]]; then
               cp "$binaries/pathchord-${role}d.exe" "$binaries/pathchordctl.exe" "$package/"
+              if [[ "$role" == ingress ]]; then
+                python ../scripts/stage-wintun.py "$TARGET" "$package"
+              fi
               python -m zipfile -c "$package.zip" "$package"
             else
               cp "$binaries/pathchord-${role}d" "$binaries/pathchordctl" "$package/"

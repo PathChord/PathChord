@@ -87,6 +87,10 @@ Section "PathChord ${APP_ROLE}" SecRuntime
   File /oname=${DAEMON_NAME}.exe "${DAEMON_BINARY_PATH}"
   File /oname=pathchordctl.exe "${CTL_BINARY_PATH}"
   File "..\..\LICENSE"
+!ifdef WINTUN_DIR
+  File "${WINTUN_DIR}\wintun.dll"
+  File "${WINTUN_DIR}\Wintun-LICENSE.txt"
+!endif
   File "..\common\pathchord.1"
   File "..\common\pathchord.zh-CN.1"
   SetOutPath "$APPDATA\PathChord\config\${APP_ROLE}"
@@ -134,6 +138,10 @@ Section "Uninstall"
   Delete "$INSTDIR\pathchord.1"
   Delete "$INSTDIR\pathchord.zh-CN.1"
   Delete "$INSTDIR\LICENSE"
+!ifdef WINTUN_DIR
+  Delete "$INSTDIR\wintun.dll"
+  Delete "$INSTDIR\Wintun-LICENSE.txt"
+!endif
   Delete "$INSTDIR\${DAEMON_NAME}-service.exe"
   Delete "$INSTDIR\${DAEMON_NAME}-service.xml"
   Delete "$INSTDIR\uninstall.exe"

@@ -229,6 +229,31 @@ after addressing the cause to query current status.
   If recovery is incomplete, check the profile, port conflicts and service status.
   While stopped, **Save profile** takes effect on next start. Independent services
   remain read-only.
+- **Overview** and **Traffic** show payload totals and the last 30 seconds of
+  rates. **Traffic** lists active routes and routing decisions, including
+  decisions followed by failed connections.
+- Under **Nodes**, filter by health, search by name, protocol or source and
+  sort by latency. **Prefer** affects future eligible ordinary proxy flows in
+  this process. To probe, add **Node probes** in the profile editor, supply
+  a trusted target, save and choose **Probe nodes**.
+- In **Routes → Visual routing editor**, drag rules of the same kind or move
+  them up and down. Copies start disabled. Disabled rules use reserved comments
+  in the managed file and can be lost through external reformatting. Import
+  or replace GeoIP and GeoSite files and select the sets in match conditions.
+  For process routing, enable **Collect executable for routing** on the listener
+  before choosing an executable. Matching uses the Windows image filename or
+  Linux absolute path. Unknown owners do not match.
+- Stop the local service before choosing primary and secondary interfaces under
+  **Settings → Egress network selection**. Cold standby switches on loss of the
+  primary address, hot standby maintains a reserve Path and aggregation requires
+  multiple usable Paths. Both links may incur charges. Source binding depends on
+  host routing and name resolution uses system DNS. Choose **System** to reset.
+- Add a TUN or Linux transparent listener in the visual editor. Native Linux
+  packages request systemd network privileges for the current user's transient
+  Ingress process. Windows Setup and Portable include matching Wintun binaries.
+  The account still needs device permissions. Administrators must separately
+  provision host routes, interception and protected endpoint bypasses.
+  Creating an adapter alone does not redirect all application traffic.
 - **Routes** edits rules for local profiles only. Copy drafts before reloading
   after a conflict. Check reload status after saving. **Quit** asks to stop
   an owned service. Closing hides the window when a tray is available.
@@ -276,6 +301,13 @@ Egress tunnel. Stop from the notification. Uninstalling
 `org.pathchord.android.debug` removes local debug state.
 
 ### Use the Android client
+
+Select a profile and tap **Edit profile**. Switch between **Fields** and
+**YAML** or add a subscription. YAML may display private URLs and formatting
+removes comments. Keep the fixed TUN settings, choose **Validate and review**,
+verify the Egress fingerprints and **Save a copy**. The copy keeps local rules
+and geographic data. The original and running VPN remain unchanged.
+Apply the copy separately or switch back to the original.
 
 The interface follows the system theme and supports English and Simplified
 Chinese. Navigation moves from the bottom to the side on wide screens.

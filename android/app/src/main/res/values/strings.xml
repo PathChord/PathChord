@@ -52,4 +52,18 @@
     <string name="no_probe">Add NodeProbePolicy to this profile to check latency.</string>
     <string name="command_ok">Request accepted</string>
     <string name="command_failed">Request failed. Check the current node list and try again.</string>
+    <string name="editor_open">Edit profile</string>
+    <string name="editor_save">Save a copy</string>
+    <string name="editor_form">Fields</string>
+    <string name="editor_format">Format</string>
+    <string name="editor_review">Validate and review</string>
+    <string name="editor_name">Copy name</string>
+    <string name="editor_hint">YAML can include private URLs. Saving normalizes YAML and removes comments. Verify peer addresses and fingerprints independently. Switch VPN separately after saving.</string>
+    <string name="editor_bad">Check YAML, references and the fixed Android TUN settings.</string>
+    <string name="editor_add">Add subscription</string>
+    <string name="editor_back">Back to editing</string>
+    <string name="editor_verify">I verified the configuration and peer fingerprints.</string>
+    <string name="editor_discard">Discard draft?</string>
+    <string name="editor_changes">Changed resources</string>
+    <string name="editor_none">No changes</string>
 </resources>

@@ -162,10 +162,26 @@ impl LocalControlDispatcher {
                 None,
             );
         }
+        if source != ManagementSource::Local
+            && matches!(
+                request.operation.as_str(),
+                "nodes.prefer" | "nodes.probe" | "payload.get"
+            )
+        {
+            return self.failure(
+                request.request_id,
+                self.observed_generation(),
+                ErrorCode::CapabilityDenied,
+                "local endpoint required",
+                None,
+            );
+        }
         let audit_request = request.clone();
         let mutation = matches!(
             audit_request.operation.as_str(),
-            "nodes.patch_labels"
+            "nodes.prefer"
+                | "nodes.probe"
+                | "nodes.patch_labels"
                 | "nodes.patch_tags"
                 | "subscriptions.create"
                 | "subscriptions.delete"
@@ -267,6 +283,22 @@ impl LocalControlDispatcher {
         }
 
         match request.operation.as_str() {
+            "payload.get" => {
+                if let Err(e) = self.require_capability(&request, "metrics:read") {
+                    return *e;
+                }
+                match &self.subscription_data_plane {
+                    Some(plane) => self.success(request.request_id, plane.payload.snapshot(true)),
+                    None => self.failure(
+                        request.request_id,
+                        observed,
+                        ErrorCode::UnsupportedOperation,
+                        "no active data plane",
+                        None,
+                    ),
+                }
+            }
+            "nodes.prefer" | "nodes.probe" => self.node_action(request),
             "status.get" => self.dispatch_status(request),
             "nodes.list" => self.dispatch_nodes_list(request),
             "nodes.get" => self.dispatch_node_get(request),
@@ -316,6 +348,67 @@ impl LocalControlDispatcher {
                 "observation_generation": generation,
             }),
         )
+    }
+
+    fn node_action(&self, request: RequestEnvelope) -> ResponseEnvelope {
+        let fail = |code, message| {
+            self.failure(
+                request.request_id.clone(),
+                self.observed_generation(),
+                code,
+                message,
+                None,
+            )
+        };
+        if let Err(e) = self.require_capability(&request, "nodes:write") {
+            return *e;
+        }
+        if !eligible_for_idempotency(&request) {
+            return fail(ErrorCode::ValidationFailed, "invalid request identity");
+        }
+        let snapshot = self.service.snapshot();
+        if !request
+            .expected_generation
+            .as_ref()
+            .is_some_and(|g| g.scope == "configuration" && g.value == snapshot.generation)
+        {
+            return fail(ErrorCode::GenerationConflict, "configuration changed");
+        }
+        let Some(plane) = &self.subscription_data_plane else {
+            return fail(ErrorCode::UnsupportedOperation, "no active data plane");
+        };
+        if request.operation == "nodes.probe" {
+            if request.body != json!({}) || !plane.request_probe() {
+                return fail(
+                    ErrorCode::ValidationFailed,
+                    "configured probe policy required",
+                );
+            }
+        } else {
+            if !request
+                .body
+                .as_object()
+                .is_some_and(|b| b.len() == 1 && b.contains_key("node_id"))
+            {
+                return fail(ErrorCode::ValidationFailed, "node_id required");
+            }
+            let preferred = match &request.body["node_id"] {
+                Value::Null => None,
+                Value::String(id)
+                    if crate::NodeId::new(id.clone())
+                        .is_ok_and(|key| snapshot.nodes.contains_key(&key)) =>
+                {
+                    let candidate = pathchord_policy::TransitProxyId::new(id);
+                    if !plane.eligible(&candidate) {
+                        return fail(ErrorCode::ValidationFailed, "node unavailable");
+                    }
+                    Some(candidate)
+                }
+                _ => return fail(ErrorCode::ValidationFailed, "invalid node"),
+            };
+            plane.set_preferred_proxy(preferred);
+        }
+        self.success(request.request_id, json!({"accepted":true}))
     }
 
     fn dispatch_status(&self, request: RequestEnvelope) -> ResponseEnvelope {
@@ -390,6 +483,8 @@ impl LocalControlDispatcher {
                     "state": if snapshot.resource_limits.is_empty() {"running"} else {"degraded"},
                     "resource_limits": snapshot.resource_limits,
                 },
+                "payload":self.subscription_data_plane.as_ref().filter(|_| request.actor.capabilities.iter().any(|c|c=="metrics:read")).map(|p|p.payload.snapshot(false)),
+                "link_mode":pathchord_transit::outbound::network_plan().map(|plan|if plan.primary.is_none(){"offline"}else if plan.primary==plan.cellular{"secondary"}else if plan.cellular.is_none(){"primary"}else if plan.mode==pathchord_transit::outbound::NetworkMode::Aggregate{"aggregate"}else{"hot"}),
                 "path_diagnostics": path_diagnostics,
                 "data_path_summary": data_path_summary,
                 "configuration_generation": self.service.snapshot().generation,
@@ -505,13 +600,19 @@ impl LocalControlDispatcher {
             .nodes
             .iter()
             .map(|(id, state)| {
-                node_value(
+                let mut value = node_value(
                     id,
                     state,
                     observations.nodes.get(id),
                     observations.node_metadata.get(id),
                     snapshot.generation,
-                )
+                );
+                if let Some(plane) = &self.subscription_data_plane {
+                    let key = pathchord_policy::TransitProxyId::new(id.as_str());
+                    value["eligible"] = json!(plane.eligible(&key));
+                    value["preferred"] = json!(plane.preferred().as_ref() == Some(&key));
+                }
+                value
             })
             .collect();
         let (items, next_page_token) = query.page(items);
@@ -2820,7 +2921,7 @@ fn management_request_fingerprint(request: &RequestEnvelope) -> String {
 
 fn eligible_for_idempotency(request: &RequestEnvelope) -> bool {
     let capability = match request.operation.as_str() {
-        "nodes.patch_labels" | "nodes.patch_tags" => "nodes:write",
+        "nodes.prefer" | "nodes.probe" | "nodes.patch_labels" | "nodes.patch_tags" => "nodes:write",
         "subscriptions.create"
         | "subscriptions.delete"
         | "subscriptions.enable"
@@ -4455,6 +4556,34 @@ mod tests {
         assert!(replay.ok);
         assert_eq!(replay.result.unwrap()["resource"]["enabled"], true);
         assert!(!dispatcher.service().system_proxy_status().enabled);
+    }
+
+    #[test]
+    fn local_actions_enforce_capability_source_and_generation() {
+        let mut dispatcher = LocalControlDispatcher::new(SystemProxyPlatform::current());
+        for op in ["nodes.prefer", "nodes.probe"] {
+            let denied = dispatcher.dispatch(request(op, &["nodes:read"], json!({})));
+            assert_eq!(denied.error.unwrap().code, ErrorCode::CapabilityDenied);
+            let mut stale = request(op, &["nodes:write"], json!({}));
+            stale.expected_generation = Some(GenerationExpectation {
+                scope: "configuration".into(),
+                value: u64::MAX,
+            });
+            let web = dispatcher.dispatch_with_source(stale.clone(), ManagementSource::Web);
+            assert_eq!(web.error.unwrap().code, ErrorCode::CapabilityDenied);
+            assert_eq!(
+                dispatcher.dispatch(stale).error.unwrap().code,
+                ErrorCode::GenerationConflict
+            );
+        }
+        assert_eq!(
+            dispatcher
+                .dispatch(request("payload.get", &["status:read"], json!({})))
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::CapabilityDenied
+        );
     }
 
     #[test]
