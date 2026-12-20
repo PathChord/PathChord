@@ -1,0 +1,256 @@
+use super::*;
+use pathchord_policy::ConfigError;
+
+const KEEP: &str = "<keep-private>";
+
+// Do not project existing provider tokens, annotations or private transport headers.
+fn protected(row: &Value) -> &'static [&'static str] {
+    match row["kind"].as_str() {
+        Some("Subscription") => &["/metadata/annotations", "/spec/source/url"],
+        Some("TransitProxy")
+            if row["spec"]["options"] == KEEP
+                || row.pointer("/spec/options/headers").is_some()
+                || row.pointer("/spec/options/transport").is_some() =>
+        {
+            &["/metadata/annotations", "/spec/options"]
+        }
+        _ => &["/metadata/annotations"],
+    }
+}
+fn project(mut rows: Vec<Value>) -> Vec<Value> {
+    rows.retain(|r| r["kind"] != "IngressService");
+    for row in &mut rows {
+        for path in protected(row) {
+            if let Some(value) = row.pointer_mut(path) {
+                *value = json!(KEEP);
+            }
+        }
+    }
+    rows
+}
+fn restore(original: &[Value], mut rows: Vec<Value>) -> Result<String> {
+    for row in &mut rows {
+        if matches!(
+            row["kind"].as_str(),
+            Some("IngressService" | "List" | "EgressService")
+        ) {
+            return Err("external");
+        }
+        for path in protected(row) {
+            if row.pointer(path).and_then(Value::as_str) != Some(KEEP) {
+                continue;
+            }
+            let old = original
+                .iter()
+                .find(|r| {
+                    r["kind"] == row["kind"]
+                        && r["metadata"]["name"] == row["metadata"]["name"]
+                        && r["metadata"]["namespace"] == row["metadata"]["namespace"]
+                })
+                .ok_or("privateField")?;
+            // Never forward saved transport credentials to a different destination.
+            if *path == "/spec/options"
+                && ["host", "port", "protocol", "source"]
+                    .iter()
+                    .any(|key| old["spec"][key] != row["spec"][key])
+            {
+                return Err("privateField");
+            }
+            *row.pointer_mut(path).ok_or("invalid")? =
+                old.pointer(path).ok_or("privateField")?.clone();
+        }
+    }
+    rows.extend(
+        original
+            .iter()
+            .filter(|r| r["kind"] == "IngressService")
+            .cloned(),
+    );
+    documents(&rows)
+}
+// The WebView represents integers as IEEE-754 doubles. Refuse lossy drafts.
+fn safe_numbers(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().all(safe_numbers),
+        Value::Object(map) => map.values().all(safe_numbers),
+        Value::Number(n) => n
+            .as_f64()
+            .is_some_and(|v| v.abs() <= 9_007_199_254_740_991.0),
+        _ => true,
+    }
+}
+fn render(rows: Vec<Value>) -> Result<Value> {
+    if !rows.iter().all(safe_numbers) {
+        return Err("invalid");
+    }
+    let yaml = documents(&rows)?;
+    if yaml.len() > MAX_CONFIGURATION_BYTES as usize || objects(&yaml)? != rows {
+        return Err("invalid");
+    }
+    Ok(json!({"rows":rows,"yaml":yaml}))
+}
+async fn replace(dir: &Path, before: &str, after: &str) -> Result<()> {
+    SourceTransaction::begin(dir.to_owned())
+        .await
+        .map_err(|_| "storage")?
+        .commit(&[ResourceChange {
+            path: MANAGED.into(),
+            before: Some(before.into()),
+            after: after.into(),
+        }])
+        .map_err(|_| "conflict")
+}
+impl Host {
+    fn edit_source(&self) -> Result<(String, String)> {
+        if self.attached.is_some() {
+            return Err("independent");
+        }
+        let before = read(&self.directory()?.join(MANAGED))?;
+        let key = format!("{}-{}", self.prefs.selected, revision(&before));
+        Ok((before, key))
+    }
+    pub fn open_profile(&self) -> Result<Value> {
+        let (before, key) = self.edit_source()?;
+        inspect(&before)?;
+        let mut view = render(project(objects(&before)?))?;
+        view["revision"] = json!(key);
+        Ok(view)
+    }
+    pub fn parse_profile(&self, draft: Value) -> Result<Value> {
+        if self.attached.is_some() {
+            return Err("independent");
+        }
+        match draft {
+            Value::Array(rows) => render(rows),
+            Value::String(text) if text.len() <= MAX_CONFIGURATION_BYTES as usize => {
+                match resource_objects(&text) {
+                    Ok(rows) => render(
+                        rows.into_iter()
+                            .map(|v| serde_json::to_value(v).map_err(|_| "invalid"))
+                            .collect::<Result<_>>()?,
+                    ),
+                    Err(ConfigError::Yaml(e)) => Ok(
+                        json!({"error":"invalid","location":e.location().map(|l|[l.line(),l.column()])}),
+                    ),
+                    Err(_) => Err("invalid"),
+                }
+            }
+            _ => Err("invalid"),
+        }
+    }
+    fn candidate(&self, expected: &str, rows: Vec<Value>) -> Result<(String, String, Value)> {
+        let (before, key) = self.edit_source()?;
+        if expected != key {
+            return Err("conflict");
+        }
+        let after = restore(&objects(&before)?, rows)?;
+        let summary = inspect(&after)?;
+        self.check_pins(&summary)?;
+        Ok((before, after, summary))
+    }
+    pub fn check_profile(&self, expected: &str, draft: Value) -> Result<Value> {
+        let mut view = self.parse_profile(draft)?;
+        if view["error"].is_string() {
+            return Ok(view);
+        }
+        let (_, _, summary) =
+            self.candidate(expected, objects(view["yaml"].as_str().ok_or("invalid")?)?)?;
+        view["peers"] = summary["peers"].clone();
+        Ok(view)
+    }
+    pub async fn apply_profile(
+        &mut self,
+        expected: &str,
+        yaml: String,
+        running: bool,
+    ) -> Result<()> {
+        if running != self.owned.is_some() {
+            return Err("conflict");
+        }
+        if yaml.len() > MAX_CONFIGURATION_BYTES as usize {
+            return Err("invalid");
+        }
+        let (before, after, _) = self.candidate(expected, objects(&yaml)?)?;
+        let dir = self.directory()?;
+        if running {
+            self.stop().await?;
+        }
+        if let Err(e) = replace(&dir, &before, &after).await {
+            if running && self.start().await.is_err() {
+                return Err("recovery");
+            }
+            return Err(e);
+        }
+        let applied = if running {
+            self.start().await
+        } else {
+            validate(&dir)
+        };
+        if applied.is_err() {
+            if self.owned.is_some() {
+                let _ = self.stop().await;
+            }
+            replace(&dir, &after, &before)
+                .await
+                .map_err(|_| "recovery")?;
+            if running {
+                self.start().await.map_err(|_| "recovery")?;
+            }
+            return Err("restored");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn projections_preserve_private_material_and_service() {
+        let mut rows = objects(include_str!(
+            "../../../../examples/ingress-subscriptions.yaml"
+        ))
+        .unwrap();
+        rows.push(json!({"kind":"IngressService","spec":{"identity":"private.key"}}));
+        rows.push(json!({"kind":"TransitProxy","metadata":{"name":"node","annotations":{"token":"sensitive"}},"spec":{"host":"first","options":{"headers":{"Authorization":"sensitive"}}}}));
+        let mut draft = project(rows.clone());
+        let view = render(draft.clone()).unwrap().to_string();
+        for private in ["provider.example", "sensitive", "private.key"] {
+            assert!(!view.contains(private));
+        }
+        let saved = objects(&restore(&rows, draft.clone()).unwrap()).unwrap();
+        assert!(rows.iter().all(|r| saved.contains(r)));
+        draft.last_mut().unwrap()["spec"]["host"] = json!("other");
+        assert_eq!(restore(&rows, draft), Err("privateField"));
+        assert_eq!(
+            restore(&rows, vec![json!({"kind":"IngressService"})]),
+            Err("external")
+        );
+    }
+    #[tokio::test]
+    async fn checks_revision_syntax_and_graph_before_writing() {
+        let root =
+            std::env::temp_dir().join(format!("pc-edit-{:032x}", crate::random_id().unwrap()));
+        let mut host = Host::open(root.clone()).unwrap();
+        host.prefs.selected = "1".repeat(32);
+        let dir = host.directory().unwrap();
+        private_dir(&dir).unwrap();
+        fs::write(dir.join(MANAGED), DEFAULT).unwrap();
+        let view = host.open_profile().unwrap();
+        let key = view["revision"].as_str().unwrap();
+        assert!(host.parse_profile(json!("kind: [\n")).unwrap()["location"].is_array());
+        assert_eq!(
+            host.check_profile("old", view["rows"].clone()),
+            Err("conflict")
+        );
+        assert_eq!(
+            host.apply_profile(key, DEFAULT.replace("127.0.0.1", "0.0.0.0"), false)
+                .await,
+            Err("external")
+        );
+        assert_eq!(read(&dir.join(MANAGED)).unwrap(), DEFAULT);
+        host.attached = Some(dir);
+        assert_eq!(host.open_profile(), Err("independent"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

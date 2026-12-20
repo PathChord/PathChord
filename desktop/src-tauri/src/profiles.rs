@@ -1,5 +1,5 @@
-//! Private, single-source profiles. The renderer can only receive rule documents,
-//! public identity material and a bounded summary of a pending import.
+//! Private, single-source profiles with a redacted editor projection.
+mod editor;
 use crate::{Host, Result, service::sidecar};
 use pathchord_config::{MAX_CONFIGURATION_BYTES, ResourceChange, SourceTransaction};
 use pathchord_policy::{

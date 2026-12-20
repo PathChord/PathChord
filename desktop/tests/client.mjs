@@ -8,7 +8,7 @@ const { chromium } = createRequire(import.meta.url)("playwright");
 async function desktop(t, camera = "absent", clock = false) {
   const server = createServer((req, res) => {
     const path = req.url === "/" ? "index.html" : req.url.slice(1);
-    if (!["index.html", "app.css", "logo.svg", "app.js"].includes(path)) {
+    if (!["index.html", "app.css", "logo.svg", "app.js", "editor.js"].includes(path)) {
       res.writeHead(404).end();
       return;
     }
@@ -538,4 +538,187 @@ test("request JSON can be copied without opening QR options", async (t) => {
   assert.equal(await page.evaluate(() => JSON.parse(window.copied).ingressId), "desktop-demo");
   assert.equal(await page.evaluate(() => window.calls.includes("identity")), false);
   assert.equal(await btn("Show request QR").count(), 0);
+});
+
+test("profile forms and YAML share one draft and require reviewed save", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    window.fake.profiles = [{ id: "local", name: "Direct" }];
+    window.fake.preferences.selected = "local";
+    window.fake.owner = "desktop";
+    const original = window.__TAURI__.core.invoke;
+    const rows = [
+      {
+        apiVersion: "pathchord.io/v1",
+        kind: "Listener",
+        metadata: { name: "local-mixed" },
+        spec: {
+          type: "mixed",
+          bind: "127.0.0.1:7890",
+          protocols: ["tcp", "udp"],
+          authentication: "disabled",
+        },
+      },
+      {
+        apiVersion: "pathchord.io/v1",
+        kind: "DNSPolicy",
+        metadata: { name: "dns" },
+        spec: { local: { servers: ["9.9.9.9:53"] } },
+      },
+    ];
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile")
+        return { revision: "key", rows: structuredClone(rows) };
+      if (["parseProfile", "checkProfile"].includes(a.type)) {
+        if (a.draft === "bad") return { error: "invalid", location: [1, 2] };
+        const next =
+          typeof a.draft === "string" ? JSON.parse(a.draft) : a.draft;
+        return {
+          rows: next,
+          yaml: JSON.stringify(next, null, 2),
+          peers: window.review.peers,
+        };
+      }
+      if (a.type === "applyProfile") {
+        if (!window.retry) {
+          window.retry = true;
+          throw "restored";
+        }
+        window.applied = a;
+        return;
+      }
+      return original(cmd, args);
+    };
+  });
+  await btn("Profiles").click();
+  await btn("Edit profile").click();
+  await page.getByLabel("bind", { exact: true }).fill("127.0.0.1:8877");
+  await page.getByLabel("Resource type").selectOption("Subscription");
+  await btn("Add resource").click();
+  await page
+    .getByLabel("url", { exact: true })
+    .fill("https://provider.example/private");
+  await btn("Advanced YAML").click();
+  const editor = page.getByLabel("Profile YAML");
+  const draft = await editor.inputValue();
+  assert.match(draft, /8877/);
+  await editor.fill("bad");
+  await btn("Visual editor").click();
+  await page.getByText(/YAML · 1:2/).waitFor();
+  assert.equal(await editor.inputValue(), "bad");
+  await editor.fill(draft.replace("8877", "9090"));
+  await btn("Format").click();
+  await btn("Visual editor").click();
+  await btn("Listeners · local-mixed").click();
+  assert.equal(
+    await page.getByLabel("bind", { exact: true }).inputValue(),
+    "127.0.0.1:9090",
+  );
+  await btn("Validate").click();
+  await page.getByText("Profile validated.").waitFor();
+  for (const retry of [false, true]) {
+    await btn("Review changes").click();
+    await page.getByRole("dialog").waitFor();
+    assert.doesNotMatch(
+      await page.getByRole("dialog").innerText(),
+      /provider.example/,
+    );
+    assert.equal(await btn("Save and restart").isDisabled(), true);
+    await page.getByRole("dialog").getByRole("checkbox").check();
+    await btn("Save and restart").click();
+    if (!retry)
+      await page.getByText(/Previous configuration restored/).waitFor();
+  }
+  await btn("Edit profile").waitFor();
+  const saved = await page.evaluate(() => window.applied);
+  assert.equal(saved.revision, "key");
+  assert.equal(saved.running, true);
+  assert.deepEqual(JSON.parse(saved.yaml)[1].spec.local.servers, [
+    "9.9.9.9:53",
+  ]);
+  await page.evaluate(() => {
+    window.fake.owner = "external";
+    window.fake.preferences.language = "zh";
+  });
+  await btn("Refresh").click();
+  await btn("配置").waitFor();
+  assert.equal(await btn("编辑配置").count(), 0);
+});
+
+test("Chinese profile editor supports routing conditions and highlights YAML", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(
+    (yaml) => {
+      window.fake.preferences.language = "zh";
+      window.fake.profiles = [{ id: "local", name: "Direct" }];
+      window.fake.preferences.selected = "local";
+      const invoke = window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke = async (cmd, args) => {
+        const a = args.action;
+        if (a.type === "openProfile")
+          return {
+            revision: "one",
+            rows: [
+              {
+                kind: "Listener",
+                metadata: { name: "local-mixed" },
+                spec: {
+                  authentication: "disabled",
+                  bind: "127.0.0.1:7890",
+                  platform: "any",
+                  protocols: ["tcp", "udp"],
+                  type: "mixed",
+                },
+              },
+              {
+                kind: "DNSPolicy",
+                metadata: { name: "dns" },
+                spec: { defaultRoute: "local" },
+              },
+              {
+                kind: "FallbackPolicy",
+                metadata: { name: "fallback" },
+                spec: { action: "direct" },
+              },
+            ],
+          };
+        if (a.type === "parseProfile") {
+          window.structuredDraft = a.draft;
+          return { rows: a.draft, yaml };
+        }
+        return invoke(cmd, args);
+      };
+    },
+    readFileSync(
+      new URL("../../examples/ingress-direct.yaml", import.meta.url),
+      "utf8",
+    ),
+  );
+  await btn("Profiles").click();
+  await btn("编辑配置").click();
+  await page.getByLabel("监听地址与端口").waitFor();
+  if (process.env.EDITOR_SCREENSHOT)
+    await page.screenshot({
+      path: process.env.EDITOR_SCREENSHOT,
+      fullPage: true,
+    });
+  await page.getByLabel("资源类型").selectOption("ProxyRule");
+  await btn("添加资源").click();
+  await page.getByLabel("匹配字段").selectOption("targetPorts");
+  await btn("添加条件").click();
+  assert.equal(await page.getByLabel("匹配全部").isChecked(), false);
+  await btn("高级 YAML").click();
+  await page.locator(".yaml-input b").first().waitFor();
+  assert.deepEqual(
+    await page.evaluate(() => window.structuredDraft.at(-1).spec.match),
+    { targetPorts: [443] },
+  );
+  await page.setViewportSize({ width: 760, height: 660 });
+  assert.equal(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+    true,
+  );
 });

@@ -355,3 +355,153 @@ details > summary {
   font-weight: 600;
   padding: 8px 0;
 }
+
+.profile-editor small {
+  display: block;
+  color: var(--soft);
+  margin: 12px 0 18px;
+}
+.profile-editor [role="alert"] {
+  color: var(--warn);
+}
+.edit-layout {
+  display: grid;
+  grid-template-columns: minmax(168px, 28%) minmax(0, 1fr);
+  gap: 22px;
+}
+.edit-list {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+}
+.edit-list button {
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.edit-list select {
+  margin: 14px 0 0;
+  max-width: 100%;
+}
+.edit-list [aria-pressed="true"] {
+  background: var(--tint);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.edit-detail {
+  min-width: 0;
+}
+.edit-detail h3 {
+  margin: 4px 0 12px;
+}
+.edit-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(205px, 100%), 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+  align-items: end;
+}
+.edit-fields .wide {
+  grid-column: 1/-1;
+  border-left: 2px solid var(--edge);
+  padding-left: 12px;
+}
+.edit-field {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.edit-field label,
+.edit-field strong {
+  font-size: 14px;
+  color: var(--soft);
+  margin: 0;
+}
+.edit-field input:not([type="checkbox"]),
+.edit-field select {
+  display: block;
+  margin: 4px 0 0;
+  width: 100%;
+  max-width: 100%;
+  color: var(--ink);
+  font-size: 15px;
+}
+.edit-field input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 18px;
+  height: 18px;
+  vertical-align: middle;
+  margin-left: 10px;
+}
+.edit-field button {
+  margin-top: 6px;
+  font-size: 13px;
+  min-height: 30px;
+  padding: 4px 8px;
+}
+.yaml-input {
+  position: relative;
+  height: clamp(300px, 49vh, 660px);
+}
+.yaml-input textarea,
+.yaml-input pre {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  white-space: pre;
+  overflow: auto;
+  width: 100%;
+  height: 100%;
+  padding: 14px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  tab-size: 2;
+  font: 14px/1.6 monospace;
+  direction: ltr;
+}
+.yaml-input pre {
+  background: var(--bg);
+  pointer-events: none;
+}
+.yaml-input b {
+  color: var(--accent);
+  font-weight: normal;
+}
+.yaml-input i {
+  color: var(--soft);
+}
+.yaml-input textarea {
+  resize: none;
+  color: transparent;
+  caret-color: var(--ink);
+  background: transparent;
+}
+.yaml-input textarea::selection {
+  color: var(--on);
+  background: var(--accent);
+}
+@media (max-width: 850px) {
+  .edit-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .edit-list {
+    max-height: 200px;
+    overflow: auto;
+  }
+}
+@media (forced-colors: active) {
+  .yaml-input textarea {
+    color: CanvasText;
+    background: Canvas;
+  }
+}
+.profile-editor > .actions [aria-pressed="true"] {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--tint);
+}
+.profile-editor > .actions:last-child {
+  position: sticky;
+  bottom: 0;
+  background: var(--paper);
+  border-top: 1px solid var(--edge);
+  padding-block: 12px;
+}

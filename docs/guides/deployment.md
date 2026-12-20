@@ -216,6 +216,19 @@ after addressing the cause to query current status.
   4096 × 2160 pixels in total. Crop around one complete code with its
   margin. Decoding runs locally. Only **Scan with camera** requires
   WebView camera support. No camera is required for file or paste input.
+- Under **Profiles**, select a local profile and choose **Edit profile**. Use
+  **Visual editor** for listeners, DNS, Egress endpoints and Path pools, Transit
+  Proxies, subscriptions and routing. Use **Add condition** to narrow a rule.
+  **Advanced YAML** edits the same draft. Formatting and saving remove comments.
+  Leave `<keep-private>` intact to keep stored provider URLs, annotations or
+  protected transit options. Reenter protected fields as prompted when renaming
+  resources or changing transit destinations. New URLs are visible in YAML.
+- Choose **Validate** and **Review changes**. Verify Egress addresses and
+  fingerprints independently. **Save and restart** interrupts connections.
+  On startup failure the client attempts to restore the old profile and restart.
+  If recovery is incomplete, check the profile, port conflicts and service status.
+  While stopped, **Save profile** takes effect on next start. Independent services
+  remain read-only.
 - **Routes** edits rules for local profiles only. Copy drafts before reloading
   after a conflict. Check reload status after saving. **Quit** asks to stop
   an owned service. Closing hides the window when a tray is available.

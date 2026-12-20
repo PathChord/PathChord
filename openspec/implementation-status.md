@@ -1,12 +1,25 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-19 (UTC).
+Status snapshot: 2026-12-20 (UTC).
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
 `openspec/specs/`. User configuration and operation guides live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
+
+## Desktop profile editing
+
+The desktop edits a selected private profile through linked resource forms and
+multi-document YAML. It hides managed service paths, existing subscription URLs,
+annotations and sensitive transit options. Formatting discards comments. Syntax
+errors include locations when the parser provides them. Some graph errors give
+only a validation failure. Independent service attachments remain read-only.
+
+Chromium tests exercised both languages and the review flow with a simulated
+bridge. A separate unprivileged Linux process test used real sidecars, forced a
+bind conflict, verified recovery and then applied the same change successfully.
+These checks do not establish native Windows WebView behavior.
 
 ## Managed Linux gateway routing
 

@@ -1,4 +1,6 @@
-export {};
+import { editProfile } from "./editor.js";
+export { node, group, actions, button, section, t, run, review, errorText };
+export type { Preview };
 type Item = Record<string, string | number | boolean>;
 type Prefs = {
   theme: string;
@@ -76,6 +78,7 @@ let model: Model | undefined,
   zh = navigator.language.startsWith("zh"),
   epoch = 0,
   busy = false;
+let editing = false;
 let draft: { yaml: string; revision: string } | undefined;
 const t = (en: string, cn: string) => (zh ? cn : en);
 const unknown = () => t("Unknown", "未知");
@@ -112,6 +115,18 @@ function error(reason: unknown) {
 }
 function errorText(reason: unknown) {
   const messages: Record<string, string> = {
+    privateField: t(
+      "Replace protected fields before renaming or redirecting this resource.",
+      "重命名或更改目标前，请替换该资源的受保护字段。",
+    ),
+    restored: t(
+      "Apply failed. Previous configuration restored. Check listener ports.",
+      "应用失败，已恢复原配置。请检查监听端口。",
+    ),
+    recovery: t(
+      "Recovery incomplete. Check the profile and service status.",
+      "恢复未完成，请核对配置和服务状态。",
+    ),
     exchange: t(
       "Submission could not be confirmed. Check with the administrator before requesting a new invitation.",
       "无法确认提交结果。请先向管理员核实，再索取新邀请。",
@@ -254,10 +269,15 @@ const icons = [
 ];
 function navigate(next: number) {
   if (
-    draft &&
-    !confirm(t("Discard your unsaved rule changes?", "放弃未保存的规则修改？"))
+    (editing || draft) &&
+    !confirm(
+      editing
+        ? t("Discard profile edits?", "放弃配置修改？")
+        : t("Discard your unsaved rule changes?", "放弃未保存的规则修改？"),
+    )
   )
     return;
+  editing = false;
   draft = undefined;
   page = next;
   void refresh().then(() => title.focus());
@@ -845,8 +865,9 @@ async function scanImage(image: Blob) {
 // Only consume a user-initiated image paste in Profiles or its paste field.
 // Text stays in the private entry field until the user presses Review.
 document.addEventListener("paste", (event) => {
-  if (page !== 1 || busy || model?.owner !== "none") return;
-  if (dialog.open && event.target !== document.getElementById("pairing-input")) return;
+  if (editing || page !== 1 || busy || model?.owner !== "none") return;
+  if (dialog.open && event.target !== document.getElementById("pairing-input"))
+    return;
   const files = event.clipboardData?.files;
   if (!files?.length || !files[0].type.startsWith("image/")) return;
   event.preventDefault();
@@ -979,7 +1000,41 @@ function profiles(m: Model) {
       () => perform("select", { id: x.id }),
     );
     select.disabled = locked || current;
-    return group("line", node("strong", x.name), select);
+    const row = group("line", node("strong", x.name), select);
+    if (current && m.owner !== "external")
+      row.append(
+        button(
+          t("Edit profile", "编辑配置"),
+          async () => {
+            const seq = ++epoch;
+            const panel = await editProfile(
+              x.name,
+              m.owner === "desktop",
+              () => navigate(page),
+              async () => {
+                editing = false;
+                await refresh();
+                $("notice").textContent =
+                  m.owner === "desktop"
+                    ? t(
+                        "Profile applied. Local Ingress restarted.",
+                        "配置已应用，本地 Ingress 已重启。",
+                      )
+                    : t(
+                        "Saved. Start Ingress to use the profile.",
+                        "已保存，启动 Ingress 后生效。",
+                      );
+              },
+            );
+            if (seq !== epoch) return;
+            editing = true;
+            $("notice").textContent = "";
+            screen.replaceChildren(panel);
+          },
+          true,
+        ),
+      );
+    return row;
   });
   screen.append(
     section(
@@ -1365,7 +1420,7 @@ function quit() {
     t("Quit", "退出"),
     p(
       warning +
-        (draft
+        (editing || draft
           ? t(" Unsaved changes will be lost.", " 未保存的更改会丢失。")
           : ""),
     ),
@@ -1374,12 +1429,12 @@ function quit() {
   );
 }
 $("quit").onclick = quit;
-$("refresh").onclick = () => void refresh();
+$("refresh").onclick = () => (editing ? navigate(page) : void refresh());
 style();
 void window.__TAURI__.event.listen("tray", ({ payload }) => {
   if (dialog.open) return;
   if (payload === "quit") quit();
-  if (payload === "toggle") toggle();
+  if (!editing && payload === "toggle") toggle();
   if (payload === "copy") {
     const item = listener();
     if (item) void copy(String(item.bind));

@@ -118,6 +118,19 @@ enum Action {
     Save {
         token: String,
     },
+    OpenProfile,
+    ParseProfile {
+        draft: Value,
+    },
+    CheckProfile {
+        revision: String,
+        draft: Value,
+    },
+    ApplyProfile {
+        revision: String,
+        yaml: String,
+        running: bool,
+    },
     Rules,
     SaveRules {
         revision: String,
@@ -290,6 +303,14 @@ async fn desktop(
             prefs.selected = id;
             host.store(prefs)?;
         }
+        Action::OpenProfile => return host.open_profile(),
+        Action::ParseProfile { draft } => return host.parse_profile(draft),
+        Action::CheckProfile { revision, draft } => return host.check_profile(&revision, draft),
+        Action::ApplyProfile {
+            revision,
+            yaml,
+            running,
+        } => host.apply_profile(&revision, yaml, running).await?,
         Action::Rules => return host.rules(),
         Action::SaveRules { revision, yaml } => host.save_rules(revision, yaml).await?,
         Action::Inventory { kind } => return host.inventory(&kind).await,
@@ -455,6 +476,14 @@ mod integration {
             host.save(preview["token"].as_str().unwrap().to_owned())
                 .await
                 .unwrap();
+            let profile = host.open_profile().unwrap();
+            let key = profile["revision"].as_str().unwrap();
+            let mut rows = profile["rows"].clone();
+            rows[0]["metadata"]["name"] = json!("edited-listener");
+            let review = host.check_profile(key, rows).unwrap();
+            host.apply_profile(key, review["yaml"].as_str().unwrap().into(), false).await.unwrap();
+            assert!(host.owned.is_none());
+            assert_eq!(host.open_profile().unwrap()["rows"][0]["metadata"]["name"], "edited-listener");
             let rules = host.rules().unwrap();
             let draft = rules["yaml"].as_str().unwrap().replace("direct", "reject");
             assert_eq!(
@@ -491,6 +520,21 @@ mod integration {
                 format!("127.0.0.1:{port}")
             );
             assert!(host.start().await.is_err());
+            let edit = host.open_profile().unwrap();
+            let key = edit["revision"].as_str().unwrap();
+            let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = occupied.local_addr().unwrap().to_string();
+            let updated = edit["yaml"].as_str().unwrap()
+                .replace(&format!("127.0.0.1:{port}"), &target);
+            let checked = host.check_profile(key, json!(updated)).unwrap();
+            let yaml = checked["yaml"].as_str().unwrap().to_owned();
+            assert_eq!(host.apply_profile(key, yaml.clone(), true).await, Err("restored"));
+            assert_eq!(host.open_profile().unwrap(), edit);
+            assert_eq!(host.state().await.unwrap()["owner"], "desktop");
+            drop(occupied);
+            host.apply_profile(key, yaml, true).await.unwrap();
+            assert_ne!(host.open_profile().unwrap()["revision"], edit["revision"]);
+            assert_eq!(host.state().await.unwrap()["listeners"]["items"][0]["bind"], target);
             let selected = host.prefs.selected.clone();
             let invalid = format!("{}\n---\napiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {{name: conflict}}\nspec: {{controlSocket: /tmp/other}}",profiles::DEFAULT);
             assert_eq!(host.preview("foreign".into(),invalid),Err("external"));

@@ -752,6 +752,20 @@ Windows 和 Linux SHALL 提供可选的共享 Ingress 桌面客户端。客户�
 - **WHEN** 桌面环境没有托盘
 - **THEN** 窗口提供全部托盘操作，关闭窗口不会留下无法访问的隐藏窗口
 
+### Requirement: Desktop profile editing
+
+桌面客户端必须在表单和 YAML 视图中共享同一份配置草稿，保护托管身份与凭据，在保存前核对变更并校验配置。
+
+#### Scenario: Stale draft
+
+- **WHEN** 所选配置或其版本发生变化
+- **THEN** 保存旧草稿必须失败，并保留当前配置
+
+#### Scenario: Failed application
+
+- **WHEN** 桌面端自管配置更新后启动失败
+- **THEN** 客户端尝试恢复原配置和进程，并报告未完成的恢复
+
 ### Requirement: Desktop process lifetime
 
 Ingress 守护进程 SHALL 接受用于受监督启动的 `--exit-on-stdin-close`。从继承的私有标准输入管道读到 EOF 时 SHALL 请求与服务停止信号相同的协调关停。未指定该标志时，关闭标准输入 SHALL 不产生影响。连接已有服务的客户端 SHALL NOT 获得这一所有权通道。
