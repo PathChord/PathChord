@@ -63,6 +63,10 @@ struct Update {
 
 pub trait NetworkHost: Send + Sync + 'static {
     fn bind(&self, fd: i32, id: NetworkId) -> bool;
+    #[cfg(target_os = "linux")]
+    fn device(&self, _id: NetworkId) -> Option<&str> {
+        None
+    }
     /// Optional desktop source binding, before the socket is connected.
     fn source(&self, _id: NetworkId, _ipv4: bool) -> io::Result<Option<IpAddr>> {
         Ok(None)
@@ -435,6 +439,10 @@ impl Lease {
                 .is_ok_and(|source| source.is_none_or(|ip| ip == addr.ip()))
         }) {
             return Err(denied());
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(name) = m.host.device(id) {
+            socket.bind_device(Some(name.as_bytes()))?;
         }
         let b = Arc::new(Binding {
             manager: m.clone(),

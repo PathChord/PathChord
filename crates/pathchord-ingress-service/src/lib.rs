@@ -48,7 +48,11 @@ use pathchord_transit::{
 use thiserror::Error;
 use tokio::sync::oneshot;
 mod android_profile;
+#[cfg(any(windows, target_os = "linux"))]
+mod desktop_capture;
 mod desktop_network;
+#[cfg(windows)]
+pub use desktop_capture::windows::helper as desktop_tun_helper;
 mod web_rules;
 pub use android_profile::AndroidProfile;
 mod management;
@@ -584,6 +588,17 @@ async fn run(
         }),
         ..IngressPlatformFactories::default()
     });
+    #[cfg(any(windows, target_os = "linux"))]
+    let platform_factories = if socket.is_some()
+        && let Some(tun) = desktop_capture::prepare(&policy_config).await?
+    {
+        IngressPlatformFactories {
+            tun,
+            ..platform_factories
+        }
+    } else {
+        platform_factories
+    };
     let mut platform_config = IngressPlatformConfig::new(data_dir.join("platform"));
     platform_config.dns = dns_runtime.clone();
     #[cfg(target_os = "linux")]

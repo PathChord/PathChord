@@ -241,17 +241,24 @@ impl Host {
         }
         let (before, after, _) = self.candidate(expected, objects(&yaml)?)?;
         let dir = self.directory()?;
+        let capture = self.owned.as_ref().and_then(|o| o.capture.clone());
         if running {
             self.stop().await?;
         }
         if let Err(e) = replace(&dir, &before, &after).await {
-            if running && self.start().await.is_err() {
+            if running && self.start_with_capture(capture.clone()).await.is_err() {
                 return Err("recovery");
             }
             return Err(e);
         }
         let applied = if running {
-            self.start().await
+            let active = capture.clone().filter(|_| {
+                objects(&after).is_ok_and(|rows| {
+                    rows.iter()
+                        .any(|r| r["kind"] == "Listener" && r["spec"]["type"] == "tun")
+                })
+            });
+            self.start_with_capture(active).await
         } else {
             validate(&dir)
         };
@@ -263,7 +270,9 @@ impl Host {
                 .await
                 .map_err(|_| "recovery")?;
             if running {
-                self.start().await.map_err(|_| "recovery")?;
+                self.start_with_capture(capture.clone())
+                    .await
+                    .map_err(|_| "recovery")?;
             }
             return Err("restored");
         }

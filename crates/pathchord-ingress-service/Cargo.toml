@@ -10,6 +10,7 @@ description = "Shared PathChord Ingress startup and supervision"
 [dependencies]
 async-trait.workspace = true
 getifaddrs.workspace = true
+getrandom.workspace = true
 noyalib = "=0.0.65"
 orion.workspace = true
 serde_yaml.workspace = true

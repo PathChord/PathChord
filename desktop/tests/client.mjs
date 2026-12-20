@@ -2,29 +2,9 @@
 import test from "node:test";
 import { strict as assert } from "node:assert";
 import { createRequire } from "node:module";
-import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 const { chromium } = createRequire(import.meta.url)("playwright");
 async function desktop(t, camera = "absent", clock = false) {
-  const server = createServer((req, res) => {
-    const path = req.url === "/" ? "index.html" : req.url.slice(1);
-    if (!["index.html", "app.css", "logo.svg", "app.js", "editor.js"].includes(path)) {
-      res.writeHead(404).end();
-      return;
-    }
-    res.setHeader(
-      "content-type",
-      {
-        js: "text/javascript",
-        html: "text/html",
-        css: "text/css",
-        svg: "image/svg+xml",
-      }[path.split(".")[1]],
-    );
-    res.end(readFileSync(new URL("../dist/" + path, import.meta.url)));
-  });
-  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
-  t.after(() => server.close());
   const browser = await chromium.launch({
     executablePath: process.env.CHROMIUM_PATH,
     headless: true,
@@ -159,7 +139,21 @@ async function desktop(t, camera = "absent", clock = false) {
     };
   }, camera);
   if (clock) await page.clock.install();
-  await page.goto("http://127.0.0.1:" + server.address().port);
+  // Intercept the entire origin. Tests need neither an HTTP listener nor external requests.
+  await page.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    const asset = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+    if (url.origin !== "https://desktop.invalid" ||
+        !["index.html", "app.css", "logo.svg", "app.js", "editor.js"].includes(asset)) {
+      return route.abort();
+    }
+    const type = {js:"text/javascript",html:"text/html",css:"text/css",svg:"image/svg+xml"};
+    await route.fulfill({
+      contentType: type[asset.split(".").at(-1)],
+      body: readFileSync(new URL("../dist/" + asset, import.meta.url)),
+    });
+  });
+  await page.goto("https://desktop.invalid/");
   const btn = (name) => page.getByRole("button", { name, exact: true });
   t.after(() => assert.deepEqual(errors, []));
   return { btn, page };
@@ -900,4 +894,48 @@ test("visual routing maintains rule order, disabled copies and picked conditions
   assert.equal(rows[2].spec.order, 20);
   assert.deepEqual(rows[1].spec.match.processExecutables, ["/usr/bin/client"]);
   assert.equal(rows[3].kind, "GeoIpDatabase");
+});
+
+test("TUN capture needs fresh session consent and a physical interface", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    Object.assign(window.fake, {
+      platform: "windows",
+      interfaces: ["Ethernet", "PathChord"],
+      networkAdmin: true,
+      hasTun: true,
+      captureRevision: "original",
+    });
+    window.fake.preferences.selected = "tun";
+    window.fake.profiles = [{ name: "TUN", id: "tun" }];
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      if (args.action.type === "startCapture") {
+        window.startCapture = args.action;
+        return;
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Refresh").click();
+  await btn("Start local service").click();
+  const check = page.getByRole("dialog").getByRole("checkbox");
+  assert.equal(await check.isChecked(), false);
+  await check.check();
+  assert.equal(await btn("Start").isDisabled(), true);
+  await page.getByLabel("Physical uplink").selectOption("Ethernet");
+  if (process.env.TUN_SCREENSHOT)
+    await page.screenshot({path:process.env.TUN_SCREENSHOT});
+  await btn("Cancel").click();
+  assert.equal(await page.evaluate(() => window.startCapture), undefined);
+  await btn("Start local service").click();
+  assert.equal(await check.isChecked(), false);
+  await check.check();
+  await page.getByLabel("Physical uplink").selectOption("Ethernet");
+  await btn("Start").click();
+  assert.deepEqual(await page.evaluate(() => window.startCapture), {
+    type: "startCapture",
+    interface: "Ethernet",
+    revision: "original",
+  });
 });

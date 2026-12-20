@@ -215,7 +215,8 @@ impl HttpSubscriptionFetcher {
         // Never give a protected host a stock connector, even if its
         // protection guard is subsequently dropped.
         Ok(Self {
-            client: (!crate::outbound::required()).then(tokio::sync::OnceCell::new),
+            client: (!crate::outbound::required() && crate::outbound::network_plan().is_none())
+                .then(tokio::sync::OnceCell::new),
             credentials,
         })
     }
@@ -269,7 +270,7 @@ impl HttpSubscriptionFetcher {
             value.set_sensitive(true);
             headers.insert(http::header::AUTHORIZATION, value);
         }
-        if crate::outbound::required() {
+        if crate::outbound::required() || crate::outbound::network_plan().is_some() {
             return tokio::time::timeout(
                 request.timeout,
                 protected::fetch(parsed, headers, &request, budget),

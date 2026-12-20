@@ -4,6 +4,7 @@
 set -euo pipefail
 test_binary=${1:?expected path to the Ingress Rust lib test executable}
 bpftool=${2:-}
+service_test=${3:-}
 work=$(mktemp -d /tmp/pc-nft-lab.XXXXXXXX)
 echo "Guest log at $work.log"
 trap 'rm -rf -- "$work" "$work.cpio"' EXIT
@@ -12,6 +13,10 @@ version=$(file "$kernel"|sed -E 's/.*version ([^ ]+) .*/\1/')
 mkdir -p "$work"/{proc,sys,dev,tmp,run,var/run,usr/bin,etc}
 ln -s usr/bin "$work/bin"
 strip -o "$work/test" "$test_binary"
+if [ -n "$service_test" ]; then
+    strip -o "$work/service-test" "$service_test"
+    ldd "$work/service-test" | awk '/=> \// {print $3}' | xargs -r cp -L --parents -t "$work"
+fi
 if [ -n "$bpftool" ]; then
     cp "$bpftool" "$work/bin/bpftool"
     ldd "$work/bin/bpftool" | awk '/=> \// {print $3}' | xargs -r cp -L --parents -t "$work"
@@ -36,6 +41,10 @@ mount -t devtmpfs dev /dev
 uname -a
 for mod in tun nft_tproxy nft_fib_inet nft_ct nf_conntrack nft_chain_nat nft_nat nf_tables veth sch_ingress cls_bpf;do modprobe "$mod";done
 ip link set lo up
+if [ -x /service-test ]; then
+    PATHCHORD_CAPTURE_LAB=guest /service-test capture_owns_only_fresh_adapter_routes --ignored --nocapture
+    echo "CAPTURE_EXIT=$?"
+fi
 /test desktop_tun_create_and_release --ignored --nocapture
 echo "TUN_EXIT=$?"
 if [ -x /usr/bin/bpftool ];then mount -t bpf bpf /sys/fs/bpf; export PATHCHORD_TEST_TC=1; bpftool version;fi
@@ -76,6 +85,24 @@ if [ -x /usr/bin/bpftool ]; then
     echo "BENCH_EXIT=$?"
 fi
 nft list ruleset
+if [ -x /service-test ]; then
+    export PATHCHORD_CAPTURE_LAB=guest
+    ip link add lan1 type veth peer name eth1 netns client
+    ip addr add 192.0.3.1/24 dev lan1
+    ip link set lan1 up
+    ip -n client link set eth1 up
+    ip -n client addr add 192.0.3.2/24 dev eth1
+    ip -n client addr add 203.0.113.1/32 dev lo
+    ip -n client link set lo up
+    ip route add default via 192.0.3.2 dev lan1 metric 200
+    ip netns exec client timeout 55 /service-test desktop_capture_sink --ignored --nocapture &
+    sink_pid=$!
+    for n in {1..50}; do if [ -f /tmp/sink-ready ]; then break; fi; sleep 0.1; done
+    PATHCHORD_DESKTOP_LINKS='{"primary":"lan0","secondary":"lan1","mode":"cold"}' timeout 50 /service-test desktop_capture_switches_live_flows --ignored --nocapture
+    echo "LINK_EXIT=$?"
+    wait "$sink_pid"
+    echo "SINK_EXIT=$?"
+fi
 echo o >/proc/sysrq-trigger
 sleep 15
 INIT
@@ -84,6 +111,9 @@ chmod +x "$work/init"
 timeout 240 qemu-system-x86_64 -accel tcg -cpu max -m 1024 -smp 2 -display none -serial stdio -nodefaults -no-reboot -kernel "$kernel" -initrd "$work.cpio" -append 'console=ttyS0 quiet panic=1 nokaslr' > "$work.log" 2>&1
 grep -v "^trace id" "$work.log"
 grep -q "trace id" "$work.log"
+if [ -n "$service_test" ]; then
+    for phase in CAPTURE LINK SINK; do grep -q "^${phase}_EXIT=0" "$work.log"; done
+fi
 grep -q '^TUN_EXIT=0' "$work.log"
 grep -q '^TEST_EXIT=0' "$work.log"
 grep -q 'test result: ok. [1-9]' "$work.log"

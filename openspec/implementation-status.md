@@ -15,9 +15,12 @@ EgressRule and ProxyRule decisions. Local control supports generation-checked
 probe and preference actions. Chromium covered filtering, ordering, disabled
 copies, process and Geo selectors and interface controls. Linux process tests
 covered preference changes and disabled rule persistence. A loopback test
-exercised two source addresses and simulated link loss. Physical dual-interface
-failover, systemd authorization and native Windows elevation remain unverified.
-Linux QEMU exercised TUN creation and release plus three nftables tests.
+exercised two source addresses and simulated link loss. A disposable Linux QEMU guest verified dual-stack split routes, collision
+rollback and adapter cleanup. A TCP and UDP echo test traversed the actual
+TUN with a primary veth link, a second veth link after the first went down,
+and the restored primary. All three nftables tests passed on rerun after one
+intermittent reload counter mismatch. Host physical failover, systemd authorization
+and native Windows elevation remain unverified.
 Windows x64 cross-checks and NSIS fixture tests do not demonstrate driver startup.
 
 The Android 14 x86_64 emulator ran the editor mode switch and review, encrypted

@@ -88,6 +88,7 @@ pub trait PacketFlowEngine: std::fmt::Debug + Send + Sync {
 #[cfg(not(any(target_os = "freebsd", target_os = "android")))]
 pub struct TunRsPacketDevice {
     device: tun_rs::AsyncDevice,
+    additional: Option<(IpAddr, u8)>,
     mtu: usize,
 }
 
@@ -104,14 +105,58 @@ impl std::fmt::Debug for TunRsPacketDevice {
 #[cfg(not(any(target_os = "freebsd", target_os = "android")))]
 impl TunRsPacketDevice {
     pub fn create(config: &TunDeviceConfig) -> Result<Self, PacketDeviceError> {
+        Self::create_inner(config, false)
+    }
+    /// Use a fresh adapter so all device-scoped routes disappear with its last handle.
+    pub fn create_desktop(dual_stack: bool) -> Result<Self, PacketDeviceError> {
+        let config = TunDeviceConfig::parse("PathChord", "198.18.0.1/30", 1500)?;
+        Self::create_inner(&config, dual_stack)
+    }
+    fn create_inner(config: &TunDeviceConfig, dual_stack: bool) -> Result<Self, PacketDeviceError> {
         let mut builder = tun_rs::DeviceBuilder::new()
             .name(config.name.clone())
             .mtu(config.mtu);
+        #[cfg(windows)]
+        let _driver_lock;
         #[cfg(windows)]
         {
             let driver = std::env::current_exe()
                 .map_err(|e| PacketDeviceError::Io(e.to_string()))?
                 .with_file_name("wintun.dll");
+            // Do not load an unverified DLL from a user-writable installation.
+            // Hold a read-only shared handle across LoadLibrary.
+            use std::{io::Read, os::windows::fs::OpenOptionsExt};
+            let mut file = std::fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(&driver)
+                .map_err(|err| PacketDeviceError::Io(err.to_string()))?;
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(1024 * 1024)
+                .read_to_end(&mut bytes)
+                .map_err(|err| PacketDeviceError::Io(err.to_string()))?;
+            let expected = match std::env::consts::ARCH {
+                "x86_64" => "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+                "aarch64" => "f7ba89005544be9d85231a9e0d5f23b2d15b3311667e2dad0debd344918a3f80",
+                _ => {
+                    return Err(PacketDeviceError::Io(
+                        "unsupported Wintun architecture".into(),
+                    ));
+                }
+            };
+            let digest = orion::hazardous::hash::sha2::sha256::Sha256::digest(&bytes)
+                .map_err(|_| PacketDeviceError::Io("driver verification failed".into()))?;
+            if digest
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+                != expected
+            {
+                return Err(PacketDeviceError::Io("wrong Wintun driver".into()));
+            }
+            _driver_lock = file;
             builder = builder.wintun_file(
                 driver
                     .to_str()
@@ -123,11 +168,19 @@ impl TunRsPacketDevice {
             IpAddr::V4(address) => builder.ipv4(address, config.prefix, None),
             IpAddr::V6(address) => builder.ipv6(address, config.prefix),
         };
+        let additional = if dual_stack {
+            let address = std::net::Ipv6Addr::new(0xfd42, 0x7063, 0, 0, 0, 0, 0, 1);
+            builder = builder.ipv6(address, 64);
+            Some((IpAddr::V6(address), 64))
+        } else {
+            None
+        };
         let device = builder
             .build_async()
             .map_err(|error| PacketDeviceError::Io(error.to_string()))?;
         Ok(Self {
             device,
+            additional,
             mtu: usize::from(config.mtu),
         })
     }
@@ -136,6 +189,9 @@ impl TunRsPacketDevice {
 #[cfg(not(any(target_os = "freebsd", target_os = "android")))]
 #[async_trait]
 impl PacketDevice for TunRsPacketDevice {
+    fn additional_address(&self) -> Option<(IpAddr, u8)> {
+        self.additional
+    }
     fn mtu(&self) -> usize {
         self.mtu
     }

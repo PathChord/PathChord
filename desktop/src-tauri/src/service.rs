@@ -143,7 +143,11 @@ async fn discover() -> Result<(Option<PathBuf>, PathBuf)> {
     Ok((None, config))
 }
 
-fn daemon_command(network_admin: bool, links: Option<&str>) -> Result<Command> {
+fn daemon_command(
+    network_admin: bool,
+    links: Option<&str>,
+    tun_mode: Option<&str>,
+) -> Result<Command> {
     let mut command = sidecar("pathchord-ingressd")?;
     // A system manager may authenticate with polkit. Never launch a portable
     // binary with capabilities or elevate the webview. The user still owns
@@ -179,11 +183,18 @@ fn daemon_command(network_admin: bool, links: Option<&str>) -> Result<Command> {
         if let Some(links) = links {
             unit.arg(format!("--setenv=PATHCHORD_DESKTOP_LINKS={links}"));
         }
+        if let Some(mode) = tun_mode {
+            unit.arg(format!("--setenv=PATHCHORD_DESKTOP_TUN={mode}"));
+        }
         unit.arg("--").arg(installed);
         return Ok(unit);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = network_admin;
+    command.env_remove("PATHCHORD_DESKTOP_TUN");
+    if let Some(mode) = tun_mode {
+        command.env("PATHCHORD_DESKTOP_TUN", mode);
+    }
     command.env_remove("PATHCHORD_DESKTOP_LINKS");
     if let Some(links) = links {
         command.env("PATHCHORD_DESKTOP_LINKS", links);
@@ -193,11 +204,15 @@ fn daemon_command(network_admin: bool, links: Option<&str>) -> Result<Command> {
 
 pub struct Owned {
     pub child: Child,
+    pub capture: Option<String>,
     pub endpoint: PathBuf,
 }
 
 impl Host {
     pub async fn start(&mut self) -> Result<()> {
+        self.start_with_capture(None).await
+    }
+    pub async fn start_with_capture(&mut self, capture: Option<String>) -> Result<()> {
         self.reap()?;
         if self.owned.is_some() || self.attached.is_some() || discover().await?.0.is_some() {
             return Err("existing");
@@ -211,15 +226,32 @@ impl Host {
         {
             return Err("existing");
         }
-        let network_admin = profiles::needs_network_admin(&dir)?;
-        let links = self
-            .prefs
-            .links
+        let (network_admin, tun, _) = profiles::capture_settings(&dir)?;
+        let mut links = self.prefs.links.clone();
+        if let Some(primary) = &capture {
+            if !tun {
+                return Err("captureLink");
+            }
+            if links.as_ref().is_some_and(|l| l.primary != *primary) {
+                return Err("captureLink");
+            }
+            links.get_or_insert_with(|| crate::Links {
+                mode: "system".into(),
+                primary: primary.clone(),
+                secondary: String::new(),
+            });
+        }
+        let links = links
             .as_ref()
             .map(serde_json::to_string)
             .transpose()
             .map_err(|_| "invalid")?;
-        let mut command = daemon_command(network_admin, links.as_deref())?;
+        let mode = tun.then_some(if capture.is_some() {
+            "capture"
+        } else {
+            "adapter"
+        });
+        let mut command = daemon_command(network_admin, links.as_deref(), mode)?;
         let child = command
             .arg("-C")
             .arg(&dir)
@@ -231,6 +263,7 @@ impl Host {
             .map_err(|_| "binary")?;
         self.owned = Some(Owned {
             child,
+            capture,
             endpoint: endpoint.clone(),
         });
         for _ in 0..if network_admin { 900 } else { 60 } {
@@ -302,6 +335,7 @@ impl Host {
         let mut view = json!({"profiles":self.profiles()?,"preferences":self.prefs,"owner":"none"});
         let socket = if let Some(owned) = &self.owned {
             view["owner"] = json!("desktop");
+            view["capture"] = json!(owned.capture);
             view["source"] = json!(self.directory()?);
             owned.endpoint.clone()
         } else if let Some(path) = &self.attached {

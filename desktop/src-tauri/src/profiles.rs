@@ -116,7 +116,19 @@ fn inspect_at(s: &str, dir: Option<&Path>) -> Result<Value> {
                     .is_ok_and(|ip| ip.is_loopback())
             });
             let allowed = match l.kind {
-                ListenerKind::Tun => dir.is_some() && cfg!(any(windows, target_os = "linux")),
+                ListenerKind::Tun => {
+                    dir.is_some()
+                        && cfg!(any(windows, target_os = "linux"))
+                        && l.interface.as_deref() == Some("PathChord")
+                        && l.address.as_deref() == Some("198.18.0.1/30")
+                        && l.mtu.unwrap_or(1500) == 1500
+                        && cfg
+                            .listeners
+                            .iter()
+                            .filter(|l| l.kind == ListenerKind::Tun)
+                            .count()
+                            == 1
+                }
                 ListenerKind::Tproxy | ListenerKind::Redirect => {
                     dir.is_some() && cfg!(target_os = "linux") && loopback
                 }
@@ -160,14 +172,20 @@ fn inspect_at(s: &str, dir: Option<&Path>) -> Result<Value> {
     }))
 }
 
-pub fn needs_network_admin(dir: &Path) -> Result<bool> {
-    Ok(objects(&read(&dir.join(MANAGED))?)?.iter().any(|row| {
+pub fn capture_settings(dir: &Path) -> Result<(bool, bool, String)> {
+    let text = read(&dir.join(MANAGED))?;
+    let rows = objects(&text)?;
+    let tun = rows
+        .iter()
+        .any(|r| r["kind"] == "Listener" && r["spec"]["type"] == "tun");
+    let admin = rows.iter().any(|row| {
         row["kind"] == "Listener"
             && matches!(
                 row["spec"]["type"].as_str(),
                 Some("tun" | "tproxy" | "redirect")
             )
-    }))
+    });
+    Ok((admin, tun, revision(&text)))
 }
 
 pub fn validate(dir: &Path) -> Result<()> {

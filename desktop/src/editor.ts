@@ -673,9 +673,19 @@ export async function editProfile(
           );
         }
       }
+      if (row.kind === "Listener" && row.spec.type === "tun")
+        detail.append(
+          node(
+            "p",
+            t(
+              "Keep PathChord, 198.18.0.1/30 and MTU 1500. Choose system capture when starting. Changing a running capture restarts the adapter.",
+              "保留 PathChord、198.18.0.1/30 和 MTU 1500。启动时可选择系统接管。修改运行中的接管配置会重启网卡。",
+            ),
+          ),
+        );
       if (
         row.kind === "Listener" &&
-        ["tun", "tproxy", "redirect"].includes(String(row.spec.type))
+        ["tproxy", "redirect"].includes(String(row.spec.type))
       )
         detail.append(
           node(

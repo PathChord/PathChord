@@ -831,6 +831,15 @@ Ingress 必须为托管监听器自动安装 nftables TPROXY 规则和策略路�
 - **WHEN** 桌面端连接独立服务
 - **THEN** 不允许执行节点管理操作
 
+### Requirement: Opt-in desktop TUN routes
+
+桌面 Ingress 安装主机接管路由前必须获得单独、明确的选择。Windows 上的提权设备处理必须与界面和配置所有者分离。
+
+#### Scenario: Capture owner exits
+
+- **WHEN** 已选择接管的桌面客户端停止或失去控制进程
+- **THEN** 释放临时网卡及其路由，保留管理员路由
+
 ## Detailed contract
 
 ### Linux 托管投递

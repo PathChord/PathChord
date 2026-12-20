@@ -18,6 +18,9 @@ type Model = {
   linkMode?: string;
   platform?: string;
   networkAdmin?: boolean;
+  hasTun?: boolean;
+  captureRevision?: string;
+  capture?: string;
   payload?: { up: number; down: number };
   uptime?: number;
   owner: "none" | "desktop" | "external";
@@ -130,6 +133,10 @@ function error(reason: unknown) {
 }
 function errorText(reason: unknown) {
   const messages: Record<string, string> = {
+    captureLink: t(
+      "Choose a physical interface with an active address.",
+      "请选择有可用地址的物理网卡。",
+    ),
     networkAdmin: t(
       "Use the installed Ingress package on a systemd host with network authorization.",
       "需要在 systemd 主机上安装 Ingress 软件包并获得网络授权。",
@@ -276,7 +283,12 @@ async function perform(operation: string, args: object = {}, message = "") {
       $("notice").textContent = message;
     }
   } catch (e) {
-    if (operation === "start" || operation === "stop") await refresh();
+    if (
+      operation === "start" ||
+      operation === "startCapture" ||
+      operation === "stop"
+    )
+      await refresh();
     error(e);
   } finally {
     busy = false;
@@ -383,7 +395,61 @@ function toggle() {
   else if (model.owner === "external") void perform("detach");
   else if (model.endpoint) void perform("attach");
   else if (!model.preferences.selected) void preview("setup").catch(error);
-  else if (model.networkAdmin)
+  else if (model.hasTun) {
+    const m = model;
+    const use = node("input");
+    use.type = "checkbox";
+    const label = node(
+      "label",
+      t(
+        "Route system traffic through TUN for this session",
+        "本次运行通过 TUN 接管系统流量",
+      ),
+    );
+    label.prepend(use);
+    const field = node("select");
+    field.setAttribute("aria-label", t("Physical uplink", "物理出口网卡"));
+    const primary = m.preferences.links?.primary;
+    field.add(new Option(t("Choose physical uplink", "选择物理出口网卡"), ""));
+    for (const name of m.interfaces ?? [])
+      if (name.toLowerCase() !== "pathchord" && (!primary || primary === name))
+        field.add(new Option(name, name, false, primary === name));
+    const body = group(
+      "stack",
+      p(
+        t(
+          "Windows requests UAC for the adapter helper. Linux may request network authorization. Leave unchecked to create only the adapter.",
+          "Windows 将请求 UAC 授权启动网卡辅助进程，Linux 可能请求网络权限。保持未勾选则只创建网卡。",
+        ),
+      ),
+      label,
+      field,
+      p(
+        t(
+          "Capture adds temporary IPv4 and IPv6 routes. More specific routes take priority. Stopping releases the adapter and its routes. Connections may be interrupted.",
+          "接管会添加临时 IPv4 和 IPv6 路由，更具体的路由优先。停止时释放网卡和对应路由，可能中断连接。",
+        ),
+      ),
+    );
+    const ok = review(
+      t("Start TUN", "启动 TUN"),
+      body,
+      t("Start", "启动"),
+      () =>
+        use.checked
+          ? perform("startCapture", {
+              interface: field.value,
+              revision: m.captureRevision,
+            })
+          : perform("start"),
+    );
+    const sync = () => {
+      field.disabled = !use.checked || !!primary;
+      ok.disabled = use.checked && !field.value;
+    };
+    use.onchange = field.onchange = sync;
+    sync();
+  } else if (model.networkAdmin)
     review(
       t("Start network capture?", "启动网络接管？"),
       p(
@@ -694,6 +760,10 @@ function overview(m: Model) {
     art.append(wave);
   }
   hero.prepend(art);
+  if (m.capture)
+    hero.append(
+      p(t("System TUN active", "系统 TUN 接管中") + " · " + m.capture),
+    );
   screen.append(hero);
   if (found)
     screen.append(

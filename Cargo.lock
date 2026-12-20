@@ -2298,6 +2298,7 @@ dependencies = [
  "async-trait",
  "base64",
  "getifaddrs",
+ "getrandom 0.4.4",
  "noyalib",
  "noyalib-serde-yaml",
  "orion",

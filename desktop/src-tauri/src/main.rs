@@ -45,7 +45,16 @@ fn interfaces() -> Vec<String> {
                     .ip_addr()
                     .is_some_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
         })
-        .map(|i| i.name)
+        .map(|i| {
+            #[cfg(windows)]
+            {
+                i.description
+            }
+            #[cfg(not(windows))]
+            {
+                i.name
+            }
+        })
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -117,6 +126,10 @@ enum Action {
     Attach,
     Detach,
     Start,
+    StartCapture {
+        revision: String,
+        interface: String,
+    },
     Stop,
     Quit,
     Hide,
@@ -340,8 +353,11 @@ async fn desktop(
             if host.attached.is_none()
                 && host.owned.is_none()
                 && let Ok(dir) = host.directory()
+                && let Ok((admin, tun, revision)) = profiles::capture_settings(&dir)
             {
-                value["networkAdmin"] = json!(profiles::needs_network_admin(&dir).unwrap_or(false));
+                value["networkAdmin"] = json!(admin);
+                value["hasTun"] = json!(tun);
+                value["captureRevision"] = json!(revision);
             }
             value["tray"] = json!(state.tray.load(Ordering::Acquire));
             return Ok(value);
@@ -349,6 +365,19 @@ async fn desktop(
         Action::Attach => host.attach().await?,
         Action::Detach => host.attached = None,
         Action::Start => host.start().await?,
+        Action::StartCapture {
+            revision,
+            interface,
+        } => {
+            let (_, tun, current) = profiles::capture_settings(&host.directory()?)?;
+            if !tun || current != revision {
+                return Err("conflict");
+            }
+            if !interfaces().contains(&interface) || interface.eq_ignore_ascii_case("PathChord") {
+                return Err("captureLink");
+            }
+            host.start_with_capture(Some(interface)).await?;
+        }
         Action::Stop => host.stop().await?,
         Action::Quit => {
             if host.owned.is_some() {

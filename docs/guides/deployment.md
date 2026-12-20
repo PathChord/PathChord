@@ -248,12 +248,22 @@ after addressing the cause to query current status.
   primary address, hot standby maintains a reserve Path and aggregation requires
   multiple usable Paths. Both links may incur charges. Source binding depends on
   host routing and name resolution uses system DNS. Choose **System** to reset.
-- Add a TUN or Linux transparent listener in the visual editor. Native Linux
-  packages request systemd network privileges for the current user's transient
-  Ingress process. Windows Setup and Portable include matching Wintun binaries.
-  The account still needs device permissions. Administrators must separately
-  provision host routes, interception and protected endpoint bypasses.
-  Creating an adapter alone does not redirect all application traffic.
+- In **Profiles → Edit profile**, add a TUN with the default PathChord name,
+  198.18.0.1/30 address, MTU 1500, TCP and UDP. Keep a DNS policy and leave
+  TUN source restrictions empty. Starting creates only the adapter by default.
+  For system capture check **Route system traffic through TUN for this session**
+  and select a physical interface with a usable address. A configured pair
+  uses its primary interface. On Windows verify the UAC prompt for the installed
+  Ingress device helper. Native Linux packages request network capabilities
+  via systemd and require support for --expand-environment=no, iproute2 and
+  authorization to administer networking.
+- Capture adds two /1 routes per IP family on the temporary device. Existing
+  more specific routes retain priority. Equal prefix conflicts fail startup.
+  Only TCP and UDP are forwarded. Host DNS and local networks may bypass capture.
+  This is not a kill switch. Stopping releases the interface and its routes,
+  allowing normal routing to resume. On denial or driver verification failure,
+  check the account and the bundled wintun.dll. Linux TPROXY and REDIRECT still
+  need administrator interception rules and protected endpoint exclusions.
 - **Routes** edits rules for local profiles only. Copy drafts before reloading
   after a conflict. Check reload status after saving. **Quit** asks to stop
   an owned service. Closing hides the window when a tray is available.

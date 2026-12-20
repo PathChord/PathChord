@@ -75,6 +75,9 @@ impl AsyncWrite for TcpStream {
 #[derive(Debug)]
 pub struct UdpSocket(pub(super) tokio::net::UdpSocket, pub(super) Lease);
 impl UdpSocket {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
     pub async fn connect(&self, address: SocketAddr) -> io::Result<()> {
         self.0.connect(address).await
     }
