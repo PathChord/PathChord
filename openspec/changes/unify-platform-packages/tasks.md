@@ -5,7 +5,7 @@
 - [x] 1.1 Exercise the portable matrix and reject mismatched CLI inputs.
 - [x] 1.2 Compile both NSIS roles and inspect the unified payload.
 - [x] 1.3 Inspect DEB, RPM and Arch role separation and graphical dependencies.
-- [ ] 1.4 Verify the Alpine release build and the ARM64 native packages.
+- [x] 1.4 Verify the Alpine release build and the ARM64 native packages.
 
 ## 2. Desktop behavior
 

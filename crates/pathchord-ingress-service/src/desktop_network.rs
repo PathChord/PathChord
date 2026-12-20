@@ -189,7 +189,18 @@ mod physical {
     async fn live_desktop_links() {
         let links = Links::start().unwrap().unwrap();
         let current = links.selection.addresses().unwrap();
+        assert_eq!(outbound::network_plan().unwrap().primary, Some(1));
         for id in [1, 2] {
+            if id == 2 {
+                // Cold standby only admits the secondary after primary loss.
+                if links.selection.mode == "cold" {
+                    let early = outbound::with_network(id, outbound::bind_udp("0.0.0.0:0")).await;
+                    assert_eq!(early.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                }
+                let update = links.selection.plan(&[vec![], current[1].clone()], 2);
+                assert!(outbound::network_changed(&update));
+                assert_eq!(outbound::network_plan().unwrap().primary, Some(2));
+            }
             let ip = links.host.source(id, true).unwrap().unwrap();
             let socket = outbound::with_network(id, outbound::bind_udp("0.0.0.0:0"))
                 .await
@@ -204,9 +215,6 @@ mod physical {
                     .unwrap()
             );
         }
-        let update = links.selection.plan(&[vec![], current[1].clone()], 2);
-        assert!(outbound::network_changed(&update));
-        assert_eq!(outbound::network_plan().unwrap().primary, Some(2));
         assert!(outbound::network_changed(
             &links.selection.plan(&current, 3)
         ));

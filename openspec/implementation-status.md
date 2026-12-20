@@ -19,9 +19,24 @@ exercised two source addresses and simulated link loss. A disposable Linux QEMU 
 rollback and adapter cleanup. A TCP and UDP echo test traversed the actual
 TUN with a primary veth link, a second veth link after the first went down,
 and the restored primary. All three nftables tests passed on rerun after one
-intermittent reload counter mismatch. Host physical failover, systemd authorization
-and native Windows elevation remain unverified.
-Windows x64 cross-checks and NSIS fixture tests do not demonstrate driver startup.
+intermittent reload counter mismatch.
+A restricted Debian 13 QEMU guest authenticated a transient systemd unit
+through interactive polkit. Ingress ran as UID 1000 with NoNewPrivileges and
+ambient mask 0x3000, installed four split routes and removed them on stdin
+closure (exit 0). Two virtio NICs passed UDP source binding and simulated
+loss and recovery in cold, hot and aggregate modes. Host physical NICs were
+excluded from testing.
+
+Windows 11 Enterprise LTSC x64 build 26100 in QEMU ran the debug Ingress
+from a non-elevated desktop in the Administrators group. The restricted NIC
+needed a temporary ActiveStore default route via 10.0.2.2. UAC cancellation,
+adapter-only startup, four owned split routes, normal shutdown and default
+route retention passed. A UDP DNS query to 192.0.2.53 returned the expected
+203.0.113.77 from a guest-local stub on 10.0.2.15:15353 through the Wintun
+pipe bridge. Unrelated background DNS queries failed in isolation. Separate
+management-session tests verified cleanup after forced termination and
+preservation of a conflicting 128.0.0.0/1 route. This exercised staged binaries,
+without testing a new installer or a standard-user credential prompt.
 
 The Android 14 x86_64 emulator ran the editor mode switch and review, encrypted
 copy, route preservation and VPN smoke tests. The debug APK contains both
@@ -99,8 +114,12 @@ containing spaces. These are packaging checks, not release binary qualification.
 
 DEB, RPM, Arch and Alpine fixture builds used placeholder role binaries to check
 inventory and optional GUI dependencies. The Alpine APK passed verification
-with a disposable test key. Native ARM64 execution and the full Alpine GUI
-build remain unverified.
+with a disposable test key. The [v0.3.5 release build](https://github.com/PathChord/PathChord/actions/runs/50498829800)
+passed both Alpine jobs and the ARM64 Windows, DEB and RPM jobs. All 27
+checksums matched. Each of eight portable archives contained both daemons
+and the CLI. Inspection confirmed x86_64 Alpine and ARM64 Linux and Windows
+role payloads with the desktop executable in Ingress. Native ARM64 execution
+remains unverified.
 
 The v0.3.3
 release jobs exposed an obsolete sidecar copy on clean Windows and Linux
@@ -1265,8 +1284,7 @@ TPROXY, REDIRECT, transparent UDP interception, and TUN integration are wired
 into the Ingress platform runtime with configuration, rollback, protected
 endpoint handling, source restrictions, and bounded TCP/UDP flow supervision.
 The privileged Linux QEMU matrix passed route ownership, TUN forwarding and
-optional eBPF checks. Windows packaging stages pinned Wintun DLLs. Native Windows TUN validation
-remains pending. FreeBSD rejects transparent and TUN listeners during preflight.
+optional eBPF checks. Windows packaging stages pinned Wintun DLLs. Windows TUN evidence appears under Client feature alignment. FreeBSD rejects transparent and TUN listeners during preflight.
 
 ## Implemented
 
@@ -1699,7 +1717,7 @@ remains pending. FreeBSD rejects transparent and TUN listeners during preflight.
 - Linux transparent and TUN forwarding, TC/eBPF interception, route ownership,
   foreign mark/filter preservation, crash recovery and ordinary TPROXY fallback
   have passed the disposable QEMU kernel matrix. Route cleanup remains journal
-  owned. Native Windows TUN validation remains pending.
+  owned. Windows TUN evidence appears under Client feature alignment.
 - Protocols outside the registered native set remain
   unavailable with node diagnostics. Further native implementations need
   protocol-specific interoperability fixtures.
