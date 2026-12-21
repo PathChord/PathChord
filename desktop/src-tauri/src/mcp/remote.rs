@@ -1,5 +1,6 @@
 //! Stateless Streamable HTTP. Each POST returns one JSON response. There
 //! are no session IDs, resumable streams or ambient browser credentials.
+use super::catalog::Access;
 use super::issuer::Issuer;
 use super::{Host, Mutex, Result, Shared, Value, Weak, json};
 use crate::profiles;
@@ -10,7 +11,7 @@ use hyper::{
     header,
     service::service_fn,
 };
-use native_tls::{Identity, Protocol};
+
 use std::sync::Arc;
 use std::{
     collections::BTreeMap,
@@ -25,16 +26,49 @@ use tokio::{
     task::JoinSet,
     time::{Instant, timeout},
 };
-use tokio_native_tls::TlsAcceptor;
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject},
+    },
+};
+
+fn tls_acceptor(cert: &[u8], key: &[u8]) -> Result<TlsAcceptor> {
+    let chain = CertificateDer::pem_slice_iter(cert)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "mcpTls")?;
+    let key = PrivatePkcs8KeyDer::from_pem_slice(key).map_err(|_| "mcpTls")?;
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| "mcpTls")?
+    .with_no_client_auth()
+    .with_single_cert(chain, key.into())
+    .map_err(|_| "mcpTls")?;
+    Ok(Arc::new(config).into())
+}
 
 type Reply = Response<Full<Bytes>>;
 struct Grant {
     verifier: Vec<u8>,
     expires: u64,
     deadline: Instant,
-    write: bool,
+    access: Access,
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceGrant {
+    verifier: Vec<u8>,
+    expires: u64,
+    access: Access,
+}
+
 pub struct Remote {
+    service_root: Option<std::path::PathBuf>,
+    certificate_until: u64,
+    activity: BTreeMap<String, u64>,
     address: SocketAddr,
     issuer: Option<Arc<Issuer>>,
     clients: BTreeMap<String, Grant>,
@@ -47,8 +81,11 @@ pub(super) fn now() -> u64 {
         .map_or(u64::MAX, |t| t.as_secs())
 }
 pub(super) fn digest(token: &str) -> Vec<u8> {
-    orion::hazardous::hash::sha2::sha256::Sha256::digest(token.as_bytes())
-        .expect("bounded token")
+    digest_bytes(token.as_bytes())
+}
+pub(super) fn digest_bytes(bytes: &[u8]) -> Vec<u8> {
+    orion::hazardous::hash::sha2::sha256::Sha256::digest(bytes)
+        .expect("bounded input")
         .as_ref()
         .to_vec()
 }
@@ -64,18 +101,28 @@ impl Remote {
         }
         let cert = profiles::read(&h.root.join("mcp-cert.pem"))?;
         let key = zeroize::Zeroizing::new(profiles::read(&h.root.join("mcp-key.pem"))?);
-        let identity =
-            Identity::from_pkcs8(cert.as_bytes(), key.as_bytes()).map_err(|_| "mcpTls")?;
-        let tls = native_tls::TlsAcceptor::builder(identity)
-            .min_protocol_version(Some(Protocol::Tlsv12))
-            .build()
-            .map_err(|_| "mcpTls")?;
+        let tls = tls_acceptor(cert.as_bytes(), key.as_bytes())?;
+        let leaf = CertificateDer::from_pem_slice(cert.as_bytes()).map_err(|_| "mcpTls")?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(&leaf).map_err(|_| "mcpTls")?;
+        let names = parsed
+            .subject_alternative_name()
+            .map_err(|_| "mcpTls")?
+            .ok_or("mcpTls")?;
+        let ip = match address.ip() {
+            std::net::IpAddr::V4(v) => v.octets().to_vec(),
+            std::net::IpAddr::V6(v) => v.octets().to_vec(),
+        };
+        if !parsed.validity().is_valid() || !names.value.general_names.iter().any(|n|matches!(n,x509_parser::extensions::GeneralName::IPAddress(v) if *v==ip.as_slice())){return Err("mcpTls")}
+        let certificate_until = parsed.validity().not_after.timestamp() as u64;
         let issuer = Issuer::load(&h.root).await?.map(Arc::new);
         let listener = TcpListener::bind(address).await.map_err(|_| "control")?;
         let owner = std::sync::Arc::downgrade(shared);
-        let server = super::Server(tokio::spawn(serve(listener, tls.into(), owner)));
+        let server = super::Server(tokio::spawn(serve(listener, tls, owner)));
         Ok(Self {
             address,
+            certificate_until,
+            activity: BTreeMap::new(),
+            service_root: h.management.service.then(|| h.root.clone()),
             issuer,
             server,
             clients: BTreeMap::new(),
@@ -86,14 +133,15 @@ impl Remote {
             .clients
             .iter()
             .filter(|(_, g)| g.active())
-            .map(|(id, g)| json!({"id":id,"expires":g.expires,"write":g.write}))
+            .map(|(id, g)| json!({"id":id,"expires":g.expires,"write":g.access.has("nodes:write"),"access":g.access}))
             .collect::<Vec<_>>();
-        json!({"url":format!("https://{}/mcp",self.address),"clients":clients,"running":!self.server.0.is_finished()})
+        json!({"url":format!("https://{}/mcp",self.address),"clients":clients,"running":!self.server.0.is_finished() && self.certificate_until>now(),"certificateUntil":self.certificate_until,"lastSeen":self.activity})
     }
-    pub fn issue(&mut self, write: bool, rotate: Option<String>) -> Result<Value> {
+    pub fn issue(&mut self, access: Access, rotate: Option<String>) -> Result<Value> {
+        access.check()?;
         self.clients.retain(|_, g| g.active());
         let id = if let Some(id) = rotate {
-            if self.clients.get(&id).is_none_or(|g| g.write != write) {
+            if self.clients.get(&id).is_none_or(|g| g.access != access) {
                 return Err("denied");
             }
             id
@@ -115,7 +163,7 @@ impl Remote {
                 verifier: digest(&token),
                 expires,
                 deadline: Instant::now() + Duration::from_secs(3600),
-                write,
+                access,
             },
         );
         Ok(json!({"id":id,"token":token,"expires":expires}))
@@ -123,14 +171,33 @@ impl Remote {
     pub fn revoke(&mut self, id: &str) -> Result<()> {
         self.clients.remove(id).map(|_| ()).ok_or("denied")
     }
-    fn verify<'a>(&self, token: &'a str) -> Option<(&'a str, bool)> {
+    fn verify<'a>(&self, token: &'a str) -> Option<(&'a str, Access)> {
         let token_id = token.strip_prefix("pc1.")?;
         if token_id.len() != 97 {
             return None;
         }
         let (id, _) = token_id.split_once('.')?;
+        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if let Some(dir) = &self.service_root {
+            let path = dir.join(format!("mcp-grant-{id}.json"));
+            if !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 4096)
+            {
+                return None;
+            }
+            let g: ServiceGrant = serde_json::from_str(&profiles::read(&path).ok()?).ok()?;
+            g.access.check().ok()?;
+            let time = now();
+            return (time < g.expires
+                && g.expires - time <= 3600
+                && bool::from(g.verifier.ct_eq(&digest(token))))
+            .then_some((id, g.access));
+        }
         let g = self.clients.get(id)?;
-        (g.active() && bool::from(g.verifier.ct_eq(&digest(token)))).then_some((id, g.write))
+        (g.active() && bool::from(g.verifier.ct_eq(&digest(token)))).then(|| (id, g.access.clone()))
     }
 }
 
@@ -193,7 +260,7 @@ fn reply(status: u16, body: Value) -> Reply {
     }
 }
 
-fn audit(host: &Host, id: &str, action: &str, outcome: &str) -> Result<()> {
+pub(super) fn audit(host: &Host, id: &str, action: &str, outcome: &str) -> Result<()> {
     let path = host.root.join("mcp-audit.jsonl");
     if path
         .symlink_metadata()
@@ -237,7 +304,7 @@ async fn handle(req: Request<Incoming>, owner: Weak<Mutex<Host>>) -> Reply {
         let servers: Vec<_> = issuer.iter().map(|i| i.url()).collect();
         return reply(
             200,
-            json!({"resource":audience,"authorization_servers":servers,"bearer_methods_supported":["header"],"scopes_supported":["status:read","nodes:write"]}),
+            json!({"resource":audience,"authorization_servers":servers,"bearer_methods_supported":["header"],"scopes_supported":super::catalog::SCOPES}),
         );
     }
     let challenge = || {
@@ -314,54 +381,82 @@ async fn handle(req: Request<Incoming>, owner: Weak<Mutex<Host>>) -> Reply {
     } else {
         authenticate().await
     };
-    let mut h = owner.lock().await;
-    let Some(remote) = h.remote.as_ref() else {
-        return challenge();
-    };
-    let write = if token.starts_with("pc1.") {
-        let Some((_, write)) = remote.verify(token) else {
-            return challenge();
-        };
-        write
-    } else {
-        let Some((actor, write, expiry)) = external else {
-            return challenge();
-        };
-        if actor != client
-            || expiry <= now()
-            || !remote
-                .issuer
-                .as_ref()
-                .zip(issuer.as_ref())
-                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-        {
-            return challenge();
-        }
-        write
-    };
-    let id = client.as_str();
-    if request.get("id").is_none() {
-        return reply(202, Value::Null);
-    }
-    let allowed = write && h.owned.is_some();
-    let action = match method {
-        "initialize" | "tools/list" | "ping" => method,
-        "tools/call" => match super::Tool::resolve(&request["params"], allowed) {
-            Some(tool) => tool.name(),
-            _ => {
-                let _ = audit(&h, id, "tools/call", "denied");
-                return reply(403, Value::Null);
-            }
-        },
-        _ => "unknown",
-    };
-    if audit(&h, id, action, "authorized").is_err() {
+    let token = zeroize::Zeroizing::new(token.to_owned());
+    let method = method.to_owned();
+    let Ok(mut h) = owner.clone().try_lock_owned() else {
         return reply(503, Value::Null);
+    };
+    let result = tokio::spawn(async move {
+        let Some(remote) = h.remote.as_ref() else {
+            return reply(401, Value::Null);
+        };
+        let access = if token.starts_with("pc1.") {
+            let Some((_, write)) = remote.verify(&token) else {
+                return reply(401, Value::Null);
+            };
+            write
+        } else {
+            let Some((actor, write, expiry)) = external else {
+                return reply(401, Value::Null);
+            };
+            if actor != client
+                || expiry <= now()
+                || !remote
+                    .issuer
+                    .as_ref()
+                    .zip(issuer.as_ref())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                return reply(401, Value::Null);
+            }
+            write
+        };
+        let id = client.as_str();
+        if let Some(remote) = h.remote.as_mut() {
+            if remote.certificate_until <= now() {
+                return reply(503, Value::Null);
+            }
+            remote
+                .activity
+                .retain(|_, last| now().saturating_sub(*last) < 3600);
+            if remote.activity.len() < 128 || remote.activity.contains_key(id) {
+                remote.activity.insert(id.into(), now());
+            }
+        }
+        if request.get("id").is_none() {
+            return reply(202, Value::Null);
+        }
+        let action = match method.as_str() {
+            "initialize" | "tools/list" | "ping" => method.as_str(),
+            "tools/call" => match super::Tool::dispatch(&h, &access, id, &request["params"]) {
+                Some(tool) if h.allowed_for(&access, tool, &request["params"]["arguments"], id) => {
+                    tool.name
+                }
+                _ => {
+                    let _ = audit(&h, id, "tools/call", "denied");
+                    return reply(403, Value::Null);
+                }
+            },
+            _ => "unknown",
+        };
+        if audit(&h, id, action, "authorized").is_err() {
+            return reply(503, Value::Null);
+        }
+        // Once accepted, a remote change must finish journaling even if Hyper
+        // drops the connection. Keep the host lock across the permission check
+        // and the mutation. Only one accepted call can run at a time.
+        let result = super::rpc(&mut h, &request, id, &access).await;
+        let failed = result.get("error").is_some() || result["result"]["isError"] == true;
+        let _ = audit(&h, id, action, if failed { "failed" } else { "ok" });
+        reply(200, result)
+    })
+    .await
+    .unwrap_or_else(|_| reply(503, Value::Null));
+    if result.status() == 401 {
+        challenge()
+    } else {
+        result
     }
-    let result = super::rpc(&mut h, &request, allowed.then_some(id)).await;
-    let failed = result.get("error").is_some() || result["result"]["isError"] == true;
-    let _ = audit(&h, id, action, if failed { "failed" } else { "ok" });
-    reply(200, result)
 }
 
 #[cfg(test)]
@@ -369,7 +464,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires OpenSSL, PATHCHORD_MCP_SDK_ROOT, isolated account and desktop sidecars"]
+    #[ignore = "requires PATHCHORD_MCP_SDK_ROOT, isolated account and desktop sidecars"]
     fn remote_tls_and_node_grants() {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -385,8 +480,7 @@ mod tests {
         let issuer = format!("https://{}", listener.local_addr().unwrap());
         let cert = std::fs::read(root.join("mcp-cert.pem")).unwrap();
         let key = std::fs::read(root.join("mcp-key.pem")).unwrap();
-        let identity = Identity::from_pkcs8(&cert, &key).unwrap();
-        let acceptor = TlsAcceptor::from(native_tls::TlsAcceptor::new(identity).unwrap());
+        let acceptor = tls_acceptor(&cert, &key).unwrap();
         let config = json!({"issuer":issuer,"introspection_endpoint":format!("{issuer}/check"),"resource_client_id":"resource","resource_secret":"placeholder","grants":[{"client_id":"client","subject":"operator","nodes_write":true}]});
         let path = root.join("mcp-oauth.json");
         std::fs::write(&path, config.to_string()).unwrap();
@@ -415,7 +509,8 @@ mod tests {
             }
         });
         let builder = reqwest::Client::builder()
-            .add_root_certificate(reqwest::Certificate::from_pem(&cert).unwrap());
+            .tls_backend_rustls()
+            .tls_certs_only([reqwest::Certificate::from_pem(&cert).unwrap()]);
         let provider = Issuer::with_client(root, builder).await.unwrap().unwrap();
         std::fs::remove_file(path).unwrap();
         (provider, task)
@@ -424,36 +519,18 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tls-{:032x}", crate::random_id().unwrap()));
         let shared = std::sync::Arc::new(Mutex::new(Host::open(root.clone()).unwrap()));
         let mut h = shared.lock().await;
-        let address = std::net::TcpListener::bind("127.0.0.1:0")
+        let ip = std::env::var("PATHCHORD_MCP_TEST_ADDRESS").unwrap_or_else(|_| "127.0.0.1".into());
+        let address = std::net::TcpListener::bind((ip.as_str(), 0))
             .unwrap()
             .local_addr()
             .unwrap();
         assert!(Remote::start(&shared, &h, address).await.is_err());
-        assert!(
-            std::process::Command::new("openssl")
-                .current_dir(&root)
-                .args([
-                    "req",
-                    "-x509",
-                    "-nodes",
-                    "-newkey",
-                    "rsa:2048",
-                    "-subj",
-                    "/CN=localhost",
-                    "-addext",
-                    "subjectAltName=IP:127.0.0.1",
-                    "-days",
-                    "1",
-                    "-keyout",
-                    "mcp-key.pem",
-                    "-out",
-                    "mcp-cert.pem"
-                ])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
+        std::fs::write(root.join("mcp-key.pem"), "invalid").unwrap();
+        std::fs::write(root.join("mcp-cert.pem"), "invalid").unwrap();
+        assert!(Remote::start(&shared, &h, address).await.is_err());
+        let key = rcgen::generate_simple_self_signed(vec![ip, "127.0.0.1".to_owned()]).unwrap();
+        std::fs::write(root.join("mcp-key.pem"), key.signing_key.serialize_pem()).unwrap();
+        std::fs::write(root.join("mcp-cert.pem"), key.cert.pem()).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -472,18 +549,15 @@ mod tests {
         let mut remote = Remote::start(&shared, &h, address).await.unwrap();
         let (issuer, provider) = mock_issuer(&root, format!("https://{address}/mcp")).await;
         remote.issuer = Some(Arc::new(issuer));
-        let reader = remote.issue(false, None).unwrap();
-        let writer = remote.issue(true, None).unwrap();
+        let reader = remote.issue(Access::limited(false), None).unwrap();
+        let writer = remote.issue(Access::limited(true), None).unwrap();
         let secret = writer["token"].as_str().unwrap();
         assert!(!remote.view().to_string().contains(secret));
         h.remote = Some(remote);
         drop(h);
         let url = format!("https://{address}/mcp");
         let mut sdk = std::process::Command::new("node")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../tests/fixtures/mcp-https.mjs"
-            ))
+            .arg(crate::mcp::fixture("mcp-https.mjs"))
             .arg(&url)
             .env("NODE_EXTRA_CA_CERTS", root.join("mcp-cert.pem"))
             .stdin(std::process::Stdio::piped())
@@ -503,7 +577,8 @@ mod tests {
         let cert = std::fs::read(root.join("mcp-cert.pem")).unwrap();
         let client = reqwest::Client::builder()
             .no_proxy()
-            .add_root_certificate(reqwest::Certificate::from_pem(&cert).unwrap())
+            .tls_backend_rustls()
+            .tls_certs_only([reqwest::Certificate::from_pem(&cert).unwrap()])
             .build()
             .unwrap();
         let post = |token: &str, request: Value| {
@@ -634,7 +709,7 @@ mod tests {
             .remote
             .as_mut()
             .unwrap()
-            .issue(true, Some(id.into()))
+            .issue(Access::limited(true), Some(id.into()))
             .unwrap();
         assert_eq!(
             post(secret, list.clone()).send().await.unwrap().status(),

@@ -68,6 +68,8 @@ struct Host {
     root: PathBuf,
     prefs: Preferences,
     owned: Option<service::Owned>,
+    management: mcp::operations::Management,
+    _owner_lock: std::fs::File,
     mcp: Option<mcp::Server>,
     remote: Option<mcp::remote::Remote>,
     offered: Option<PathBuf>,
@@ -78,6 +80,13 @@ struct Host {
 impl Host {
     fn open(root: PathBuf) -> Result<Self> {
         profiles::private_dir(&root)?;
+        let owner_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("desktop.lock"))
+            .map_err(|_| "storage")?;
+        owner_lock.try_lock().map_err(|_| "existing")?;
         let file = root.join("preferences.json");
         let prefs = if file.try_exists().map_err(|_| "storage")? {
             serde_json::from_str(&profiles::read(&file)?).map_err(|_| "storage")?
@@ -100,6 +109,8 @@ impl Host {
             root,
             prefs,
             owned: None,
+            management: Default::default(),
+            _owner_lock: owner_lock,
             mcp: None,
             remote: None,
             attached: None,
@@ -216,7 +227,17 @@ enum Action {
     RemoteMcp {
         address: Option<std::net::SocketAddr>,
     },
+    ReviewMcp {
+        id: String,
+        accept: bool,
+    },
+    LocalGrant {
+        access: mcp::catalog::Access,
+    },
+    RecoverMcp,
+    McpEvents,
     IssueMcp {
+        access: Option<mcp::catalog::Access>,
         write: bool,
         rotate: Option<String>,
     },
@@ -370,6 +391,21 @@ async fn desktop(
         return state.host.lock().await.finish_exchange(token, result);
     }
     let mut host = state.host.lock().await;
+    if host.guarded()
+        && !matches!(
+            &action,
+            Action::Status
+                | Action::Quit
+                | Action::Hide
+                | Action::McpEvents
+                | Action::RecoverMcp
+                | Action::RemoteMcp { address: None }
+                | Action::RevokeMcp { .. }
+                | Action::SetMcp { enabled: false }
+        )
+    {
+        return Err("conflict");
+    }
     match action {
         Action::SetLinks { links } => {
             if host.owned.is_some() || host.attached.is_some() {
@@ -400,10 +436,33 @@ async fn desktop(
                 None => None,
             };
         }
-        Action::IssueMcp { write, rotate } => {
-            return host.remote.as_mut().ok_or("denied")?.issue(write, rotate);
+        Action::LocalGrant { access } => {
+            if host.mcp.is_none() {
+                return Err("denied");
+            }
+            host.management.forget("00000000000000000000000000000000");
+            access.check()?;
+            host.management.local = Some(access);
         }
-        Action::RevokeMcp { id } => host.remote.as_mut().ok_or("denied")?.revoke(&id)?,
+        Action::ReviewMcp { id, accept } => host.management.review(&id, accept)?,
+        Action::McpEvents => return host.recent_events(),
+        Action::RecoverMcp => {
+            host.recover().await?;
+        }
+        Action::IssueMcp {
+            write,
+            rotate,
+            access,
+        } => {
+            return host.remote.as_mut().ok_or("denied")?.issue(
+                access.unwrap_or_else(|| mcp::catalog::Access::limited(write)),
+                rotate,
+            );
+        }
+        Action::RevokeMcp { id } => {
+            host.remote.as_mut().ok_or("denied")?.revoke(&id)?;
+            host.management.forget(&id);
+        }
         Action::SetMcp { enabled } => {
             let server = if enabled && host.mcp.is_none() {
                 Some(mcp::start(&state.host, &host)?)
@@ -413,12 +472,17 @@ async fn desktop(
             let mut prefs = host.prefs.clone();
             prefs.mcp = enabled;
             host.store(prefs)?;
+            if !enabled {
+                host.management.forget("00000000000000000000000000000000");
+                host.management.local = None;
+            }
             if !enabled || server.is_some() {
                 host.mcp = server;
             }
         }
         Action::Status => {
             let mut value = host.state().await?;
+            value["management"] = host.management.view();
             value["mcpDirectory"] = json!(host.root);
             value["remoteMcp"] = json!(host.remote.as_ref().map(|r| r.view()));
             if host.mcp.is_some() {
@@ -456,11 +520,7 @@ async fn desktop(
         }
         Action::Stop => host.stop().await?,
         Action::Quit => {
-            host.remote = None;
-            host.mcp = None;
-            if host.owned.is_some() {
-                host.stop().await?
-            }
+            host.close_management().await?;
             state.exiting.store(true, Ordering::Release);
             window.app_handle().exit(0);
         }
@@ -600,7 +660,17 @@ fn install_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn hide_on_close(tray_installed: bool, tray_available: bool) -> bool {
+    tray_installed && tray_available
+}
+
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp-service")) {
+        if mcp::daemon::start().is_err() {
+            std::process::exit(1)
+        }
+        return;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| open(app)))
         .plugin(tauri_plugin_dialog::init())
@@ -610,10 +680,13 @@ fn main() {
             let host = std::sync::Arc::new(tokio::sync::Mutex::new(host));
             tauri::async_runtime::block_on(async {
                 let mut h = host.lock().await;
+                h.resume_recovery().await.map_err(std::io::Error::other)?;
+                mcp::recovery::supervise(&host);
                 if h.prefs.mcp {
                     h.mcp = mcp::start(&host, &h).ok();
                 }
-            });
+                Ok::<_, std::io::Error>(())
+            })?;
             app.manage(Desktop {
                 geo_download: tokio::sync::Mutex::new(()),
                 host,
@@ -631,7 +704,10 @@ fn main() {
                 let state = window.state::<Desktop>();
                 if !state.exiting.load(Ordering::Acquire) {
                     api.prevent_close();
-                    if state.tray.load(Ordering::Acquire) && startup::tray_available() {
+                    if hide_on_close(
+                        state.tray.load(Ordering::Acquire),
+                        startup::tray_available(),
+                    ) {
                         let _ = window.hide();
                     } else {
                         let _ = window.emit("tray", "quit");

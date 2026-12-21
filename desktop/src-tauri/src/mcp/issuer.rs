@@ -1,5 +1,6 @@
 //! OAuth protected resource. Authorization code + PKCE happens at the
 //! configured authorization server. No client-selected URLs or redirects.
+use super::catalog::Access;
 use super::remote::{digest, now};
 use crate::{Result, profiles};
 use oauth2::{
@@ -18,6 +19,8 @@ struct ClientGrant {
     subject: String,
     #[serde(default)]
     nodes_write: bool,
+    #[serde(default)]
+    access: Option<Access>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,7 +113,7 @@ impl Issuer {
     pub fn url(&self) -> &str {
         &self.config.issuer
     }
-    pub async fn verify(&self, token: &str, audience: &str) -> Option<(String, bool, u64)> {
+    pub async fn verify(&self, token: &str, audience: &str) -> Option<(String, Access, u64)> {
         let c = &self.config;
         let client = BasicClient::new(ClientId::new(c.resource_client_id.clone()))
             .set_client_secret(ClientSecret::new(c.resource_secret.clone()))
@@ -144,7 +147,7 @@ fn authorize(
     c: &Config,
     r: &BasicTokenIntrospectionResponse,
     audience: &str,
-) -> Option<(String, bool, u64)> {
+) -> Option<(String, Access, u64)> {
     let expires = u64::try_from(r.exp()?.timestamp()).ok()?;
     let time = now();
     if !r.active()
@@ -171,11 +174,16 @@ fn authorize(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    Some((
-        actor,
-        g.nodes_write && scopes.iter().any(|s| s.as_str() == "nodes:write"),
-        expires,
-    ))
+    let mut access = g
+        .access
+        .clone()
+        .unwrap_or_else(|| Access::limited(g.nodes_write));
+    access.check().ok()?;
+    access
+        .scopes
+        .retain(|key| scopes.iter().any(|s| s.as_str() == key));
+    access.review.retain(|key| access.scopes.contains(key));
+    Some((actor, access, expires))
 }
 
 #[cfg(test)]
@@ -194,18 +202,19 @@ mod tests {
                 client_id: "client".into(),
                 subject: "subject".into(),
                 nodes_write: false,
+                access: None,
             }],
         };
         let audience = "https://127.0.0.1:9843/mcp";
         let valid = json!({"active":true,"token_type":"Bearer","exp":now()+60,"iss":c.issuer,"aud":[audience],
             "client_id":"client","sub":"subject","scope":"status:read nodes:write"});
         let check = |c: &Config, v| authorize(c, &serde_json::from_value(v).unwrap(), audience);
-        assert!(!check(&c, valid.clone()).unwrap().1);
+        assert!(!check(&c, valid.clone()).unwrap().1.has("nodes:write"));
         c.grants[0].nodes_write = true;
-        assert!(check(&c, valid.clone()).unwrap().1);
+        assert!(check(&c, valid.clone()).unwrap().1.has("nodes:write"));
         let mut read = valid.clone();
         read["scope"] = json!("status:read");
-        assert!(!check(&c, read).unwrap().1);
+        assert!(!check(&c, read).unwrap().1.has("nodes:write"));
         for (key, value) in [
             ("active", json!(false)),
             ("aud", json!(["https://other.example"])),

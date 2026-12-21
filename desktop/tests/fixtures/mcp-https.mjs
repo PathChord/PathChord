@@ -11,7 +11,7 @@ const transport = new StreamableHTTPClientTransport(new URL(process.argv[2]), {
 });
 await client.connect(transport);
 const { tools } = await client.listTools();
-assert.deepEqual(tools.map((t) => t.name), ["get_status", "probe_nodes", "set_node_preference"]);
+assert.deepEqual(tools.map((t) => t.name), ["get_status","get_capabilities","list_sessions","probe_nodes","set_node_preference",...(process.platform==="win32" ? ["get_system_proxy"] : [])]);
 const status = await client.callTool({name: "get_status", arguments: {}});
 assert.equal(status.structuredContent.owner, "desktop");
 const probe = await client.callTool({name: "probe_nodes", arguments: {

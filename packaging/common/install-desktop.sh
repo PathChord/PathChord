@@ -26,3 +26,4 @@ Icon=pathchord
 Terminal=false
 Categories=Network;
 ENTRY
+install -Dm644 "$(dirname "$0")/pathchord-mcp.service" "$root/usr/lib/systemd/user/pathchord-mcp.service"

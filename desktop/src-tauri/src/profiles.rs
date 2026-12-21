@@ -1,5 +1,5 @@
 //! Private, single-source profiles with a redacted editor projection.
-mod editor;
+pub(crate) mod editor;
 use crate::{Host, Result, service::sidecar};
 pub use editor::validate_geo;
 use pathchord_config::{MAX_CONFIGURATION_BYTES, ResourceChange, SourceTransaction};
@@ -52,7 +52,7 @@ pub fn read(path: &Path) -> Result<String> {
     Ok(s)
 }
 
-fn objects(s: &str) -> Result<Vec<Value>> {
+pub(crate) fn objects(s: &str) -> Result<Vec<Value>> {
     resource_objects(s)
         .map_err(|_| "invalid")?
         .into_iter()
@@ -65,13 +65,13 @@ fn is_rule(v: &Value) -> bool {
         Some("FallbackPolicy" | "ProxyRule" | "EgressRule")
     )
 }
-fn documents(rows: &[Value]) -> Result<String> {
+pub(crate) fn documents(rows: &[Value]) -> Result<String> {
     rows.iter()
         .map(|v| serde_yaml::to_string(v).map_err(|_| "invalid"))
         .collect::<Result<Vec<_>>>()
         .map(|v| v.join("\n---\n"))
 }
-fn revision(s: &str) -> String {
+pub(crate) fn revision(s: &str) -> String {
     orion::hazardous::hash::sha2::sha256::Sha256::digest(s.as_bytes())
         .expect("bounded profile")
         .as_ref()
@@ -83,7 +83,7 @@ fn revision(s: &str) -> String {
 fn inspect(s: &str) -> Result<Value> {
     inspect_at(s, None)
 }
-fn inspect_at(s: &str, dir: Option<&Path>) -> Result<Value> {
+pub(crate) fn inspect_at(s: &str, dir: Option<&Path>) -> Result<Value> {
     if s.len() > MAX_CONFIGURATION_BYTES as usize {
         return Err("invalid");
     }

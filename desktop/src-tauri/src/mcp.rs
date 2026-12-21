@@ -1,6 +1,20 @@
 //! The desktop owns discovery and dispatch. The stdio bridge has no direct
-//! control capability and cannot select a profile or an Ingress endpoint.
+//! control capability. The host resolves targets and checks every grant.
+pub mod catalog;
+pub mod daemon;
 mod issuer;
+#[cfg(test)]
+#[path = "mcp/tests.rs"]
+mod management_tests;
+pub mod operations;
+pub mod recovery;
+use catalog::{Access, Tool};
+fn identifier() -> Result<String> {
+    Ok(format!(
+        "{:032x}",
+        crate::random_id().map_err(|_| "storage")?
+    ))
+}
 pub mod remote;
 use crate::{Host, Result, service};
 use pathchord_control::{
@@ -60,7 +74,18 @@ impl ManagementDispatcher for DesktopDispatcher {
         {
             let mut host = shared.lock().await;
             if host.prefs.mcp && host.mcp.is_some() {
-                let result = rpc(&mut host, &r.body, None).await;
+                let access = host
+                    .management
+                    .local
+                    .clone()
+                    .unwrap_or_else(|| Access::limited(false));
+                let result = rpc(
+                    &mut host,
+                    &r.body,
+                    "00000000000000000000000000000000",
+                    &access,
+                )
+                .await;
                 return ResponseEnvelope::success(r.request_id, generation, result);
             }
         }
@@ -76,75 +101,10 @@ impl ManagementDispatcher for DesktopDispatcher {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tool {
-    Status,
-    Probe,
-    Prefer,
-}
-impl Tool {
-    const ALL: [Self; 3] = [Self::Status, Self::Probe, Self::Prefer];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Status => "get_status",
-            Self::Probe => "probe_nodes",
-            Self::Prefer => "set_node_preference",
-        }
-    }
-
-    fn available(can_change_nodes: bool) -> impl Iterator<Item = Self> {
-        Self::ALL
-            .into_iter()
-            .filter(move |tool| *tool == Self::Status || can_change_nodes)
-    }
-
-    fn resolve(params: &Value, can_change_nodes: bool) -> Option<Self> {
-        Self::available(can_change_nodes).find(|tool| params["name"] == tool.name())
-    }
-
-    fn schema(self) -> Value {
-        let name = self.name();
-        let description = match self {
-            Self::Status => {
-                return json!({
-                    "name":name,"description":"Read desktop ownership and current Ingress health. Null means unavailable.",
-                    "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
-                    "outputSchema":{"type":"object","properties":{
-                      "owner":{"type":"string","enum":["none","desktop","external"]},
-                      "connected":{"type":["boolean","null"]},"ready":{"type":["boolean","null"]},
-                      "sessions":{"type":["integer","null"]},"paths":{"type":["integer","null"]},
-                      "generation":{"type":["integer","null"]}},
-                      "required":["owner","connected","ready","sessions","paths","generation"],"additionalProperties":false},
-                    "annotations":{"readOnlyHint":true}
-                });
-            }
-            Self::Probe => "Run the configured node probes.",
-            Self::Prefer => "Prefer an eligible ordinary proxy. Pass null to clear the preference.",
-        };
-        let mut schema = json!({
-            "type":"object","properties":{
-                "generation":{"type":"integer","minimum":0},
-                "request_key":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"}
-            },
-            "required":["generation","request_key"],"additionalProperties":false
-        });
-        if self == Self::Prefer {
-            schema["properties"]["node_id"] =
-                json!({"type":["string","null"],"minLength":1,"maxLength":255});
-            schema["required"] = json!(["generation", "request_key", "node_id"]);
-        }
-        json!({"name":name,"description":description,"inputSchema":schema,
-            "outputSchema":{"type":"object","properties":{"accepted":{"type":"boolean"}},"required":["accepted"],"additionalProperties":false}})
-    }
-}
-
-async fn rpc(host: &mut Host, request: &Value, node_client: Option<&str>) -> Value {
+async fn rpc(host: &mut Host, request: &Value, client: &str, access: &Access) -> Value {
     let id = &request["id"];
     let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
     let params = &request["params"];
-    let can_change_nodes = node_client.is_some() && host.owned.is_some();
-    let tool = Tool::resolve(params, can_change_nodes);
     let result = match request["method"].as_str() {
         Some("initialize") => {
             let Some(version) = params["protocolVersion"].as_str() else {
@@ -158,68 +118,33 @@ async fn rpc(host: &mut Host, request: &Value, node_client: Option<&str>) -> Val
         }
         Some("ping") => json!({}),
         Some("tools/list") => {
-            let tools: Vec<_> = Tool::available(can_change_nodes)
-                .map(Tool::schema)
-                .collect();
-            json!({"tools":tools})
-        }
-        Some("tools/call") if matches!(tool, Some(Tool::Probe | Tool::Prefer)) => {
-            use pathchord_control::management::Change;
-            let Some(client) = node_client.filter(|_| host.owned.is_some()) else {
-                return error(-32602, "Unknown tool");
-            };
-            let args = &params["arguments"];
-            let (Some(generation), Some(key), Some(map)) = (
-                args["generation"].as_u64(),
-                args["request_key"].as_str(),
-                args.as_object(),
-            ) else {
-                return error(-32602, "Missing arguments");
-            };
-            if key.is_empty()
-                || key.len() > 64
-                || !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            {
-                return error(-32602, "Invalid request key");
-            }
-            let change = match (tool, map.len(), args.get("node_id")) {
-                (Some(Tool::Probe), 2, None) => Change::Probe,
-                (Some(Tool::Prefer), 3, Some(Value::Null)) => Change::Prefer(None),
-                (Some(Tool::Prefer), 3, Some(Value::String(id)))
-                    if !id.is_empty() && id.len() <= 255 && !id.chars().any(char::is_control) =>
-                {
-                    Change::Prefer(Some(id))
-                }
-                _ => return error(-32602, "Invalid arguments"),
-            };
-            match host
-                .delegated_node_action(client, key, change, generation)
-                .await
-            {
-                Ok(()) => {
-                    json!({"content":[{"type":"text","text":"Accepted"}],"structuredContent":{"accepted":true}})
-                }
-                Err(reason) => {
-                    json!({"isError":true,"content":[{"type":"text","text":if reason=="conflict"{"Generation conflict"}else{"Action rejected"}}]})
-                }
-            }
+            json!({"tools":Tool::available(host,access).map(Tool::schema).collect::<Vec<_>>()})
         }
         Some("tools/call") => {
-            if tool != Some(Tool::Status)
-                || params.get("arguments").is_some_and(|v| v != &json!({}))
-            {
-                return error(-32602, "Unknown tool or invalid arguments");
+            let Some(tool) = Tool::dispatch(host, access, client, params) else {
+                return error(-32602, "Unknown tool");
+            };
+            let empty = json!({});
+            let args = params.get("arguments").unwrap_or(&empty);
+            if !tool.validate(args) {
+                return error(-32602, "Invalid arguments");
             }
-            match host.state().await {
-                Ok(view) => {
-                    let data = project(&view);
+            let outcome = host.mcp_call(client, access, tool, args).await;
+            if client == "00000000000000000000000000000000" {
+                let _ = remote::audit(
+                    host,
+                    client,
+                    tool.name,
+                    if outcome.is_ok() { "ok" } else { "failed" },
+                );
+            }
+            match outcome {
+                Ok(data) => {
                     json!({"content":[{"type":"text","text":data.to_string()}],"structuredContent":data})
                 }
-                Err(_) => {
-                    json!({"isError":true,"content":[{"type":"text","text":"Status unavailable"}]})
-                }
+                Err(reason) => json!({"isError":true,"content":[{"type":"text","text":match reason{
+                    "conflict"=>"Generation conflict","denied"=>"Permission denied","recovery"=>"Recovery requires local attention","invalid"=>"Invalid configuration","restored"=>"Restored previous state",_=>"Action rejected"
+                }}]}),
             }
         }
         _ => return error(-32601, "Method not found"),
@@ -237,6 +162,13 @@ fn project(view: &Value) -> Value {
            "paths":view["paths"].as_u64(),"sessions":view["sessions"].as_u64(),"generation":view["generation"].as_u64()})
 }
 
+#[cfg(test)]
+fn fixture(name: &str) -> PathBuf {
+    std::env::var_os("PATHCHORD_TEST_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures"))
+        .join(name)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,15 +204,19 @@ mod tests {
             assert!(ping().await.is_err());
             h.prefs.mcp = true;
             h.mcp = Some(start(&shared, &h).unwrap());
-            let command = config(&h).unwrap()["mcpServers"]["pathchord"].to_string();
+            let export = config(&h).unwrap();
+            let settings = &export["mcpServers"]["pathchord"];
+            assert_eq!(settings.as_object().unwrap().len(), 2);
+            assert!(std::path::Path::new(settings["command"].as_str().unwrap()).is_absolute());
+            assert_eq!(settings["args"], json!(["mcp-stdio", socket]));
+            let command = settings.to_string();
+            assert!(crate::hide_on_close(true, true));
+            assert!(!crate::hide_on_close(true, false));
             drop(h);
             assert!(!ping().await.unwrap().ok);
             let marker = root.join("ready");
             let mut child = std::process::Command::new("node")
-                .arg(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../tests/fixtures/mcp-sdk.mjs"
-                ))
+                .arg(crate::mcp::fixture("mcp-sdk.mjs"))
                 .arg(command)
                 .arg(&marker)
                 .spawn()

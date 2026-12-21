@@ -141,6 +141,8 @@ async function desktop(t, camera = "absent", clock = false) {
             return {token:"one-time-test-token"};
           }
           if (a.type === "revokeMcp") window.fake.remoteMcp.clients = [];
+          if (a.type === "localGrant") window.fake.management.local = a.access;
+          if (a.type === "reviewMcp") window.fake.management.reviews = [];
           if (a.type === "setMcp") {
             window.fake.preferences.mcp = a.enabled;
             window.fake.mcpConfig = a.enabled ? { mcpServers: {} } : null;
@@ -1096,4 +1098,26 @@ test("remote MCP is separate and the token disappears after review", async (t) =
   await btn("Stop remote MCP").click();
   await btn("Start HTTPS listener").waitFor();
   await btn("Enable read-only MCP").waitFor();
+});
+
+test("custom local permissions and one-shot review stay in trusted settings", async t => {
+  const {btn,page}=await desktop(t);
+  await page.evaluate(()=>{
+    window.fake.management={
+      scopes:["status:read","config:read","config:apply"],
+      reviews:[{id:"review",request:{client:"operator",operation:"commit_transaction",
+        target:"local",description:{name:"<img src=invalid>"},expires:2000000000}}],
+    };
+  });
+  await btn("Refresh").click();
+  await btn("Settings").click();
+  await btn("Enable read-only MCP").click();
+  await btn("Local permissions").click();
+  await page.getByLabel("config:apply").selectOption("review");
+  await btn("Apply").click();
+  await page.waitForFunction(()=>window.fake.management.local?.review.includes("config:apply"));
+  await page.getByText("commit_transaction").waitFor();
+  assert.equal(await page.locator('img[src="invalid"]').count(),0);
+  await btn("Approve once").click();
+  await btn("Approve once").waitFor({state:"detached"});
 });

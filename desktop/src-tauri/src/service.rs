@@ -61,7 +61,9 @@ async fn exchange(path: &Path, operation: &str, body: Value) -> Result<Option<Va
         let capability = match operation {
             "listeners.list" => "listeners:read",
             "nodes.list" => "nodes:read",
-            "payload.get" | "connections.list" | "metrics.snapshot" => "metrics:read",
+            "metrics.paths" | "payload.get" | "connections.list" | "metrics.snapshot" => {
+                "metrics:read"
+            }
             "sessions.list" | "subscriptions.list" | "system_proxy.get" => "status:read",
             _ => return Err("denied"),
         };
@@ -421,6 +423,18 @@ impl Host {
                     "generation",
                     "source.subscription",
                     "observed.diagnostic.code",
+                ],
+            ),
+            "paths" => (
+                "metrics.paths",
+                &[
+                    "session_id",
+                    "path_id",
+                    "state",
+                    "rtt_ms",
+                    "freshness",
+                    "bytes_sent",
+                    "bytes_received",
                 ],
             ),
             "sessions" => (

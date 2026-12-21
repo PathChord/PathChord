@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-20 (UTC).
+Status snapshot: 2026-12-21 (UTC).
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -10,19 +10,33 @@ this snapshot records evidence rather than a second implementation plan.
 
 ## Desktop MCP
 
-The desktop has separate opt-in stdio and HTTPS MCP transports. Both expose
-`get_status`. HTTPS also supports scoped probes and preference changes on
-desktop-owned Ingress, temporary bearer grants and optional OAuth resource
-discovery and introspection. The listener and its automation grants end on Quit.
+The desktop exposes an opt-in stdio bridge and a separately enabled HTTPS
+Streamable HTTP resource. Its registry contains 42 tools. Per-client scopes,
+approval, snapshot references, private replay receipts and journaled
+120-second confirmed commits cover desktop-owned management. A dedicated
+service host has a separate private directory. Route explanations simulate
+the static policy. Profile removal retains private files. Elevated capture
+and operations needing interactive review in a headless service are denied.
 
-On Linux, unprivileged tests used TypeScript MCP SDK 1.32.3 over stdio and
-loopback HTTPS. A second UID could not access the private socket. TLS tests
-exercised authentication failures, scoped discovery, stale generations,
-preference clearing, rejection without probe policy, expiry, rotation,
-revocation, saturation and unavailable audit storage. OAuth discovery and introspection used
-a loopback issuer fixture. No deployed issuer, LAN interoperability or native Windows results
-are established. The adapter lacks MCP service installation, general profile
-and lifecycle tools, assisted approvals and confirmed network transactions.
+- Rust workspace gates passed with 1,498 tests passed and 126 ignored.
+  Desktop tests passed separately. Chromium exercised 21 cases with a
+  simulated Tauri bridge including permission editing and one-time tokens.
+- Linux x86-64 QEMU/KVM ran eight native Rust desktop and sidecar tests
+  as an unprivileged user. An isolated agent network namespace accessed
+  the service over a virtual Ethernet pair. Anonymous POST returned 401.
+  The agent created a profile, confirmed service startup and tested revocation.
+  The guest ran the service executable directly, outside systemd.
+- Windows x64 QEMU/KVM build 26100.1742 ran the same eight cases, including
+  Named Pipe access and the HTTPS SDK client. The Windows service manager
+  ran PathChordMcp as LocalService. After a client stopped owned Ingress,
+  disconnected and revoked its token, another client observed a ready
+  Ingress after the 120-second deadline. An independent service remained
+  reachable across the desktop test process lifetime.
+- SDK tests used TypeScript MCP SDK 1.32.3. OAuth resource metadata,
+  introspection, issuer outage and grant intersections used a TLS fixture.
+  These results do not establish deployed OAuth authorization, a physical
+  LAN or interactive Windows proxy activation. The recovery task runs in
+  the management host. Host termination requires restart for journal replay.
 
 ## Client feature alignment
 

@@ -9,7 +9,7 @@ const client = new Client({ name: "desktop-test", version: "1" });
 const transport = new StdioClientTransport(JSON.parse(process.argv[2]));
 await client.connect(transport);
 const { tools } = await client.listTools();
-assert.deepEqual(tools.map((tool) => tool.name), ["get_status"]);
+assert.deepEqual(tools.map((tool) => tool.name), ["get_status","get_capabilities"]);
 const result = await client.callTool({ name: "get_status", arguments: {} });
 assert.equal(result.structuredContent.owner, "none");
 assert.equal(result.structuredContent.paths, null);

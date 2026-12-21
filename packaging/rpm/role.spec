@@ -54,6 +54,7 @@ fi
 %if "%{role}" == "ingress"
 /usr/lib/pathchord
 /usr/share/pathchord
+/usr/lib/systemd/user/pathchord-mcp.service
 /usr/share/applications/PathChord.desktop
 /usr/share/icons/hicolor/scalable/apps/pathchord.svg
 %endif

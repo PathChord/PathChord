@@ -338,6 +338,17 @@ invalidate stale work even if the final configuration has the same values.
 Cache receipts and admission are separate checks. Administrator preferences
 follow stable provider ownership. Only local policy may choose direct routing.
 
+### MCP management boundaries
+
+Desktop and independently installed MCP hosts own separate private directories
+and process lifetimes. Both use one tool registry, transaction validator and
+authorization policy. Remote credentials are accepted only by the protected
+HTTPS endpoint. The OS-protected local adapter narrows delegated commands and
+retains client attribution. Only the trusted desktop UI can approve an action.
+The recovery supervisor is independent of the agent connection and managed
+Ingress. It journals state before changes and restores owned state on loss
+of contact.
+
 ### Client and service ownership
 
 An independent service belongs to its service manager. The desktop client

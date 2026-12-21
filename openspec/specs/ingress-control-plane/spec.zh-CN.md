@@ -457,7 +457,180 @@ Android SHALL 在所有激活入口集中审核运行中 VPN 的全部待应用�
 - **WHEN** 尚未配置探测目标
 - **THEN** 探测请求失败且不会建立连接
 
+### Requirement: Authenticated MCP transports
+
+本地 stdio 必须要求操作系统验证用户并由本地显式授权，远程 Streamable HTTP 只能使用 HTTPS。访问 MCP 端点的每个 HTTP 请求都必须在 Authorization 头中携带有效的 Bearer 凭据，包括初始化、发现、流恢复和删除。任何地址、会话标识、代理头或配置开关都不能绕过鉴权。
+
+#### Scenario: Session ID alone
+
+- **WHEN** 调用者仅提供会话标识
+- **THEN** 端点要求重新鉴权
+
+### Requirement: MCP credential validation
+
+公开 OAuth 元数据可以标识资源，但不得包含管理数据。交互客户端必须使用 OAuth 2.1 授权码、PKCE S256 和受保护资源发现。自动化必须支持为每个客户端单独签发可过期、可撤销的访问令牌。分派前必须验证签发者、真实性、目标资源受众、有效期、客户端授权及撤销状态。
+
+#### Scenario: Expired automation token
+
+- **WHEN** 自动化令牌过期
+- **THEN** 该令牌失去访问权限
+
+### Requirement: MCP request limits
+
+服务必须拒绝不允许的 Origin，将会话绑定到已认证主体和客户端，并在高成本处理之前限制连接数、并发数、请求大小、请求频率和鉴权失败次数。
+
+#### Scenario: Anonymous initialization on a trusted network
+
+- **WHEN** 局域网或回环地址调用者无凭据初始化或列出工具
+- **THEN** HTTP 返回 401、Bearer 质询和受保护资源元数据引用
+- **AND** 不签发 MCP 会话或返回工具结果
+
+#### Scenario: Wrong resource or revoked access
+
+- **WHEN** 令牌面向其他资源、过期或被撤销
+- **THEN** 后续请求收到 401，已有流停止传输数据
+- **AND** 出示旧会话标识不能恢复访问
+
+#### Scenario: Cross-client reuse
+
+- **WHEN** 另一已认证客户端出示活跃会话标识
+- **THEN** 服务拒绝访问且不泄露会话内容
+
+### Requirement: Scoped agent operations
+
+两种传输必须共用类型化管理处理逻辑。有效权限取客户端范围、当前主体权限、目标所有权与可用能力的交集。发现只公开获准的工具和类型化输入输出模式。执行时必须再次检查权限，包括审批后。缺少远程权限时必须在执行前返回 HTTP 403。
+
+#### Scenario: Permission lost after discovery
+
+- **WHEN** 发现工具后主体失去权限
+- **THEN** 即使缓存了工具元数据，调用仍然失败
+
+### Requirement: MCP scope mapping
+
+MCP 必须执行下表的权限矩阵。每个后缀分别与权限族名称通过冒号组合为一项权限。写操作还必须通过底层命令权限和配置代数检查。
+
+#### Scenario: Required scope matrix
+
+- **WHEN** 客户端请求表中的操作
+- **THEN** 服务要求列出的权限和所有底层权限
+
+| 权限族 | 后缀 | 操作 |
+| --- | --- | --- |
+| status, metrics, logs | read  | 健康状态、能力、Session、Path、连接、流量和有界事件 |
+| diagnostics | run  | 健康检查和修复建议 |
+| profiles | read, write  | 列出、创建、编辑、克隆、选择和删除私有配置 |
+| nodes | read, write  | 查询、导入、编辑、删除节点，探测已配置目标和设置偏好 |
+| subscriptions | read, write  | 查看、添加、编辑、刷新和移除订阅源 |
+| routing | read, write  | 解释决策和管理有序规则 |
+| dns | read, write  | 查看和编辑解析策略 |
+| geodata | read, write  | 查看版本、下载和更新数据集 |
+| enrollment | read, write  | 查看 Egress 关联和显式注册设备 |
+| service | control  | 启动、停止和重启自管 Ingress |
+| system-proxy | write  | 启用、禁用和恢复系统代理 |
+| config | read, apply, rollback  | 查看、验证、预览、快照、提交和恢复 |
+
+### Requirement: Agent approval modes
+
+默认只读。辅助写入必须由本地一次性审批，绑定主体、客户端、目标、准确操作及基础代数。自主授权仅允许明确委托的操作。自定义授权必须逐项指定模式。修复与直接更改要求相同权限。任何 MCP 权限均不得允许编辑授权、关闭审计、执行任意命令或导出秘密。
+
+#### Scenario: Read-only diagnosis
+
+- **WHEN** 具备路由读取权限的客户端解释某个目标
+- **THEN** 无需建立连接即可获得命中规则和决策
+- **AND** 尝试修改规则时失败，草稿和运行状态不变
+
+#### Scenario: Changed proposal
+
+- **WHEN** 已批准的草稿改变或目标代数前进
+- **THEN** 原审批失效，必须重新审核
+
+### Requirement: Private and accountable management
+
+响应、错误、预览和日志必须隐藏私钥、令牌、原始订阅 URL、私有引擎文档和敏感选项。快照必须保持私有并使用不透明引用。导入的标签和事件始终视为不可信数据。服务必须记录鉴权、拒绝、变更、确认与恢复的时间、可验证的身份、目标、操作和结果。审计失败须阻止新变更，但不得阻止恢复。
+
+#### Scenario: Failed subscription refresh
+
+- **WHEN** 上游错误包含带凭据的 URL
+- **THEN** 客户端与审计记录只收到不含该 URL 的脱敏失败信息
+
+### Requirement: Transactional management and confirmed commits
+
+MCP 必须支持隔离的多次编辑草稿、完整配置图校验、脱敏影响预览、检查版本的原子配置发布、运行验证和私有快照恢复。提交和恢复要求对应的 config 权限与所有受影响资源权限。相同主体使用相同请求键和负载重试时必须返回已记录的操作状态，不得重复产生副作用。
+
+#### Scenario: Invalid draft edit
+
+- **WHEN** 任何一次编辑验证失败
+- **THEN** 不发布该草稿中的任何编辑
+
+### Requirement: Remote recovery prerequisites
+
+远程操作可能中断连通性时，包括直接操作服务、代理、DNS 和路由，本地监督器必须在应用前持久化可恢复快照并启动 120 秒倒计时。没有安全恢复路径时必须拒绝变更，并跨适配器串行处理冲突写入。
+
+#### Scenario: Unavailable snapshot
+
+- **WHEN** 无法取得安全快照
+- **THEN** 服务在产生副作用之前拒绝操作
+
+### Requirement: Confirmation deadline
+
+验证成功后仅允许仍获授权的发起客户端在期限前确认准确事务和结果代数。验证失败或超时必须由本地恢复原配置、运行状态和自管的系统设置，无需客户端参与。恢复必须保留外部无关变更，在本地报告未解决的冲突。重启不得延长期限。
+
+#### Scenario: Network loss after apply
+
+- **WHEN** Agent 失联并超时未确认
+- **THEN** 本地恢复先前状态并记录结果
+- **AND** 迟到的确认和重新提交均不得恢复已过期变更
+
+#### Scenario: Confirmed change
+
+- **WHEN** 发起客户端在期限前确认已验证的代数
+- **THEN** 服务持久化最终结果并解除自动恢复
+
+#### Scenario: Supervisor restart
+
+- **WHEN** 监督器启动时存在已过期的待确认事务
+- **THEN** 接受冲突变更前先恢复事务
+
+### Requirement: Authenticated MCP node actions
+
+桌面端仅可在完成鉴权且确认远程 MCP 客户端具有当前显式 `nodes:write` 授权后，委托其对自管 Ingress 执行探测及偏好调整。适配器必须保留客户端归属，要求观测到的配置代数，且只探测已配置目标。Web Gateway 和其他远程适配器仍不得执行此类操作。不得通过报文中的主体或自称的来源获取权限。
+
+#### Scenario: Remote probe without write grant
+
+- **WHEN** 远程只读客户端直接调用缓存的探测工具
+- **THEN** 端点返回 403，未开始探测
+
+#### Scenario: Scoped preference
+
+- **WHEN** 具备节点写权限的已认证 MCP 客户端以观测代数选择符合条件的普通代理
+- **THEN** 仅能改变已准入候选的顺序
+- **AND** Web Gateway 仍拒绝同一请求
+
 ## Detailed contract
+
+### MCP 传输与恢复契约
+
+HTTPS 资源为 `/mcp`。唯一公开的发现资源为
+`/.well-known/oauth-protected-resource/mcp`。JSON-RPC POST 请求使用
+`application/json`，每个请求体只包含一条消息。通知返回 202。
+无状态端点不签发会话标识，拒绝 Origin 和会话标识头。请求体上限为 65,536 字节。
+stdio 每行含换行符也受此限制。每个 HTTPS 主机最多允许 16 个并发连接，
+每秒最多接纳 40 次连接尝试，包括鉴权失败。未知工具不得转发至 Ingress。
+
+OAuth 要求受信任的 HTTPS 签发方支持授权码和 S256。内省结果必须为活跃的
+Bearer 访问令牌，签发方和资源受众必须匹配，令牌未过期且客户端和主体在允许范围内。
+令牌权限与本地授权取交集。自动化凭据为单独签发的一小时 Bearer 授权。
+操作系统保护的委托仅接受带客户端标识和类型化参数的 `mcp.nodes.probe`
+和 `mcp.nodes.prefer`，不能提供 Ingress 管理员权限。
+
+写请求键使用 1–64 个 ASCII 字母、数字、下划线或连字符。相同键的负载改变视为冲突。
+不确定回执不得触发自动重执行。最多保留 16 个私有草稿，有效期 15 分钟，每个最多
+允许 128 次编辑。校验必须覆盖完整配置图。暂存、提交与恢复均要求受影响的资源授权。
+替换时检查新旧两种资源类型。审批在五分钟后失效，绑定审核负载和已观测的基础版本。
+
+可能影响连通性的变更从写入日志转入已验证待确认状态，最终确认或回滚。
+期限从产生副作用前开始。恢复必须比较准确的配置版本并保留无关编辑。
+启动时发现待确认日志必须立即恢复。审计失败阻止新写入，但不能关闭恢复计时器。
 
 本文档定义用于操作 Ingress 的本地控制平面，以及供前端使用的可选 Web 网关。它独立于
 PathChord 数据 Path。所有适配器都调用同一个类型化 command/query service；不得直接编辑
@@ -702,7 +875,7 @@ system_proxy.disable
 本地 payload.get 要求 metrics:read 权限。它返回本次运行成功读写的 TCP、UDP
 应用字节、有限数量的活动出口及规则决策计数，省略目标和凭据。
 nodes.prefer 接受 node_id，传入 null 取消偏好。nodes.probe 只接受空对象，
-复用已配置探测目标与批次限制。这两项仅适用于本地控制，要求配置代数相符，
+复用已配置探测目标与批次限制。这两项要求本地分派或经鉴权的桌面 MCP 委托，要求配置代数相符，
 不跨进程重启保留。偏好不能绕过路由或能力限制。
 
 节点 patch 正文是完整操作，不是任意 JSON merge patch：

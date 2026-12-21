@@ -1,0 +1,16 @@
+[Unit]
+Description=PathChord MCP management host
+After=network.target
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=/usr/lib/pathchord/pathchord-desktop --mcp-service %h/.local/share/pathchord-mcp 127.0.0.1:9843
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+KillMode=mixed
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -28,6 +28,7 @@ if [ "$role" = ingress ] && [ -n "${PATHCHORD_GUI_BINARY:-}" ]; then
     cp "$PATHCHORD_GUI_BINARY" "$work/gui"
     cp "$root_dir/assets/pathchord-logo.svg" "$work/icon.svg"
     cp "$root_dir/packaging/common/install-desktop.sh" "$work/"
+    cp "$root_dir/packaging/common/pathchord-mcp.service" "$work/"
 fi
 cat > "$work/APKBUILD" <<'EOF'
 pkgname=__PACKAGE__
@@ -45,7 +46,7 @@ pkggroups="pathchord"
 install="$pkgname.pre-install $pkgname.pre-upgrade $pkgname.post-install $pkgname.post-upgrade $pkgname.pre-deinstall"
 source="$pkgname pathchordctl LICENSE pathchord.1 pathchord.zh-CN.1 setup-layout.sh role.yaml role.initd"
 if [ -f "$startdir/gui" ]; then
-    source="$source gui icon.svg install-desktop.sh"
+    source="$source gui icon.svg install-desktop.sh pathchord-mcp.service"
     options="$options !tracedeps"
 fi
 sha256sums="SKIP"

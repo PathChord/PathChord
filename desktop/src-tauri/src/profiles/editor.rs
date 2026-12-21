@@ -108,7 +108,7 @@ fn render(rows: Vec<Value>) -> Result<Value> {
     }
     Ok(json!({"rows":rows,"yaml":yaml}))
 }
-async fn replace(dir: &Path, before: &str, after: &str) -> Result<()> {
+pub(crate) async fn replace(dir: &Path, before: &str, after: &str) -> Result<()> {
     SourceTransaction::begin(dir.to_owned())
         .await
         .map_err(|_| "storage")?
@@ -133,7 +133,7 @@ pub fn validate_geo(bytes: Vec<u8>, site: bool) -> Result<Vec<u8>> {
 }
 
 impl Host {
-    fn edit_source(&self) -> Result<(String, String)> {
+    pub(crate) fn edit_source(&self) -> Result<(String, String)> {
         if self.attached.is_some() {
             return Err("independent");
         }
@@ -179,7 +179,7 @@ impl Host {
             .map_err(|_| "storage")?;
         Ok(json!(file))
     }
-    fn editor_rows(before: &str) -> Result<Vec<Value>> {
+    pub(crate) fn editor_rows(before: &str) -> Result<Vec<Value>> {
         let mut rows = objects(before)?;
         for line in before
             .lines()
@@ -223,7 +223,7 @@ impl Host {
             _ => Err("invalid"),
         }
     }
-    fn candidate(&self, expected: &str, rows: Vec<Value>) -> Result<(String, String, Value)> {
+    pub(crate) fn candidate(&self, expected: &str, rows: Vec<Value>) -> Result<(String, String, Value)> {
         let (before, key) = self.edit_source()?;
         if expected != key {
             return Err("conflict");

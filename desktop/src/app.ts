@@ -14,13 +14,24 @@ type Prefs = {
   selected: string;
   device: string;
 };
+type Access = {scopes: string[]; review: string[]};
+type Management = {
+  scopes: string[];
+  local?: Access;
+  reviews: {id:string; request:{client:string;operation:string;target:string;description:unknown;expires:number}}[];
+  pending?: {id:string;client:string;deadline:number};
+  conflict:boolean;
+};
 type Model = {
+  management?: Management;
   mcpConfig?: object;
   mcpDirectory?: string;
   remoteMcp?: {
+    certificateUntil?: number;
+    lastSeen?: Record<string,number>;
     running: boolean;
     url: string;
-    clients: {id: string; expires: number; write: boolean}[];
+    clients: {id: string; expires: number; write: boolean; access?:Access}[];
   };
   interfaces?: string[];
   linkMode?: string;
@@ -401,6 +412,58 @@ async function copy(value: string) {
     );
   }
 }
+function chooseGrant(m: Management, local: boolean, submit:(access:Access)=>unknown) {
+  const current = local ? m.local : undefined;
+  const form = group("stack", p(local
+    ? t("Applies to every process under this OS account until disabled or restarted.", "本次授权适用于此系统账户的所有进程，禁用或重启后重置。")
+    : t("This token expires in one hour.", "令牌有效期一小时。")));
+  const fields = m.scopes.map(scope => {
+    const field = node("select");
+    const write = /:(write|control|apply|rollback)$/.test(scope);
+    const options = [
+      ["off", t("Deny","拒绝")],
+      ["allow", t("Allow","允许")],
+    ];
+    if (write) options.push(["review",t("Ask before applying","执行前确认")]);
+    for (const [key,label] of options) {
+      const option = node("option",label);
+      option.value = key;
+      field.append(option);
+    }
+    field.value = scope==="status:read" ? "allow" : current?.review.includes(scope)
+      ? "review" : current?.scopes.includes(scope) ? "allow" : "off";
+    field.disabled = scope==="status:read";
+    const row=node("label",scope);
+    row.append(field);
+    form.append(row);
+    return {scope,field};
+  });
+  review(t("Client permissions","客户端权限"),form,t("Apply","应用"),()=>submit({
+    scopes: fields.filter(f=>f.field.value!=="off").map(f=>f.scope),
+    review: fields.filter(f=>f.field.value==="review").map(f=>f.scope),
+  }));
+}
+
+function managementSettings(m: Management) {
+  const panel = section(t("MCP approvals and recovery","MCP 审批与恢复"),
+    actions(button(t("Refresh requests","刷新请求"),()=>refresh()),
+    button(t("Audit history","审计记录"),async()=>{
+      const data = await run<{events:unknown[]}>("mcpEvents");
+      review(t("Recent events","最近事件"),node("pre",JSON.stringify(data.events,null,2)),t("Done","完成"),()=>{});
+    })));
+  if (m.conflict) panel.append(p(t("Recovery needs attention. Check the profile before retrying.","恢复遇到冲突，请先检查配置再重试。")));
+  if (m.pending) panel.append(p(t("Awaiting confirmation until ","等待确认，截止时间 ")+new Date(m.pending.deadline*1000).toLocaleString()),
+    node("code",m.pending.id),button(t("Roll back now","立即回滚"),()=>perform("recoverMcp")));
+  for (const {id,request} of m.reviews) {
+    const respond=(accept:boolean)=>perform("reviewMcp",{id,accept});
+    panel.append(node("h3",request.operation),node("code",request.client),
+      node("pre",JSON.stringify(request.description,null,2)),
+      p(t("Profile ","配置 ")+request.target+" · "+new Date(request.expires*1000).toLocaleString()),
+      actions(button(t("Approve once","仅批准一次"),()=>respond(true)),button(t("Reject","拒绝"),()=>respond(false))));
+  }
+  return panel;
+}
+
 function remoteSettings(m: Model) {
   const panel = section(t("Remote MCP", "远程 MCP"));
   const remote = m.remoteMcp;
@@ -418,14 +481,14 @@ function remoteSettings(m: Model) {
     );
     return panel;
   }
-  const issue = (write: boolean, rotate?: string) => {
-    const description = write
+  const issue = (write: boolean, rotate?: string, access?: Access) => {
+    const description = access ? access.scopes.join(", ") : write
       ? t("This client can read status, run configured probes and change proxy preferences without further prompts.",
           "此客户端可以读取状态、执行已配置的测速和更改节点偏好，无需再次确认。")
       : t("This client can read Ingress health.", "此客户端可以读取 Ingress 健康状态。");
     review(t("Authorize for one hour", "授权一小时"), p(description),
       t("Authorize", "授权"), async () => {
-        const { token } = await run<{token:string}>("issueMcp", {write, rotate});
+        const { token } = await run<{token:string}>("issueMcp", {write, rotate, access});
         const secret = node("code", token);
         review(t("Save this bearer token now", "请立即保存此 Bearer 令牌"),
           secret, t("Done", "完成"), () => {});
@@ -440,8 +503,11 @@ function remoteSettings(m: Model) {
   };
   panel.append(
     node("code", remote.url),
-    p(t("Stopping or quitting revokes all tokens. Rotation invalidates the old token immediately.",
-      "停止监听或退出会撤销所有令牌。轮换后旧令牌立即失效。")),
+    button(t("Copy HTTPS configuration","复制 HTTPS 配置"),()=>copy(JSON.stringify({mcpServers:{pathchord:{url:remote.url}}},null,2))),
+    p(remote.certificateUntil ? t("Certificate expires ","证书到期时间 ")+new Date(remote.certificateUntil*1000).toLocaleString() : ""),
+    p(t("Recent clients","最近访问的客户端")) ,
+    p(t("Stopping or quitting revokes desktop-issued tokens. Rotation invalidates the old token immediately.",
+      "停止监听或退出会撤销桌面端签发的令牌。轮换后旧令牌立即失效。")),
     button(t("Stop remote MCP", "停止远程 MCP"), () => perform("remoteMcp", {address:null})),
   );
   if (!remote.running) {
@@ -452,12 +518,17 @@ function remoteSettings(m: Model) {
     button(t("New read-only token", "新建只读令牌"), () => issue(false)),
     button(t("New node management token", "新建节点管理令牌"), () => issue(true)),
   ));
-  for (const {id, expires, write} of remote.clients) {
+  if (m.management) panel.append(button(t("Custom token","自定义令牌"),()=>
+    chooseGrant(m.management!,false,a=>issue(a.scopes.includes("nodes:write"),undefined,a))));
+  for (const [client,seen] of Object.entries(remote.lastSeen ?? {})) {
+    panel.append(node("code",client),p(t("Last request ","最近请求 ")+new Date(seen*1000).toLocaleString()));
+  }
+  for (const {id, expires, write, access} of remote.clients) {
     panel.append(node("code", id),
-      p((write ? "status:read + nodes:write" : "status:read") + " · " +
+      p((access?.scopes.join(", ") ?? (write ? "status:read + nodes:write" : "status:read")) + " · " +
         t("Expires ", "到期时间 ") + new Date(expires * 1000).toLocaleString()),
       actions(
-        button(t("Rotate", "轮换"), () => issue(write, id)),
+        button(t("Rotate", "轮换"), () => issue(write, id, access)),
         button(t("Revoke", "撤销"), () => perform("revokeMcp", {id})),
       ));
   }
@@ -1822,7 +1893,11 @@ function settings(m: Model) {
   } else if (prefs.mcp) {
     mcp.append(node("p", t("MCP unavailable. Check the desktop installation.", "MCP 不可用，请检查桌面客户端安装。")));
   }
+  if (prefs.mcp && m.management) mcp.append(
+    p(m.management.local?.scopes.join(", ") ?? "status:read"),
+    button(t("Local permissions","本地权限"),()=>chooseGrant(m.management!,true,access=>perform("localGrant",{access}))));
   screen.append(mcp);
+  if (m.management) screen.append(managementSettings(m.management));
   if (m.mcpDirectory) screen.append(remoteSettings(m));
   if (m.interfaces && m.owner !== "external") {
     const links = prefs.links;

@@ -66,6 +66,14 @@ struct Cli {
 enum Command {
     /// Connect an MCP client to an explicitly enabled desktop endpoint.
     McpStdio { endpoint: PathBuf },
+    /// Issue a one-hour automation token for an installed MCP service.
+    McpGrant {
+        /// Private service state directory.
+        directory: PathBuf,
+        /// Additional scopes. Status read access is always included.
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+    },
     /// Initialize, validate, or edit local configuration.
     Config(config::ConfigArgs),
     /// List or read a runtime resource. See api-resources for supported types.
@@ -482,6 +490,7 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
         ));
     }
     match command {
+        Command::McpGrant { directory, scopes } => return mcp::grant(&directory, scopes),
         Command::McpStdio { endpoint } => return mcp::run(&endpoint).await,
         Command::Identity(args) => return args.run(output),
         Command::Keygen(args) => return run_keygen(args, output),

@@ -82,3 +82,44 @@ pub async fn run(socket: &Path) -> Result<(), CliError> {
             .map_err(|_| CliError::InvalidResponse)?;
     }
 }
+
+pub fn grant(root: &Path, mut scopes: Vec<String>) -> Result<(), CliError> {
+    if !root.is_absolute() || !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(CliError::Config(
+            "An absolute service directory is required".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !root
+            .metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o077 == 0)
+        {
+            return Err(CliError::Config(
+                "The service directory must be private".into(),
+            ));
+        }
+    }
+    if scopes
+        .iter()
+        .any(|s| !pathchord_control::management::MCP_SCOPES.contains(&s.as_str()))
+    {
+        return Err(CliError::Config("Unknown MCP permission".into()));
+    }
+    scopes.push("status:read".into());
+    let id = request_id()?;
+    let token = zeroize::Zeroizing::new(format!("pc1.{id}.{}{}", request_id()?, request_id()?));
+    let verifier = orion::hazardous::hash::sha2::sha256::Sha256::digest(token.as_bytes())
+        .map_err(|_| CliError::InvalidResponse)?;
+    let expires = super::now_unix_ms() / 1000 + 3600;
+    let grant = json!({"verifier":verifier.as_ref(),"expires":expires,"access":{"scopes":scopes}});
+    super::write_json_file(&root.join(format!("mcp-grant-{id}.json")), &grant)
+        .map_err(|_| CliError::Config("Could not store the MCP grant".into()))?;
+    writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        json!({"id":id,"token":token.as_str(),"expires":expires})
+    )
+    .or_else(super::output_error)
+}

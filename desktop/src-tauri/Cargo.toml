@@ -14,9 +14,9 @@ tauri-build = { version = "2.8.1", features = [] }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-native-tls = "0.2"
-tokio-native-tls = "0.3"
+tokio-rustls = {version="0.26",default-features=false,features=["aws_lc_rs","tls12"]}
 subtle = "2"
+x509-parser = "0.18"
 async-trait = "0.1"
 oauth2 = { version = "5", default-features = false }
 pathchord-core = { path = "../../crates/pathchord-core" }
@@ -28,7 +28,7 @@ serde_json = "1"
 getifaddrs = "0.6.2"
 pathchord-config = { path = "../../crates/pathchord-config" }
 pathchord-control = { path = "../../crates/pathchord-control" }
-tokio = { version = "1", features = ["net", "time", "rt", "macros"] }
+tokio = { version = "1", features = ["net", "time", "rt", "macros", "signal"] }
 serde_yaml = { package = "noyalib-serde-yaml", version = "=0.0.65" }
 orion = { version="0.18", default-features=false, features= ["zeroize"] }
 pathchord-policy = { path = "../../crates/pathchord-policy" }
@@ -47,6 +47,11 @@ nix = { version = "0.32", features = ["signal", "user", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.101"
+windows-service = "0.8"
+
+[dev-dependencies]
+reqwest = {version="0.13",default-features=false,features=["rustls"]}
+rcgen = {version="0.14",default-features=false,features=["aws_lc_rs","pem"]}
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

@@ -3,6 +3,32 @@
 use crate::{Actor, GenerationExpectation, LOCAL_API_VERSION, RequestEnvelope};
 use serde_json::json;
 
+pub const MCP_SCOPES: &[&str] = &[
+    "status:read",
+    "metrics:read",
+    "logs:read",
+    "diagnostics:run",
+    "profiles:read",
+    "profiles:write",
+    "nodes:read",
+    "nodes:write",
+    "subscriptions:read",
+    "subscriptions:write",
+    "routing:read",
+    "routing:write",
+    "dns:read",
+    "dns:write",
+    "geodata:read",
+    "geodata:write",
+    "enrollment:read",
+    "enrollment:write",
+    "service:control",
+    "system-proxy:write",
+    "config:read",
+    "config:apply",
+    "config:rollback",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     IndependentAttachment,

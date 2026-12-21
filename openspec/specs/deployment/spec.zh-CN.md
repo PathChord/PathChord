@@ -840,7 +840,66 @@ Ingress 必须为托管监听器自动安装 nftables TPROXY 规则和策略路�
 - **WHEN** 已选择接管的桌面客户端停止或失去控制进程
 - **THEN** 释放临时网卡及其路由，保留管理员路由
 
+### Requirement: Optional desktop MCP integration
+
+Windows 与 Linux 桌面包必须同时提供本地 stdio 启动器和可选装为操作系统服务的远程 MCP 主机。两种传输默认关闭，分别由本地用户显式启用。
+
+#### Scenario: Fresh installation
+
+- **WHEN** 安装完成
+- **THEN** 两种 MCP 传输均不接受请求
+
+### Requirement: Local client administration
+
+桌面设置必须展示实际监听地址、端口、证书健康状态、连接的客户端、授权、到期时间和审计历史。本地管理员必须能授权、轮换和撤销客户端，配置权限并导出不含凭据的连接设置。无图形界面软件包保持独立。
+
+#### Scenario: Configure only local access
+
+- **WHEN** 所有者启用 stdio 并复制启动配置
+- **THEN** 配置使用绝对可执行文件路径且不含凭据
+- **AND** 不启动 MCP 网络监听器
+
+#### Scenario: Unsafe remote configuration
+
+- **WHEN** 没有指定绑定地址或端口，或 TLS 或鉴权配置失败
+- **THEN** 远程服务保持不可用并在本地报告原因
+- **AND** 不得回退到明文、匿名访问或更宽的绑定范围
+
+### Requirement: Desktop management lifetime and ownership
+
+关闭窗口和重启托管 Ingress 时，远程管理和待处理恢复必须继续工作。独立的本地恢复监督器必须跨管理进程重启保留待确认期限。MCP 必须遵守操作系统权限、显式注册和现有桌面所有权限制。
+
+#### Scenario: Quit a desktop session
+
+- **WHEN** 用户显式退出未安装系统服务的桌面会话
+- **THEN** MCP 停止接收调用，退出前回滚待确认变更并停止桌面端托管的 Ingress
+- **AND** 隐藏到托盘不触发此流程
+
+#### Scenario: Installed service
+
+- **WHEN** 用户退出时已有操作系统安装的服务正在运行
+- **THEN** 只有系统服务管理器托管的组件可以继续在后台运行
+- **AND** 登录启动项或已启用的 MCP 偏好设置不能赋予服务所有权
+
+#### Scenario: Independent attachment
+
+- **WHEN** 具备服务控制权限的客户端只读连接独立服务
+- **THEN** 不得替换其配置、停止进程或获得其监督通道
+
+#### Scenario: Disable during pending commit
+
+- **WHEN** 所有者在等待确认时禁用远程 MCP
+- **THEN** 远程访问立即终止，本地恢复仍有效
+
 ## Detailed contract
+
+### MCP 进程边界
+
+stdio 适配器为 `pathchordctl mcp-stdio <endpoint>`，必须只使用显式指定的桌面端点。
+每个桌面会话拥有自己的监听器、自动化授权和子进程。禁用或退出时本地扩展权限失效。
+操作系统服务入口为 `--mcp-service <root> <address>`。每个主机必须独占锁定独立的私有
+状态目录。服务不得继承交互式授权、请求提权或接管独立启动的 Ingress。
+服务关闭时先停止接收请求并恢复待确认变更。登录启动不赋予服务权限。
 
 ### Linux 托管投递
 
