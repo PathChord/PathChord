@@ -891,6 +891,20 @@ Windows 与 Linux 桌面包必须同时提供本地 stdio 启动器和可选装�
 - **WHEN** 所有者在等待确认时禁用远程 MCP
 - **THEN** 远程访问立即终止，本地恢复仍有效
 
+### Requirement: Desktop geodata imports
+
+桌面端必须支持用户显式从本地文件或公共 HTTPS 地址导入 GeoSite 和 GeoIP，并提供 GitHub 和 CDN 选项。暂存私有本地副本前必须校验所选的 V2Fly 格式，配置中不得保存 URL。下载不得自动应用配置。
+
+#### Scenario: User downloads a database
+
+- **WHEN** 用户为当前配置版本请求有效的数据库
+- **THEN** 草稿引用本地副本供审核，已保存的配置保持不变
+
+#### Scenario: Import fails
+
+- **WHEN** 目标或重定向不安全、下载超过 64 MiB 或 90 秒、所选解码器失败，或配置版本发生变化
+- **THEN** 操作失败，保留之前的数据库引用，错误信息中不得暴露 URL
+
 ## Detailed contract
 
 ### MCP 进程边界
