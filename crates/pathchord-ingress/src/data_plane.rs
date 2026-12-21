@@ -2872,7 +2872,11 @@ impl IngressDataPlane {
                 ));
             }
             Evaluation::Route(RoutePlan::Proxy(route)) => {
-                return self.connect_proxy_udp(&route, &policy_context).await;
+                let result = self.connect_proxy_udp(&route, &policy_context).await;
+                if result.is_ok() {
+                    self.update_provenance_paths(context).await;
+                }
+                return result;
             }
             Evaluation::Route(RoutePlan::Egress(route)) => route,
         };
