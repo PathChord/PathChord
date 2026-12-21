@@ -410,6 +410,7 @@ async fn handle_client(
                     process,
                     protocol: FlowProtocol::Tcp,
                     target: request.target,
+                    connection_id: None,
                 },
                 response: handshake.version.connection_response(),
             };
@@ -733,6 +734,7 @@ async fn run_udp_association(
                     process: process.clone(),
                     protocol: FlowProtocol::Udp,
                     target: datagram.target.clone(),
+                    connection_id: None,
                 };
                 let handle = match opener.open_udp(&context).await {
                     Ok(handle) => handle,

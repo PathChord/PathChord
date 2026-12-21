@@ -183,6 +183,7 @@ impl Socks5Listener {
                 process: None,
                 protocol: FlowProtocol::Tcp,
                 target: request.target,
+                connection_id: None,
             },
             response: handshake.version.connection_response(),
         })

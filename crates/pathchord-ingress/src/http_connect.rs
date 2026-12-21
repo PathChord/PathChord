@@ -289,6 +289,7 @@ impl HttpConnectListener {
                 process: None,
                 protocol: crate::FlowProtocol::Tcp,
                 target,
+                connection_id: None,
             },
             response,
         })

@@ -239,6 +239,7 @@ fn context() -> ConnectionContext {
         authentication_identity: None,
         process: None,
         protocol: FlowProtocol::Tcp,
+        connection_id: None,
         target: crate::TargetAddress {
             host: crate::TargetHost::Hostname("target.invalid".to_owned()),
             port: 80,

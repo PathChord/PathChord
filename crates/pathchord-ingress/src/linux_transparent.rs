@@ -155,6 +155,7 @@ impl IngressListener for LinuxTransparentTcpListener {
                     host: TargetHost::Ip(target.ip()),
                     port: target.port(),
                 },
+                connection_id: None,
             },
             response: crate::ConnectionResponse::None,
         })

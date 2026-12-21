@@ -666,6 +666,7 @@ impl Reactor {
                     host: TargetHost::Ip(local.ip()),
                     port: local.port(),
                 },
+                connection_id: None,
             };
             let opener = Arc::clone(&self.tcp_opener);
             let process_metadata = self.config.process_metadata;
@@ -1015,6 +1016,7 @@ async fn run_udp_association(args: UdpAssociationArgs) -> Result<(), TunFlowRunt
             host: TargetHost::Ip(key.target.ip()),
             port: key.target.port(),
         },
+        connection_id: None,
     };
     let mut context = context;
     if !process_metadata.is_empty() {

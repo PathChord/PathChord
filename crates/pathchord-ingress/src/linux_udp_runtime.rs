@@ -142,6 +142,7 @@ where
                         host: TargetHost::Ip(datagram.target.ip()),
                         port: datagram.target.port(),
                     },
+                    connection_id: None,
                 };
                 let mut context = context;
                 if !config.process_metadata.is_empty() {

@@ -92,6 +92,7 @@ fn context() -> ConnectionContext {
         authentication_identity: None,
         process: None,
         protocol: FlowProtocol::Tcp,
+        connection_id: None,
         target: crate::TargetAddress {
             host: crate::TargetHost::Hostname("example.test".into()),
             port: 443,

@@ -193,11 +193,13 @@ function renderSessions(result) {
 function renderConnections(result) {
   const body = $("connections-body");
   const items = result.items || [];
-  if (!items.length) return emptyRow(body, 5, "No live connections");
+  if (!items.length) return emptyRow(body, 6, "No live connections");
   body.replaceChildren();
   items.forEach((item) => {
     const row = body.insertRow();
     cell(row, item.connection_id, "mono");
+    const decision = item.matched_rule ? `${text(item.route_kind)} · ${item.matched_rule}${item.selected_node_id ? ` · ${item.selected_node_id}` : ""}` : "—";
+    cell(row, decision, item.matched_rule ? "mono" : "muted");
     cell(row, `${text(item.session_id)} / ${text(item.stream_id)}`, "mono");
     cell(row, t(item.state), `state ${stateClass(item.state)}`);
     cell(row, item.target ?? item.target_redaction_reason ?? "Redacted", item.target ? "" : "muted");

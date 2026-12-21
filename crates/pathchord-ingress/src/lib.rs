@@ -275,6 +275,8 @@ pub struct ConnectionContext {
     pub process: Option<ProcessMetadata>,
     pub protocol: FlowProtocol,
     pub target: TargetAddress,
+    /// Assigned by the listener runtime for bounded decision provenance.
+    pub connection_id: Option<String>,
 }
 
 impl ConnectionContext {
@@ -751,6 +753,7 @@ mod tests {
                     authentication_identity: None,
                     process: None,
                     protocol: FlowProtocol::Tcp,
+                    connection_id: None,
                     target: TargetAddress {
                         host: TargetHost::Hostname("example.net".into()),
                         port: 443,

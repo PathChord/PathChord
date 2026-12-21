@@ -623,6 +623,7 @@ where
                     listener_id.as_str(),
                     counters.next_connection_id.fetch_add(1, Ordering::Relaxed)
                 );
+                connection.context.connection_id = Some(connection_id.clone());
                 let target_display = display_target(&connection.context.target);
                 emit(
                     &events,
@@ -907,6 +908,7 @@ mod tests {
                     host: TargetHost::Hostname("example.test".to_owned()),
                     port: 443,
                 },
+                connection_id: None,
             },
             response: crate::ConnectionResponse::None,
         }

@@ -1370,6 +1370,11 @@ impl LocalControlDispatcher {
             .iter()
             .any(|capability| capability == "targets:read");
         let snapshot = self.service.observation_snapshot();
+        let provenance = self
+            .subscription_data_plane
+            .as_ref()
+            .map(|plane| plane.connection_provenance())
+            .unwrap_or_default();
         let items: Vec<_> = snapshot
             .connections
             .values()
@@ -1397,6 +1402,11 @@ impl LocalControlDispatcher {
                     } else {
                         None
                     },
+                    "route_kind": provenance.get(&connection.connection_id).map(|value| value.0.clone()),
+                    "matched_rule": provenance.get(&connection.connection_id).map(|value| value.1.clone()),
+                    "selected_node_id": provenance.get(&connection.connection_id).and_then(|value| value.2.clone()),
+                    "selection_reason": provenance.get(&connection.connection_id).map(|value| if value.0 == "proxy" { "ordinary Proxy rule candidate selection" } else { "route decision" }),
+                    "path_ids": provenance.get(&connection.connection_id).map(|value| value.3.clone()).unwrap_or_default(),
                 })
             })
             .collect();

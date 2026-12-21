@@ -336,6 +336,7 @@ mod tests {
                 authentication_identity: None,
                 process: None,
                 protocol: crate::FlowProtocol::Tcp,
+                connection_id: None,
                 target: TargetAddress {
                     host: crate::TargetHost::Hostname("example.test".into()),
                     port: 443,

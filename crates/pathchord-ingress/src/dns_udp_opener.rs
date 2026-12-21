@@ -184,6 +184,7 @@ pub(crate) mod tests {
             authentication_identity: None,
             process: None,
             protocol: crate::FlowProtocol::Udp,
+            connection_id: None,
             target: crate::TargetAddress {
                 host: crate::TargetHost::Ip("192.0.2.53".parse().unwrap()),
                 port,

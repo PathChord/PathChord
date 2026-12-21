@@ -572,6 +572,7 @@ impl AdmissionChanges {
 }
 
 pub type ProxyRuleRuntimeRow = (String, Option<String>, Vec<String>);
+pub type ConnectionProvenance = (String, String, Option<String>, Vec<String>);
 
 pub struct IngressDataPlane {
     diagnostics: Arc<DiagnosticHistory>,
@@ -599,6 +600,8 @@ pub struct IngressDataPlane {
     pub(crate) payload: Arc<crate::payload::Payload>,
     probe_request: tokio::sync::Notify,
     preferred_proxy: std::sync::RwLock<Option<TransitProxyId>>,
+    /// Bounded decision provenance keyed by the listener-assigned connection ID.
+    connection_provenance: std::sync::RwLock<BTreeMap<String, ConnectionProvenance>>,
     device_routing: Option<crate::DeviceRouting>,
 }
 
@@ -738,6 +741,7 @@ impl IngressDataPlane {
             payload: Arc::default(),
             probe_request: Default::default(),
             preferred_proxy: std::sync::RwLock::default(),
+            connection_provenance: std::sync::RwLock::default(),
             device_routing: None,
             diagnostics: Arc::new(
                 DiagnosticHistory::new(DiagnosticRole::Ingress)
@@ -2525,6 +2529,55 @@ impl IngressDataPlane {
 
     /// An embedded host may prefer one admitted ordinary Proxy candidate.
     /// Evaluation still owns route admission, exclusions and failover limits.
+    pub fn connection_provenance(&self) -> BTreeMap<String, ConnectionProvenance> {
+        self.connection_provenance
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_connection_provenance(&self, context: &ConnectionContext, evaluation: &Evaluation) {
+        let Some(id) = context.connection_id.as_ref() else {
+            return;
+        };
+        let value = match evaluation {
+            Evaluation::Direct { .. } => {
+                ("direct".to_owned(), "fallback".to_owned(), None, Vec::new())
+            }
+            Evaluation::Reject { reason, .. } => {
+                ("reject".to_owned(), format!("{reason:?}"), None, Vec::new())
+            }
+            Evaluation::Route(RoutePlan::Proxy(route)) => (
+                "proxy".to_owned(),
+                route.proxy_rule_id.as_str().to_owned(),
+                Some(route.transit_proxy_id.as_str().to_owned()),
+                Vec::new(),
+            ),
+            Evaluation::Route(RoutePlan::Egress(route)) => (
+                "egress".to_owned(),
+                route.egress_rule_id.as_str().to_owned(),
+                route
+                    .candidates
+                    .first()
+                    .and_then(|c| c.transit_proxies.first())
+                    .map(|p| p.id.as_str().to_owned()),
+                Vec::new(),
+            ),
+        };
+        let mut values = self
+            .connection_provenance
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        values.insert(id.clone(), value);
+        while values.len() > 1024 {
+            if let Some(first) = values.keys().next().cloned() {
+                values.remove(&first);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn set_preferred_proxy(&self, id: Option<TransitProxyId>) {
         *self
             .preferred_proxy
@@ -2687,6 +2740,7 @@ impl IngressDataPlane {
         self.refresh_runtime().await;
         let policy_context = context.policy_context();
         let evaluation = self.route_flow(&policy_context).await;
+        self.record_connection_provenance(context, &evaluation);
         self.log_policy("tcp", &evaluation);
         match evaluation {
             Evaluation::Direct { .. } => self.connect_direct(&policy_context).await.map(|stream| {
@@ -2763,6 +2817,7 @@ impl IngressDataPlane {
         let mut policy_context = context.policy_context();
         policy_context.protocol = FlowProtocol::Udp;
         let evaluation = self.route_flow(&policy_context).await;
+        self.record_connection_provenance(context, &evaluation);
         self.log_policy("udp", &evaluation);
         let route = match evaluation {
             Evaluation::Reject {
@@ -4584,6 +4639,7 @@ mod tests {
             authentication_identity: None,
             process: None,
             protocol: FlowProtocol::Tcp,
+            connection_id: None,
             target: crate::TargetAddress {
                 host: crate::TargetHost::Ip(address.ip()),
                 port: address.port(),
