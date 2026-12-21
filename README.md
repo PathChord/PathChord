@@ -18,7 +18,7 @@ the optional REST/SSE Web Gateway is shared by both control planes.
 
 Ingress and Egress now require TLS 1.3 and wire version 2 on every Path.
 Upgrade both roles together. Test installations using Noise need
-[new identities and explicit re-enrollment](docs/guides/deployment.md#tls-13-v2-enrollment).
+[new identities and explicit re-enrollment](docs/guides/enrollment.md#tls-13-v2-enrollment).
 Configuration resources still use `pathchord.io/v1`.
 
 **[Breaking changes and upgrade steps for v0.2.0](docs/guides/upgrade-to-0-2-0.md)**
@@ -78,6 +78,12 @@ versions; planning artifacts and the implementation-status snapshot use English.
 
 - [Configuration guide](docs/guides/configuration.md)
 - [Deployment and local operation](docs/guides/deployment.md)
+- [Docker on Linux](docs/guides/docker.md)
+- [Desktop client for Windows and Linux](docs/guides/desktop.md)
+- [MCP access and permissions](docs/guides/mcp.md)
+- [Android Ingress client](docs/guides/android.md)
+- [Linux transparent and TUN listeners](docs/guides/transparent-proxy.md)
+- [Ingress and Egress enrollment](docs/guides/enrollment.md)
 - [Runtime observability and diagnostics](docs/guides/observability.md)
 - [Native packages](packaging/README.md)
 - [Monitoring deployment](monitoring/README.md)
@@ -172,7 +178,7 @@ See the [package recipes](packaging/README.md) for native builds.
 
 Portable archives are organized by OS and architecture. Each contains both
 daemons, one `pathchordctl`, the license and the GUI on supported targets.
-Check the release `SHA256SUMS` before [installation](docs/guides/deployment.md#optional-desktop-client).
+Check the release `SHA256SUMS` before [installation](docs/guides/desktop.md).
 
 ## Development
 

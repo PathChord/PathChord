@@ -67,7 +67,7 @@ The device charges each outer socket once across all profiles and Sessions.
 A durable metered high-water mark precedes sends. Graceful stop settles
 unused reservations. In-flight receives can exceed the threshold, while
 device and operator accounting can include additional overhead. The
-[Android guide](../guides/deployment.md#choose-an-android-network-mode)
+[Android guide](../guides/android.md#choose-an-android-network-mode)
 describes controls and limitations.
 
 ## 2. Topology

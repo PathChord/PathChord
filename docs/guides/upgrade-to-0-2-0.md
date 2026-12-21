@@ -69,7 +69,7 @@ extension alone does not identify the format. Deployments already using
 3. Validate both configurations, then start Egress first. Enroll each
    approved Ingress ID with its new fingerprint and intended labels.
    Do not re-enable previously revoked or disabled clients. Start Ingress
-   after enrollment. See the [commands and enrollment example](deployment.md#ingress-and-egress-enrollment).
+   after enrollment. See the [commands and enrollment example](enrollment.md).
 
 ## Check subscriptions and scripts
 

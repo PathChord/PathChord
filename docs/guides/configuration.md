@@ -10,13 +10,13 @@ Start with the example closest to your routing goal, then split it into files if
 | --- | --- | --- |
 | Local HTTP/SOCKS proxy with direct target connections | [ingress-direct.yaml](../../examples/ingress-direct.yaml) | The Mixed listener binds `127.0.0.1:7890`; DNS uses the configured local resolver and unmatched traffic goes direct. |
 | Ordinary proxy nodes from a subscription | [ingress-subscriptions.yaml](../../examples/ingress-subscriptions.yaml) | Replace the provider URL. The ProxyRule selects an available node; the fallback rejects unmatched traffic. |
-| Forward through an enrolled Egress | [ingress-egress.yaml](../../examples/ingress-egress.yaml) | Set the Egress address and verified public-key fingerprint, then complete enrollment using the [deployment guide](deployment.md). |
+| Forward through an enrolled Egress | [ingress-egress.yaml](../../examples/ingress-egress.yaml) | Set the Egress address and verified public-key fingerprint, then follow the [enrollment guide](enrollment.md). |
 | Egress service limits and private paths | [egress-service.yaml](../../examples/egress-service.yaml) | Use this source only with `pathchord-egressd`; keep the referenced identity and database outside the resource tree. |
 | Linux transparent TCP/UDP interception | [ingress-tproxy.yaml](../../examples/ingress-tproxy.yaml) | Review the listener address, packet mark, routing table, and host packet-filter setup. |
 | Linux interception with the optional eBPF classifier | [ingress-tproxy-ebpf.yaml](../../examples/ingress-tproxy-ebpf.yaml) | Replace `lan0` and `192.168.1.0/24` with the actual ingress interface and allowed source network. |
 | TCP/UDP flows from a TUN interface | [ingress-tun.yaml](../../examples/ingress-tun.yaml) | Review the interface name, `198.18.0.1/30` address, platform support, and host routes. |
 
-Transparent and TUN examples need platform privileges and host routing setup. The [deployment guide](deployment.md) covers those prerequisites, service startup, and enrollment commands. FreeBSD supports explicit HTTP, SOCKS, and Mixed listeners; transparent and TUN listeners are outside its platform contract.
+Transparent and TUN examples need platform privileges and host routing setup. See [Linux transparent and TUN listeners](transparent-proxy.md) for prerequisites and startup commands. FreeBSD supports explicit HTTP, SOCKS, and Mixed listeners; transparent and TUN listeners are outside its platform contract.
 
 ## Manage configuration with pathchordctl
 
@@ -27,7 +27,7 @@ explicitly generate the missing identity for unattended initialization.
 
 When initialization generates an identity, the role's result includes
 `public_key`, the same public-key fingerprint printed by `keygen`. Save this
-value for [enrollment](deployment.md#ingress-and-egress-enrollment). Verify it
+value for [enrollment](enrollment.md). Verify it
 independently on the peer before use. A later initialization keeps the
 existing identity and omits this field.
 
@@ -211,7 +211,7 @@ Set the optional `spec.source.userAgent` on a Subscription to the value your
 provider expects; it defaults to `clash.meta`. Changing it triggers a new
 source refresh and prevents reuse of cached content fetched with another value.
 
-The [deployment guide](deployment.md) explains credential-file setup. The [Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md) defines which adapter consumes each option and how unsupported nodes are reported. Check individual node diagnostics after importing a subscription; an imported protocol name alone does not establish that the node is usable.
+See [credential-file setup](deployment.md#credentials-management-and-shutdown). The [Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md) defines which adapter consumes each option and how unsupported nodes are reported. Check individual node diagnostics after importing a subscription; an imported protocol name alone does not establish that the node is usable.
 
 For Hysteria2 Gecko, optional private credential fields
 `gecko_min_packet_size` and `gecko_max_packet_size` select the long-header

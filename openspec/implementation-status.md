@@ -810,7 +810,7 @@ The [Session delivery and Path selection change](changes/archive/2026-12-12-hard
 removes the Noise wire profile and its crate. Both daemons use TLS 1.3 and
 frame version 2. The CLI generates tagged ML-DSA-65 identities and reports
 the public-key fingerprint. The configuration API remains `pathchord.io/v1`.
-The [deployment guide](../docs/guides/deployment.md) covers replacement of
+The [enrollment guide](../docs/guides/enrollment.md#tls-13-v2-enrollment) covers replacement of
 test identities, pins and enrollment. Each daemon rejected an old identity,
 untagged PEM, mismatched key and certificate, and duplicate PEM material in
 Linux process checks. No rejected identity file was replaced.

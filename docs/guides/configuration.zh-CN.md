@@ -10,13 +10,13 @@
 | --- | --- | --- |
 | 为本机提供 HTTP/SOCKS 代理并直连目标 | [ingress-direct.yaml](../../examples/ingress-direct.yaml) | Mixed 监听器绑定 `127.0.0.1:7890`；DNS 使用配置的本地解析器，未匹配流量直接连接。 |
 | 使用订阅提供的普通代理节点 | [ingress-subscriptions.yaml](../../examples/ingress-subscriptions.yaml) | 替换 provider URL。ProxyRule 选择可用节点；回退策略拒绝未匹配流量。 |
-| 经已注册的 Egress 转发 | [ingress-egress.yaml](../../examples/ingress-egress.yaml) | 设置 Egress 地址和已核验的公钥指纹，然后按照[部署指南](deployment.zh-CN.md)完成注册。 |
+| 经已注册的 Egress 转发 | [ingress-egress.yaml](../../examples/ingress-egress.yaml) | 设置 Egress 地址和已核验的公钥指纹，然后按照[登记指南](enrollment.zh-CN.md)完成登记。 |
 | Egress 服务上限和私有路径 | [egress-service.yaml](../../examples/egress-service.yaml) | 只将此来源交给 `pathchord-egressd`；身份和数据库路径必须位于资源树之外。 |
 | Linux 透明 TCP/UDP 接管 | [ingress-tproxy.yaml](../../examples/ingress-tproxy.yaml) | 检查监听地址、包标记、路由表和主机包过滤设置。 |
 | 使用可选 eBPF classifier 的 Linux 接管 | [ingress-tproxy-ebpf.yaml](../../examples/ingress-tproxy-ebpf.yaml) | 将 `lan0` 和 `192.168.1.0/24` 替换为实际入口接口和允许的来源网段。 |
 | 从 TUN 接口接入 TCP/UDP flow | [ingress-tun.yaml](../../examples/ingress-tun.yaml) | 检查接口名称、`198.18.0.1/30` 地址、平台支持和主机路由。 |
 
-透明和 TUN 示例需要平台特权及主机路由设置。[部署指南](deployment.zh-CN.md)说明这些前提、服务启动和注册命令。FreeBSD 支持显式 HTTP、SOCKS 和 Mixed 监听器；其平台契约不包含透明和 TUN 监听器。
+透明和 TUN 示例需要平台特权及主机路由设置。前提条件和启动命令见 [Linux 透明代理与 TUN 监听器](transparent-proxy.zh-CN.md)。FreeBSD 支持显式 HTTP、SOCKS 和 Mixed 监听器；其平台契约不包含透明和 TUN 监听器。
 
 ## 使用 pathchordctl 管理配置
 
@@ -25,7 +25,7 @@
 `config init --both` 为本地开发创建两套目录。
 
 初始化生成身份时，对应角色的结果会包含 `public_key`，与 `keygen` 输出的公钥指纹相同。
-请保存该值供[登记](deployment.zh-CN.md#ingress-与-egress-登记)使用，在对端独立核验后再采用。
+请保存该值供[登记](enrollment.zh-CN.md)使用，在对端独立核验后再采用。
 再次初始化时会保留已有身份，结果中省略此字段。
 
 用 `config validate` 校验所选来源，`config paths` 查看解析后的路径和权限，
@@ -186,7 +186,7 @@ IP 集合任一匹配即可选路，应使用多条有序规则。`targetHosts` 
 订阅服务器可能根据 HTTP 客户端返回不同格式。可以在 Subscription 的 `spec.source.userAgent`
 中设置提供方要求的值；默认值为 `clash.meta`。改变该值会触发新来源刷新，不会复用使用其他值获取的缓存。
 
-凭据文件的设置方法见[部署指南](deployment.zh-CN.md)。[Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)定义各选项由哪个适配器消费，以及如何报告不支持的节点。导入订阅后应检查单节点诊断；仅导入了协议名称并不代表节点可用。
+凭据文件的设置方法见[凭据、管理与关停](deployment.zh-CN.md#凭据管理与关停)。[Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)定义各选项由哪个适配器消费，以及如何报告不支持的节点。导入订阅后应检查单节点诊断；仅导入了协议名称并不代表节点可用。
 
 Hysteria2 Gecko 可使用私有凭据中的可选字段 `gecko_min_packet_size` 和
 `gecko_max_packet_size` 选择长头分片的填充范围；字段缺省或为零时分别使用 512 和 1200 字节。

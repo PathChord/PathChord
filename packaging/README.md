@@ -127,7 +127,7 @@ This action leaves releases, tags and container channels unchanged.
 
 ## Docker image verification and promotion
 
-The [deployment guide](../docs/guides/deployment.md#docker-on-linux) covers
+The [Docker guide](../docs/guides/docker.md) covers
 image selection, state and networking. The [release workflow](../.github/workflows/release.yml)
 tests both role archives on native amd64 and arm64 runners. Its verification
 mode skips publication. To verify GHCR candidates, run
@@ -173,7 +173,7 @@ sudo systemctl restart pathchord-ingressd
 
 The additional `ebpf.conf` drop-in grants `CAP_BPF` and `CAP_PERFMON` and prepares
 `/sys/fs/bpf/pathchord` for the service account. Mount bpffs and install the
-[eBPF prerequisites](../docs/guides/deployment.md#linux-transparent-and-tun-listeners)
+[eBPF prerequisites](../docs/guides/transparent-proxy.md#tproxy)
 first. Install this beside `transparent.conf` only for a configured eBPF listener.
 Neither drop-in is included in an Egress package.
 

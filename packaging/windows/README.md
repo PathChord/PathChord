@@ -13,7 +13,7 @@ Cargo dependency cache, or place the verified DLL and Wintun-LICENSE.txt
 beside the prebuilt Ingress executable. TUN still requires device permissions.
 
 Each installer contains one role. The Ingress client requires WebView2.
-Build the GUI first with the [desktop prerequisites](../../docs/guides/deployment.md#build-from-source)
+Build the GUI first with the [desktop prerequisites](../../docs/guides/desktop.md#build-from-source)
 and use a WinSW binary appropriate for the target. `-SkipBuild -DaemonBinary <path>
 -CtlBinary <path>` uses matching prebuilt Windows executables. The installer
 name includes the selected role and Cargo workspace version.

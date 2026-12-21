@@ -11,7 +11,7 @@ PathChord 为本地应用程序提供常规代理语义，同时在 Ingress 与�
 本仓库包含设计基线、`wire-profile-v2` 协议契约、Kubernetes 风格配置契约，以及可运行的 Rust 实现。Ingress 可以绑定 HTTP、SOCKS5、Linux 透明模式和 TUN 监听器，维护持久化控制状态，刷新由订阅提供的 Transit Proxy，并通过经过认证的 Session/Path 运行时承载 TCP/UDP 流量。Egress 提供经过认证的 Path 监听器和授权控制面；可选的 REST/SSE Web Gateway 由两个控制面共享。
 
 Ingress 和 Egress 的每条 Path 都要求使用 TLS 1.3 和第 2 版线协议。请同时升级两端。
-使用 Noise 的测试部署需要[生成新身份并重新显式登记](docs/guides/deployment.zh-CN.md#tls-13-v2-登记)。
+使用 Noise 的测试部署需要[生成新身份并重新显式登记](docs/guides/enrollment.zh-CN.md#tls-13-v2-登记)。
 配置资源仍使用 `pathchord.io/v1`。
 
 **[v0.2.0 破坏性变更与升级步骤](docs/guides/upgrade-to-0-2-0.zh-CN.md)**
@@ -54,6 +54,12 @@ direct/SOCKS5/Shadowsocks UDP（包括 SS2022）
 
 - [配置指南](docs/guides/configuration.zh-CN.md)
 - [部署与本地操作](docs/guides/deployment.zh-CN.md)
+- [在 Linux 上使用 Docker](docs/guides/docker.zh-CN.md)
+- [Windows 与 Linux 桌面客户端](docs/guides/desktop.zh-CN.md)
+- [MCP 访问与权限](docs/guides/mcp.zh-CN.md)
+- [Android Ingress 客户端](docs/guides/android.zh-CN.md)
+- [Linux 透明代理与 TUN 监听器](docs/guides/transparent-proxy.zh-CN.md)
+- [Ingress 与 Egress 登记](docs/guides/enrollment.zh-CN.md)
 - [运行时可观测性与诊断](docs/guides/observability.zh-CN.md)
 - [原生软件包](packaging/README.md)
 - [监控部署](monitoring/README.md)
@@ -136,7 +142,7 @@ Windows 默认不注册系统服务，Linux 服务和 CLI 无需图形库。
 原生构建方式见[打包配方](packaging/README.md)。
 
 便携版按操作系统和架构归档，每包包含两个守护进程、一个 `pathchordctl` 和许可证，
-支持桌面的目标还包含 GUI。[安装](docs/guides/deployment.zh-CN.md#可选桌面客户端)前请核对发布页的 `SHA256SUMS`。
+支持桌面的目标还包含 GUI。[安装](docs/guides/desktop.zh-CN.md)前请核对发布页的 `SHA256SUMS`。
 
 ## 开发
 

@@ -52,7 +52,7 @@ Android 仅在 Activity 处于已启动状态时采集当前标签页所需的�
 设备在所有配置和 Session 间共享额度，对每个最外层套接字只计量一次。
 发送前持久化计费预留上界，正常停止时结算未使用的预留。已在途的接收数据可能超过阈值，
 设备和运营商计费也可能包含其他开销。
-[Android 指南](../guides/deployment.zh-CN.md)介绍控制方式和限制。
+[Android 指南](../guides/android.zh-CN.md#选择-android-网络模式)介绍控制方式和限制。
 
 ## 2. 拓扑
 

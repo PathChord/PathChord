@@ -54,7 +54,7 @@ Ingress 最多允许一个 `IngressService`。下表中的字段都相对于对�
    在本次迁移中清除过时的 `nextPublicKey` 和 `previousIdentityFingerprint` 设置。
 3. 验证两端配置，先启动 Egress。为获准接入的每个 Ingress ID 登记新指纹和所需标签。
    不要重新启用已撤销或禁用的客户端。登记完成后再启动 Ingress。具体命令见
-   [两端登记示例](deployment.zh-CN.md#ingress-与-egress-登记)。
+   [两端登记示例](enrollment.zh-CN.md)。
 
 ## 检查订阅和脚本
 
