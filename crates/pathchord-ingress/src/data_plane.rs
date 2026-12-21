@@ -2578,6 +2578,33 @@ impl IngressDataPlane {
         }
     }
 
+    async fn update_provenance_paths(&self, context: &ConnectionContext) {
+        let Some(id) = context.connection_id.as_ref() else {
+            return;
+        };
+        let Some(selected) = self
+            .connection_provenance
+            .read()
+            .ok()
+            .and_then(|m| m.get(id).and_then(|v| v.2.clone()))
+        else {
+            return;
+        };
+        let mut path_ids = Vec::new();
+        for session in self.session_snapshots().await {
+            for (path_id, transit) in session.path_transit {
+                if transit == selected {
+                    path_ids.push(path_id.to_string());
+                }
+            }
+        }
+        if let Ok(mut values) = self.connection_provenance.write()
+            && let Some(value) = values.get_mut(id)
+        {
+            value.3 = path_ids;
+        }
+    }
+
     pub fn set_preferred_proxy(&self, id: Option<TransitProxyId>) {
         *self
             .preferred_proxy
@@ -2749,7 +2776,11 @@ impl IngressDataPlane {
             }),
             Evaluation::Reject { .. } => Err(DataPlaneError::PolicyRejected),
             Evaluation::Route(RoutePlan::Proxy(route)) => {
-                self.connect_proxy(&route, &policy_context).await
+                let result = self.connect_proxy(&route, &policy_context).await;
+                if result.is_ok() {
+                    self.update_provenance_paths(context).await;
+                }
+                result
             }
             Evaluation::Route(RoutePlan::Egress(route)) => {
                 let mut last_error = None;
@@ -2782,6 +2813,7 @@ impl IngressDataPlane {
                         .await
                     {
                         Ok(stream) => {
+                            self.update_provenance_paths(context).await;
                             return Ok(self.payload.tcp(
                                 Box::new(stream),
                                 context.listener_id.as_str(),
