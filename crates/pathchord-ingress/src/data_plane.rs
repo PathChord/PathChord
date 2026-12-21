@@ -2909,6 +2909,7 @@ impl IngressDataPlane {
                 .await
             {
                 Ok(handle) => {
+                    self.update_provenance_paths(context).await;
                     return Ok(self.payload.udp(
                         Box::new(handle),
                         context.listener_id.as_str(),
