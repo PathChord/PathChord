@@ -2432,3 +2432,21 @@ guest and ran as `pathchord`; native results and artifact hashes are in the
 The plain host GCC/LLD target failure described in older validation notes still
 applies when target-specific SDK wrappers are not selected; Rust's target
 standard library alone does not supply system headers or libraries.
+
+## Runtime ordinary Proxy rule overrides
+
+The control plane and shared Web assets now expose temporary per-`ProxyRule`
+selection overrides for ordinary Proxy rules. An authorized operator or
+approved desktop MCP client can pin an eligible candidate for new flows and
+restore automatic selection. Overrides are held in the running data plane,
+are generation checked and idempotent through the existing management receipt
+path, and disappear on service restart. Egress rules and existing Sessions and
+Streams are unaffected. The runtime list reports rule candidates derived from
+the compiled selector and current node state.
+
+The implementation was validated with `cargo fmt --all -- --check`, workspace
+Clippy with warnings denied, the full workspace test suite, targeted policy and
+control tests, desktop Tauri compilation with `RUSTC_WRAPPER=`, Web asset
+syntax checking, and strict OpenSpec validation. A QEMU run was not required
+because this change is confined to shared policy and management code and does
+not add platform-specific routing behavior.
