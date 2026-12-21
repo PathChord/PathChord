@@ -911,6 +911,7 @@ async fn rejected_refresh_restores_the_previous_verified_adapter() {
         authentication_identity: None,
         process: None,
         protocol: FlowProtocol::Tcp,
+        connection_id: None,
         target: TargetAddress {
             host: TargetHost::Hostname("target.test".into()),
             port: 443,

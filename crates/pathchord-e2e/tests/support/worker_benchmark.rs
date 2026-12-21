@@ -110,6 +110,7 @@ async fn measure(
                     authentication_identity: None,
                     process: None,
                     protocol: FlowProtocol::Tcp,
+                    connection_id: None,
                     target: TargetAddress {
                         host: TargetHost::Ip(target.ip()),
                         port: target.port(),

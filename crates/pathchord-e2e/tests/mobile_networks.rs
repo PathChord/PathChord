@@ -185,6 +185,7 @@ async fn two_carriers_preserve_the_original_stream_through_promotion_and_failbac
         process: None,
         flow_tags: Default::default(),
         protocol: FlowProtocol::Tcp,
+        connection_id: None,
         target: TargetAddress {
             host: TargetHost::Ip(address.ip()),
             port: address.port(),

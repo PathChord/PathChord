@@ -391,6 +391,7 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
             authentication_identity: None,
             process: None,
             protocol: FlowProtocol::Tcp,
+            connection_id: None,
             target: pathchord_ingress::TargetAddress {
                 host: pathchord_ingress::TargetHost::Ip(old_address.ip()),
                 port: old_address.port(),
@@ -447,6 +448,7 @@ async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
             authentication_identity: None,
             process: None,
             protocol: FlowProtocol::Tcp,
+            connection_id: None,
             target: pathchord_ingress::TargetAddress {
                 host: pathchord_ingress::TargetHost::Ip(address.ip()),
                 port: address.port(),
@@ -848,6 +850,7 @@ async fn http_connect_through_egress(namespace: &str, egress_bind: &str, target_
         authentication_identity: None,
         process: None,
         protocol: FlowProtocol::Udp,
+        connection_id: None,
         target: TargetAddress {
             host: TargetHost::Ip(udp_target_address.ip()),
             port: udp_target_address.port(),
