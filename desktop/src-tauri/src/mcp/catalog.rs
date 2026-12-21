@@ -61,6 +61,8 @@ tools! {
 "list_nodes","nodes:read","Read node identifiers and health.","",false;
 "probe_nodes","nodes:write","Run configured node probes.","generation",true;
 "set_node_preference","nodes:write","Prefer an eligible ordinary proxy or pass null to clear.","generation node_id",true;
+"pin_proxy_rule","nodes:write","Pin an ordinary Proxy rule to an eligible node for new flows.","generation rule_id node_id",true;
+"unpin_proxy_rule","nodes:write","Restore automatic selection for an ordinary Proxy rule.","generation rule_id",true;
 "list_subscriptions","subscriptions:read","Read subscription identifiers, revisions and state.","",false;
 "refresh_subscription","subscriptions:write","Refresh an existing subscription at its observed revision.","generation id revision",true;
 "list_routes","routing:read","List configured routing rules in order.","",false;
@@ -119,6 +121,8 @@ impl Tool {
                 }
                 "probe_nodes"
                 | "set_node_preference"
+                | "pin_proxy_rule"
+                | "unpin_proxy_rule"
                 | "refresh_subscription"
                 | "stop_service"
                 | "restart_service" => h.owned.is_some(),

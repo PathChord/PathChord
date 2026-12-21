@@ -571,6 +571,8 @@ impl AdmissionChanges {
     }
 }
 
+pub type ProxyRuleRuntimeRow = (String, Option<String>, Vec<String>);
+
 pub struct IngressDataPlane {
     diagnostics: Arc<DiagnosticHistory>,
     ingress_id: String,
@@ -2528,6 +2530,45 @@ impl IngressDataPlane {
             .preferred_proxy
             .write()
             .unwrap_or_else(|e| e.into_inner()) = id;
+    }
+
+    /// Sets a temporary override for one ordinary Proxy rule. The override is
+    /// held only by the running data plane and is cleared on restart.
+    pub fn proxy_rule_runtime_snapshot(&self) -> Option<Vec<ProxyRuleRuntimeRow>> {
+        let compiled = self.compiled.try_read().ok()?;
+        let runtime = self.runtime.try_read().ok()?;
+        Some(
+            compiled
+                .proxy_rule_ids()
+                .into_iter()
+                .map(|rule| {
+                    let selected = runtime
+                        .proxy_rule_override(&rule)
+                        .map(|node| node.as_str().to_owned());
+                    let candidates = compiled
+                        .proxy_rule_candidates(&rule, &runtime, pathchord_policy::FlowProtocol::Tcp)
+                        .into_iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect();
+                    (rule.as_str().to_owned(), selected, candidates)
+                })
+                .collect(),
+        )
+    }
+
+    pub fn set_proxy_rule_override(
+        &self,
+        rule_id: pathchord_policy::RuleId,
+        node_id: Option<TransitProxyId>,
+    ) -> bool {
+        let Ok(mut runtime) = self.runtime.try_write() else {
+            return false;
+        };
+        match node_id {
+            Some(node) => runtime.set_proxy_rule_override(rule_id, node),
+            None => runtime.clear_proxy_rule_override(&rule_id),
+        }
+        true
     }
 
     pub(crate) fn request_probe(&self) -> bool {

@@ -113,6 +113,10 @@
             <button id="rules-save" class="button primary" type="button" disabled>Save rules</button>
           </div>
         </div>
+        <section id="proxy-runtime" class="section-block" aria-labelledby="proxy-runtime-title">
+          <div class="section-head"><div><h2 id="proxy-runtime-title">Proxy rule runtime selection</h2><p>Temporary overrides affect new flows matched to an ordinary Proxy rule. Service restart restores automatic selection.</p></div><span id="proxy-runtime-health" class="freshness"></span></div>
+          <div class="table-wrap"><table><thead><tr><th>Rule</th><th>Mode</th><th>Selected node</th><th>Eligible nodes</th><th>State</th><th></th></tr></thead><tbody id="proxy-runtime-body"></tbody></table></div>
+        </section>
         <div class="rule-toolbar">
           <div class="rule-modes" role="group" aria-label="Editor mode">
             <button id="rules-visual" type="button" aria-pressed="true" disabled>Visual</button>

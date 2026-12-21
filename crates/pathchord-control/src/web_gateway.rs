@@ -337,6 +337,18 @@ where
         .route("/api/v1/nodes", get(get_nodes::<D>))
         .route("/api/v1/nodes/{node_id}", get(get_node::<D>))
         .route(
+            "/api/v1/proxy-rules/runtime",
+            get(get_proxy_rules_runtime::<D>),
+        )
+        .route(
+            "/api/v1/proxy-rules/runtime/{rule_id}/pin",
+            post(pin_proxy_rule::<D>),
+        )
+        .route(
+            "/api/v1/proxy-rules/runtime/{rule_id}/unpin",
+            post(unpin_proxy_rule::<D>),
+        )
+        .route(
             "/api/v1/nodes/{node_id}/labels",
             patch(patch_node_labels::<D>),
         )
@@ -714,6 +726,63 @@ where
     D: ManagementDispatcher,
 {
     get_operation(&state, &headers, "nodes.get", json!({"node_id": node_id})).await
+}
+
+async fn get_proxy_rules_runtime<D>(
+    State(state): State<WebState<D>>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response
+where
+    D: ManagementDispatcher,
+{
+    get_operation(
+        &state,
+        &headers,
+        "proxy_rules.runtime_list",
+        query_body(query),
+    )
+    .await
+}
+
+async fn pin_proxy_rule<D>(
+    State(state): State<WebState<D>>,
+    Path(rule_id): Path<String>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response
+where
+    D: ManagementDispatcher,
+{
+    mutation_with_resource(
+        &state,
+        &headers,
+        payload,
+        "proxy_rules.pin",
+        "rule_id",
+        rule_id,
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn unpin_proxy_rule<D>(
+    State(state): State<WebState<D>>,
+    Path(rule_id): Path<String>,
+    headers: HeaderMap,
+) -> Response
+where
+    D: ManagementDispatcher,
+{
+    dispatch_http(
+        &state,
+        "proxy_rules.unpin",
+        &headers,
+        json!({"rule_id": rule_id}),
+        true,
+        StatusCode::OK,
+    )
+    .await
 }
 
 async fn get_sessions<D>(

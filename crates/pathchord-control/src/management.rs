@@ -40,7 +40,14 @@ pub enum Target {
 pub enum Change<'a> {
     Probe,
     Prefer(Option<&'a str>),
-    Refresh { id: &'a str, revision: u64 },
+    ProxyRulePin {
+        rule_id: &'a str,
+        node_id: Option<&'a str>,
+    },
+    Refresh {
+        id: &'a str,
+        revision: u64,
+    },
     EnableProxy(&'a str),
     DisableProxy,
 }
@@ -48,7 +55,7 @@ pub enum Change<'a> {
 impl Change<'_> {
     pub fn scope(self) -> &'static str {
         match self {
-            Self::Probe | Self::Prefer(_) => "nodes:write",
+            Self::Probe | Self::Prefer(_) | Self::ProxyRulePin { .. } => "nodes:write",
             Self::Refresh { .. } => "subscriptions:write",
             Self::EnableProxy(_) | Self::DisableProxy => "system_proxy:write",
         }
@@ -63,7 +70,12 @@ impl Change<'_> {
         key: &str,
         generation: u64,
     ) -> Result<RequestEnvelope, &'static str> {
-        if target != Target::Owned || !matches!(self, Self::Probe | Self::Prefer(_)) {
+        if target != Target::Owned
+            || !matches!(
+                self,
+                Self::Probe | Self::Prefer(_) | Self::ProxyRulePin { .. }
+            )
+        {
             return Err("denied");
         }
         if client.len() != 32
@@ -100,6 +112,14 @@ impl Change<'_> {
         let (operation, body) = match self {
             Self::Probe => ("nodes.probe", json!({})),
             Self::Prefer(node) => ("nodes.prefer", json!({"node_id":node})),
+            Self::ProxyRulePin { rule_id, node_id } => (
+                if node_id.is_some() {
+                    "proxy_rules.pin"
+                } else {
+                    "proxy_rules.unpin"
+                },
+                json!({"rule_id":rule_id,"node_id":node_id}),
+            ),
             Self::Refresh { id, revision } => (
                 "subscriptions.refresh",
                 json!({"id":id,"revision":revision}),

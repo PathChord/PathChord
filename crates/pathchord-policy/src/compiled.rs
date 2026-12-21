@@ -68,6 +68,8 @@ pub struct RuntimeCatalog {
     egresses: BTreeMap<EgressId, EgressRuntimeStatus>,
     transit_proxies: BTreeMap<TransitProxyId, TransitProxyRuntimeStatus>,
     dynamic_transit_proxies: BTreeMap<TransitProxyId, TransitProxyConfig>,
+    /// Temporary per-rule node overrides. These are runtime-only and are not persisted.
+    proxy_rule_overrides: BTreeMap<RuleId, TransitProxyId>,
 }
 
 impl RuntimeCatalog {
@@ -77,6 +79,19 @@ impl RuntimeCatalog {
 
     pub fn set_transit_proxy(&mut self, id: TransitProxyId, status: TransitProxyRuntimeStatus) {
         self.transit_proxies.insert(id, status);
+    }
+
+    pub fn set_proxy_rule_override(&mut self, rule: RuleId, node: TransitProxyId) {
+        self.proxy_rule_overrides.insert(rule, node);
+    }
+
+    pub fn clear_proxy_rule_override(&mut self, rule: &RuleId) {
+        self.proxy_rule_overrides.remove(rule);
+    }
+
+    #[must_use]
+    pub fn proxy_rule_override(&self, rule: &RuleId) -> Option<&TransitProxyId> {
+        self.proxy_rule_overrides.get(rule)
     }
 
     pub fn set_dynamic_transit_proxy(
@@ -599,6 +614,59 @@ pub struct CompiledPolicy {
 }
 
 impl CompiledPolicy {
+    pub fn proxy_rule_ids(&self) -> Vec<RuleId> {
+        self.proxy_rules
+            .iter()
+            .map(|rule| rule.rule.id.clone())
+            .collect()
+    }
+
+    pub fn proxy_rule_candidates(
+        &self,
+        rule_id: &RuleId,
+        runtime: &RuntimeCatalog,
+        protocol: FlowProtocol,
+    ) -> Vec<TransitProxyId> {
+        let Some(rule) = self
+            .proxy_rules
+            .iter()
+            .find(|item| &item.rule.id == rule_id)
+            .map(|item| &item.rule)
+        else {
+            return Vec::new();
+        };
+        let selected = match &rule.select {
+            ProxySelection::Any => None,
+            ProxySelection::Selector(selector) => Some(selector),
+            ProxySelection::Direct => return Vec::new(),
+        };
+        let mut candidates: Vec<_> = self
+            .transit_proxy_configs(runtime)
+            .filter_map(|proxy| {
+                if proxy.id.namespace() != rule.id.namespace() {
+                    return None;
+                }
+                let status = runtime.transit_proxy(&proxy.id)?;
+                if !status.state.admits_new_work()
+                    || !status.capabilities.contains(&protocol)
+                    || !selector_matches(&rule.require, proxy, status, protocol)
+                    || !selected
+                        .is_none_or(|selector| selector_matches(selector, proxy, status, protocol))
+                {
+                    return None;
+                }
+                Some((
+                    proxy.id.clone(),
+                    weighted_score(proxy.weight, status.selection_score),
+                ))
+            })
+            .collect();
+        candidates.sort_by(|(left, left_score), (right, right_score)| {
+            right_score.cmp(left_score).then_with(|| left.cmp(right))
+        });
+        candidates.into_iter().map(|(id, _)| id).collect()
+    }
+
     pub fn compile(snapshot: &ValidatedPolicySnapshot) -> Result<Self, CompileError> {
         Self::compile_with_source(snapshot, None)
     }
@@ -918,6 +986,11 @@ impl CompiledPolicy {
                 .cmp(left_score)
                 .then_with(|| left_proxy.id.cmp(&right_proxy.id))
         });
+        if let Some(pinned) = runtime.proxy_rule_override(&rule.id)
+            && let Some(index) = candidates.iter().position(|(proxy, _)| &proxy.id == pinned)
+        {
+            candidates.swap(0, index);
+        }
         let Some((proxy, selection_score)) = candidates.first() else {
             return if unsupported_udp {
                 Err(RejectReason::OrdinaryProxyCapability)
@@ -2123,6 +2196,18 @@ spec: {action: direct}
                 TransitProxyId::new("c")
             ]
         );
+        runtime.set_proxy_rule_override(RuleId::new("jp-proxy"), TransitProxyId::new("c"));
+        let Evaluation::Route(RoutePlan::Proxy(route)) = policy.evaluate(&context(), &runtime)
+        else {
+            panic!("expected pinned ordinary Proxy route");
+        };
+        assert_eq!(route.transit_proxy_id.as_str(), "c");
+        runtime.set_proxy_rule_override(RuleId::new("jp-proxy"), TransitProxyId::new("missing"));
+        let Evaluation::Route(RoutePlan::Proxy(route)) = policy.evaluate(&context(), &runtime)
+        else {
+            panic!("expected automatic fallback for invalid pin");
+        };
+        assert_eq!(route.transit_proxy_id.as_str(), "a");
     }
 
     #[test]

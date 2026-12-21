@@ -220,6 +220,8 @@ impl LocalControlDispatcher {
             audit_request.operation.as_str(),
             "nodes.prefer"
                 | "nodes.probe"
+                | "proxy_rules.pin"
+                | "proxy_rules.unpin"
                 | "nodes.patch_labels"
                 | "nodes.patch_tags"
                 | "subscriptions.create"
@@ -338,6 +340,8 @@ impl LocalControlDispatcher {
                 }
             }
             "nodes.prefer" | "nodes.probe" => self.node_action(request),
+            "proxy_rules.pin" | "proxy_rules.unpin" => self.proxy_rule_action(request),
+            "proxy_rules.runtime_list" => self.proxy_rule_runtime_list(request),
             "status.get" => self.dispatch_status(request),
             "nodes.list" => self.dispatch_nodes_list(request),
             "nodes.get" => self.dispatch_node_get(request),
@@ -448,6 +452,129 @@ impl LocalControlDispatcher {
             plane.set_preferred_proxy(preferred);
         }
         self.success(request.request_id, json!({"accepted":true}))
+    }
+
+    fn proxy_rule_runtime_list(&self, request: RequestEnvelope) -> ResponseEnvelope {
+        if let Err(e) = self.require_capability(&request, "nodes:read") {
+            return *e;
+        }
+        let generation = self.observed_generation();
+        let items = self.subscription_data_plane.as_ref()
+            .and_then(|plane| plane.proxy_rule_runtime_snapshot())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(rule_id, selected, candidates)| json!({"rule_id": rule_id, "selection_mode": if selected.is_some() {"pinned"} else {"automatic"}, "selected_node_id": selected.or_else(|| candidates.first().cloned()), "eligible_nodes": candidates}))
+            .collect::<Vec<_>>();
+        Self::observed_success(
+            generation.value,
+            request.request_id,
+            json!({"items": items, "next_page_token": null}),
+        )
+    }
+
+    fn proxy_rule_action(&self, request: RequestEnvelope) -> ResponseEnvelope {
+        if let Err(e) = self.require_capability(&request, "nodes:write") {
+            return *e;
+        }
+        if !eligible_for_idempotency(&request) {
+            return self.failure(
+                request.request_id,
+                self.observed_generation(),
+                ErrorCode::ValidationFailed,
+                "invalid request identity",
+                None,
+            );
+        }
+        let snapshot = self.service.snapshot();
+        if !request
+            .expected_generation
+            .as_ref()
+            .is_some_and(|g| g.scope == "configuration" && g.value == snapshot.generation)
+        {
+            return self.failure(
+                request.request_id,
+                self.observed_generation(),
+                ErrorCode::GenerationConflict,
+                "configuration changed",
+                None,
+            );
+        }
+        let Some(plane) = &self.subscription_data_plane else {
+            return self.failure(
+                request.request_id,
+                self.observed_generation(),
+                ErrorCode::UnsupportedOperation,
+                "no active data plane",
+                None,
+            );
+        };
+        let Some(rule) = request
+            .body
+            .get("rule_id")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 255)
+        else {
+            return self.failure(
+                request.request_id,
+                self.observed_generation(),
+                ErrorCode::ValidationFailed,
+                "rule_id required",
+                None,
+            );
+        };
+        let node = if request.operation == "proxy_rules.unpin" {
+            None
+        } else {
+            let Some(id) = request.body.get("node_id").and_then(Value::as_str) else {
+                return self.failure(
+                    request.request_id,
+                    self.observed_generation(),
+                    ErrorCode::ValidationFailed,
+                    "node_id required",
+                    None,
+                );
+            };
+            let Ok(key) = crate::NodeId::new(id.to_owned()) else {
+                return self.failure(
+                    request.request_id,
+                    self.observed_generation(),
+                    ErrorCode::ValidationFailed,
+                    "invalid node",
+                    None,
+                );
+            };
+            if !snapshot.nodes.contains_key(&key) {
+                return self.failure(
+                    request.request_id,
+                    self.observed_generation(),
+                    ErrorCode::ValidationFailed,
+                    "unknown node",
+                    None,
+                );
+            }
+            let candidate = pathchord_policy::TransitProxyId::new(id);
+            if !plane.eligible(&candidate) {
+                return self.failure(
+                    request.request_id,
+                    self.observed_generation(),
+                    ErrorCode::ValidationFailed,
+                    "node unavailable",
+                    None,
+                );
+            }
+            Some(candidate)
+        };
+        let rule_id = pathchord_policy::RuleId::new(rule);
+        if !plane.set_proxy_rule_override(rule_id, node) {
+            return self.failure(
+                request.request_id,
+                self.observed_generation(),
+                ErrorCode::PersistenceUnavailable,
+                "runtime busy",
+                None,
+            );
+        }
+        self.success(request.request_id, json!({"accepted":true,"rule_id":rule,"selection_mode": if request.operation == "proxy_rules.unpin" {"automatic"} else {"pinned"}}))
     }
 
     fn dispatch_status(&self, request: RequestEnvelope) -> ResponseEnvelope {

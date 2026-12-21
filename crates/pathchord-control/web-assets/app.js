@@ -472,6 +472,43 @@ function filterRules() {
 }
 $("rule-search").oninput = filterRules;
 
+async function setProxyRuleRuntime(ruleId, nodeId, generation) {
+  const path = `/api/v1/proxy-rules/runtime/${encodeURIComponent(ruleId)}/${nodeId ? "pin" : "unpin"}`;
+  await api(path, { method: "POST", body: JSON.stringify({ rule_id: ruleId, node_id: nodeId || null, observed_generation: generation, request_key: requestId() }) });
+  showNotice(nodeId ? "Proxy rule pinned" : "Proxy rule restored to automatic selection", "success");
+  loadSnapshots();
+}
+
+function renderProxyRuleRuntime(result) {
+  const body = $("proxy-runtime-body");
+  const items = result.items || [];
+  if (!items.length) return emptyRow(body, 6, "No ordinary proxy rule runtime state");
+  body.replaceChildren();
+  for (const item of items) {
+    const row = body.insertRow();
+    cell(row, item.rule_id || item.id || item.name, "mono");
+    const pinned = item.selection_mode === "pinned" || item.pinned_node_id;
+    cell(row, pinned ? "Pinned" : "Automatic", `state ${pinned ? "warn" : "good"}`);
+    cell(row, item.selected_node_id || item.pinned_node_id || "—", "mono");
+    const eligible = Array.isArray(item.eligible_node_ids) ? item.eligible_node_ids : (item.candidates || []);
+    cell(row, eligible.length ? eligible.join(", ") : "—", "mono");
+    cell(row, item.cleared_reason || item.state || "ready", stateClass(item.state || "ready"));
+    const actions = document.createElement("div"); actions.className = "row-actions";
+    if (canWrite("nodes")) {
+      if (pinned) {
+        const unpin = document.createElement("button"); unpin.className = "button secondary small"; unpin.type = "button"; unpin.textContent = t("Restore automatic");
+        unpin.onclick = () => setProxyRuleRuntime(item.rule_id || item.id, null, result.generation ?? state.generation); actions.append(unpin);
+      }
+      for (const node of eligible) {
+        if (node === (item.selected_node_id || item.pinned_node_id)) continue;
+        const pin = document.createElement("button"); pin.className = "button secondary small"; pin.type = "button"; pin.textContent = `${t("Pin")} ${node}`;
+        pin.onclick = () => setProxyRuleRuntime(item.rule_id || item.id, node, result.generation ?? state.generation); actions.append(pin);
+      }
+    }
+    cell(row, actions);
+  }
+}
+
 function renderRules() {
   for (const [kind, id] of [["EgressRule", "egress-rules"], ["ProxyRule", "proxy-rules"]]) {
     const list = $(id);

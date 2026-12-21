@@ -166,7 +166,10 @@ function loadSnapshots() {
       return refreshDevices(current,sequence);
     }, () => {});
   }
-  if (view === "rules" && !routing.revision && !routing.busy) rulesRequest("load");
+  if (view === "rules") {
+    observe("proxy-runtime", () => api("/api/v1/proxy-rules/runtime"), renderProxyRuleRuntime);
+    if (!routing.revision && !routing.busy) rulesRequest("load");
+  }
 }
 
 async function refreshAll() {
