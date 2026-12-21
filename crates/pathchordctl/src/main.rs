@@ -1,5 +1,6 @@
 mod config;
 mod health;
+mod mcp;
 mod pairing;
 mod qr;
 mod reads;
@@ -63,6 +64,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Connect an MCP client to an explicitly enabled desktop endpoint.
+    McpStdio { endpoint: PathBuf },
     /// Initialize, validate, or edit local configuration.
     Config(config::ConfigArgs),
     /// List or read a runtime resource. See api-resources for supported types.
@@ -479,6 +482,7 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
         ));
     }
     match command {
+        Command::McpStdio { endpoint } => return mcp::run(&endpoint).await,
         Command::Identity(args) => return args.run(output),
         Command::Keygen(args) => return run_keygen(args, output),
         Command::Completion { shell } => {
@@ -580,16 +584,14 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
             let generation = field(&status, "configuration_generation")
                 .and_then(Value::as_u64)
                 .ok_or(CliError::MissingGeneration)?;
-            let mut request = match command {
-                SystemProxyCommand::Enable(args) => {
-                    system_proxy_enable_request(actor, args.listener_id)
-                }
-                SystemProxyCommand::Disable => system_proxy_disable_request(actor),
+            use pathchord_control::management::{Change, Target};
+            let change = match &command {
+                SystemProxyCommand::Enable(args) => Change::EnableProxy(&args.listener_id),
+                SystemProxyCommand::Disable => Change::DisableProxy,
             };
-            request.expected_generation = Some(GenerationExpectation {
-                scope: "configuration".to_owned(),
-                value: generation,
-            });
+            let request = change
+                .request(Target::DirectCli, &actor, request_id()?, generation)
+                .map_err(|_| CliError::InvalidResponse)?;
             mutate(&socket, request, retry_request).await?
         }
         Command::Enroll(args) => {
@@ -897,29 +899,9 @@ async fn mutate(
 }
 
 fn status_request(actor: impl Into<String>) -> RequestEnvelope {
-    request(
-        "status.get",
+    pathchord_control::management::status(
         actor,
-        serde_json::json!({}),
-        vec!["status:read"],
-    )
-}
-
-fn system_proxy_enable_request(actor: impl Into<String>, listener_id: String) -> RequestEnvelope {
-    request(
-        "system_proxy.enable",
-        actor,
-        serde_json::json!({"listener_id": listener_id}),
-        vec!["system_proxy:write"],
-    )
-}
-
-fn system_proxy_disable_request(actor: impl Into<String>) -> RequestEnvelope {
-    request(
-        "system_proxy.disable",
-        actor,
-        serde_json::json!({}),
-        vec!["system_proxy:write"],
+        request_id().unwrap_or_else(|_| "request-id-generation-failed".into()),
     )
 }
 
@@ -1290,11 +1272,16 @@ mod tests {
         let status = status_request("operator");
         assert_eq!(status.operation, "status.get");
         assert_eq!(status.actor.capabilities, ["status:read"]);
-        let enable = system_proxy_enable_request("operator", "local-http".to_owned());
+        use pathchord_control::management::{Change, Target};
+        let enable = Change::EnableProxy("local-http")
+            .request(Target::DirectCli, "operator", "1".into(), 1)
+            .unwrap();
         assert_eq!(enable.operation, "system_proxy.enable");
         assert_eq!(enable.body["listener_id"], "local-http");
         assert_eq!(enable.actor.capabilities, ["system_proxy:write"]);
-        let disable = system_proxy_disable_request("operator");
+        let disable = Change::DisableProxy
+            .request(Target::DirectCli, "operator", "2".into(), 1)
+            .unwrap();
         assert_eq!(disable.operation, "system_proxy.disable");
         assert_eq!(disable.actor.capabilities, ["system_proxy:write"]);
     }

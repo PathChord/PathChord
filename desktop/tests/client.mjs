@@ -131,6 +131,20 @@ async function desktop(t, camera = "absent", clock = false) {
             window.fake.preferences.selected = a.token;
           }
           if (a.type === "attach") window.fake.owner = "external";
+          if (a.type === "remoteMcp") {
+            window.fake.remoteMcp = a.address ? {
+              url: "https://" + a.address + "/mcp", running: true, clients: [],
+            } : null;
+          }
+          if (a.type === "issueMcp") {
+            window.fake.remoteMcp.clients = [{id:"test-client",expires:2000000000, write:a.write}];
+            return {token:"one-time-test-token"};
+          }
+          if (a.type === "revokeMcp") window.fake.remoteMcp.clients = [];
+          if (a.type === "setMcp") {
+            window.fake.preferences.mcp = a.enabled;
+            window.fake.mcpConfig = a.enabled ? { mcpServers: {} } : null;
+          }
           if (a.type === "preferences")
             Object.assign(window.fake.preferences, a);
         },
@@ -1050,4 +1064,36 @@ test("prepare resources before choosing an Egress in the same routing draft", as
   assert.equal(rows.filter(row => row.kind === "TrafficPolicy").length, 1);
   assert.equal(rows.at(-1).spec.egressRef, "west");
   assert.equal(rows.at(-2).kind, "Subscription");
+});
+
+test("local MCP requires opt-in and hides configuration on disable", async (t) => {
+  const { btn } = await desktop(t);
+  await btn("Settings").click();
+  await btn("Enable read-only MCP").waitFor();
+  assert.equal(await btn("Copy MCP configuration").count(), 0);
+  await btn("Enable read-only MCP").click();
+  await btn("Copy MCP configuration").waitFor();
+  await btn("Disable MCP").click();
+  await btn("Enable read-only MCP").waitFor();
+  assert.equal(await btn("Copy MCP configuration").count(), 0);
+});
+
+test("remote MCP is separate and the token disappears after review", async (t) => {
+  const { btn, page } = await desktop(t);
+  await page.evaluate(() => { window.fake.mcpDirectory = "/private"; });
+  await btn("Refresh").click();
+  await btn("Settings").click();
+  await page.getByLabel("Listen address and port").fill("127.0.0.1:9843");
+  await btn("Start HTTPS listener").click();
+  await btn("New node management token").click();
+  await btn("Authorize").click();
+  await page.getByText("one-time-test-token").waitFor();
+  await btn("Done").click();
+  await btn("Revoke").waitFor();
+  await page.getByText("one-time-test-token").waitFor({state:"detached"});
+  await btn("Revoke").click();
+  await page.getByText("test-client").waitFor({state:"detached"});
+  await btn("Stop remote MCP").click();
+  await btn("Start HTTPS listener").waitFor();
+  await btn("Enable read-only MCP").waitFor();
 });

@@ -162,6 +162,45 @@ impl LocalControlDispatcher {
                 None,
             );
         }
+        // Only the OS-protected local endpoint can delegate these operations.
+        // The client identifier narrows the local actor for audit and replay.
+        // It is never an authority supplied by an HTTP caller.
+        let mut request = request;
+        if matches!(
+            request.operation.as_str(),
+            "mcp.nodes.prefer" | "mcp.nodes.probe"
+        ) {
+            let client = request
+                .body
+                .get("client")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if source != ManagementSource::Local
+                || !request
+                    .actor
+                    .capabilities
+                    .iter()
+                    .any(|scope| scope == "nodes:write")
+                || client.len() != 32
+                || !client.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return self.failure(
+                    request.request_id,
+                    self.observed_generation(),
+                    ErrorCode::CapabilityDenied,
+                    "invalid desktop delegation",
+                    None,
+                );
+            }
+            request.actor.id = format!("local-os-owner/mcp/{client}");
+            request.actor.capabilities = vec!["nodes:write".into()];
+            request.operation = request.operation[4..].to_owned();
+            request.body = request
+                .body
+                .get_mut("arguments")
+                .map(Value::take)
+                .unwrap_or(Value::Null);
+        }
         if source != ManagementSource::Local
             && matches!(
                 request.operation.as_str(),
@@ -4556,6 +4595,65 @@ mod tests {
         assert!(replay.ok);
         assert_eq!(replay.result.unwrap()["resource"]["enabled"], true);
         assert!(!dispatcher.service().system_proxy_status().enabled);
+    }
+
+    #[test]
+    fn shared_management_requests_never_refresh_a_stale_generation() {
+        use pathchord_control::management::{Change, Target};
+        let mut dispatcher = LocalControlDispatcher::new(SystemProxyPlatform::current());
+        for (actor, target) in [
+            ("desktop", Target::Owned),
+            ("operator", Target::DirectCli),
+            ("mcp", Target::Owned),
+        ] {
+            let change = Change::Prefer(Some("test"));
+            let request = if actor == "mcp" {
+                change
+                    .delegated(target, &"a".repeat(32), "stale", u64::MAX)
+                    .unwrap()
+            } else {
+                change
+                    .request(target, actor, format!("stale-{actor}"), u64::MAX)
+                    .unwrap()
+            };
+            assert_eq!(
+                dispatcher.dispatch(request).error.unwrap().code,
+                ErrorCode::GenerationConflict
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_delegation_is_scoped_local_and_generation_checked() {
+        let mut dispatcher = LocalControlDispatcher::new(SystemProxyPlatform::current());
+        for operation in ["mcp.nodes.probe", "mcp.nodes.prefer"] {
+            let mut r = request(
+                operation,
+                &["nodes:write"],
+                json!({"client":"a".repeat(32),"arguments":{}}),
+            );
+            r.expected_generation = Some(GenerationExpectation {
+                scope: "configuration".into(),
+                value: u64::MAX,
+            });
+            assert_eq!(
+                dispatcher
+                    .dispatch_with_source(r.clone(), ManagementSource::Web)
+                    .error
+                    .unwrap()
+                    .code,
+                ErrorCode::CapabilityDenied
+            );
+            assert_eq!(
+                dispatcher.dispatch(r.clone()).error.unwrap().code,
+                ErrorCode::GenerationConflict
+            );
+            r.actor.capabilities.clear();
+            assert_eq!(
+                dispatcher.dispatch(r).error.unwrap().code,
+                ErrorCode::CapabilityDenied
+            );
+        }
     }
 
     #[test]

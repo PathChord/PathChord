@@ -1,0 +1,22 @@
+// Run from the ignored Rust desktop integration test with the official SDK.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { writeFileSync } from "node:fs";
+const require = createRequire(process.env.PATHCHORD_MCP_SDK_ROOT + "/package.json");
+const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
+const { StdioClientTransport } = require("@modelcontextprotocol/sdk/client/stdio.js");
+const client = new Client({ name: "desktop-test", version: "1" });
+const transport = new StdioClientTransport(JSON.parse(process.argv[2]));
+await client.connect(transport);
+const { tools } = await client.listTools();
+assert.deepEqual(tools.map((tool) => tool.name), ["get_status"]);
+const result = await client.callTool({ name: "get_status", arguments: {} });
+assert.equal(result.structuredContent.owner, "none");
+assert.equal(result.structuredContent.paths, null);
+assert.ok(!JSON.stringify(result).includes("preferences"));
+await assert.rejects(client.callTool({ name: "service_stop", arguments: {} }));
+const closed = new Promise((resolve) => { client.onclose = resolve; });
+writeFileSync(process.argv[3], "ready");
+const timer = setTimeout(() => process.exit(1), 9000);
+await closed;
+clearTimeout(timer);

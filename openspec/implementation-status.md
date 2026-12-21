@@ -8,6 +8,22 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Desktop MCP
+
+The desktop has separate opt-in stdio and HTTPS MCP transports. Both expose
+`get_status`. HTTPS also supports scoped probes and preference changes on
+desktop-owned Ingress, temporary bearer grants and optional OAuth resource
+discovery and introspection. The listener and its automation grants end on Quit.
+
+On Linux, unprivileged tests used TypeScript MCP SDK 1.32.3 over stdio and
+loopback HTTPS. A second UID could not access the private socket. TLS tests
+exercised authentication failures, scoped discovery, stale generations,
+preference clearing, rejection without probe policy, expiry, rotation,
+revocation, saturation and unavailable audit storage. OAuth discovery and introspection used
+a loopback issuer fixture. No deployed issuer, LAN interoperability or native Windows results
+are established. The adapter lacks MCP service installation, general profile
+and lifecycle tools, assisted approvals and confirmed network transactions.
+
 ## Client feature alignment
 
 Desktop now displays TCP and UDP payload samples, active route identifiers and

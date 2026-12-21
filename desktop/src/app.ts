@@ -6,6 +6,7 @@ export function platform() {
 }
 type Item = Record<string, string | number | boolean>;
 type Prefs = {
+  mcp?: boolean;
   links?: { mode: string; primary: string; secondary: string };
   theme: string;
   language: string;
@@ -14,6 +15,13 @@ type Prefs = {
   device: string;
 };
 type Model = {
+  mcpConfig?: object;
+  mcpDirectory?: string;
+  remoteMcp?: {
+    running: boolean;
+    url: string;
+    clients: {id: string; expires: number; write: boolean}[];
+  };
   interfaces?: string[];
   linkMode?: string;
   platform?: string;
@@ -231,6 +239,7 @@ function errorText(reason: unknown) {
       "Startup failed. Check listener conflicts and profile validity.",
       "启动失败，请检查监听端口冲突和配置。",
     ),
+    mcpTls: t("Check mcp-cert.pem and the PKCS#8 mcp-key.pem in the desktop directory.", "请检查桌面端目录中的 mcp-cert.pem 和 PKCS#8 格式的 mcp-key.pem。"),
     geoUrl: t("Use a public HTTPS link without login details or fragments.", "请使用公开的 HTTPS 直链，不要包含登录信息或片段标识。"),
     geoDownload: t("Download failed. Try another source or a local file.", "下载失败，请切换下载源或选择本地文件。"),
     geoSize: t("The database exceeds 64 MiB.", "数据库超过 64 MiB。"),
@@ -392,6 +401,69 @@ async function copy(value: string) {
     );
   }
 }
+function remoteSettings(m: Model) {
+  const panel = section(t("Remote MCP", "远程 MCP"));
+  const remote = m.remoteMcp;
+  if (!remote) {
+    const address = node("input");
+    address.placeholder = "192.168.1.100:9843";
+    const label = node("label", t("Listen address and port", "监听地址和端口"));
+    label.append(address);
+    panel.append(
+      p(t("Place mcp-cert.pem and mcp-key.pem (PKCS#8) in this directory. HTTPS and bearer authentication are required.",
+        "将 mcp-cert.pem 和 PKCS#8 格式的 mcp-key.pem 放入此目录。强制使用 HTTPS 和 Bearer 鉴权。")),
+      node("code", m.mcpDirectory), label,
+      button(t("Start HTTPS listener", "启动 HTTPS 监听"), () =>
+        perform("remoteMcp", { address: address.value.trim() })),
+    );
+    return panel;
+  }
+  const issue = (write: boolean, rotate?: string) => {
+    const description = write
+      ? t("This client can read status, run configured probes and change proxy preferences without further prompts.",
+          "此客户端可以读取状态、执行已配置的测速和更改节点偏好，无需再次确认。")
+      : t("This client can read Ingress health.", "此客户端可以读取 Ingress 健康状态。");
+    review(t("Authorize for one hour", "授权一小时"), p(description),
+      t("Authorize", "授权"), async () => {
+        const { token } = await run<{token:string}>("issueMcp", {write, rotate});
+        const secret = node("code", token);
+        review(t("Save this bearer token now", "请立即保存此 Bearer 令牌"),
+          secret, t("Done", "完成"), () => {});
+        const clearSecret = () => {
+          if (dialog.open) return;
+          secret.remove();
+          dialog.removeEventListener("close", clearSecret);
+        };
+        dialog.addEventListener("close", clearSecret);
+        await refresh();
+      });
+  };
+  panel.append(
+    node("code", remote.url),
+    p(t("Stopping or quitting revokes all tokens. Rotation invalidates the old token immediately.",
+      "停止监听或退出会撤销所有令牌。轮换后旧令牌立即失效。")),
+    button(t("Stop remote MCP", "停止远程 MCP"), () => perform("remoteMcp", {address:null})),
+  );
+  if (!remote.running) {
+    panel.append(p(t("Listener unavailable", "监听不可用")));
+    return panel;
+  }
+  panel.append(actions(
+    button(t("New read-only token", "新建只读令牌"), () => issue(false)),
+    button(t("New node management token", "新建节点管理令牌"), () => issue(true)),
+  ));
+  for (const {id, expires, write} of remote.clients) {
+    panel.append(node("code", id),
+      p((write ? "status:read + nodes:write" : "status:read") + " · " +
+        t("Expires ", "到期时间 ") + new Date(expires * 1000).toLocaleString()),
+      actions(
+        button(t("Rotate", "轮换"), () => issue(write, id)),
+        button(t("Revoke", "撤销"), () => perform("revokeMcp", {id})),
+      ));
+  }
+  return panel;
+}
+
 function toggle() {
   if (!model) return;
   if (active())
@@ -1733,6 +1805,25 @@ function settings(m: Model) {
       ),
     ),
   );
+  const mcp = section(
+    t("Local MCP", "本地 MCP"),
+    node("p", t(
+      "Allow local agents running under your account to read Ingress health. Quitting the desktop ends access.",
+      "允许以当前账户运行的本地 Agent 读取 Ingress 健康状态。退出桌面客户端后访问终止。",
+    )),
+    button(
+      prefs.mcp ? t("Disable MCP", "禁用 MCP") : t("Enable read-only MCP", "启用只读 MCP"),
+      () => perform("setMcp", { enabled: !prefs.mcp }),
+    ),
+  );
+  if (prefs.mcp && m.mcpConfig) {
+    mcp.append(button(t("Copy MCP configuration", "复制 MCP 配置"),
+      () => copy(JSON.stringify(m.mcpConfig, null, 2))));
+  } else if (prefs.mcp) {
+    mcp.append(node("p", t("MCP unavailable. Check the desktop installation.", "MCP 不可用，请检查桌面客户端安装。")));
+  }
+  screen.append(mcp);
+  if (m.mcpDirectory) screen.append(remoteSettings(m));
   if (m.interfaces && m.owner !== "external") {
     const links = prefs.links;
     const modes = ["system", "cold", "hot", "aggregate"];

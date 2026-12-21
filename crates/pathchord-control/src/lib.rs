@@ -3,6 +3,7 @@
 pub mod client;
 mod local_protocol;
 mod local_server;
+pub mod management;
 mod metrics_export;
 mod runtime_resource;
 mod shutdown;

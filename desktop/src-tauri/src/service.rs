@@ -3,8 +3,9 @@
 use crate::{Host, Result, profiles};
 use pathchord_config::{Role, RoleLayout, SelectedSource, SourceOrigin};
 use pathchord_control::{
-    Actor, GenerationExpectation, LOCAL_API_VERSION, RequestEnvelope,
+    Actor, LOCAL_API_VERSION, RequestEnvelope,
     client::{ClientError, IngressHealth, call_endpoint},
+    management::{self, Change, Target},
 };
 use serde_json::{Value, json};
 use std::{
@@ -49,41 +50,37 @@ pub fn sidecar(name: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-async fn exchange(
-    path: &Path,
-    operation: &str,
-    body: Value,
-    generation: Option<u64>,
-) -> Result<Option<Value>> {
+async fn exchange(path: &Path, operation: &str, body: Value) -> Result<Option<Value>> {
     let id = crate::random_id().map_err(|_| "control")?;
-    let capability = match operation {
-        "listeners.list" => "listeners:read",
-        "nodes.list" => "nodes:read",
-        "nodes.probe" | "nodes.prefer" => "nodes:write",
-        "payload.get" => "metrics:read",
-        "connections.list" | "metrics.snapshot" => "metrics:read",
-        "subscriptions.refresh" => "subscriptions:write",
-        "system_proxy.enable" | "system_proxy.disable" => "system_proxy:write",
-        _ => "status:read",
-    };
-    let req = RequestEnvelope {
-        api_version: LOCAL_API_VERSION.into(),
-        operation: operation.into(),
-        request_id: format!("{id:032x}"),
-        actor: Actor {
-            id: "desktop".into(),
-            capabilities: if operation == "status.get" {
-                vec![capability.into(), "metrics:read".into()]
-            } else {
-                vec![capability.into()]
+    let request_id = format!("{id:032x}");
+    let req = if operation == "status.get" {
+        let mut req = management::status("desktop", request_id);
+        req.actor.capabilities.push("metrics:read".into());
+        req
+    } else {
+        let capability = match operation {
+            "listeners.list" => "listeners:read",
+            "nodes.list" => "nodes:read",
+            "payload.get" | "connections.list" | "metrics.snapshot" => "metrics:read",
+            "sessions.list" | "subscriptions.list" | "system_proxy.get" => "status:read",
+            _ => return Err("denied"),
+        };
+        RequestEnvelope {
+            api_version: LOCAL_API_VERSION.into(),
+            operation: operation.into(),
+            request_id,
+            actor: Actor {
+                id: "desktop".into(),
+                capabilities: vec![capability.into()],
             },
-        },
-        expected_generation: generation.map(|value| GenerationExpectation {
-            scope: "configuration".into(),
-            value,
-        }),
-        body,
+            expected_generation: None,
+            body,
+        }
     };
+    send(path, req).await
+}
+
+async fn send(path: &Path, req: RequestEnvelope) -> Result<Option<Value>> {
     match call_endpoint(path, req).await {
         Ok(r) if r.ok => r.result.map(Some).ok_or("incompatible"),
         Ok(r) => Err(match r.error.map(|e| e.code) {
@@ -101,9 +98,7 @@ async fn exchange(
 }
 
 async fn read(socket: &Path, op: &str) -> Result<Value> {
-    exchange(socket, op, json!({}), None)
-        .await?
-        .ok_or("missing")
+    exchange(socket, op, json!({})).await?.ok_or("missing")
 }
 
 async fn discover() -> Result<(Option<PathBuf>, PathBuf)> {
@@ -133,7 +128,7 @@ async fn discover() -> Result<(Option<PathBuf>, PathBuf)> {
         }
     }
     for path in paths {
-        if let Some(s) = exchange(&path, "status.get", json!({}), None).await? {
+        if let Some(s) = exchange(&path, "status.get", json!({})).await? {
             if !s["ingress"].is_object() {
                 return Err("incompatible");
             }
@@ -220,7 +215,7 @@ impl Host {
         let dir = self.directory()?;
         profiles::validate(&dir)?;
         let endpoint = self.socket();
-        if exchange(&endpoint, "status.get", json!({}), None)
+        if exchange(&endpoint, "status.get", json!({}))
             .await?
             .is_some()
         {
@@ -272,7 +267,7 @@ impl Host {
             if self.owned.is_none() {
                 return Err("startup");
             }
-            if let Some(s) = exchange(&endpoint, "status.get", json!({}), None).await? {
+            if let Some(s) = exchange(&endpoint, "status.get", json!({})).await? {
                 if s["ingress"].is_object() {
                     return Ok(());
                 }
@@ -471,14 +466,9 @@ impl Host {
                 let Some(token) = list["next_page_token"].as_str().filter(|t| !t.is_empty()) else {
                     break;
                 };
-                let mut next = exchange(
-                    self.endpoint()?,
-                    operation,
-                    json!({"page_token":token}),
-                    None,
-                )
-                .await?
-                .ok_or("missing")?;
+                let mut next = exchange(self.endpoint()?, operation, json!({"page_token":token}))
+                    .await?
+                    .ok_or("missing")?;
                 list["items"]
                     .as_array_mut()
                     .ok_or("control")?
@@ -507,6 +497,19 @@ impl Host {
         }
         Ok(view)
     }
+    pub async fn delegated_node_action(
+        &self,
+        client: &str,
+        key: &str,
+        change: Change<'_>,
+        generation: u64,
+    ) -> Result<()> {
+        let socket = &self.owned.as_ref().ok_or("independent")?.endpoint;
+        let req = change.delegated(Target::Owned, client, key, generation)?;
+        send(socket, req).await?.ok_or("missing")?;
+        Ok(())
+    }
+
     pub async fn mutate(
         &self,
         action: &str,
@@ -515,28 +518,27 @@ impl Host {
         generation: u64,
     ) -> Result<()> {
         let socket = &self.owned.as_ref().ok_or("independent")?.endpoint;
-        let (op, body) = match action {
-            "probe" => ("nodes.probe", json!({})),
-            "prefer" => (
-                "nodes.prefer",
-                json!({"node_id":(!id.is_empty()).then_some(id)}),
-            ),
-            "refresh" => (
-                "subscriptions.refresh",
-                json!({"id":id,"revision":revision}),
-            ),
+        let change = match action {
+            "probe" => Change::Probe,
+            "prefer" => Change::Prefer((!id.is_empty()).then_some(id)),
+            "refresh" => Change::Refresh { id, revision },
             "enable"
                 if cfg!(windows)
                     && read(socket, "system_proxy.get").await?["activation_available"] == true =>
             {
-                ("system_proxy.enable", json!({"listener_id":id}))
+                Change::EnableProxy(id)
             }
-            "disable" if cfg!(windows) => ("system_proxy.disable", json!({})),
+            "disable" if cfg!(windows) => Change::DisableProxy,
             _ => return Err("denied"),
         };
-        exchange(socket, op, body, Some(generation))
-            .await?
-            .ok_or("missing")?;
+        let request_id = crate::random_id().map_err(|_| "control")?;
+        let req = change.request(
+            Target::Owned,
+            "desktop",
+            format!("{request_id:032x}"),
+            generation,
+        )?;
+        send(socket, req).await?.ok_or("missing")?;
         Ok(())
     }
 }

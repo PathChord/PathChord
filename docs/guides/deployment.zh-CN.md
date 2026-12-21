@@ -224,6 +224,61 @@ Linux 上通过 HTTPS 获取订阅前，请安装发行版提供的 CA 证书包
   恢复日志缺少所有者信息时，系统保留日志并阻止再次激活。
   请在原账户下核对环境变量和系统代理状态。其他平台使用手动代理地址。
 
+### 本地 MCP 访问
+
+打开 **设置**，选择 **启用只读 MCP**，再选择 **复制 MCP 配置**。
+将生成的 `mcpServers.pathchord` 条目合并到本地 Agent 配置中并重新连接。
+随桌面端安装的 CLI 通过专用桌面端点运行 `mcp-stdio`，不会打开网络端口。
+同一操作系统账户下的其他进程也可以使用该授权。
+
+调用 `get_status` 时无需参数。缺失的观测值返回 `null`。
+选择 **禁用 MCP** 可撤销访问。隐藏到托盘会保留连接。
+**退出** 会结束桌面 MCP 访问并停止桌面端托管的 Ingress。
+独立安装的系统服务保持自身的运行周期。若 Agent 提示桌面端不可用，
+请重新打开桌面端，检查设置并重新连接。
+
+### 远程 MCP 访问
+
+在 **设置 → 远程 MCP** 查看客户端私有目录。将 PEM 证书链保存为
+`mcp-cert.pem`，将未加密的 PKCS#8 私钥保存为同目录的 `mcp-key.pem`。
+仅允许桌面账户访问。指定本机 IP 和端口，例如 `192.168.1.100:9843`。
+证书必须覆盖该 IP，且 Agent 必须信任签发机构。通过防火墙限制可访问的客户端。
+启动监听后，用原生 Streamable HTTP 客户端连接界面显示的 URL。禁止浏览器跨源访问，
+任何携带 Origin 的请求均会被拒绝。
+
+- 自动化接入时，选择 **新建只读令牌** 或 **新建节点管理令牌**。将仅显示一次的值
+  保存到 Agent 的凭据存储。每次请求都发送 `Authorization: Bearer <token>`。
+  令牌有效期为一小时。轮换后旧令牌立即失效。停止监听或退出会清除所有桌面签发的
+  令牌。重启后需重新启动监听。
+- 节点管理令牌授予 `status:read` 和 `nodes:write`，无需逐次确认。桌面端托管
+  Ingress 时，先用 `get_status` 获取配置版本。调用 `probe_nodes` 或
+  `set_node_preference` 时提供 `generation` 和唯一的 `request_key`。
+  重试同一操作时复用该键。测速需要已配置的策略。偏好设置接受符合条件的
+  `node_id`，传入 `null` 可清除。偏好仅对当前运行进程生效。
+- 交互式授权要求签发方强制使用授权码与 PKCE S256，以界面显示的 HTTPS URL
+  作为受众，并仅允许内省访问令牌。启动监听前在同一目录创建私有的
+  `mcp-oauth.json`，替换示例中的占位值。
+
+```json
+{
+  "issuer": "https://accounts.example",
+  "introspection_endpoint": "https://accounts.example/introspect",
+  "resource_client_id": "pathchord-desktop",
+  "resource_secret": "<resource-client-secret>",
+  "grants": [
+    {"client_id": "agent", "subject": "operator", "nodes_write": false}
+  ]
+}
+```
+
+签发方必须发布授权服务器元数据，并支持经过认证的令牌内省。客户端标识和主体
+必须完全匹配，且需要 `status:read`。更改节点还需要同时满足 `nodes_write`
+和 `nodes:write`。在签发方撤销令牌。修改本地授权后重启监听。
+
+遇到 HTTP 401 时检查令牌有效期、受众和签发方。遇到 HTTP 403 时检查权限和
+进程归属。遇到 HTTP 503 时检查私有日志 `mcp-audit.jsonl`。若文件超过 8 MiB，
+停止监听，将文件归档到私有位置后重启监听。
+
 ### 控制台连接状态
 
 使用认证面板连接目标服务。控制台按角色和权限显示入口。旧服务不支持能力查询时，

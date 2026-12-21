@@ -1,0 +1,693 @@
+//! Stateless Streamable HTTP. Each POST returns one JSON response. There
+//! are no session IDs, resumable streams or ambient browser credentials.
+use super::issuer::Issuer;
+use super::{Host, Mutex, Result, Shared, Value, Weak, json};
+use crate::profiles;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    header,
+    service::service_fn,
+};
+use native_tls::{Identity, Protocol};
+use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    io::Write,
+    net::SocketAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::{
+    net::TcpListener,
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+use tokio_native_tls::TlsAcceptor;
+
+type Reply = Response<Full<Bytes>>;
+struct Grant {
+    verifier: Vec<u8>,
+    expires: u64,
+    deadline: Instant,
+    write: bool,
+}
+pub struct Remote {
+    address: SocketAddr,
+    issuer: Option<Arc<Issuer>>,
+    clients: BTreeMap<String, Grant>,
+    server: super::Server,
+}
+
+pub(super) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(u64::MAX, |t| t.as_secs())
+}
+pub(super) fn digest(token: &str) -> Vec<u8> {
+    orion::hazardous::hash::sha2::sha256::Sha256::digest(token.as_bytes())
+        .expect("bounded token")
+        .as_ref()
+        .to_vec()
+}
+impl Grant {
+    fn active(&self) -> bool {
+        now() < self.expires && Instant::now() < self.deadline
+    }
+}
+impl Remote {
+    pub async fn start(shared: &Shared, h: &Host, address: SocketAddr) -> Result<Self> {
+        if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
+            return Err("invalid");
+        }
+        let cert = profiles::read(&h.root.join("mcp-cert.pem"))?;
+        let key = zeroize::Zeroizing::new(profiles::read(&h.root.join("mcp-key.pem"))?);
+        let identity =
+            Identity::from_pkcs8(cert.as_bytes(), key.as_bytes()).map_err(|_| "mcpTls")?;
+        let tls = native_tls::TlsAcceptor::builder(identity)
+            .min_protocol_version(Some(Protocol::Tlsv12))
+            .build()
+            .map_err(|_| "mcpTls")?;
+        let issuer = Issuer::load(&h.root).await?.map(Arc::new);
+        let listener = TcpListener::bind(address).await.map_err(|_| "control")?;
+        let owner = std::sync::Arc::downgrade(shared);
+        let server = super::Server(tokio::spawn(serve(listener, tls.into(), owner)));
+        Ok(Self {
+            address,
+            issuer,
+            server,
+            clients: BTreeMap::new(),
+        })
+    }
+    pub fn view(&self) -> Value {
+        let clients = self
+            .clients
+            .iter()
+            .filter(|(_, g)| g.active())
+            .map(|(id, g)| json!({"id":id,"expires":g.expires,"write":g.write}))
+            .collect::<Vec<_>>();
+        json!({"url":format!("https://{}/mcp",self.address),"clients":clients,"running":!self.server.0.is_finished()})
+    }
+    pub fn issue(&mut self, write: bool, rotate: Option<String>) -> Result<Value> {
+        self.clients.retain(|_, g| g.active());
+        let id = if let Some(id) = rotate {
+            if self.clients.get(&id).is_none_or(|g| g.write != write) {
+                return Err("denied");
+            }
+            id
+        } else {
+            if self.clients.len() >= 64 {
+                return Err("denied");
+            }
+            format!("{:032x}", crate::random_id().map_err(|_| "control")?)
+        };
+        let token = format!(
+            "pc1.{id}.{:032x}{:032x}",
+            crate::random_id().map_err(|_| "control")?,
+            crate::random_id().map_err(|_| "control")?
+        );
+        let expires = now().checked_add(3600).ok_or("control")?;
+        self.clients.insert(
+            id.clone(),
+            Grant {
+                verifier: digest(&token),
+                expires,
+                deadline: Instant::now() + Duration::from_secs(3600),
+                write,
+            },
+        );
+        Ok(json!({"id":id,"token":token,"expires":expires}))
+    }
+    pub fn revoke(&mut self, id: &str) -> Result<()> {
+        self.clients.remove(id).map(|_| ()).ok_or("denied")
+    }
+    fn verify<'a>(&self, token: &'a str) -> Option<(&'a str, bool)> {
+        let token_id = token.strip_prefix("pc1.")?;
+        if token_id.len() != 97 {
+            return None;
+        }
+        let (id, _) = token_id.split_once('.')?;
+        let g = self.clients.get(id)?;
+        (g.active() && bool::from(g.verifier.ct_eq(&digest(token)))).then_some((id, g.write))
+    }
+}
+
+async fn serve(listener: TcpListener, tls: TlsAcceptor, owner: Weak<Mutex<Host>>) {
+    let mut tasks = JoinSet::new();
+    let mut since = Instant::now();
+    let mut admitted = 0;
+    loop {
+        let Ok((socket, _)) = listener.accept().await else {
+            break;
+        };
+        while tasks.try_join_next().is_some() {}
+        if since.elapsed() >= Duration::from_secs(1) {
+            since = Instant::now();
+            admitted = 0
+        }
+        // Global budget bounds failed handshakes and invalid credentials too.
+        if tasks.len() >= 16 || admitted >= 40 {
+            continue;
+        }
+        admitted += 1;
+        let tls = tls.clone();
+        let owner = owner.clone();
+        tasks.spawn(async move {
+            let _ = timeout(Duration::from_secs(15), async move {
+                let Ok(stream) = tls.accept(socket).await else {
+                    return;
+                };
+                let svc = service_fn(move |req| {
+                    let owner = owner.clone();
+                    async move { Ok::<_, Infallible>(handle(req, owner).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .max_buf_size(32768)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+            })
+            .await;
+        });
+    }
+}
+fn reply(status: u16, body: Value) -> Reply {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "no-store");
+    if status == 401 {
+        builder = builder.header(header::WWW_AUTHENTICATE, "Bearer realm=\"PathChord\"")
+    }
+    if status == 405 {
+        builder = builder.header(header::ALLOW, "POST")
+    }
+    if body.is_null() {
+        builder.body(Full::default()).unwrap()
+    } else {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap()
+    }
+}
+
+fn audit(host: &Host, id: &str, action: &str, outcome: &str) -> Result<()> {
+    let path = host.root.join("mcp-audit.jsonl");
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| !m.is_file() || m.len() > 8 * 1024 * 1024)
+    {
+        return Err("storage");
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|_| "storage")?;
+    let record =
+        json!({"time":now(),"client":id,"action":action,"outcome":outcome,"target":"desktop"});
+    writeln!(file, "{record}")
+        .and_then(|_| file.sync_data())
+        .map_err(|_| "storage")
+}
+
+async fn handle(req: Request<Incoming>, owner: Weak<Mutex<Host>>) -> Reply {
+    let Some(owner) = owner.upgrade() else {
+        return reply(503, Value::Null);
+    };
+    let (parts, body) = req.into_parts();
+    let headers = &parts.headers;
+    let (issuer, audience, metadata_url) = {
+        let h = owner.lock().await;
+        let Some(remote) = h.remote.as_ref() else {
+            return reply(503, Value::Null);
+        };
+        let origin = format!("https://{}", remote.address);
+        (
+            remote.issuer.clone(),
+            format!("{origin}/mcp"),
+            format!("{origin}/.well-known/oauth-protected-resource/mcp"),
+        )
+    };
+    if parts.method == hyper::Method::GET
+        && parts.uri.path() == "/.well-known/oauth-protected-resource/mcp"
+    {
+        let servers: Vec<_> = issuer.iter().map(|i| i.url()).collect();
+        return reply(
+            200,
+            json!({"resource":audience,"authorization_servers":servers,"bearer_methods_supported":["header"],"scopes_supported":["status:read","nodes:write"]}),
+        );
+    }
+    let challenge = || {
+        let mut r = reply(401, Value::Null);
+        r.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            format!("Bearer resource_metadata=\"{metadata_url}\"")
+                .parse()
+                .unwrap(),
+        );
+        r
+    };
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split_once(' '))
+        .filter(|(scheme, t)| {
+            scheme.eq_ignore_ascii_case("Bearer")
+                && !t.is_empty()
+                && t.len() <= 8192
+                && !t.contains(char::is_whitespace)
+        })
+        .map(|(_, t)| t)
+        .unwrap_or("");
+    let authenticate = || async {
+        if token.is_empty() || headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+            return None;
+        }
+        if token.starts_with("pc1.") {
+            let h = owner.lock().await;
+            let (id, write) = h.remote.as_ref()?.verify(token)?;
+            Some((id.to_owned(), write, u64::MAX))
+        } else {
+            issuer.as_ref()?.verify(token, &audience).await
+        }
+    };
+    let Some((client, _, _)) = authenticate().await else {
+        let h = owner.lock().await;
+        let _ = audit(&h, "unknown", "authenticate", "denied");
+        return challenge();
+    };
+    if headers.contains_key(header::ORIGIN) || headers.contains_key("mcp-session-id") {
+        return reply(403, Value::Null);
+    }
+    if parts.uri.path() != "/mcp" || parts.uri.query().is_some() {
+        return reply(404, Value::Null);
+    }
+    if parts.method != hyper::Method::POST {
+        return reply(405, Value::Null);
+    }
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(';').next() == Some("application/json"))
+    {
+        return reply(415, Value::Null);
+    }
+    let Ok(bytes) = Limited::new(body, 65536).collect().await else {
+        return reply(413, Value::Null);
+    };
+    let Ok(request) = serde_json::from_slice::<Value>(&bytes.to_bytes()) else {
+        return reply(400, Value::Null);
+    };
+    let Some(method) = request["method"]
+        .as_str()
+        .filter(|_| request["jsonrpc"] == "2.0")
+    else {
+        return reply(400, Value::Null);
+    };
+    // Recheck after consuming a potentially slow request body. Automation
+    // credentials are checked under the same lock as dispatch and revocation.
+    let external = if token.starts_with("pc1.") {
+        None
+    } else {
+        authenticate().await
+    };
+    let mut h = owner.lock().await;
+    let Some(remote) = h.remote.as_ref() else {
+        return challenge();
+    };
+    let write = if token.starts_with("pc1.") {
+        let Some((_, write)) = remote.verify(token) else {
+            return challenge();
+        };
+        write
+    } else {
+        let Some((actor, write, expiry)) = external else {
+            return challenge();
+        };
+        if actor != client
+            || expiry <= now()
+            || !remote
+                .issuer
+                .as_ref()
+                .zip(issuer.as_ref())
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return challenge();
+        }
+        write
+    };
+    let id = client.as_str();
+    if request.get("id").is_none() {
+        return reply(202, Value::Null);
+    }
+    let allowed = write && h.owned.is_some();
+    let action = match method {
+        "initialize" | "tools/list" | "ping" => method,
+        "tools/call" => match super::Tool::resolve(&request["params"], allowed) {
+            Some(tool) => tool.name(),
+            _ => {
+                let _ = audit(&h, id, "tools/call", "denied");
+                return reply(403, Value::Null);
+            }
+        },
+        _ => "unknown",
+    };
+    if audit(&h, id, action, "authorized").is_err() {
+        return reply(503, Value::Null);
+    }
+    let result = super::rpc(&mut h, &request, allowed.then_some(id)).await;
+    let failed = result.get("error").is_some() || result["result"]["isError"] == true;
+    let _ = audit(&h, id, action, if failed { "failed" } else { "ok" });
+    reply(200, result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires OpenSSL, PATHCHORD_MCP_SDK_ROOT, isolated account and desktop sidecars"]
+    fn remote_tls_and_node_grants() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(exercise_remote());
+    }
+    async fn mock_issuer(
+        root: &std::path::Path,
+        audience: String,
+    ) -> (Issuer, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("https://{}", listener.local_addr().unwrap());
+        let cert = std::fs::read(root.join("mcp-cert.pem")).unwrap();
+        let key = std::fs::read(root.join("mcp-key.pem")).unwrap();
+        let identity = Identity::from_pkcs8(&cert, &key).unwrap();
+        let acceptor = TlsAcceptor::from(native_tls::TlsAcceptor::new(identity).unwrap());
+        let config = json!({"issuer":issuer,"introspection_endpoint":format!("{issuer}/check"),"resource_client_id":"resource","resource_secret":"placeholder","grants":[{"client_id":"client","subject":"operator","nodes_write":true}]});
+        let path = root.join("mcp-oauth.json");
+        std::fs::write(&path, config.to_string()).unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let service = service_fn(|request: Request<Incoming>| async {
+                    let result = match request.uri().path() {
+                        "/.well-known/oauth-authorization-server" => {
+                            json!({"issuer":issuer,"introspection_endpoint":format!("{issuer}/check"),"response_types_supported":["code"],"code_challenge_methods_supported":["S256"]})
+                        }
+                        "/check" if request.headers().contains_key(header::AUTHORIZATION) => {
+                            let body = request.into_body().collect().await.unwrap().to_bytes();
+                            json!({"active":body==b"token=fixture"[..],"iss":issuer,"aud":[audience],"sub":"operator","client_id":"client","scope":"status:read nodes:write","token_type":"Bearer","exp":now()+60})
+                        }
+                        _ => Value::Null,
+                    };
+                    Ok::<_, Infallible>(reply(200, result))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            }
+        });
+        let builder = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(&cert).unwrap());
+        let provider = Issuer::with_client(root, builder).await.unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+        (provider, task)
+    }
+    async fn exercise_remote() {
+        let root = std::env::temp_dir().join(format!("tls-{:032x}", crate::random_id().unwrap()));
+        let shared = std::sync::Arc::new(Mutex::new(Host::open(root.clone()).unwrap()));
+        let mut h = shared.lock().await;
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert!(Remote::start(&shared, &h, address).await.is_err());
+        assert!(
+            std::process::Command::new("openssl")
+                .current_dir(&root)
+                .args([
+                    "req",
+                    "-x509",
+                    "-nodes",
+                    "-newkey",
+                    "rsa:2048",
+                    "-subj",
+                    "/CN=localhost",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                    "-days",
+                    "1",
+                    "-keyout",
+                    "mcp-key.pem",
+                    "-out",
+                    "mcp-cert.pem"
+                ])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let preview = h
+            .preview(
+                "Direct".into(),
+                profiles::DEFAULT.replace(":7890", &format!(":{port}")),
+            )
+            .unwrap();
+        h.save(preview["token"].as_str().unwrap().to_owned())
+            .await
+            .unwrap();
+        h.start().await.unwrap();
+        let mut remote = Remote::start(&shared, &h, address).await.unwrap();
+        let (issuer, provider) = mock_issuer(&root, format!("https://{address}/mcp")).await;
+        remote.issuer = Some(Arc::new(issuer));
+        let reader = remote.issue(false, None).unwrap();
+        let writer = remote.issue(true, None).unwrap();
+        let secret = writer["token"].as_str().unwrap();
+        assert!(!remote.view().to_string().contains(secret));
+        h.remote = Some(remote);
+        drop(h);
+        let url = format!("https://{address}/mcp");
+        let mut sdk = std::process::Command::new("node")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../tests/fixtures/mcp-https.mjs"
+            ))
+            .arg(&url)
+            .env("NODE_EXTRA_CA_CERTS", root.join("mcp-cert.pem"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        sdk.stdin
+            .take()
+            .unwrap()
+            .write_all(secret.as_bytes())
+            .unwrap();
+        assert!(
+            tokio::task::spawn_blocking(move || sdk.wait().unwrap())
+                .await
+                .unwrap()
+                .success()
+        );
+        let cert = std::fs::read(root.join("mcp-cert.pem")).unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(reqwest::Certificate::from_pem(&cert).unwrap())
+            .build()
+            .unwrap();
+        let post = |token: &str, request: Value| {
+            client
+                .post(&url)
+                .bearer_auth(token)
+                .header("Content-Type", "application/json")
+                .body(request.to_string())
+        };
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        assert_eq!(
+            post("fixture", list.clone()).send().await.unwrap().status(),
+            200
+        );
+        assert_eq!(
+            post("inactive", list.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        provider.abort();
+        assert_eq!(
+            post("fixture", list.clone()).send().await.unwrap().status(),
+            401
+        );
+        for method in [
+            reqwest::Method::POST,
+            reqwest::Method::GET,
+            reqwest::Method::DELETE,
+        ] {
+            assert_eq!(
+                client.request(method, &url).send().await.unwrap().status(),
+                401
+            );
+        }
+        assert_eq!(
+            post(secret, list.clone())
+                .header("Origin", "https://untrusted.invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let metadata = client
+            .get(format!(
+                "https://{address}/.well-known/oauth-protected-resource/mcp"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(metadata.contains(&url));
+        assert_eq!(
+            post(secret, list.clone())
+                .header("Mcp-Session-Id", "other")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            post(secret, json!({"extra":"a".repeat(70000)}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            413
+        );
+        let read = reader["token"].as_str().unwrap();
+        assert!(
+            !post(read, list.clone())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+                .contains("probe_nodes")
+        );
+        assert!(
+            post(secret, list.clone())
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+                .contains("probe_nodes")
+        );
+        let call = |generation: u64| json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_node_preference","arguments":{"request_key":format!("change-{generation}"),"generation":generation,"node_id":null}}});
+        assert_eq!(post(read, call(1)).send().await.unwrap().status(), 403);
+        let stale = post(secret, call(u64::MAX))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(stale.contains("Generation conflict"), "{stale}");
+        let generation = shared.lock().await.state().await.unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        let accepted = post(secret, call(generation))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(accepted.contains("accepted"), "{accepted}");
+        let audit_path = root.join("mcp-audit.jsonl");
+        let saved = root.join("saved-audit");
+        std::fs::rename(&audit_path, &saved).unwrap();
+        std::fs::create_dir(&audit_path).unwrap();
+        assert_eq!(post(secret, call(2)).send().await.unwrap().status(), 503);
+        std::fs::remove_dir(&audit_path).unwrap();
+        std::fs::rename(saved, audit_path).unwrap();
+        let id = writer["id"].as_str().unwrap();
+        let rotated = shared
+            .lock()
+            .await
+            .remote
+            .as_mut()
+            .unwrap()
+            .issue(true, Some(id.into()))
+            .unwrap();
+        assert_eq!(
+            post(secret, list.clone()).send().await.unwrap().status(),
+            401
+        );
+        shared
+            .lock()
+            .await
+            .remote
+            .as_mut()
+            .unwrap()
+            .revoke(id)
+            .unwrap();
+        assert_eq!(
+            post(rotated["token"].as_str().unwrap(), list.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        shared
+            .lock()
+            .await
+            .remote
+            .as_mut()
+            .unwrap()
+            .clients
+            .get_mut(reader["id"].as_str().unwrap())
+            .unwrap()
+            .expires = 0;
+        assert_eq!(post(read, list).send().await.unwrap().status(), 401);
+        let audit = std::fs::read_to_string(root.join("mcp-audit.jsonl")).unwrap();
+        assert!(audit.contains(id) && !audit.contains(secret));
+        // Saturate the handshake budget with idle TCP sockets. New TLS
+        // connections must be rejected before application dispatch.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut idle = vec![];
+        for _ in 0..16 {
+            idle.push(tokio::net::TcpStream::connect(address).await.unwrap());
+        }
+        assert!(
+            client
+                .get(&url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+                .is_err()
+        );
+        drop(idle);
+        let mut h = shared.lock().await;
+        h.remote = None;
+        h.stop().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

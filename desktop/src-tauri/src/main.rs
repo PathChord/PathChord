@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod geo_download;
 mod invitation;
+mod mcp;
 mod profiles;
 mod qr;
 mod service;
@@ -26,6 +27,8 @@ struct Preferences {
     language: String,
     theme: String,
     login: bool,
+    #[serde(default)]
+    mcp: bool,
     #[serde(default)]
     links: Option<Links>,
 }
@@ -65,6 +68,8 @@ struct Host {
     root: PathBuf,
     prefs: Preferences,
     owned: Option<service::Owned>,
+    mcp: Option<mcp::Server>,
+    remote: Option<mcp::remote::Remote>,
     offered: Option<PathBuf>,
     attached: Option<PathBuf>,
     pending: Option<profiles::Pending>,
@@ -87,6 +92,7 @@ impl Host {
                 language: "auto".into(),
                 theme: "auto".into(),
                 login: false,
+                mcp: false,
                 links: None,
             }
         };
@@ -94,6 +100,8 @@ impl Host {
             root,
             prefs,
             owned: None,
+            mcp: None,
+            remote: None,
             attached: None,
             offered: None,
             pending: None,
@@ -116,7 +124,7 @@ impl Host {
 
 struct Desktop {
     geo_download: tokio::sync::Mutex<()>,
-    host: tokio::sync::Mutex<Host>,
+    host: mcp::Shared,
     tray: AtomicBool,
     exiting: AtomicBool,
 }
@@ -204,6 +212,19 @@ enum Action {
         id: String,
         revision: u64,
         generation: u64,
+    },
+    RemoteMcp {
+        address: Option<std::net::SocketAddr>,
+    },
+    IssueMcp {
+        write: bool,
+        rotate: Option<String>,
+    },
+    RevokeMcp {
+        id: String,
+    },
+    SetMcp {
+        enabled: bool,
     },
     ReviewProxy,
     Proxy {
@@ -368,8 +389,41 @@ async fn desktop(
             prefs.links = links;
             host.store(prefs)?;
         }
+        Action::RemoteMcp { address } => {
+            if address.is_some() && host.remote.is_some() {
+                return Err("denied");
+            }
+            host.remote = match address {
+                Some(address) => {
+                    Some(mcp::remote::Remote::start(&state.host, &host, address).await?)
+                }
+                None => None,
+            };
+        }
+        Action::IssueMcp { write, rotate } => {
+            return host.remote.as_mut().ok_or("denied")?.issue(write, rotate);
+        }
+        Action::RevokeMcp { id } => host.remote.as_mut().ok_or("denied")?.revoke(&id)?,
+        Action::SetMcp { enabled } => {
+            let server = if enabled && host.mcp.is_none() {
+                Some(mcp::start(&state.host, &host)?)
+            } else {
+                None
+            };
+            let mut prefs = host.prefs.clone();
+            prefs.mcp = enabled;
+            host.store(prefs)?;
+            if !enabled || server.is_some() {
+                host.mcp = server;
+            }
+        }
         Action::Status => {
             let mut value = host.state().await?;
+            value["mcpDirectory"] = json!(host.root);
+            value["remoteMcp"] = json!(host.remote.as_ref().map(|r| r.view()));
+            if host.mcp.is_some() {
+                value["mcpConfig"] = mcp::config(&host).unwrap_or(Value::Null);
+            }
             value["interfaces"] = json!(interfaces());
             value["platform"] = json!(std::env::consts::OS);
             if host.attached.is_none()
@@ -402,6 +456,8 @@ async fn desktop(
         }
         Action::Stop => host.stop().await?,
         Action::Quit => {
+            host.remote = None;
+            host.mcp = None;
             if host.owned.is_some() {
                 host.stop().await?
             }
@@ -551,9 +607,16 @@ fn main() {
         .setup(|app| {
             let host = Host::open(app.path().app_local_data_dir()?.join("client"))
                 .map_err(std::io::Error::other)?;
+            let host = std::sync::Arc::new(tokio::sync::Mutex::new(host));
+            tauri::async_runtime::block_on(async {
+                let mut h = host.lock().await;
+                if h.prefs.mcp {
+                    h.mcp = mcp::start(&host, &h).ok();
+                }
+            });
             app.manage(Desktop {
                 geo_download: tokio::sync::Mutex::new(()),
-                host: tokio::sync::Mutex::new(host),
+                host,
                 tray: AtomicBool::new(false),
                 exiting: AtomicBool::new(false),
             });

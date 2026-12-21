@@ -284,6 +284,69 @@ after addressing the cause to query current status.
   proxy settings and environment variables under the original account.
   Use manual proxy addresses on other platforms.
 
+### Local MCP access
+
+Open **Settings** and choose **Enable read-only MCP**, then **Copy MCP
+configuration**. Merge the generated `mcpServers.pathchord` entry into
+your local agent configuration and reconnect. The packaged CLI runs
+`mcp-stdio` over a private desktop endpoint. No network port opens.
+Other processes with access to the same OS account can also use this grant.
+
+Call `get_status` without arguments. Missing observations return `null`.
+Choose **Disable MCP** to revoke access. Hiding to the tray keeps the
+connection available. **Quit** ends desktop access and stops desktop-owned
+Ingress. An independently installed service keeps its own lifetime.
+If the agent reports that the desktop is unavailable, reopen the desktop,
+check the setting and reconnect.
+
+### Remote MCP access
+
+In **Settings → Remote MCP**, locate the private client directory. Put the
+PEM certificate chain in `mcp-cert.pem` and its unencrypted PKCS#8 key in
+`mcp-key.pem` there. Restrict access to the desktop account. Choose a
+specific local IP and port such as `192.168.1.100:9843`. Use a certificate
+valid for that IP and a CA trusted by the agent. Restrict firewall access to
+the required clients. Start the listener and connect a native Streamable HTTP
+client to the displayed URL. Browser origins are rejected.
+
+- For automation, issue a **New read-only token** or **New node management
+  token**. Store the one-time value in the agent's credential store. Send
+  `Authorization: Bearer <token>` on every request. Tokens last one hour.
+  Rotation replaces a token immediately. Stopping the listener or quitting
+  clears all desktop-issued tokens. Start the listener again after restarting.
+- A node management token grants `status:read` and `nodes:write` without
+  per-call confirmation. With desktop-owned Ingress, use `get_status` to
+  obtain the generation. Supply `generation` and a unique `request_key` to
+  `probe_nodes` or `set_node_preference`. Retry the same operation with the
+  same key. Probes require a configured policy. A preference takes an eligible
+  `node_id` or `null` to clear. The preference applies to the running process.
+- For interactive authorization, configure your issuer to require authorization
+  code with PKCE S256, use the displayed HTTPS URL as audience, and allow
+  introspection of access tokens only. Create private `mcp-oauth.json` in the
+  same directory before starting the listener. Replace the placeholders.
+
+```json
+{
+  "issuer": "https://accounts.example",
+  "introspection_endpoint": "https://accounts.example/introspect",
+  "resource_client_id": "pathchord-desktop",
+  "resource_secret": "<resource-client-secret>",
+  "grants": [
+    {"client_id": "agent", "subject": "operator", "nodes_write": false}
+  ]
+}
+```
+
+The issuer must publish authorization server metadata and support authenticated
+token introspection. Match the client and subject exactly. Require `status:read`.
+Node changes also require both `nodes_write` and `nodes:write`. Revoke tokens
+at the issuer. Restart the listener after editing local grants.
+
+For HTTP 401, check the token lifetime, audience and issuer. For HTTP 403,
+check permissions and process ownership. For HTTP 503, check the private
+`mcp-audit.jsonl` log. If it exceeds 8 MiB, stop the listener and archive
+the file privately before restarting.
+
 ### Console connection status
 
 Use the authentication panel to connect. The Console scopes navigation by
