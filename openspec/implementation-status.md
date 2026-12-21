@@ -8,6 +8,24 @@ architecture remains under `docs/design/`; behavioral contracts live under
 `docs/guides/`. Pending actions are tracked in the [active changes](changes/);
 this snapshot records evidence rather than a second implementation plan.
 
+## Implementation and validation index
+
+Start with the [runtime and platform overview](#runtime-and-platform-overview)
+and [implemented capabilities](#implemented). Check [shared implementation gaps](#shared-implementation-gaps)
+and [deferred work](#deferred-work) for limits on those capabilities.
+
+| Area | Implementation and evidence |
+| --- | --- |
+| Desktop | [Client features and TUN tests](#client-feature-alignment) · [Profile editing](#desktop-profile-editing) · [Desktop MCP](#desktop-mcp) · [Cross-platform client experience](#cross-platform-client-experience) |
+| Android | [Ingress client](#android-ingress-client) · [Builds and emulators](#android-builds-and-emulators) · [Physical devices](#physical-android-phone-and-tablet-evidence) · [Deployed network modes](#android-network-modes-and-deployed-evidence) |
+| Service setup | [Role configuration and endpoints](#role-configuration-and-endpoints) · [Egress device enrollment](#egress-device-enrollment) · [Remote enrollment checks](#remote-enrollment-checks) |
+| Routing | [Ingress routing editors](#ingress-routing-editors) · [Ordinary Proxy rule overrides](#runtime-ordinary-proxy-rule-overrides) · [Managed Linux gateway routing](#managed-linux-gateway-routing) |
+| Transport | [TLS Paths and reliable delivery](#tls-only-paths-and-reliable-session-delivery) · [Stream lifetime and subscription publication](#stream-lifetime-and-subscription-publication) · [Transit interoperability](#transit-interoperability) |
+| Session suspension | [Recovery limits](#bounded-session-suspension) · [Controlled validation](#controlled-validation) · [Deployed validation](#deployed-validation) |
+| Distribution | [Docker](#docker-distribution) · [Container upgrades and releases](#container-upgrade-and-release-evidence) · [Alpine packages](#alpine-package-verification) |
+| Runtime | [Contract follow-up](#runtime-contract-follow-up) · [Conformance repairs](#capability-conformance-repairs) · [State publication and role isolation](#runtime-state-publication-and-role-isolation) · [Data-flow fixes](#runtime-data-flow-fixes) |
+| Validation | [Platforms and explicit listeners](#platform-and-explicit-listener-validation) · [Validation evidence](#validation-evidence) |
+
 ## Desktop MCP
 
 The desktop exposes an opt-in stdio bridge and a separately enabled HTTPS
