@@ -396,6 +396,7 @@ const matchFields = {
   targetPorts: ["Target ports", "443"],
   protocols: ["Protocols", "tcp or udp"],
   listenerRefs: ["Listeners", "local"],
+  targetNetworks: ["Destination networks", "192.0.2.0/24"],
   sourceNetworks: ["Source networks", "192.0.2.0/24"],
   flowTags: ["Flow tags", "work"],
   authenticationIdentities: ["Authentication identities", "user"],
@@ -422,8 +423,8 @@ function rulesMessage(message, type = "") {
 
 function updateRulesControls() {
   const { busy, revision, dirty, mode, editable } = routing;
-  const ready = !busy && !!revision;
-  $("rules-reload").disabled = !!busy;
+  const ready = !busy && !!revision && !editing;
+  $("rules-reload").disabled = !!busy || !!editing;
   $("rules-save").disabled = !ready || !editable || !dirty || routing.conflict;
   $("rules-validate").disabled = !ready;
   $("rules-state").textContent = t(!revision ? "Not loaded" : !editable ? "Read only" : dirty ? "Unsaved changes" : "Saved");
@@ -434,8 +435,8 @@ function updateRulesControls() {
     $(`rules-${name}-pane`).hidden = !revision || mode !== name;
   }
   $("rules-source").readOnly = !ready || !editable;
-  $("rules-visual-pane").querySelectorAll("button, select").forEach((field) => {
-    field.disabled = !ready || !editable;
+  $("rule-browser").querySelectorAll("button, select").forEach((field) => {
+    field.disabled = busy || !editable || (!!editing && !field.matches(".edit-rule, #add-egress-rule, #add-proxy-rule"));
   });
 }
 
@@ -455,9 +456,21 @@ function ruleAction(spec, kind) {
 function summaryFields(spec, fields) {
   return Object.entries(spec || {}).map(([key, values]) => {
     const entries = Array.isArray(values) ? values : Object.entries(values).map(([k, v]) => `${k}=${v}`);
-    return `${fields[key]?.[0] || key} · ${entries.join(", ")}`;
+    return `${t(fields[key]?.[0] || key)} · ${entries.join(", ")}`;
   }).join(" / ");
 }
+
+function filterRules() {
+  const query = $("rule-search").value.trim().toLowerCase();
+  for (const list of document.querySelectorAll(".rule-list")) {
+    for (const row of list.querySelectorAll(".rule-row")) row.hidden = !row.dataset.search.includes(query);
+    list.querySelector(".no-results")?.remove();
+    if (!list.querySelector(".rule-row:not([hidden]), .empty")) {
+      list.append(ruleText("p", "empty no-results", t("No matching rules")));
+    }
+  }
+}
+$("rule-search").oninput = filterRules;
 
 function renderRules() {
   for (const [kind, id] of [["EgressRule", "egress-rules"], ["ProxyRule", "proxy-rules"]]) {
@@ -478,22 +491,54 @@ function renderRules() {
       if (action === "select" || action === "egressSelector") target.append(ruleText("p", "", summaryFields(spec[action], selectorFields)));
       if (spec.require) target.append(ruleText("p", "", summaryFields(spec.require, selectorFields)));
       row.append(ruleText("span", "rule-order mono", spec.order), conditions, target);
+      row.dataset.search = [spec.order, ...conditions.children, ...target.children].map(el => el.textContent ?? el).join(" ").toLowerCase();
       if (routing.editable) {
         const buttons = ruleText("div", "row-actions");
         function button(label, title, handler) {
           const b = ruleText("button", `button small ${label === "Delete" ? "danger" : "secondary"}`, label);
           b.type = "button";
+          if (label === "Edit") b.classList.add("edit-rule");
           b.title = t(title);
           b.setAttribute("aria-label", `${t(title)} ${name}`);
           b.addEventListener("click", handler);
           buttons.append(b);
         }
-        function move(sibling) {
-          [spec.order, sibling.spec.order] = [sibling.spec.order, spec.order];
+        function move(from, to) {
+          if (editing || routing.busy || from === to) return;
+          const orders = rows.map(item => item.spec.order);
+          const [item] = rows.splice(from, 1);
+          rows.splice(to, 0, item);
+          rows.forEach((item, index) => { item.spec.order = orders[index]; });
           changedRules();
         }
-        if (i) button("↑", "Move up", () => move(rows[i - 1]));
-        if (i + 1 < rows.length) button("↓", "Move down", () => move(rows[i + 1]));
+        if (rows.length > 1) {
+          const handle = ruleText("span", "drag-handle", "⠿");
+          handle.title = t("Drag to reorder");
+          handle.draggable = true;
+          handle.ondragstart = event => {
+            if (editing || routing.busy) return event.preventDefault();
+            list.dragged = rule;
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/plain", name);
+          };
+          handle.ondragend = () => { list.dragged = null; };
+          row.firstChild.prepend(handle);
+          row.ondragover = event => {
+            if (!list.dragged) return;
+            event.preventDefault();
+            row.classList.add("drop-target");
+          };
+          row.ondragleave = () => row.classList.remove("drop-target");
+          row.ondrop = event => {
+            event.preventDefault();
+            row.classList.remove("drop-target");
+            const from = rows.indexOf(list.dragged);
+            list.dragged = null;
+            if (from >= 0) move(from, i);
+          };
+        }
+        if (i) button("↑", "Move up", () => move(i, i - 1));
+        if (i + 1 < rows.length) button("↓", "Move down", () => move(i, i + 1));
         button("Edit", "Edit", () => openRule(kind, rule));
         button("Delete", "Delete", () => {
           if (confirm(`Remove ${name} from the draft?`)) {
@@ -508,6 +553,7 @@ function renderRules() {
   }
   const fallback = routing.rules.find((rule) => rule.kind === "FallbackPolicy");
   $("rules-fallback").value = fallback?.spec.action || "";
+  filterRules();
 }
 
 function ruleText(type, className, value = "") {
@@ -573,16 +619,120 @@ function switchRules(mode) {
   updateRulesControls();
 }
 
+// Keep each committed value separate so commas in paths or identities survive editing.
+function tokenField(input, key, hint, title) {
+  const wrap = ruleText("div", "tokens");
+  const entry = document.createElement("input");
+  entry.placeholder = hint;
+  entry.setAttribute("aria-label", t(title));
+  entry.autocomplete = "off";
+  entry.spellcheck = false;
+  wrap.append(entry);
+  const split = value => value.split(["targetPorts", "targetHosts", "targetNetworks", "sourceNetworks"].includes(key)
+    ? /[,，\n]/ : "\n").map(v => v.trim()).filter(Boolean);
+  function draw() {
+    wrap.querySelectorAll("button").forEach(el => el.remove());
+    const values = input.value ? input.value.split("\n") : [];
+    entry.placeholder = values.length ? "" : hint;
+    values.forEach((value, index) => {
+      const chip = ruleText("button", "token");
+      chip.textContent = value + " ×";
+      chip.type = "button";
+      chip.setAttribute("aria-label", t("Remove") + " " + value);
+      chip.onclick = () => {
+        values.splice(index, 1);
+        input.value = values.join("\n");
+        draw();
+        entry.focus();
+        input.dispatchEvent(new Event("input", {bubbles:true}));
+      };
+      entry.before(chip);
+    });
+  }
+  function commit(value = entry.value) {
+    input.value = [input.value, ...split(value)].filter(Boolean).join("\n");
+    entry.value = "";
+    draw();
+    input.dispatchEvent(new Event("input", {bubbles:true}));
+  }
+  entry.onkeydown = event => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      commit();
+    }
+  };
+  entry.onpaste = event => {
+    const text = event.clipboardData.getData("text");
+    if (!text.includes("\n") && split(text).length < 2) return;
+    event.preventDefault();
+    commit(entry.value.slice(0, entry.selectionStart) + text + entry.value.slice(entry.selectionEnd));
+  };
+  entry.onblur = () => { if (entry.value) commit(); };
+  input.hidden = true;
+  input.refresh = () => { entry.value = ""; draw(); };
+  input.pending = () => [input.value, ...split(entry.value)].filter(Boolean).join("\n");
+  return wrap;
+}
+
 function buildFields(container, prefix, fields) {
   for (const [key, [title, hint]] of Object.entries(fields)) {
     const label = ruleText("label", "", title);
-    const input = document.createElement("textarea");
-    input.rows = 2;
+    const choices = key === "protocols" || key === "capabilities";
+    const input = document.createElement(choices ? "div" : "textarea");
     input.id = `rule-${prefix}-${key}`;
-    input.placeholder = hint;
-    input.spellcheck = false;
-    label.append(input);
-    container.append(label);
+
+    const group = ruleText("div", "rule-field");
+    group.append(label);
+    if (choices) {
+      input.className = "protocol-options";
+      input.setAttribute("role", "group");
+      input.setAttribute("aria-label", t(title));
+      for (const protocol of ["tcp", "udp"]) {
+        const option = ruleText("label", "check", protocol.toUpperCase());
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = protocol;
+        option.prepend(box);
+        input.append(option);
+      }
+      label.replaceWith(ruleText("strong", "", t(title)));
+      group.append(input);
+    } else {
+      if (key === "labels") {
+        input.rows = 2;
+        input.placeholder = hint;
+        label.append(input);
+      } else {
+        if (prefix === "match") {
+          const method = key.endsWith("Networks") ? "In network" : key.startsWith("targetGeo") ? "In set" : "Exact match";
+          label.append(ruleText("span", "match-method", t(method)));
+        }
+        group.append(input, tokenField(input, key, hint, title));
+      }
+    }
+    container.append(group);
+    if (prefix === "match") {
+      const add = new Option(t(title), key);
+      add.id = "add-" + key;
+      const remove = ruleText("button", "close", "Remove");
+      remove.type = "button";
+      remove.setAttribute("aria-label", t("Remove") + " " + t(title));
+      group.prepend(remove);
+      $("condition-options").append(add);
+      add.activate = () => {
+        group.hidden = false;
+        add.hidden = true;
+        group.querySelector("textarea:not([hidden]), input").focus();
+      };
+      remove.onclick = () => {
+        if (!choices) { input.value = ""; input.refresh(); }
+        group.querySelectorAll("input").forEach(box => { box.checked = false; });
+        group.hidden = true;
+        add.hidden = false;
+        $("condition-options").focus();
+        $("rule-form").dispatchEvent(new Event("input"));
+      };
+    }
   }
 }
 
@@ -590,20 +740,38 @@ function showFields(prefix, fields, values) {
   for (const key of Object.keys(fields)) {
     const input = $(`rule-${prefix}-${key}`);
     const items = values?.[key] || [];
-    input.defaultValue = key === "labels"
-      ? Object.entries(items).map(([k, v]) => `${k}=${v}`).join("\n")
-      : items.join("\n");
-    input.value = input.defaultValue;
+    const group = input.closest(".rule-field");
+    if (input.matches(".protocol-options")) {
+      input.querySelectorAll("input").forEach(box => { box.checked = items.includes(box.value); });
+    } else {
+      input.defaultValue = key === "labels"
+        ? Object.entries(items).map(([k, v]) => `${k}=${v}`).join("\n")
+        : items.join("\n");
+      input.value = input.defaultValue;
+      input.refresh?.();
+    }
+    if (prefix === "match") {
+      group.hidden = !items.length;
+      $("add-" + key).hidden = !group.hidden;
+    }
   }
 }
 
 // Modify only changed keys, keeping fields that the form does not model intact.
 function readFields(prefix, fields, previous) {
   const result = { ...previous };
-  for (const [key, [title]] of Object.entries(fields)) {
+  for (const key of Object.keys(fields)) {
     const input = $(`rule-${prefix}-${key}`);
-    if (input.value === input.defaultValue) continue;
-    const parts = input.value.split(key === "targetPorts" ? /[,\n]/ : "\n").map((v) => v.trim()).filter(Boolean);
+    if (input.matches(".protocol-options")) {
+      const selected = Array.from(input.querySelectorAll("input:checked"), box => box.value);
+      const original = previous?.[key] || [];
+      if (original.length === selected.length && original.every(value => selected.includes(value))) continue;
+      if (selected.length) result[key] = selected; else delete result[key];
+      continue;
+    }
+    const value = input.pending?.() ?? input.value;
+    if (value === input.defaultValue) continue;
+    const parts = value.split(key === "targetPorts" ? /[,\n]/ : "\n").map((v) => v.trim()).filter(Boolean);
     if (!parts.length) {
       delete result[key];
     } else if (key === "labels") {
@@ -619,9 +787,6 @@ function readFields(prefix, fields, previous) {
       if (parts.some((v) => !/^\d+$/.test(v) || Number(v) < 1 || Number(v) > 65535)) throw new Error("Use target ports from 1 to 65535.");
       result[key] = parts.map(Number);
     } else {
-      if (["protocols", "capabilities"].includes(key) && parts.some((v) => !["tcp", "udp"].includes(v))) {
-        throw new Error(`${title} support tcp and udp. Enter one per line.`);
-      }
       result[key] = parts;
     }
   }
@@ -635,25 +800,83 @@ function updateRuleForm() {
   $("rule-selector").hidden = !["select", "egressSelector"].includes(action);
   $("rule-require").hidden = !["select", "any"].includes(action);
   $("rule-match").hidden = $("rule-all").checked;
-  $("rule-action-note").textContent = {
+  $("rule-action-note").textContent = t({
     egressRef: "Use an Egress name from this namespace. Transit paths are selected automatically.",
-    egressSelector: "Match Egress resources by labels, tags or capabilities. Enter one value per line.",
+    egressSelector: "Match Egress resources by labels, tags or capabilities. Use Enter to add tags and one line per label.",
     none: "Stop Egress evaluation and continue with ordinary proxy rules.",
-    select: "Use a unique proxy tag to restrict this route to a single node. Enter one value per line.",
+    select: "Use a unique proxy tag to restrict this route to a single node. Use Enter to add tags and one line per label.",
     any: "Choose among eligible proxies. Optional required properties restrict the pool.",
     direct: "Connect directly to the destination.",
-  }[action];
+  }[action]);
+}
+
+function previewRule() {
+  const action = $("rule-action").value;
+  try {
+    const match = $("rule-all").checked ? null : readFields("match", matchFields, editing.current?.spec.match);
+    const conditions = match ? Object.entries(match).map(([key, values]) =>
+      t(matchFields[key]?.[0] || key) + " " + values.join(t(" or "))).join(t(" and ")) : t("All traffic");
+    const target = [t(actions[editing.kind][action])];
+    if (action === "egressRef") target.push($("rule-egress").value.trim());
+    if (["select", "egressSelector"].includes(action)) target.push(summaryFields(readFields("selector", selectorFields), selectorFields));
+    if (["select", "any"].includes(action)) target.push(summaryFields(readFields("require", selectorFields), selectorFields));
+    $("rule-summary").textContent = (conditions || t("Add condition")) + " → " + target.filter(Boolean).join(" · ");
+  } catch (error) {
+    $("rule-summary").textContent = t(error.message);
+  }
+}
+
+async function suggestProxyTags(editor) {
+  if (!canRead("nodes")) return;
+  try {
+    const {items} = await readTable("nodes");
+    if (editing !== editor) return;
+    const options = new Map();
+    for (const node of items) {
+      for (const tag of node.admin?.tags || []) {
+        if (!options.has(tag)) options.set(tag, []);
+        options.get(tag).push(resourceName(node));
+      }
+    }
+    for (const [tag, names] of options) $("proxy-tags").append(new Option(names.join(", "), tag));
+  } catch {
+    // Suggestions are optional. Manual tags remain available without node access.
+  }
+}
+
+function finishRule() {
+  editing = undefined;
+  $("rule-dialog").close();
+  updateRulesControls();
 }
 
 function openRule(kind, current) {
+  if (!discardRule()) return;
   const spec = current?.spec || {};
   const metadata = current?.metadata || {};
   const orders = routing.rules.map((r) => r.spec.order).filter(Number.isInteger);
   editing = { current, kind, changed: false };
-  $("rule-title").textContent = `${current ? "Edit" : "New"} ${kind === "EgressRule" ? "Egress" : "proxy"} rule`;
-  $("rule-name").value = metadata.name || "";
+  $("rule-title").textContent = t(`${current ? "Edit" : "New"} ${kind === "EgressRule" ? "Egress" : "proxy"} rule`);
+  const prefix = kind === "EgressRule" ? "egress" : "proxy";
+  const names = new Set(routing.rules.map(rule => rule.metadata.name));
+  let number = 1;
+  while (names.has(prefix + "-" + number)) number++;
+  $("rule-name").value = metadata.name || prefix + "-" + number;
+  $("rule-advanced").open = false;
+  $("proxy-tags").replaceChildren();
+  for (const el of document.querySelectorAll("#rule-selector .tokens input, #rule-required .tokens input")) {
+    if (kind === "ProxyRule") el.setAttribute("list", "proxy-tags");
+    else el.removeAttribute("list");
+  }
+  if (kind === "ProxyRule") suggestProxyTags(editing);
   $("rule-namespace").value = metadata.namespace || "";
-  $("rule-order").value = spec.order ?? Math.max(0, ...orders) + 10;
+  let nextOrder = Math.max(0, ...orders) + 10;
+  if (nextOrder > 4294967295) {
+    const taken = new Set(orders);
+    nextOrder = 0;
+    while (taken.has(nextOrder)) nextOrder++;
+  }
+  $("rule-order").value = spec.order ?? nextOrder;
   $("rule-action").replaceChildren(...Object.entries(actions[kind]).map(([value, label]) => new Option(t(label), value)));
   if (current) $("rule-action").value = ruleAction(spec, kind);
   $("rule-egress").value = spec.egressRef || "";
@@ -670,11 +893,19 @@ function openRule(kind, current) {
   showFields("match", matchFields, spec.match);
   showFields("selector", selectorFields, kind === "EgressRule" ? spec.egressSelector : spec.select);
   showFields("require", selectorFields, spec.require);
-  $("rule-advanced").open = Object.keys(spec.match || {}).some((key) => Object.hasOwn(extraMatchFields, key));
   $("rule-require").open = !!spec.require;
   $("rule-error").textContent = "";
   updateRuleForm();
-  $("rule-dialog").showModal();
+  previewRule();
+  updateRulesControls();
+  const panel = $("rule-dialog");
+  if (!panel.open) {
+    if (matchMedia("(min-width: 1024px)").matches) panel.show();
+    else panel.showModal();
+  }
+  panel.scrollTop = 0;
+  $(spec.catchAll ? "rule-all" : "condition-options").focus({preventScroll:true});
+  if (!panel.matches(":modal")) panel.scrollIntoView({block:"end"});
 }
 
 function applyRule(event) {
@@ -717,34 +948,54 @@ function applyRule(event) {
     const row = { apiVersion: "pathchord.io/v1", ...current, kind, metadata, spec };
     if (current) routing.rules[routing.rules.indexOf(current)] = row;
     else routing.rules.push(row);
-    $("rule-dialog").close();
+    finishRule();
+    $("rule-search").value = "";
     changedRules();
   } catch (error) {
-    $("rule-error").textContent = error.message;
+    if (!$("rule-name").value.trim() || routing.rules.some(item => item !== editing.current && item.spec.order === $("rule-order").valueAsNumber)) $("rule-advanced").open = true;
+    $("rule-error").textContent = t(error.message);
+    if ($("rule-advanced").open) $("rule-advanced").scrollIntoView({ block: "center" });
   }
 }
 
-const extraMatchFields = Object.fromEntries(Object.entries(matchFields).slice(4));
-buildFields($("rule-common"), "match", Object.fromEntries(Object.entries(matchFields).slice(0, 4)));
-buildFields($("rule-extra"), "match", extraMatchFields);
+buildFields($("rule-common"), "match", matchFields);
 for (const [id, prefix] of [["rule-selector", "selector"], ["rule-required", "require"]]) {
   $(id).className = "rule-fields";
   buildFields($(id), prefix, selectorFields);
 }
+$("rule-form").addEventListener("invalid", event => {
+  if (event.target.closest("#rule-advanced")) $("rule-advanced").open = true;
+}, true);
+$("condition-options").onchange = event => {
+  const option = event.target.selectedOptions[0];
+  event.target.value = "";
+  option.activate?.();
+};
 $("rule-action").onchange = updateRuleForm;
 $("rule-all").onchange = updateRuleForm;
-$("rule-form").oninput = () => { editing.changed = true; };
+$("rule-form").oninput = () => {
+  if (!editing) return;
+  editing.changed = true;
+  previewRule();
+  $("rule-error").textContent = "";
+};
 $("rule-form").onsubmit = applyRule;
 function discardRule() {
-  return !editing?.changed || confirm("Discard this rule edit?");
+  return !editing?.changed || confirm(t("Discard this rule edit?"));
 }
 $("rule-close").onclick = $("rule-cancel").onclick = () => {
-  if (discardRule()) $("rule-dialog").close();
+  if (discardRule()) finishRule();
 };
 $("rule-dialog").oncancel = (event) => {
-  if (!discardRule()) event.preventDefault();
+  event.preventDefault();
+  if (discardRule()) finishRule();
 };
-$("rule-dialog").onclose = () => { editing = undefined; };
+$("rule-dialog").onkeydown = event => {
+  if (event.key === "Escape" && !$("rule-dialog").matches(":modal")) {
+    event.preventDefault();
+    if (discardRule()) finishRule();
+  }
+};
 $("add-egress-rule").onclick = () => openRule("EgressRule");
 $("add-proxy-rule").onclick = () => openRule("ProxyRule");
 $("rules-fallback").onchange = (event) => {
@@ -793,7 +1044,7 @@ $("authenticate").onclick = () => {
 $("auth-cancel").onclick = () => $("auth-dialog").close();
 $("auth-form").onsubmit = event => {
   event.preventDefault();
-  if (routing.dirty && !confirm(t("Changing credentials will discard the rule draft. Continue?"))) return;
+  if ((routing.dirty || editing?.changed) && !confirm(t("Changing credentials will discard the rule draft. Continue?"))) return;
   credential = tokenInput.value.trim();
   sessionStorage.setItem("pathchord-token",credential);
   clearContext();

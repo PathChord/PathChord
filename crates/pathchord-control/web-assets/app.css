@@ -316,3 +316,71 @@ td code { user-select:all; }
   tbody td .tag { grid-column:2; }
   .device-filters > * { width:100%; flex-basis:100%; }
 }
+
+#condition-options { margin: 10px 0; }
+.protocol-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+}
+.rule-field { min-width: 0; padding: 8px 0; }
+#rule-common .rule-field { border-top: 1px solid var(--border); }
+.rule-field .close { float: right; color: var(--blue); }
+#rule-dialog .protocol-options .check {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.protocol-options input { accent-color: var(--green); }
+#rule-form { display: block; padding-bottom: 0; }
+#rule-form .rule-footer {
+  margin-top: 14px;
+  position: sticky;
+  bottom: 0;
+  padding: 10px 0;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+#rule-dialog :is(input, textarea, select, button) { scroll-margin-bottom: 154px; }
+
+.rule-search { display: flex; align-items: center; gap: 12px; margin-top: 16px; font-weight: 600; }
+#rule-search {
+  flex: 1; min-width: 0; padding: 9px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface); color: var(--ink);
+}
+.rule-row[hidden] { display: none; }
+.drag-handle { cursor: grab; padding-right: 8px; }
+.drop-target { outline: 2px solid var(--blue); outline-offset: -2px; }
+#rule-common { grid-template-columns: 1fr; }
+.match-method { color: var(--muted); font-weight: 400; margin-inline-start: 10px; }
+.tokens {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
+  border: 1px solid var(--border); border-radius: 6px; padding: 5px; margin-top: 6px;
+}
+#rule-dialog .tokens input { flex: 1 1 110px; min-width: 0; margin: 0; border: none; min-height: 30px; }
+.token {
+  background: var(--green-soft); color: var(--green); border: 0; border-radius: 5px;
+  padding: 6px 9px; max-width: 100%; overflow-wrap: anywhere;
+}
+#rule-error:empty { display: none; }
+#rule-summary {
+  display: block; max-height: min(76px, 12dvh); overflow: auto; margin-bottom: 8px;
+  padding: 12px; border-radius: 6px; background: var(--head);
+  border-inline-start: 3px solid var(--green); overflow-wrap: anywhere;
+}
+#rule-dialog[open]:not(:modal) {
+  position: sticky; top: 72px; margin: 0; width: 100%; height: calc(100dvh - 88px); max-height: none;
+  box-shadow: none; overflow: auto; min-width: 0;
+}
+@media (min-width: 1024px) {
+  #rule-workspace:has(dialog[open]:not(:modal)) {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(410px, 52%);
+    align-items: start; gap: 18px; margin-top: 16px;
+  }
+  #rule-workspace:has(dialog[open]) .rule-row { grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
+  #rule-workspace:has(dialog[open]) :is(.rule-target, .row-actions) { grid-column: 2; justify-content: start; }
+  #rule-workspace:has(dialog[open]) .rule-search { margin: 0; }
+}

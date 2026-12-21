@@ -122,22 +122,69 @@
           <span id="rules-status" role="status" aria-live="polite"></span>
         </div>
         <div id="rules-visual-pane" hidden>
-          <div class="rule-heading">
-            <h2>Egress rules</h2>
-            <button id="add-egress-rule" class="button small secondary" type="button">+ Egress rule</button>
-          </div>
-          <div id="egress-rules" class="rule-list"></div>
-          <div class="rule-heading">
-            <h2>Ordinary proxy rules</h2>
-            <button id="add-proxy-rule" class="button small secondary" type="button">+ Proxy rule</button>
-          </div>
-          <div id="proxy-rules" class="rule-list"></div>
-          <div class="rule-fallback">
-            <div><h2><label for="rules-fallback">Fallback</label></h2><p>When no rule selects a route</p></div>
-            <select id="rules-fallback">
-              <option value="reject">Reject connection</option>
-              <option value="direct">Connect directly</option>
-            </select>
+          <div id="rule-workspace">
+            <div id="rule-browser">
+              <label class="rule-search">Search rules<input type="search" id="rule-search" autocomplete="off"></label>
+              <div class="rule-heading">
+                <h2>Egress rules</h2>
+                <button id="add-egress-rule" class="button small secondary" type="button">+ Egress rule</button>
+              </div>
+              <div id="egress-rules" class="rule-list"></div>
+              <div class="rule-heading">
+                <h2>Ordinary proxy rules</h2>
+                <button id="add-proxy-rule" class="button small secondary" type="button">+ Proxy rule</button>
+              </div>
+              <div id="proxy-rules" class="rule-list"></div>
+              <div class="rule-fallback">
+                <div><h2><label for="rules-fallback">Fallback</label></h2><p>When no rule selects a route</p></div>
+                <select id="rules-fallback">
+                  <option value="reject">Reject connection</option>
+                  <option value="direct">Connect directly</option>
+                </select>
+              </div>
+            </div>
+            <dialog id="rule-dialog" aria-labelledby="rule-title">
+              <form id="rule-form" class="dialog-form">
+                <div class="dialog-head">
+                  <h2 id="rule-title">Edit rule</h2>
+                  <button id="rule-close" class="close" type="button">Close</button>
+                </div>
+                <fieldset>
+                  <legend>Match traffic</legend>
+                  <label class="check"><input id="rule-all" type="checkbox"> Match all traffic</label>
+                  <div id="rule-match">
+                    <p>Match every condition. Within a condition, match any value. Press Enter or paste multiple lines.</p>
+                    <select id="condition-options" aria-label="Add condition"><option value="">+ Add condition</option></select>
+                    <div class="rule-fields" id="rule-common"></div>
+                  </div>
+                </fieldset>
+                <fieldset>
+                  <legend>Destination</legend>
+                  <label>Action<select id="rule-action"></select></label>
+                  <label id="rule-egress-field">Egress name<input id="rule-egress" list="rule-egresses" autocomplete="off"></label>
+                  <datalist id="rule-egresses"></datalist>
+                  <datalist id="proxy-tags"></datalist>
+                  <div id="rule-selector"></div>
+                  <details id="rule-require"><summary>Require additional proxy properties</summary><div id="rule-required"></div></details>
+                  <p id="rule-action-note"></p>
+                </fieldset>
+                <details id="rule-advanced"><summary>Advanced settings</summary>
+                  <div class="rule-identity">
+                    <label>Name<input id="rule-name" required autocomplete="off" placeholder="work"></label>
+                    <label>Namespace<input id="rule-namespace" autocomplete="off" placeholder="default"></label>
+                    <label>Order<input id="rule-order" type="number" required min="0" max="4294967295"></label>
+                  </div>
+                </details>
+                <footer class="rule-footer">
+                  <output id="rule-summary" aria-live="polite"></output>
+                  <div id="rule-error" class="state bad" role="alert"></div>
+                  <div class="dialog-actions">
+                    <button id="rule-cancel" type="button" class="button secondary">Cancel</button>
+                    <button type="submit" class="button primary">Apply to draft</button>
+                  </div>
+                </footer>
+              </form>
+            </dialog>
           </div>
         </div>
         <div id="rules-yaml-pane" hidden>
@@ -229,43 +276,6 @@
         <canvas id="card-qr" aria-label="Egress connection QR code"></canvas>
         <p id="card-identity" class="mono"></p>
         <button class="button secondary" type="button" id="card-save">Save JSON file</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="rule-dialog" aria-labelledby="rule-title">
-    <form id="rule-form" class="dialog-form">
-      <div class="dialog-head">
-        <h2 id="rule-title">Edit rule</h2>
-        <button id="rule-close" class="close" type="button">Close</button>
-      </div>
-      <div class="rule-identity">
-        <label>Name<input id="rule-name" required autocomplete="off" placeholder="work"></label>
-        <label>Namespace<input id="rule-namespace" autocomplete="off" placeholder="default"></label>
-        <label>Order<input id="rule-order" type="number" required min="0" max="4294967295"></label>
-      </div>
-      <fieldset>
-        <legend>Destination</legend>
-        <label>Action<select id="rule-action"></select></label>
-        <label id="rule-egress-field">Egress name<input id="rule-egress" list="rule-egresses" autocomplete="off"></label>
-        <datalist id="rule-egresses"></datalist>
-        <div id="rule-selector"></div>
-        <details id="rule-require"><summary>Require additional proxy properties</summary><div id="rule-required"></div></details>
-        <p id="rule-action-note"></p>
-      </fieldset>
-      <fieldset>
-        <legend>Match traffic</legend>
-        <label class="check"><input id="rule-all" type="checkbox"> Match all traffic</label>
-        <div id="rule-match">
-          <p>All populated conditions must match. Enter alternatives on separate lines.</p>
-          <div class="rule-fields" id="rule-common"></div>
-          <details id="rule-advanced"><summary>More conditions</summary><div class="rule-fields" id="rule-extra"></div></details>
-        </div>
-      </fieldset>
-      <div id="rule-error" class="state bad" role="alert"></div>
-      <div class="dialog-actions">
-        <button id="rule-cancel" type="button" class="button secondary">Cancel</button>
-        <button type="submit" class="button primary">Apply to draft</button>
       </div>
     </form>
   </dialog>

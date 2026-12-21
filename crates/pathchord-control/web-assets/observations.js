@@ -44,6 +44,9 @@ function clearContext() {
   for (const input of document.querySelectorAll("#rule-form textarea")) {
     input.defaultValue = input.value = "";
   }
+  $("rule-search").value = $("rule-summary").textContent = "";
+  $("proxy-tags").replaceChildren();
+  document.querySelectorAll("#rule-form .token").forEach(token => token.remove());
   routing = {};
   editing = null;
   document.querySelectorAll("tbody, .freshness, #egress-rules, #proxy-rules, #rule-egresses, #proxy-listener-select, #device-info, #device-actions").forEach(el => el.replaceChildren());
