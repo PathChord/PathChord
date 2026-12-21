@@ -19,8 +19,8 @@ android {
         applicationId = "org.pathchord.android"
         minSdk = 28
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.3.6"
+        versionCode = 9
+        versionName = "0.3.7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk.abiFilters += listOf("arm64-v8a", "x86_64")
     }
