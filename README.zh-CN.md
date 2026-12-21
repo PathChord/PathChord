@@ -18,7 +18,9 @@ Ingress 和 Egress 的每条 Path 都要求使用 TLS 1.3 和第 2 版线协议�
 
 Linux、Windows 和 FreeBSD 均支持 HTTP、SOCKS4/4a/5 和 Mixed 显式监听器。HTTP 支持转发、CONNECT、流式正文、持久连接和 Upgrade。SOCKS5 支持 UDP ASSOCIATE。`socks` 是 `socks5` 的别名。使用 `type: mixed` 可在同一个 TCP 端口上提供 HTTP 和 SOCKS。Windows 和 FreeBSD 的显式监听器与本地控制已通过各自的原生 QEMU 测试。
 
-Linux 的 TPROXY、REDIRECT 和 TUN 已通过特权 QEMU 测试，覆盖真实 TUN 设备和可选的 eBPF 接管。TPROXY 默认使用 `tproxy` 后端，也可在指定接口上使用 `backend: ebpf`。FreeBSD 会拒绝透明监听器和 TUN 监听器。Windows 已有 TUN 适配器，Wintun 打包和原生 TUN 验证仍待完成。主机版本、软件包结果和验证范围见[实现状态](openspec/implementation-status.md)。
+Linux 的 TPROXY、REDIRECT 和 TUN 已通过特权 QEMU 测试，覆盖真实 TUN 设备和可选的 eBPF 接管。TPROXY 默认使用 `tproxy` 后端，也可在指定接口上使用 `backend: ebpf`。FreeBSD 会拒绝透明监听器和 TUN 监听器。Windows Ingress 安装包和便携包均包含 Wintun。
+Windows 11 QEMU 测试使用预先部署的二进制文件，验证了 TUN 路由、DNS 转发和清理行为。
+该测试未覆盖全新安装或标准用户的提权提示。主机版本、软件包结果和验证范围见[实现状态](openspec/implementation-status.md)。
 
 节点导入支持自动识别、Clash/Mihomo provider、SIP008、URI/Base64 列表、sing-box JSON，以及
 所支持的 Surge/Quantumult X/Loon 节点行。原生传输支持类型化 TLS 设置、VLESS/Trojan 的

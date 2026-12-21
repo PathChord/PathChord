@@ -33,8 +33,10 @@ and FreeBSD.
 On Linux, TPROXY, REDIRECT and TUN passed privileged QEMU tests, including
 real TUN devices and optional eBPF interception. TPROXY defaults to the
 `tproxy` backend and also supports `backend: ebpf` on a selected interface.
-FreeBSD rejects transparent and TUN listeners. Windows has a TUN adapter,
-with Wintun packaging and native TUN validation still pending. See the
+FreeBSD rejects transparent and TUN listeners. Windows Ingress installers
+and portable archives include Wintun. Windows 11 QEMU tests with staged
+binaries verified TUN routing, DNS forwarding and cleanup. Those tests did
+not cover a fresh install or a standard user's elevation prompt. See the
 [implementation status](openspec/implementation-status.md) for host versions,
 package results and validation limits.
 

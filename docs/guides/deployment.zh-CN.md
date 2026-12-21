@@ -27,14 +27,21 @@ Compose 默认使用 `pathchord-egress:local` 和 `pathchord-ingress:local`。
 版本标签 `X.Y.Z` 标识一个发行版本，`X.Y` 跟随该次版本系列的最新稳定版，
 `latest` 跟随所有系列中的最新稳定版，`edge` 跟随开发构建。
 
-本地构建时，将同一次构建的角色压缩包和可信的 `SHA256SUMS` 放入 `dist/`。
-arm64 主机使用 `aarch64-unknown-linux-musl`。
+本地构建时，在 [Release packages](../../.github/workflows/release.yml) 中选择与当前检出提交
+一致、来源可信且成功的运行记录，下载 `pathchord-<target>` 构建产物。amd64 使用
+`x86_64-unknown-linux-musl`，arm64 使用 `aarch64-unknown-linux-musl`。
+将其中的两个角色压缩包和 `SHA256SUMS-<target>` 直接解压到 `dist/`，保留两个
+`.tar.gz` 文件。发布页的便携包合并了两个角色，无法用于此脚本。请按下载的产物调整下方的 `target`。
 
 ```sh
-target=x86_64-unknown-linux-musl
-for role in egress ingress; do
-  scripts/build-container.sh "$role" "dist/pathchord-$role-$target.tar.gz" dist/SHA256SUMS
-done
+(
+  set -e
+  target=x86_64-unknown-linux-musl
+  (cd dist && sha256sum -c "SHA256SUMS-$target")
+  for role in egress ingress; do
+    scripts/build-container.sh "$role" "dist/pathchord-$role-$target.tar.gz" "dist/SHA256SUMS-$target"
+  done
+)
 ```
 
 离线部署时，在相同架构的机器上执行
@@ -567,7 +574,7 @@ pathchordctl wait --for=ready --timeout=30s
 ## 软件包服务账号与权限
 
 每台机器只安装一个角色：Ingress 客户端使用 `pathchord-ingressd`，Egress 落地机使用
-`pathchord-egressd`。每个软件包只包含本角色 daemon、`pathchordctl`、配置模板和对应服务。
+`pathchord-egressd`。Unix 软件包安装所选角色的守护进程、`pathchordctl`、配置模板和对应服务。
 安装相反角色时，会在更改现有服务或私有状态之前拒绝操作。更换角色应显式卸载当前包后
 再安装另一角色；升级、回滚和卸载保留用户配置及私钥。
 
@@ -593,7 +600,11 @@ systemd 服务限制设备访问。Ingress 默认不授予 capability。Linux Eg
 介绍了 Alpine OpenRC 的 capability 配置。Egress 使用普通 socket 转发流量，无需 TUN
 设备或网络管理 capability。
 
-Windows 只安装所选角色服务定义，把本角色配置、数据、凭据和日志权限限制为其虚拟服务
+Windows Ingress 安装程序默认只为当前用户安装桌面客户端、CLI 和私有守护进程。
+如需注册系统服务，请勾选可选的服务组件并批准 UAC 提示。该服务需手动启动。
+Egress 需按 [Windows 安装说明](../../packaging/windows/README.md)使用 WinSW 单独注册服务。
+
+注册服务时，所选角色的配置、数据、凭据和日志访问权限仅授予其虚拟服务
 账号、SYSTEM 和 Administrators。使用 Windows TUN 前，应为所选 Ingress 账号准备原生
 设备权限。普通显式代理 listener 不需要管理员服务账号。
 

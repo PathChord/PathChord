@@ -33,14 +33,23 @@ multi-platform digest using `@sha256:<digest>`. A version tag `X.Y.Z` identifies
 one release. The `X.Y` and `latest` tags follow stable releases within a minor
 line and across all lines respectively. The `edge` tag tracks development builds.
 
-For local builds, place the matching role archives and trusted `SHA256SUMS`
-from the same build in `dist/`. Use `aarch64-unknown-linux-musl` for arm64.
+For local builds, download the `pathchord-<target>` artifact from a trusted,
+successful [Release packages](../../.github/workflows/release.yml) run for
+your checkout's commit. Use `x86_64-unknown-linux-musl` for amd64 or
+`aarch64-unknown-linux-musl` for arm64. Extract both role archives and
+`SHA256SUMS-<target>` directly into `dist/`, leaving the two `.tar.gz` files
+intact. The public portable archive combines both roles and cannot be used
+as input to this script. Set `target` below to match the downloaded artifact.
 
 ```sh
-target=x86_64-unknown-linux-musl
-for role in egress ingress; do
-  scripts/build-container.sh "$role" "dist/pathchord-$role-$target.tar.gz" dist/SHA256SUMS
-done
+(
+  set -e
+  target=x86_64-unknown-linux-musl
+  (cd dist && sha256sum -c "SHA256SUMS-$target")
+  for role in egress ingress; do
+    scripts/build-container.sh "$role" "dist/pathchord-$role-$target.tar.gz" "dist/SHA256SUMS-$target"
+  done
+)
 ```
 
 For an offline host, save the local tags on a matching architecture using
@@ -699,7 +708,7 @@ See the [observability guide](observability.md) for runtime queries.
 ## Packaged service identities and privileges
 
 Install one role per machine: `pathchord-ingressd` on an Ingress client or
-`pathchord-egressd` on an Egress host. Each package contains its daemon,
+`pathchord-egressd` on an Egress host. Unix packages install the selected daemon,
 `pathchordctl`, its configuration template and matching service. Installing the
 opposite role is rejected before changing the installed service or private
 state. To change roles, remove the existing package explicitly and install the
@@ -731,8 +740,14 @@ the required kernel and tools. The [package instructions](../../packaging/README
 describe Alpine OpenRC capability setup. Egress uses ordinary sockets for
 forwarding and needs no TUN device or network-administration capability.
 
-Windows installs only the selected service definition and restricts that role's
-config, data, credentials and logs to its virtual service account, SYSTEM and
+On Windows, Ingress Setup installs the desktop client, CLI and private daemon
+for the current user by default. To register a system service, select the
+optional service component and approve the UAC prompt. The service starts
+manually. For Egress, follow the [Windows instructions](../../packaging/windows/README.md)
+to register the service separately with WinSW.
+
+Service registration restricts the selected role's configuration, data,
+credentials and logs to its virtual service account, SYSTEM and
 Administrators. Provision native device permissions for the selected Ingress
 account before using Windows TUN. Ordinary explicit proxy listeners require no
 administrator service account.
