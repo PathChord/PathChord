@@ -108,6 +108,23 @@ The assembler preserves the supplied binary bytes. The source APKBUILD builds
 only the selected daemon and client. The role service account remains after
 uninstall so retained private files do not become owned by a reused UID.
 
+## Manual Nightly builds
+
+Choose **Actions → Nightly packages → Run workflow** and select the branch
+or tag to test. For the current main branch, the equivalent command is
+`gh workflow run nightly.yml --ref main`. The workflow has no schedule or
+push trigger. It runs the packaging and container checks with read-only
+repository permissions.
+
+Use the download link in the run summary or select `packages-<commit SHA>`
+under **Artifacts**. The ZIP contains installers, portable archives and
+`SHA256SUMS`. Artifacts are retained for 14 days. Package versions follow
+the selected source and repository version settings. Identify the tested
+build by its commit SHA.
+
+This action leaves releases, tags and container channels unchanged.
+**Release packages** uses the same build jobs and handles publication.
+
 ## Docker image verification and promotion
 
 The [deployment guide](../docs/guides/deployment.md#docker-on-linux) covers
@@ -120,8 +137,9 @@ the successful main release verification run ID as `source_run`. This writes
 comes from the source run. The packaging code comes from the dispatch commit.
 
 A published stable release promotes `X.Y.Z` and eligible aliases after both
-roles pass on both architectures. A successful nightly package dispatch on
-main may advance `edge`. Prereleases skip promotion. After an interruption,
+roles pass on both architectures. A successful **Release packages** dispatch on
+main with an empty release tag and verification mode off publishes a nightly
+prerelease and may advance `edge`. Prereleases skip promotion. After an interruption,
 rerun the failed promotion job with the original index outputs. A rebuilt
 index with a different digest cannot replace an existing exact version
 through this workflow. Restrict other registry writers separately.
