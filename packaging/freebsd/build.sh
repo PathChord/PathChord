@@ -36,7 +36,7 @@ maintainer: "PathChord contributors <pathchord@invalid.example>"
 www: "https://github.com/KagurazakaNyaa/PathChord"
 prefix: "/usr/local"
 licenselogic: "single"
-licenses: [ "GPL-3.0-only" ]
+licenses: [ "LicenseRef-GPL-NC-1.0" ]
 annotations: { "pathchord-role": "$role", "pathchord-conflicts": "$other_package,pathchord" }
 desc: "Single-role PathChord $role service and management client."
 EOF

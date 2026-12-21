@@ -38,7 +38,7 @@ pkgrel=1
 pkgdesc='PathChord __ROLE__ runtime and local management client'
 arch=('__ARCH__')
 url='https://github.com/KagurazakaNyaa/PathChord'
-license=('GPL-3.0-only')
+license=('LicenseRef-GPL-NC-1.0')
 depends=('glibc' __CERTIFICATES__)
 if [ '__ROLE__' = ingress ]; then optdepends=('bpf: TC classifier for eBPF listeners'); fi
 conflicts=('__OTHER__' 'pathchord')

@@ -3,7 +3,7 @@ name = "pathchord-e2e"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 description = "End-to-end tests of the PathChord roles and management client"
 

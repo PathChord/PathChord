@@ -4,7 +4,7 @@ Name: pathchord-%{role}d
 Version: %{release_version}
 Release: 1
 Summary: PathChord %{role} and local management client
-License: GPL-3.0-only
+License: LicenseRef-GPL-NC-1.0
 Requires: systemd, coreutils
 Conflicts: pathchord
 %if "%{role}" == "ingress"

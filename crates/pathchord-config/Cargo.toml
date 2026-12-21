@@ -3,7 +3,7 @@ name = "pathchord-config"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 description = "Shared PathChord configuration source and role-aware loading"
 

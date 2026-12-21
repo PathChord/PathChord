@@ -163,3 +163,13 @@ openspec validate --all --strict --no-interactive
 完整 YAML 示例的验证标记见[仓库指南](AGENTS.md#build-test-and-development-commands)。
 
 工作区在 dev/test profile 中关闭 rustc 增量产物，以便已配置的 `RUSTC_WRAPPER=sccache` 复用完整编译单元。仓库不强制机器专属 wrapper；是否使用 sccache 由本地 Cargo 配置决定。
+
+## 许可证
+
+PathChord 采用 [GPL-NC 1.0 (No Claude)](LICENSE)。这是一份源码可用的非开源许可证。
+它沿用 GPLv3-only 条款，允许商业使用，保留相同许可分发和提供对应源码的义务，
+并参照 [MITNC](https://github.com/the-shop/mitnc) 加入一项排除条款。
+
+Anthropic、其关联实体、代表它们行事的人员及其系统（包括 Claude 和 Claude Code）
+不得访问或使用受许可材料。不得明知而向上述对象提供这些材料，包括通过提示词或文件上传。
+公开分发本身不违反此限制。第三方材料仍适用各自的许可证。

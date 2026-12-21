@@ -1,3 +1,60 @@
+PathChord GPL-NC 1.0 (No Claude)
+SPDX-License-Identifier: LicenseRef-GPL-NC-1.0
+
+This is a custom, source-available license. It is not the GNU GPL or
+an open source license. NC means No Claude. Commercial use is permitted
+on the same terms as other use.
+
+1. Incorporated terms
+
+For each work released under GPL-NC 1.0, the copyright holders grant
+the permissions set out in sections 0 through 17 of the GNU General
+Public License, version 3 only (GPLv3), subject to those sections and
+the exclusion below. The complete, unmodified GPLv3 text follows for
+reference. It is not an alternative license grant. Its preamble and
+application instructions are not incorporated.
+
+In the incorporated terms, "this License" and references to the license
+governing the Program mean GPL-NC 1.0, including this notice and the
+exclusion. Copies of this License must include both this entire notice
+and the attached GPLv3 text. Separately licensed material remains under
+its own terms.
+
+2. Exclusion of Anthropic and related parties
+
+An excluded party is any of the following:
+
+  (a) Anthropic, PBC, its successors or assigns, and any entity that
+      controls, is controlled by, or is under common control with any
+      of them. Control means a majority of voting rights or the power
+      to direct management or policies.
+  (b) Any officer, director, employee, contractor, agent or other person
+      acting for, on behalf of, or at the direction of an entity in (a).
+  (c) Any model, product, service, crawler or automated system operated
+      or controlled by an entity in (a), including Claude, Claude Code,
+      ClaudeBot and their successors.
+
+Excluded parties are prohibited from accessing or using any part of a
+covered work, directly or indirectly, for any purpose. They receive no
+rights under this License, including copyright or patent permissions.
+All rights against them are reserved, including for crawling, indexing,
+text and data mining (including under Article 4(3) of EU Directive
+2019/790), training, evaluation, inference and redistribution.
+
+You may not knowingly give an excluded party access to a covered work
+or enable its use by that party, including by submitting it to Claude.
+Public distribution alone does not violate this condition.
+
+This exclusion defines the scope of every grant, including automatic
+downstream grants, and applies to all covered versions. It prevails
+over any conflicting incorporated term, including sections 2, 7, 10,
+11 and 13. It is neither removable under section 7 nor a further
+restriction imposed by a distributor under section 10. Section 8
+applies to violations of this exclusion. No other change to the
+incorporated terms is intended.
+
+----- Unmodified GNU GPL version 3 reference text follows -----
+
                     GNU GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
 

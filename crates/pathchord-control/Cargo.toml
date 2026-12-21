@@ -3,7 +3,7 @@ name = "pathchord-control"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 description = "Shared PathChord local control transport and service adapters"
 

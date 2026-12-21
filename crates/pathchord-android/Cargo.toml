@@ -3,7 +3,7 @@ name = "pathchord-android"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 description = "Android VPN host bindings for PathChord Ingress"
 

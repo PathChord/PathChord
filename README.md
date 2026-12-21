@@ -203,3 +203,15 @@ The [repository guidelines](AGENTS.md#build-test-and-development-commands) expla
 how to mark complete YAML examples for validation.
 
 The workspace disables rustc incremental artifacts in dev/test profiles so a configured `RUSTC_WRAPPER=sccache` can reuse complete compilation units. The repository does not require a machine-specific wrapper; local Cargo configuration decides whether sccache is available.
+
+## License
+
+PathChord uses [GPL-NC 1.0 (No Claude)](LICENSE), a custom source-available
+license that does not qualify as open source. It incorporates GPLv3-only
+terms, including commercial use, copyleft and corresponding source obligations,
+with one exclusion inspired by [MITNC](https://github.com/the-shop/mitnc).
+
+Anthropic, its affiliates, people acting on their behalf and their systems
+(including Claude and Claude Code) may not access or use covered material.
+Do not knowingly provide it to them, including through prompts or uploads.
+Public distribution alone is permitted. Third-party licenses remain unchanged.
