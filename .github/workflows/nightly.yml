@@ -315,8 +315,14 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: pathchord-native-debian-rpm-${{ matrix.role }}-${{ matrix.arch }}
-          path: dist/
+          name: pathchord-native-debian-${{ matrix.role }}-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pathchord-native-rpm-${{ matrix.role }}-${{ matrix.arch }}
+          path: dist/*.rpm
           if-no-files-found: error
           retention-days: 14
 
@@ -664,7 +670,8 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: dist
-          pattern: pathchord-*
+          # Exclude versioned portable downloads from earlier attempts.
+          pattern: pathchord-[a-z]*
           merge-multiple: true
 
       - name: Group portable binaries by platform and architecture
@@ -683,6 +690,82 @@ jobs:
         run: |
           rm -f SHA256SUMS-*-linux-musl
           sha256sum pathchord-* > SHA256SUMS
+
+      # Upload single files directly so downloaded bytes match SHA256SUMS.
+      - uses: actions/upload-artifact@v7
+        id: windows-x86_64
+        with:
+          path: dist/pathchord-${{ needs.source.outputs.version }}-windows-x86_64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        id: windows-aarch64
+        with:
+          path: dist/pathchord-${{ needs.source.outputs.version }}-windows-aarch64.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        id: linux-x86_64
+        with:
+          path: dist/pathchord-${{ needs.source.outputs.version }}-linux-x86_64.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        id: linux-aarch64
+        with:
+          path: dist/pathchord-${{ needs.source.outputs.version }}-linux-aarch64.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        id: linux-armv7
+        with:
+          path: dist/pathchord-${{ needs.source.outputs.version }}-linux-armv7.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        id: macos-x86_64
+        with:
+          path: dist/pathchord-${{ needs.source.outputs.version }}-macos-x86_64.tar.gz
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        id: macos-aarch64
+        with:
+          path: dist/pathchord-${{ needs.source.outputs.version }}-macos-aarch64.tar.gz
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        id: freebsd-x86_64
+        with:
+          path: dist/pathchord-${{ needs.source.outputs.version }}-freebsd-x86_64.tar.gz
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        id: SHA256SUMS
+        with:
+          path: dist/SHA256SUMS
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - name: Link individual downloads
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          {
+            echo "### Portable packages and checksums"
+            jq -r 'to_entries[] | select(.value.outputs["artifact-url"] != null) |
+              "- [\(.key)](\(.value.outputs["artifact-url"]))"' <<< "$STEPS"
+            echo
+            echo "For installers, select the matching pathchord-native artifact below."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Identify package set
         id: bundle

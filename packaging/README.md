@@ -116,9 +116,13 @@ or tag to test. For the current main branch, the equivalent command is
 push trigger. It runs the packaging and container checks with read-only
 repository permissions.
 
-Use the download link in the run summary or select `packages-<commit SHA>`
-under **Artifacts**. The ZIP contains installers, portable archives and
-`SHA256SUMS`. Artifacts are retained for 14 days. Package versions follow
+Use the run summary to download a portable archive for your platform and
+architecture, or download `SHA256SUMS` separately. Under **Artifacts**, choose
+a `pathchord-native-*` installer by package format and role. Debian and RPM
+packages have separate downloads.
+
+For all installers, portable archives and checksums in one ZIP, select
+`packages-<commit SHA>`. Artifacts are retained for 14 days. Package versions follow
 the selected source and repository version settings. Identify the tested
 build by its commit SHA.
 
