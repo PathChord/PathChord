@@ -2450,3 +2450,10 @@ control tests, desktop Tauri compilation with `RUSTC_WRAPPER=`, Web asset
 syntax checking, and strict OpenSpec validation. A QEMU run was not required
 because this change is confined to shared policy and management code and does
 not add platform-specific routing behavior.
+
+Connection observations now carry bounded route provenance when the listener
+assigns a connection ID before dialing. The management connection view exposes
+route kind, matched rule, selected node, selection reason and a bounded Path ID
+list. Direct, reject, ordinary Proxy and Egress decisions are represented
+without exposing targets or credentials. Path IDs remain empty when the
+connection has no directly attributable active Path.
