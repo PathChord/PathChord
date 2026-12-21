@@ -606,59 +606,99 @@ MCP 必须支持隔离的多次编辑草稿、完整配置图校验、脱敏影�
 - **THEN** 仅能改变已准入候选的顺序
 - **AND** Web Gateway 仍拒绝同一请求
 
-### Requirement: 普通 Proxy 规则运行时视图
+### Requirement: Runtime ordinary Proxy rule views
+
 控制平面 MUST 为不选择 Egress 的每条普通 Proxy 规则暴露稳定标识、名称、有序可用成员、当前自动选择、活动 pin、观测配置代际和脱敏可用性状态。
 
-#### Scenario: 查询规则运行时状态
+#### Scenario: Rule inventory
+
 - **WHEN** 获得授权的客户端请求普通 Proxy 规则运行时选择
 - **THEN** 响应包含规则状态和可用节点 ID，不包含凭据或私有订阅数据
 
-### Requirement: 固定和解除固定普通 Proxy 规则
+#### Scenario: Empty or unavailable rule
+
+- **WHEN** 规则没有可用候选节点，或已固定的节点变为不可用
+- **THEN** 规则报告类型化的不可用状态，新流不会使用失效的 pin
+
+### Requirement: Pin and unpin ordinary Proxy rules
+
 控制平面 MUST 提供带代际检查的操作，将普通 Proxy 规则固定到一个可用候选节点，或清除 pin 并恢复自动选择。
 
-#### Scenario: 固定可用节点
+#### Scenario: Pin an eligible member
+
 - **WHEN** 具有 `nodes:write` 的客户端提交规则 ID、可用节点 ID、观测代际和幂等键
 - **THEN** 服务原子记录 pin，使后续新流使用该节点，写入审计事件并返回新代际
 
-#### Scenario: 恢复自动选择
-- **WHEN** 客户端提交规则的 unpin 操作
+#### Scenario: Unpin a rule
+
+- **WHEN** 具有 `nodes:write` 权限的客户端按观测代际提交规则 ID，节点 ID 为 null
 - **THEN** 服务清除覆盖，后续新流恢复自动选择，既有 Session 和 Stream 不变
 
-#### Scenario: 过期或无效 pin
+#### Scenario: Stale or invalid pin
+
 - **WHEN** 代际过期、规则不存在或节点不是规则的可用候选
 - **THEN** 操作返回类型化冲突或资格错误，既有选择不变
 
-### Requirement: 规则覆盖生命周期
-Proxy 规则 pin MUST 只影响匹配该规则的新流，且在规则或节点移除、禁用或不再接纳时清除。服务重启 MUST 清除所有临时 pin。
+### Requirement: Runtime override lifetime
 
-#### Scenario: 已有流不迁移
+Proxy 规则 pin MUST 只影响匹配该规则的新流，优先于普通 Proxy 自动选择，且在规则或节点移除、禁用或不再接纳时清除。服务重启 MUST 清除所有临时 pin。
+
+#### Scenario: Existing flow during pin
+
 - **WHEN** 活动 Session 或 Stream 存在时 pin 规则
 - **THEN** 既有流保持原分配，只有后续流使用 pin
 
-#### Scenario: 服务重启
+#### Scenario: Service restart
+
 - **WHEN** 服务带有临时规则 pin 重启
 - **THEN** 新流接受前清除 pin，规则恢复自动选择，并向管理客户端提供清除原因
 
-### Requirement: 规则覆盖管理适配器
+#### Scenario: Runtime invalidation before restart
+
+- **WHEN** 服务运行期间已固定的节点被移除、被管理员禁用或不再被接纳
+- **THEN** 服务清除 pin，规则恢复自动选择，管理客户端可以查询清除原因
+
+### Requirement: Managed adapters and accountability
+
 本地控制、管理界面和经过认证的桌面 MCP MUST 使用相同的规则列表、pin 和 unpin 处理器，并执行权限、代际、幂等、脱敏和审计检查。
 
-#### Scenario: 只读检查
+#### Scenario: Read-only inspection
+
 - **WHEN** 客户端只有 `nodes:read`
 - **THEN** 可以查看候选节点和 pin，但 pin 或 unpin 在修改前被拒绝
 
-### Requirement: 已建立流的路径溯源
+#### Scenario: MCP write scope
+
+- **WHEN** 具有 `nodes:write` 权限且已认证的 MCP 客户端调用规则 pin 或 unpin 操作
+- **THEN** 服务记录发起调用的客户端，并执行与其他运行时写操作相同的审批和恢复策略
+
+### Requirement: Established-flow path provenance
+
 控制平面 MUST 为获授权的已建立连接和 Stream 暴露有界溯源，包括所属 Session、活动 Path ID、选中节点、命中的规则以及 Path 被接纳的规则和运行时原因。
 
-#### Scenario: 查看已建立流
-- **WHEN** 具有连接或路由读取权限的客户端请求活动流
-- **THEN** 响应包含 Session、Path、节点、规则和脱敏原因，不暴露目标或凭据
+#### Scenario: Inspect an established flow
 
-### Requirement: 规则覆盖操作契约
+- **WHEN** 具有 `connections:read` 或 `routing:read` 权限的客户端请求活动流
+- **THEN** 响应包含 Session、Path、节点、规则、选择模式和脱敏原因，不暴露目标或凭据
+
+#### Scenario: Path changes during a flow
+
+- **WHEN** 流仍处于活动状态时，Session 添加、移除或替换 Path
+- **THEN** 观测记录包含有界的当前 Path 集合和带时间戳的变更原因，并保留该流原有的路由分配语义
+
+### Requirement: Proxy-rule operation contract
+
 规则覆盖 API MUST 提供有界的列表、详情、pin 和 unpin 操作，执行代际检查、请求键幂等和脱敏审计。
 
-#### Scenario: 操作响应
-- **WHEN** 客户端调用 `proxy_rules.runtime_list`、`proxy_rules.runtime_get`、`proxy_rules.pin` 或 `proxy_rules.unpin`
-- **THEN** 请求和响应使用 `rule_id`、节点 ID、代际、选择模式和可选清除原因等类型化字段
+#### Scenario: Operation and response schema
+
+- **WHEN** 客户端通过本地控制、REST 或获授权的 MCP 调用 `proxy_rules.runtime_list`、`proxy_rules.runtime_get`、`proxy_rules.pin` 或 `proxy_rules.unpin`
+- **THEN** pin 请求包含 `rule_id`、`node_id`、`observed_generation` 和 `request_key`，unpin 请求省略节点或将其设为 null。响应包含 `rule_id`、`selected_node_id`（可为 null）、`selection_mode`（`automatic` 或 `pinned`）、`generation` 和可选的 `cleared_reason`
+
+#### Scenario: Rule membership and replay safety
+
+- **WHEN** 请求将规则固定到 Direct、Egress、Transit Proxy、已禁用的节点或编译后规则候选范围外的节点，或使用相同请求键提交不同载荷
+- **THEN** 服务返回类型化资格或冲突错误且不改变状态。以相同请求键重放相同载荷时，服务返回已记录的结果且不重复执行副作用
 
 ## Detailed contract
 
