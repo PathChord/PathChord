@@ -356,7 +356,7 @@ details > summary {
   padding: 8px 0;
 }
 
-.profile-editor small {
+.profile-editor small:not([hidden]) {
   display: block;
   color: var(--soft);
   margin: 12px 0 18px;
@@ -379,7 +379,9 @@ details > summary {
   overflow-wrap: anywhere;
 }
 .edit-list select {
-  margin: 14px 0 0;
+  margin: 0 0 8px;
+  min-width: 0;
+  width: 100%;
   max-width: 100%;
 }
 .edit-list [aria-pressed="true"] {
@@ -531,4 +533,111 @@ details > summary {
 }
 .edit-list [draggable="true"] {
   cursor: grab;
+}
+.edit-field:has(> .actions) {
+  grid-column: 1 / -1;
+}
+.edit-field .actions label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.edit-field .actions input[type="checkbox"] {
+  margin: 0;
+}
+.edit-field.condition {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  grid-column: 1 / -1;
+}
+.condition > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.condition textarea {
+  min-height: 38px;
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 8px;
+  font: inherit;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  resize: vertical;
+}
+.edit-fields > small {
+  grid-column: 1 / -1;
+}
+.edit-field .add-condition {
+  margin-bottom: 8px;
+}
+.geo-import {
+  display: grid;
+  gap: 10px;
+  margin-block: 16px;
+}
+.geo-import select,
+.geo-import textarea {
+  display: block;
+  margin: 4px 0 0;
+  width: 100%;
+  min-width: 0;
+}
+.geo-import select {
+  max-width: 100%;
+}
+.geo-import textarea {
+  min-height: 0;
+  font-family: inherit;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.geo-import textarea:read-only {
+  color: var(--soft);
+  font-size: 13px;
+}
+.geo-import button {
+  justify-self: start;
+}
+.editor-steps:not([hidden]) {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  background: var(--bg);
+  border-radius: 12px;
+}
+.editor-steps button {
+  background: transparent;
+  color: var(--soft);
+  border-color: transparent;
+}
+.editor-steps button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--on);
+  border-color: var(--accent);
+}
+.edit-content > p {
+  margin-block: 12px 20px;
+}
+.resource-summary {
+  display: block;
+  margin-top: 14px;
+  color: var(--accent);
+  font-size: 14px;
+}
+.profile-editor > .actions:first-of-type {
+  margin: 0 0 12px;
+  justify-content: flex-end;
+}
+.profile-editor > h2 {
+  float: left;
+  margin: 8px 12px 8px 0;
+}
+.editor-steps {
+  clear: both;
 }

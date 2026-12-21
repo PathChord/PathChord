@@ -588,8 +588,9 @@ test("profile forms and YAML share one draft and require reviewed save", async (
   await btn("Profiles").click();
   await btn("Edit profile").click();
   await page.getByLabel("bind", { exact: true }).fill("127.0.0.1:8877");
-  await page.getByLabel("Resource type").selectOption("Subscription");
-  await btn("Add resource").click();
+  await page.getByLabel("Executable path").check();
+  await page.getByLabel("Executable path").uncheck();
+  await btn("+ Add subscription").click();
   await page
     .getByLabel("url", { exact: true })
     .fill("https://provider.example/private");
@@ -597,6 +598,7 @@ test("profile forms and YAML share one draft and require reviewed save", async (
   const editor = page.getByLabel("Profile YAML");
   const draft = await editor.inputValue();
   assert.match(draft, /8877/);
+  assert.doesNotMatch(draft, /processMetadata/);
   await editor.fill("bad");
   await btn("Visual editor").click();
   await page.getByText(/YAML · 1:2/).waitFor();
@@ -697,16 +699,30 @@ test("Chinese profile editor supports routing conditions and highlights YAML", a
       path: process.env.EDITOR_SCREENSHOT,
       fullPage: true,
     });
-  await page.getByLabel("资源类型").selectOption("ProxyRule");
-  await btn("添加资源").click();
+  const executable = page.getByLabel("进程路径", { exact: true });
+  assert.equal(await executable.isChecked(), false);
+  await executable.check();
+  await page.getByLabel("用户组").check();
+  await executable.uncheck();
+  await btn("下一步 · 配置路由").click();
+  await page.getByLabel("规则类型").selectOption("ProxyRule");
   await page.getByLabel("匹配字段").selectOption("targetPorts");
-  await btn("添加条件").click();
+  assert.equal(await page.getByLabel("匹配全部").count(), 0);
+  await btn("移除条件 · 目标端口").click();
   assert.equal(await page.getByLabel("匹配全部").isChecked(), false);
+  await page.getByLabel("匹配字段").selectOption("targetPorts");
+  await page.getByLabel("目标端口", { exact: true }).fill("443, 8443");
+  await page.getByLabel("匹配字段").selectOption("protocols");
+  await page.getByLabel("UDP").check();
   await btn("高级 YAML").click();
   await page.locator(".yaml-input b").first().waitFor();
   assert.deepEqual(
     await page.evaluate(() => window.structuredDraft.at(-1).spec.match),
-    { targetPorts: [443] },
+    { targetPorts: [443, 8443], protocols: ["tcp", "udp"] },
+  );
+  assert.deepEqual(
+    await page.evaluate(() => window.structuredDraft[0].spec.processMetadata),
+    { group: true },
   );
   await page.setViewportSize({ width: 760, height: 660 });
   assert.equal(
@@ -875,16 +891,17 @@ test("visual routing maintains rule order, disabled copies and picked conditions
   await btn("Visual routing editor").click();
   await btn("Duplicate").click();
   await btn("Up").click();
-  await btn("Enable").click();
+  await page.getByLabel("Rule enabled").check();
   await page.getByLabel("Match field").selectOption("processExecutables");
-  await btn("Add condition").click();
   if (process.env.ROUTES_SCREENSHOT)
     await page.screenshot({
       path: process.env.ROUTES_SCREENSHOT,
       fullPage: true,
     });
-  await btn("Disable").click();
-  await btn("Import / update GeoIP").click();
+  await page.getByLabel("Rule enabled").uncheck();
+  await btn("1 · Resources").click();
+  await page.getByLabel("Resource type").selectOption("GeoIpDatabase");
+  await btn("Choose local file…").click();
   await btn("Full profile YAML").click();
   await page.getByLabel("Profile YAML").waitFor();
   const rows = await page.evaluate(() => window.edited);
@@ -938,4 +955,99 @@ test("TUN capture needs fresh session consent and a physical interface", async (
     interface: "Ethernet",
     revision: "original",
   });
+});
+
+test("geodata downloads offer V2Fly mirrors, retry and keep URLs out of drafts", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    window.fake.preferences.selected = "local";
+    window.downloads = [];
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "rules") return { yaml: "", revision: "r" };
+      if (a.type === "openProfile") return { revision: "r", rows: [] };
+      if (a.type === "downloadGeo") {
+        window.downloads.push(a);
+        if (window.downloads.length === 1) throw "geoDownload";
+        return a.site ? "../geo-site.dat" : "../geo-ip.dat";
+      }
+      if (a.type === "parseProfile") {
+        window.edited = a.draft;
+        return { rows: a.draft, yaml: "kind: GeoSiteDatabase" };
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Routes").click();
+  await btn("Visual routing editor").click();
+  await btn("1 · Resources").click();
+  const add = page.getByLabel("Resource type");
+  const source = page.getByLabel("Download source");
+  const url = page.getByLabel("Download URL");
+  await add.selectOption("GeoSiteDatabase");
+  assert.equal(await url.inputValue(), "https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat");
+  assert.equal(await source.locator("option").count(), 7);
+  await source.selectOption({ label: "jsDelivr · Fastly" });
+  await btn("Download").click();
+  await page.getByText(/Download failed/).waitFor();
+  await source.selectOption({ label: "jsDelivr · Gcore" });
+  await btn("Download").click();
+  await add.selectOption("GeoIpDatabase");
+  await source.selectOption({ label: "GitHub Raw" });
+  assert.equal(await url.inputValue(), "https://raw.githubusercontent.com/v2fly/geoip/release/geoip.dat");
+  await source.selectOption({ label: "Custom HTTPS URL" });
+  await url.fill("http://cdn.example.org/geoip.dat");
+  await btn("Download").click();
+  await page.getByText(/public HTTPS/).waitFor();
+  await url.fill("https://cdn.example.org/geoip.dat");
+  await btn("Download").click();
+  await btn("Full profile YAML").click();
+  await page.getByLabel("Profile YAML").waitFor();
+  const [requests, rows] = await page.evaluate(() => [window.downloads, window.edited]);
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].url, "https://fastly.jsdelivr.net/gh/v2fly/domain-list-community@release/dlc.dat");
+  assert.equal(requests[2].revision, "r");
+  assert.deepEqual(rows.map(r => r.spec), [{path:"../geo-site.dat"},{path:"../geo-ip.dat"}]);
+});
+
+test("prepare resources before choosing an Egress in the same routing draft", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    window.fake.profiles = [{ id: "local", name: "Local" }];
+    window.fake.preferences.selected = "local";
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile") return { revision: "v1", rows: [] };
+      if (a.type === "parseProfile") return { rows: a.draft, yaml: JSON.stringify(a.draft) };
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Profiles").click();
+  await btn("Edit profile").click();
+  const name = page.getByLabel("name", { exact: true });
+  const resource = page.getByLabel("Resource type");
+  assert.equal(await resource.locator('option[value="ProxyRule"]').count(), 0);
+  await btn("+ Add Egress").click();
+  await name.fill("east");
+  await btn("+ Add Egress").click();
+  await name.fill("west");
+  await btn("+ Add subscription").click();
+  await page.getByLabel("url", { exact: true }).fill("https://provider.example/nodes");
+  await btn("Next · Routing rules").click();
+  assert.equal(await resource.count(), 0);
+  await page.getByLabel("Rule type").selectOption("EgressRule");
+  const exit = page.getByLabel("egressRef");
+  assert.deepEqual(await exit.locator("option").allTextContents(), ["east", "west"]);
+  await exit.selectOption("west");
+  await btn("Previous · Resources").click();
+  assert.equal(await page.getByLabel("url", { exact: true }).inputValue(), "https://provider.example/nodes");
+  await btn("2 · Routing rules").click();
+  assert.equal(await exit.inputValue(), "west");
+  await btn("Advanced YAML").click();
+  const rows = JSON.parse(await page.getByLabel("Profile YAML").inputValue());
+  assert.equal(rows.filter(row => row.kind === "TrafficPolicy").length, 1);
+  assert.equal(rows.at(-1).spec.egressRef, "west");
+  assert.equal(rows.at(-2).kind, "Subscription");
 });

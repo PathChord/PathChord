@@ -1,6 +1,7 @@
 //! Private, single-source profiles with a redacted editor projection.
 mod editor;
 use crate::{Host, Result, service::sidecar};
+pub use editor::validate_geo;
 use pathchord_config::{MAX_CONFIGURATION_BYTES, ResourceChange, SourceTransaction};
 use pathchord_policy::{
     CompiledPolicy, Generation, KubeConfig, pairing::Document, resource_objects,

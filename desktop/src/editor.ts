@@ -8,6 +8,7 @@ import {
   t,
   run,
   review,
+  showDialog,
   errorText,
   type Preview,
 } from "./app.js";
@@ -132,11 +133,177 @@ function templates(): Record<string, [string, Fields]> {
     FallbackPolicy: [t("Fallback", "兜底策略"), { action: "reject" }],
   };
 }
+function geoImport(
+  site: boolean,
+  revision: string,
+  accept: (path: string) => void,
+) {
+  const repo = site ? "domain-list-community" : "geoip";
+  const file = site ? "dlc.dat" : "geoip.dat";
+  const source = node("select");
+  const label = node("label", t("Download source", "下载源"));
+  label.append(source);
+  source.add(
+    new Option(
+      "GitHub Releases",
+      `https://github.com/v2fly/${repo}/releases/latest/download/${file}`,
+    ),
+  );
+  source.add(
+    new Option(
+      "GitHub Raw",
+      `https://raw.githubusercontent.com/v2fly/${repo}/release/${file}`,
+    ),
+  );
+  for (const [host, name] of [
+    ["cdn", t("jsDelivr · Auto", "jsDelivr · 自动")],
+    ["fastly", "jsDelivr · Fastly"],
+    ["gcore", "jsDelivr · Gcore"],
+    [
+      "testingcf",
+      t("jsDelivr · Cloudflare (testing)", "jsDelivr · Cloudflare（测试）"),
+    ],
+  ]) {
+    source.add(
+      new Option(
+        name,
+        `https://${host}.jsdelivr.net/gh/v2fly/${repo}@release/${file}`,
+      ),
+    );
+  }
+  source.add(new Option(t("Custom HTTPS URL", "自定义 HTTPS 地址"), ""));
+  const address = node("textarea");
+  address.rows = 2;
+  address.autocomplete = "off";
+  address.spellcheck = false;
+  address.placeholder = "https://…/" + file;
+  address.setAttribute("aria-label", t("Download URL", "下载地址"));
+  const hint = node(
+    "small",
+    t(
+      "Use a trusted V2Fly database (.dat, up to 64 MiB). Only a local copy is used after review and save.",
+      "请选择可信的 V2Fly 数据库（.dat，最大 64 MiB）。核对并保存后，分流只读取本地副本。",
+    ),
+  );
+  const feedback = node("p");
+  feedback.setAttribute("role", "alert");
+  const local = button(t("Choose local file…", "选择本地文件…"), () =>
+    submit(true),
+  );
+  const body = group("geo-import", label, address, hint, feedback, local);
+  const download = t("Download", "下载");
+  const ok = showDialog(site ? "GeoSite" : "GeoIP", body, download);
+  const dialog = ok.closest("dialog")!;
+  let custom = "";
+  function showSource() {
+    address.readOnly = !!source.value;
+    address.value = source.value || custom;
+    if (!source.value) address.focus();
+    feedback.textContent = "";
+  }
+  source.onchange = showSource;
+  address.oninput = () => {
+    custom = address.value;
+  };
+  showSource();
+  async function submit(fromFile: boolean) {
+    if (ok.disabled || !dialog.open) return;
+    const url = address.value.trim();
+    if (!fromFile && (/\s/.test(url) || !/^https:\/\//i.test(url))) {
+      feedback.textContent = errorText("geoUrl");
+      address.focus();
+      return;
+    }
+    source.disabled = address.disabled = local.disabled = ok.disabled = true;
+    feedback.textContent = "";
+    if (!fromFile) ok.textContent = t("Downloading…", "正在下载…");
+    try {
+      const path = fromFile
+        ? await run<string>("pickGeo", { site, revision })
+        : await run<string>("downloadGeo", { site, revision, url });
+      if (!dialog.open || !body.isConnected) return;
+      dialog.close();
+      accept(path);
+    } catch (reason) {
+      if (reason !== "cancel") feedback.textContent = errorText(reason);
+    } finally {
+      if (body.isConnected) {
+        source.disabled =
+          address.disabled =
+          local.disabled =
+          ok.disabled =
+            false;
+        ok.textContent = download;
+      }
+    }
+  }
+  ok.onclick = () => submit(false);
+  address.onkeydown = (event) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      void submit(false);
+    }
+  };
+  function cleanup() {
+    // A previous dialog can dispatch its queued close event after this one opens.
+    if (dialog.open && body.isConnected) return;
+    dialog.removeEventListener("close", cleanup);
+    address.value = custom = "";
+    if (body.isConnected) {
+      ok.onclick = null;
+      body.remove();
+    }
+  }
+  dialog.addEventListener("close", cleanup);
+}
+
+function processOptions(spec: Fields) {
+  const options = actions(
+    node("strong", t("Process data for routing", "分流采集")),
+  );
+  for (const [key, title] of [
+    ["executable", t("Executable path", "进程路径")],
+    ["user", t("User", "用户")],
+    ["group", t("Group", "用户组")],
+  ]) {
+    const label = node("label", title);
+    const check = node("input");
+    check.type = "checkbox";
+    check.checked =
+      (spec.processMetadata as Fields | undefined)?.[key] === true;
+    check.onchange = () => {
+      const next = { ...(spec.processMetadata as Fields) };
+      if (check.checked) next[key] = true;
+      else delete next[key];
+      if (Object.values(next).some(Boolean)) spec.processMetadata = next;
+      else delete spec.processMetadata;
+    };
+    label.prepend(check);
+    options.append(label);
+  }
+  return group("edit-field", options);
+}
+
+const matchKeys = [
+  "targetHosts",
+  "targetGeoSites",
+  "targetGeoIps",
+  "targetPorts",
+  "protocols",
+  "targetNetworks",
+  "sourceNetworks",
+  "listenerRefs",
+  "flowTags",
+  "processExecutables",
+  "authenticationIdentities",
+];
+
 function fields(
   data: Fields | Field[],
   kind: string,
   redraw: () => void,
   path = "",
+  references: Record<string, string[]> = {},
 ): HTMLElement {
   const box = group("edit-fields");
   const labels: Record<string, string> = {
@@ -196,22 +363,39 @@ function fields(
     select: "选择方式",
   };
   const entries = data as Fields;
+  const ruleSpec = !path && (kind === "EgressRule" || kind === "ProxyRule");
+  let conditions: HTMLElement | undefined;
   const order = ["type", "bind", "platform", "authentication"];
   const items = Object.entries(entries);
+  if (
+    ruleSpec &&
+    !("catchAll" in entries) &&
+    entries.match &&
+    !Object.keys(entries.match).length
+  )
+    items.push(["catchAll", false]);
   if (!path && kind === "Listener") {
     const rank = (key: string) =>
       order.includes(key) ? order.indexOf(key) : order.length;
     items.sort(([a], [b]) => rank(a) - rank(b));
   }
   for (const [key, value] of items) {
+    if (!path && kind === "Listener" && key === "processMetadata") continue;
+    if (
+      ruleSpec &&
+      key === "catchAll" &&
+      entries.match &&
+      Object.keys(entries.match).length
+    )
+      continue;
     const label = Array.isArray(data)
       ? `#${Number(key) + 1}`
       : t(key, Object.hasOwn(labels, key) ? labels[key] : key);
     const full = path ? path + "." + key : key;
     const wrap = group("edit-field");
     if (
-      kind === "Listener" &&
-      full === "protocols" &&
+      ((kind === "Listener" && full === "protocols") ||
+        full === "match.protocols") &&
       Array.isArray(value) &&
       value.every((p) => p === "tcp" || p === "udp")
     ) {
@@ -233,12 +417,78 @@ function fields(
         protocols.append(option);
       }
       wrap.append(protocols);
+    } else if (
+      path === "match" &&
+      matchKeys.includes(key) &&
+      Array.isArray(value) &&
+      value.every(
+        (v) =>
+          (typeof v === "string" &&
+            !/[\r\n]/.test(v) &&
+            v !== "<keep-private>") ||
+          typeof v === "number",
+      )
+    ) {
+      const caption = node("label", label);
+      const input = node("textarea");
+      input.dataset.match = key;
+      input.rows = Math.min(5, Math.max(1, value.length));
+      input.spellcheck = false;
+      input.value = value.join("\n");
+      input.placeholder =
+        key === "targetPorts"
+          ? "80, 443"
+          : t("One value per line", "每行一个值");
+      input.oninput = () => {
+        const parts = input.value
+          .split(key === "targetPorts" ? /[,，\n]/ : "\n")
+          .map((v) => v.trim())
+          .filter(Boolean);
+        entries[key] =
+          key === "targetPorts"
+            ? parts.map((v) => (/^\d+$/.test(v) ? Number(v) : v))
+            : parts;
+        input.rows = Math.min(5, Math.max(1, input.value.split("\n").length));
+      };
+      caption.append(input);
+      wrap.append(caption);
     } else if (value !== null && typeof value === "object") {
       wrap.classList.add("wide");
-      wrap.append(node("strong", label), fields(value, kind, redraw, full));
+      const nested = fields(value, kind, redraw, full);
+      if (ruleSpec && full === "match") {
+        conditions = nested;
+        nested.prepend(
+          node(
+            "small",
+            t(
+              "Match all conditions. Enter alternatives on separate lines.",
+              "同时满足所有条件。同一条件下每行一个备选值。",
+            ),
+          ),
+        );
+      }
+      wrap.append(node("strong", label), nested);
     } else {
+      const targets = Object.hasOwn(references, full)
+        ? references[full]
+        : undefined;
+      const sourceTypes =
+        kind === "Subscription" && full === "source.type"
+          ? [
+              "auto",
+              "clash",
+              "sip008",
+              "uri",
+              "sing_box",
+              "surge",
+              "quantumult",
+              "loon",
+            ]
+          : undefined;
       const choices =
-        full === "type" &&
+        targets ??
+        sourceTypes ??
+        (full === "type" &&
         kind === "Listener" &&
         !["tun", "tproxy", "redirect"].includes(String(value))
           ? ["mixed", "socks5", "http"]
@@ -246,11 +496,25 @@ function fields(
             ? ["any", "linux", "windows", "freebsd"]
             : full === "action" && kind === "FallbackPolicy"
               ? ["direct", "reject"]
-              : [];
-      const control = choices.length ? node("select") : node("input");
+              : []);
+      const control =
+        targets || choices.length ? node("select") : node("input");
       if (control instanceof HTMLSelectElement) {
-        for (const item of new Set([...choices, String(value)]))
-          control.add(new Option(item, item));
+        for (const item of new Set([...choices, String(value)])) {
+          const missing = targets && !targets.includes(item);
+          const title = missing
+            ? (item || t("Select a resource", "请选择资源")) +
+              t(" (missing)", "（未配置）")
+            : item;
+          control.add(
+            new Option(
+              sourceTypes && item === "auto"
+                ? t("Auto-detect", "自动识别")
+                : title,
+              item,
+            ),
+          );
+        }
       } else {
         control.autocomplete = "off";
         control.spellcheck = false;
@@ -262,7 +526,10 @@ function fields(
           control.step = "any";
         } else if (key === "url") {
           control.type = "password";
-          control.placeholder = t("Keep stored URL", "保留已有地址");
+          control.placeholder =
+            value === "<keep-private>"
+              ? t("Keep stored URL", "保留已有地址")
+              : "https://…";
         } else if (
           value === null ||
           value === "<keep-private>" ||
@@ -277,9 +544,16 @@ function fields(
             ? ""
             : String(value);
       control.oninput = () => {
-        if (control instanceof HTMLInputElement && control.type === "checkbox")
+        if (
+          control instanceof HTMLInputElement &&
+          control.type === "checkbox"
+        ) {
           entries[key] = control.checked;
-        else if (typeof value === "number")
+          if (ruleSpec && full === "catchAll" && control.checked) {
+            delete entries.match;
+            redraw();
+          }
+        } else if (typeof value === "number")
           entries[key] = control.value === "" ? "" : Number(control.value);
         else
           entries[key] =
@@ -287,9 +561,20 @@ function fields(
               ? value
               : control.value;
       };
+      if (full === "metadata.namespace") control.onchange = redraw;
       const caption = node("label", label);
       caption.append(control);
       wrap.append(caption);
+    }
+    if (path === "match" && matchKeys.includes(key)) {
+      wrap.classList.add("condition");
+      const remove = button("×", () => {
+        delete entries[key];
+        redraw();
+      });
+      remove.title = t("Remove condition", "移除条件") + " · " + label;
+      remove.setAttribute("aria-label", remove.title);
+      wrap.append(remove);
     }
     if (Array.isArray(data))
       wrap.append(
@@ -300,50 +585,53 @@ function fields(
       );
     box.append(wrap);
   }
-  if (!path && (kind === "EgressRule" || kind === "ProxyRule")) {
+  if (ruleSpec) {
     const match = node("select");
     match.setAttribute("aria-label", t("Match field", "匹配字段"));
-    for (const key of [
-      "targetHosts",
-      "targetGeoSites",
-      "targetGeoIps",
-      "targetPorts",
-      "protocols",
-      "targetNetworks",
-      "sourceNetworks",
-      "listenerRefs",
-      "flowTags",
-      "processExecutables",
-      "authenticationIdentities",
-    ]) {
+    const existing = entries.match as Fields | undefined;
+    match.add(new Option(t("+ Add condition", "＋ 添加条件"), ""));
+    for (const key of matchKeys) {
+      if (key !== "processExecutables" && existing?.[key] !== undefined)
+        continue;
       match.add(new Option(t(key, labels[key]), key));
     }
-    box.append(
-      actions(
-        match,
-        button(t("Add condition", "添加条件"), async () => {
-          const executable =
-            match.value === "processExecutables"
-              ? await run<string>("pickProcess")
-              : undefined;
-          const spec = (entries.match ??= {});
-          if (typeof spec !== "object" || Array.isArray(spec)) throw "invalid";
-          const values = (spec[match.value] ??= []);
-          if (!Array.isArray(values)) throw "invalid";
-          values.push(
-            executable ??
-              (match.value === "targetPorts"
-                ? 443
-                : match.value === "protocols"
-                  ? "tcp"
-                  : ""),
-          );
-          entries.catchAll = false;
-          redraw();
-        }),
-      ),
-    );
+    match.onchange = async () => {
+      const key = match.value;
+      match.value = "";
+      if (!key) return;
+      try {
+        const executable =
+          key === "processExecutables"
+            ? await run<string>("pickProcess")
+            : undefined;
+        if (!match.isConnected) return;
+        const spec = (entries.match ??= {});
+        if (typeof spec !== "object" || Array.isArray(spec)) throw "invalid";
+        const values = (spec[key] ??= []);
+        if (!Array.isArray(values)) throw "invalid";
+        values.push(
+          executable ??
+            (key === "targetPorts" ? 443 : key === "protocols" ? "tcp" : ""),
+        );
+        entries.catchAll = false;
+        redraw();
+        const field = document.querySelector<HTMLTextAreaElement>(
+          `.edit-detail textarea[data-match="${key}"]`,
+        );
+        field?.focus({ preventScroll: true });
+        field?.scrollIntoView({ block: "center" });
+        if (key !== "processExecutables") field?.select();
+      } catch (reason) {
+        if (reason !== "cancel") match.setCustomValidity(errorText(reason));
+        match.reportValidity();
+        match.setCustomValidity("");
+      }
+    };
+    if (conditions) conditions.before(match);
+    else box.append(match);
+    match.className = "add-condition";
   }
+  if (!path && kind === "Listener") box.append(processOptions(entries));
   if (Array.isArray(data))
     box.append(
       button(t("Add item", "添加项"), () => {
@@ -431,7 +719,7 @@ export async function editProfile(
   running: boolean,
   close: () => void,
   saved: () => Promise<void>,
-  routesOnly = false,
+  startOnRoutes = false,
 ) {
   const original = await run<View>("openProfile");
   const revision = original.revision;
@@ -445,15 +733,42 @@ export async function editProfile(
   let rows = structuredClone(original.rows),
     advanced = false,
     index = 0;
-  const isRoute = (r: Resource) =>
-    [
-      "EgressRule",
-      "ProxyRule",
-      "FallbackPolicy",
-      "GeoSiteDatabase",
-      "GeoIpDatabase",
-    ].includes(r.kind);
-  if (routesOnly) index = rows.findIndex(isRoute);
+  const routeKinds = new Set(["EgressRule", "ProxyRule", "FallbackPolicy"]);
+  let routing = startOnRoutes;
+  const selected = new Map<boolean, Resource>();
+  function goToStep(next: boolean) {
+    if (rows[index] && routeKinds.has(rows[index].kind) === routing)
+      selected.set(routing, rows[index]);
+    routing = next;
+    index = rows.findIndex((row) => row === selected.get(next));
+    draw();
+    panel.scrollIntoView({ block: "start" });
+  }
+  const resources = button(t("1 · Resources", "1 · 准备资源"), () =>
+    goToStep(false),
+  );
+  const routes = button(t("2 · Routing rules", "2 · 配置路由"), () =>
+    goToStep(true),
+  );
+  const steps = group("editor-steps", resources, routes);
+  const next = button(
+    t("Next · Routing rules", "下一步 · 配置路由"),
+    () => goToStep(true),
+    true,
+  );
+  const previous = button(t("Previous · Resources", "上一步 · 准备资源"), () =>
+    goToStep(false),
+  );
+  function names(kind: string, namespace: Field = "default") {
+    return rows
+      .filter(
+        (row) =>
+          row.kind === kind &&
+          (row.metadata.namespace || "default") === namespace,
+      )
+      .map((row) => String(row.metadata.name))
+      .filter(Boolean);
+  }
   const input = node("textarea"),
     content = group("edit-content"),
     notice = node("p");
@@ -467,45 +782,84 @@ export async function editProfile(
   const yaml = button(t("Advanced YAML", "高级 YAML"), () => convert("yaml"));
   const format = button(t("Format", "格式化"), () => convert("format"));
   const check = button(t("Validate", "校验"), () => convert("check"));
+  const privateHint = node(
+    "small",
+    t(
+      "Private fields use <keep-private>. Saving normalizes YAML and removes comments.",
+      "受保护字段以 <keep-private> 代替。保存会规范化 YAML 并移除注释。",
+    ),
+  );
   const panel = section(
     name,
     actions(form, yaml, format),
-    node(
-      "small",
-      t(
-        "Private fields use <keep-private>. Saving normalizes YAML and removes comments.",
-        "受保护字段以 <keep-private> 代替。保存会规范化 YAML 并移除注释。",
-      ),
-    ),
+    privateHint,
+    steps,
     content,
     notice,
-    actions(button(t("Back", "返回"), close), check, save),
+    actions(
+      button(t("Exit editor", "退出编辑"), close),
+      previous,
+      check,
+      save,
+      next,
+    ),
   );
-  if (routesOnly) yaml.textContent = t("Full profile YAML", "完整配置 YAML");
+  if (startOnRoutes) yaml.textContent = t("Full profile YAML", "完整配置 YAML");
   panel.className = "profile-editor";
   panel.oninput = () => (notice.textContent = "");
   function draw() {
     notice.textContent = "";
     form.setAttribute("aria-pressed", String(!advanced));
     yaml.setAttribute("aria-pressed", String(advanced));
-    form.disabled = !advanced;
-    yaml.disabled = advanced;
+    form.hidden = !advanced;
+    yaml.hidden = advanced;
+    privateHint.hidden = !advanced;
     format.hidden = !advanced;
+    steps.hidden = advanced;
+    next.hidden = advanced || routing;
+    previous.hidden = advanced || !routing;
+    save.classList.toggle("primary", routing || advanced);
+    resources.setAttribute("aria-pressed", String(!routing));
+    routes.setAttribute("aria-pressed", String(routing));
     if (advanced) {
       content.replaceChildren(yamlInput(input));
       return;
     }
     const kinds = templates();
-    if (routesOnly)
-      for (const k of Object.keys(kinds))
-        if (!["EgressRule", "ProxyRule", "FallbackPolicy"].includes(k))
-          delete kinds[k];
     const list = group("edit-list");
     const add = node("select");
-    add.setAttribute("aria-label", t("Resource type", "资源类型"));
-    for (const [kind, [label]] of Object.entries(kinds))
+    add.setAttribute(
+      "aria-label",
+      routing ? t("Rule type", "规则类型") : t("Resource type", "资源类型"),
+    );
+    add.add(
+      new Option(
+        routing
+          ? t("+ Add rule", "＋ 添加规则")
+          : t("+ Other resources", "＋ 其他资源"),
+        "",
+      ),
+    );
+    if (!routing) {
+      list.append(
+        button(t("+ Add Egress", "＋ 添加 Egress"), () => create("Egress")),
+        button(t("+ Add subscription", "＋ 添加订阅"), () =>
+          create("Subscription"),
+        ),
+      );
+    }
+    for (const [kind, [label]] of Object.entries(kinds)) {
+      if (
+        routeKinds.has(kind) !== routing ||
+        ["Subscription", "Egress"].includes(kind)
+      )
+        continue;
+      if (kind === "FallbackPolicy" && names(kind).length) continue;
       add.add(new Option(label, kind));
-    index = Math.max(0, Math.min(rows.length - 1, index));
+    }
+    list.append(add);
+    const visible = (r: Resource) => routeKinds.has(r.kind) === routing;
+    if (!rows[index] || !visible(rows[index])) index = rows.findIndex(visible);
     const rule = (r: Resource) => ["EgressRule", "ProxyRule"].includes(r.kind);
     function move(i: number, j: number) {
       const from = rows[i],
@@ -515,18 +869,17 @@ export async function editProfile(
       const ordered = rows
         .filter((r) => r.kind === from.kind)
         .sort((a, b) => Number(a.spec.order) - Number(b.spec.order));
+      const orders = ordered.map((r) => r.spec.order);
       const dest = ordered.indexOf(to);
       ordered.splice(ordered.indexOf(from), 1);
       ordered.splice(dest, 0, from);
-      ordered.forEach((r, k) => (r.spec.order = (k + 1) * 10));
+      ordered.forEach((r, k) => (r.spec.order = orders[k]));
       rows = rows.map((r) => (r.kind === from.kind ? ordered.shift()! : r));
       index = rows.indexOf(from);
       draw();
     }
-    if (routesOnly && (!rows[index] || !isRoute(rows[index])))
-      index = rows.findIndex(isRoute);
     rows.forEach((row, i) => {
-      if (routesOnly && !isRoute(row)) return;
+      if (!visible(row)) return;
       const b = button(
         (Object.hasOwn(kinds, row.kind) ? kinds[row.kind][0] : row.kind) +
           " · " +
@@ -555,63 +908,107 @@ export async function editProfile(
       }
       list.append(b);
     });
-    list.append(
-      add,
-      button(t("Add resource", "添加资源"), () => {
-        const kind = add.value;
-        let n = 1;
-        let id = kind === "TrafficPolicy" ? "default" : kind.toLowerCase();
-        while (rows.some((r) => r.metadata.name === id))
-          id = kind.toLowerCase() + "-" + n++;
-        const spec = structuredClone(kinds[kind][1]);
-        if (kind === "EgressRule")
-          spec.egressRef =
-            rows.find((r) => r.kind === "Egress")?.metadata.name ?? "";
-        if (kind === "Egress")
-          spec.trafficPolicyRef =
-            rows.find((r) => r.kind === "TrafficPolicy")?.metadata.name ??
-            "default";
-        if (kind.endsWith("Rule"))
-          while (rows.some((r) => r.spec.order === spec.order))
-            spec.order = Number(spec.order) + 10;
-        index =
-          rows.push({
-            kind: ["Tun", "Tproxy", "Redirect"].includes(kind)
-              ? "Listener"
-              : kind,
-            apiVersion: "pathchord.io/v1",
-            metadata: { name: id },
-            spec,
-          }) - 1;
-        draw();
-      }),
-    );
-    for (const site of [true, false]) {
-      const kind = site ? "GeoSiteDatabase" : "GeoIpDatabase";
-      list.append(
-        button(
-          t("Import / update ", "导入或更新 ") + (site ? "GeoSite" : "GeoIP"),
-          async () => {
-            const path = await run<string>("pickGeo", { site, revision });
-            index = rows.findIndex((r) => r.kind === kind);
-            if (index < 0)
-              index =
-                rows.push({
-                  kind,
-                  apiVersion: "pathchord.io/v1",
-                  metadata: { name: site ? "sites" : "addresses" },
-                  spec: { path },
-                }) - 1;
-            else rows[index].spec.path = path;
-            draw();
-          },
-        ),
+    if (!routing)
+      for (const [kind, label] of [
+        ["GeoSiteDatabase", "GeoSite"],
+        ["GeoIpDatabase", "GeoIP"],
+      ]) {
+        add.add(new Option(t("Import / update ", "导入或更新 ") + label, kind));
+      }
+    add.onchange = () => {
+      const kind = add.value;
+      add.value = "";
+      if (kind === "GeoSiteDatabase" || kind === "GeoIpDatabase") {
+        const site = kind === "GeoSiteDatabase";
+        geoImport(site, revision, (path) => {
+          if (!add.isConnected) return;
+          index = rows.findIndex((r) => r.kind === kind);
+          if (index < 0)
+            index =
+              rows.push({
+                kind,
+                apiVersion: "pathchord.io/v1",
+                metadata: { name: site ? "sites" : "addresses" },
+                spec: { path },
+              }) - 1;
+          else rows[index].spec.path = path;
+          draw();
+        });
+        return;
+      }
+      if (kind) create(kind);
+    };
+    function create(kind: string) {
+      const firstExit = rows.find(
+        (r) => r.kind === "Egress" && r.metadata.name,
       );
+      const namespace =
+        kind === "EgressRule" && !names("Egress").length
+          ? firstExit?.metadata.namespace
+          : undefined;
+      if (kind === "EgressRule" && !firstExit) {
+        notice.textContent = t(
+          "Add a named Egress in Resources first.",
+          "请先在“准备资源”中添加并命名 Egress。",
+        );
+        return;
+      }
+      let n = 1;
+      let id = kind === "TrafficPolicy" ? "default" : kind.toLowerCase();
+      while (rows.some((r) => r.metadata.name === id))
+        id = kind.toLowerCase() + "-" + n++;
+      const spec = structuredClone(kinds[kind][1]);
+      if (kind === "EgressRule") spec.egressRef = names("Egress", namespace)[0];
+      if (kind === "Egress") {
+        if (!names("TrafficPolicy").length) {
+          rows.push({
+            kind: "TrafficPolicy",
+            apiVersion: "pathchord.io/v1",
+            metadata: { name: "default" },
+            spec: structuredClone(kinds.TrafficPolicy[1]),
+          });
+        }
+        spec.trafficPolicyRef = names("TrafficPolicy")[0];
+      }
+      if (kind.endsWith("Rule"))
+        spec.order =
+          Math.max(0, ...rows.filter(rule).map((r) => Number(r.spec.order))) +
+          10;
+      index =
+        rows.push({
+          kind: ["Tun", "Tproxy", "Redirect"].includes(kind)
+            ? "Listener"
+            : kind,
+          apiVersion: "pathchord.io/v1",
+          metadata: namespace ? { name: id, namespace } : { name: id },
+          spec,
+        }) - 1;
+      draw();
     }
     const row = rows[index];
     const detail = group("edit-detail");
-    if (row) {
-      detail.append(node("h3", row.kind));
+    if (!row) {
+      detail.append(
+        node(
+          "p",
+          routing
+            ? t(
+                "Add a rule to choose where traffic goes, or configure the fallback.",
+                "添加规则来选择流量去向，或设置兜底策略。",
+              )
+            : t(
+                "Start with an Egress or a subscription. Add listeners and other resources as needed.",
+                "先添加 Egress 或订阅，再按需配置监听器等资源。",
+              ),
+        ),
+      );
+    } else {
+      detail.append(
+        node(
+          "h3",
+          Object.hasOwn(kinds, row.kind) ? kinds[row.kind][0] : row.kind,
+        ),
+      );
       if (rule(row)) {
         const ordered = rows
           .filter((r) => r.kind === row.kind)
@@ -632,26 +1029,23 @@ export async function editProfile(
             clone.metadata.name = "copy-" + n++;
           } while (rows.some((r) => r.metadata.name === clone.metadata.name));
           clone.spec.order =
-            Math.max(...ordered.map((r) => Number(r.spec.order))) + 10;
+            Math.max(...rows.filter(rule).map((r) => Number(r.spec.order))) +
+            10;
           clone.desktopDisabled = true;
           index = rows.push(clone) - 1;
           draw();
         });
-        detail.append(
-          actions(
-            up,
-            down,
-            copy,
-            button(
-              row.desktopDisabled ? t("Enable", "启用") : t("Disable", "停用"),
-              () => {
-                if (row.desktopDisabled) delete row.desktopDisabled;
-                else row.desktopDisabled = true;
-                draw();
-              },
-            ),
-          ),
-        );
+        const enabled = node("input");
+        enabled.type = "checkbox";
+        enabled.checked = !row.desktopDisabled;
+        enabled.onchange = () => {
+          if (enabled.checked) delete row.desktopDisabled;
+          else row.desktopDisabled = true;
+          draw();
+        };
+        const status = node("label", t("Rule enabled", "启用规则"));
+        status.prepend(enabled);
+        detail.append(group("edit-field", actions(status, up, down, copy)));
         if (hits) {
           const ns = String(row.metadata.namespace ?? "default");
           const key =
@@ -696,31 +1090,74 @@ export async function editProfile(
             ),
           ),
         );
-      if (row.kind === "Listener")
-        detail.append(
-          button(
-            t("Collect executable for routing", "为分流采集进程路径"),
-            () => {
-              row.spec.processMetadata = {
-                ...(row.spec.processMetadata as Fields),
-                executable: true,
-              };
-              draw();
-            },
-          ),
-        );
       detail.append(
         fields(row.metadata, row.kind, draw, "metadata"),
-        fields(row.spec, row.kind, draw),
-        button(t("Remove resource", "删除资源"), () => {
-          if (confirm(t("Remove from draft?", "从草稿中删除？"))) {
-            rows.splice(index, 1);
-            draw();
-          }
-        }),
+        fields(
+          row.spec,
+          row.kind,
+          draw,
+          "",
+          row.kind === "EgressRule"
+            ? { egressRef: names("Egress", row.metadata.namespace) }
+            : row.kind === "Egress"
+              ? {
+                  trafficPolicyRef: names(
+                    "TrafficPolicy",
+                    row.metadata.namespace,
+                  ),
+                }
+              : {},
+        ),
+        button(
+          routing
+            ? t("Remove rule", "删除规则")
+            : t("Remove resource", "删除资源"),
+          () => {
+            if (confirm(t("Remove from draft?", "从草稿中删除？"))) {
+              rows.splice(index, 1);
+              draw();
+            }
+          },
+        ),
       );
     }
-    content.replaceChildren(group("edit-layout", list, detail));
+    if (row?.kind === "Egress") {
+      detail
+        .querySelector("h3")
+        ?.after(
+          node(
+            "p",
+            t(
+              "Verify the endpoint and public key independently. The first Egress uses a default scheduling policy if none exists.",
+              "请独立核验端点与公钥指纹。首次添加 Egress 时，若没有路径调度策略，会一并创建默认策略。",
+            ),
+          ),
+        );
+    }
+    const hint = routing
+      ? t(
+          "Egress rules run first, then proxy rules, then the fallback. Subscriptions supply proxy nodes.",
+          "依次匹配 Egress 路由、代理路由和兜底策略。订阅提供代理节点。",
+        )
+      : t(
+          "Add an Egress for a named exit or a subscription for proxy nodes. You can return here without losing changes.",
+          "按需添加 Egress 或订阅。两步共用一份草稿，可随时返回修改。",
+        );
+    const summary = routing
+      ? ["Egress", "Subscription", "TransitProxy"]
+          .map(
+            (kind) =>
+              kinds[kind][0] +
+              " " +
+              rows.filter((row) => row.kind === kind).length,
+          )
+          .join("   ·   ")
+      : "";
+    content.replaceChildren(
+      ...(summary ? [node("strong", summary, "resource-summary")] : []),
+      node("p", hint),
+      group("edit-layout", list, detail),
+    );
   }
   async function convert(
     mode: "form" | "yaml" | "format" | "review" | "check",

@@ -217,8 +217,12 @@ after addressing the cause to query current status.
   margin. Decoding runs locally. Only **Scan with camera** requires
   WebView camera support. No camera is required for file or paste input.
 - Under **Profiles**, select a local profile and choose **Edit profile**. Use
-  **Visual editor** for listeners, DNS, Egress endpoints and Path pools, Transit
-  Proxies, subscriptions and routing. Use **Add condition** to narrow a rule.
+  **Resources** to add an Egress or a subscription. Adding an Egress creates a
+  default scheduling policy if the default namespace has none. Use **Other resources**
+  for listeners, DNS, Transit Proxies and geodata. Choose **Next · Routing rules**
+  to select an Egress by name or route through eligible proxies, including
+  subscription nodes. Use **Add condition** to narrow a rule. Both steps share a
+  draft, so you can return to **Resources** without saving.
   **Advanced YAML** edits the same draft. Formatting and saving remove comments.
   Leave `<keep-private>` intact to keep stored provider URLs, annotations or
   protected transit options. Reenter protected fields as prompted when renaming
@@ -238,11 +242,16 @@ after addressing the cause to query current status.
   a trusted target, save and choose **Probe nodes**.
 - In **Routes → Visual routing editor**, drag rules of the same kind or move
   them up and down. Copies start disabled. Disabled rules use reserved comments
-  in the managed file and can be lost through external reformatting. Import
-  or replace GeoIP and GeoSite files and select the sets in match conditions.
-  For process routing, enable **Collect executable for routing** on the listener
+  in the managed file and can be lost through external reformatting.
+  For process routing, enable **Executable path** on the listener
   before choosing an executable. Matching uses the Windows image filename or
   Linux absolute path. Unknown owners do not match.
+- In **Resources → Other resources**, choose **Import / update GeoSite** or **Import / update GeoIP**.
+  Select a V2Fly mirror on GitHub or jsDelivr, or enter a trusted public HTTPS
+  link to an uncompressed .dat file. Choose **Download**. If direct access fails,
+  switch mirrors or use **Choose local file**. Downloads bypass system proxies.
+  Select sets in rule conditions, review and save. Routing uses the local copy.
+  Repeat the import to update it.
 - Stop the local service before choosing primary and secondary interfaces under
   **Settings → Egress network selection**. Cold standby switches on loss of the
   primary address, hot standby maintains a reserve Path and aggregation requires

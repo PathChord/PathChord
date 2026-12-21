@@ -96,6 +96,17 @@ establish a performance ranking for KVM, PVE or a deployed LAN.
 
 ## Cross-platform client experience
 
+The desktop editor separates resource preparation and routing in one draft.
+A browser fixture creates two Egress resources and a subscription, selects an
+Egress by name and checks the draft across both steps and the YAML view.
+
+Desktop profile and routing editors support manual GeoSite and GeoIP downloads.
+A local native test fetched and decoded both V2Fly GitHub release assets.
+Separate HTTP checks found identical SHA-256 digests per database across
+GitHub Releases, GitHub Raw and four jsDelivr endpoints (default, Fastly,
+Gcore and Cloudflare testing). Browser fixtures cover source changes, retry
+and local draft paths. These checks do not establish future mirror availability.
+
 Native Windows and Linux release jobs now include the desktop client in
 Ingress. Portable assembly combines both daemons and a single CLI per OS
 and architecture. Synthetic release inputs covered eight target layouts

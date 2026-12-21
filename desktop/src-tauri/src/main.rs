@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod geo_download;
 mod invitation;
 mod profiles;
 mod qr;
@@ -114,6 +115,7 @@ impl Host {
 }
 
 struct Desktop {
+    geo_download: tokio::sync::Mutex<()>,
     host: tokio::sync::Mutex<Host>,
     tray: AtomicBool,
     exiting: AtomicBool,
@@ -163,6 +165,11 @@ enum Action {
     Prefer {
         generation: u64,
         id: String,
+    },
+    DownloadGeo {
+        site: bool,
+        revision: String,
+        url: String,
     },
     PickGeo {
         site: bool,
@@ -255,6 +262,21 @@ async fn desktop(
     state: tauri::State<'_, Desktop>,
 ) -> Result<Value> {
     check_window(&window)?;
+    if let Action::DownloadGeo {
+        site,
+        revision,
+        url,
+    } = action
+    {
+        let _download = state.geo_download.try_lock().map_err(|_| "geoDownload")?;
+        state.host.lock().await.check_geo_revision(&revision)?;
+        let bytes = geo_download::fetch(&url).await?;
+        let bytes =
+            tauri::async_runtime::spawn_blocking(move || profiles::validate_geo(bytes, site))
+                .await
+                .map_err(|_| "geoInvalid")??;
+        return state.host.lock().await.store_geo(&bytes, &revision);
+    }
     // The native picker is the only file-input capability. No renderer path strings.
     if matches!(action, Action::PickGeo { .. } | Action::PickProcess) {
         let app = window.app_handle().clone();
@@ -424,7 +446,7 @@ async fn desktop(
             prefs.selected = id;
             host.store(prefs)?;
         }
-        Action::PickGeo { .. } | Action::PickProcess => unreachable!(),
+        Action::DownloadGeo { .. } | Action::PickGeo { .. } | Action::PickProcess => unreachable!(),
         Action::Payload => return host.payload().await,
         Action::Probe { generation } => host
             .mutate("probe", "", 0, generation)
@@ -530,6 +552,7 @@ fn main() {
             let host = Host::open(app.path().app_local_data_dir()?.join("client"))
                 .map_err(std::io::Error::other)?;
             app.manage(Desktop {
+                geo_download: tokio::sync::Mutex::new(()),
                 host: tokio::sync::Mutex::new(host),
                 tray: AtomicBool::new(false),
                 exiting: AtomicBool::new(false),

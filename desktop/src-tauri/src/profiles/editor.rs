@@ -119,6 +119,19 @@ async fn replace(dir: &Path, before: &str, after: &str) -> Result<()> {
         }])
         .map_err(|_| "conflict")
 }
+pub fn validate_geo(bytes: Vec<u8>, site: bool) -> Result<Vec<u8>> {
+    use pathchord_policy::geodata::{GeoIpDatabase, GeoSiteDatabase};
+    if bytes.is_empty() {
+        return Err("geoInvalid");
+    }
+    if site {
+        GeoSiteDatabase::decode(&bytes).map_err(|_| "geoInvalid")?;
+    } else {
+        GeoIpDatabase::decode(&bytes).map_err(|_| "geoInvalid")?;
+    }
+    Ok(bytes)
+}
+
 impl Host {
     fn edit_source(&self) -> Result<(String, String)> {
         if self.attached.is_some() {
@@ -128,12 +141,15 @@ impl Host {
         let key = format!("{}-{}", self.prefs.selected, revision(&before));
         Ok((before, key))
     }
-    pub fn import_geo(&self, path: &Path, site: bool, revision: &str) -> Result<Value> {
-        use pathchord_policy::geodata::{GeoIpDatabase, GeoSiteDatabase, MAX_DATABASE_BYTES};
-        use std::io::Write;
+    pub fn check_geo_revision(&self, revision: &str) -> Result<()> {
         if self.edit_source()?.1 != revision {
             return Err("conflict");
         }
+        Ok(())
+    }
+    pub fn import_geo(&self, path: &Path, site: bool, revision: &str) -> Result<Value> {
+        use pathchord_policy::geodata::MAX_DATABASE_BYTES;
+        self.check_geo_revision(revision)?;
         if !path
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() <= MAX_DATABASE_BYTES as u64)
@@ -147,18 +163,18 @@ impl Host {
                     .read_to_end(&mut bytes)
             })
             .map_err(|_| "file")?;
-        if site {
-            GeoSiteDatabase::decode(&bytes).map_err(|_| "invalid")?;
-        } else {
-            GeoIpDatabase::decode(&bytes).map_err(|_| "invalid")?;
-        }
+        self.store_geo(&validate_geo(bytes, site)?, revision)
+    }
+    pub fn store_geo(&self, bytes: &[u8], revision: &str) -> Result<Value> {
+        use std::io::Write;
+        self.check_geo_revision(revision)?;
         let file = format!(
             "../geo-{:032x}.dat",
             crate::random_id().map_err(|_| "storage")?
         );
         let mut dest =
             fs::File::create_new(self.directory()?.join(&file)).map_err(|_| "storage")?;
-        dest.write_all(&bytes)
+        dest.write_all(bytes)
             .and_then(|_| dest.sync_all())
             .map_err(|_| "storage")?;
         Ok(json!(file))
@@ -353,6 +369,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host.import_geo(&file, false, "stale"), Err("conflict"));
+        assert_eq!(
+            host.store_geo(&fs::read(&file).unwrap(), "stale"),
+            Err("conflict")
+        );
+        for site in [true, false] {
+            assert_eq!(validate_geo(vec![], site), Err("geoInvalid"));
+            assert_eq!(
+                validate_geo(b"<html>error</html>".to_vec(), site),
+                Err("geoInvalid")
+            );
+        }
         let path = host.import_geo(&file, false, key).unwrap();
         let mut draft = view["rows"].clone();
         let rows = draft.as_array_mut().unwrap();

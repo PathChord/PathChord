@@ -1,5 +1,5 @@
 import { editProfile } from "./editor.js";
-export { node, group, actions, button, section, t, run, review, errorText };
+export { node, group, actions, button, section, t, run, review, showDialog, errorText };
 export type { Preview };
 export function platform() {
   return model?.platform;
@@ -231,6 +231,10 @@ function errorText(reason: unknown) {
       "Startup failed. Check listener conflicts and profile validity.",
       "启动失败，请检查监听端口冲突和配置。",
     ),
+    geoUrl: t("Use a public HTTPS link without login details or fragments.", "请使用公开的 HTTPS 直链，不要包含登录信息或片段标识。"),
+    geoDownload: t("Download failed. Try another source or a local file.", "下载失败，请切换下载源或选择本地文件。"),
+    geoSize: t("The database exceeds 64 MiB.", "数据库超过 64 MiB。"),
+    geoInvalid: t("Invalid database. Check the GeoSite or GeoIP file type and use an uncompressed .dat file.", "数据库无效，请确认 GeoSite 或 GeoIP 类型，并使用未压缩的 .dat 文件。"),
     invalid: t(
       "The document failed validation. Your saved configuration is unchanged.",
       "校验失败，已保存配置保持不变。",
@@ -256,17 +260,22 @@ function review(
   confirm: string,
   fn: () => unknown,
 ) {
+  const ok = showDialog(label, body, confirm);
+  ok.onclick = () => {
+    dialog.oncancel = null;
+    dialog.close();
+    void Promise.resolve().then(fn).catch(error);
+  };
+  return ok;
+}
+function showDialog(label: string, body: HTMLElement, confirm: string) {
   dialog.oncancel = null;
   $("title").textContent = label;
   $("body").replaceChildren(body);
   const ok = $<HTMLButtonElement>("confirm");
   ok.textContent = confirm;
   ok.disabled = false;
-  ok.onclick = () => {
-    dialog.oncancel = null;
-    dialog.close();
-    void Promise.resolve().then(fn).catch(error);
-  };
+  ok.onclick = null;
   $("cancel").textContent = t("Cancel", "取消");
   $("cancel").onclick = () => dialog.close();
   dialog.showModal();
@@ -1333,7 +1342,7 @@ async function camera() {
   }
 }
 
-async function openEditor(m: Model, name: string, routesOnly: boolean) {
+async function openEditor(m: Model, name: string, startOnRoutes: boolean) {
   if (
     draft &&
     !confirm(t("Discard your unsaved rule changes?", "放弃未保存的规则修改？"))
@@ -1358,7 +1367,7 @@ async function openEditor(m: Model, name: string, routesOnly: boolean) {
               "已保存，启动 Ingress 后生效。",
             );
     },
-    routesOnly,
+    startOnRoutes,
   );
   if (seq !== epoch) return;
   draft = undefined;
