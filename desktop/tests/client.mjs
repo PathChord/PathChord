@@ -118,6 +118,8 @@ async function desktop(t, camera = "absent", clock = false) {
             return structuredClone(window.review);
           }
           if (a.type === "attach") window.fake.owner = "external";
+          if (a.type === "mcpCertificate") return "PUBLIC CERTIFICATE";
+          if (a.type === "generateMcpCertificate") window.fake.mcpCertificateAvailable = true;
           if (a.type === "remoteMcp") {
             window.fake.remoteMcp = a.address ? {
               url: "https://" + a.address + "/mcp", running: true, clients: [],
@@ -881,7 +883,6 @@ test("visual routing maintains rule order, disabled copies and picked conditions
     };
   });
   await btn("Routes").click();
-  await btn("Visual routing editor").click();
   await btn("Duplicate").click();
   await btn("Up").click();
   await page.getByLabel("Rule enabled").check();
@@ -892,9 +893,7 @@ test("visual routing maintains rule order, disabled copies and picked conditions
       fullPage: true,
     });
   await page.getByLabel("Rule enabled").uncheck();
-  await btn("1 · Resources").click();
-  await page.getByLabel("Resource type").selectOption("GeoIpDatabase");
-  await btn("Choose local file…").click();
+  assert.equal(await btn("1 · Resources").isVisible(),false);
   await btn("Full settings YAML").click();
   await page.getByLabel("Settings YAML").waitFor();
   const rows = await page.evaluate(() => window.edited);
@@ -903,7 +902,7 @@ test("visual routing maintains rule order, disabled copies and picked conditions
   assert.equal(rows[1].spec.order, 10);
   assert.equal(rows[2].spec.order, 20);
   assert.deepEqual(rows[1].spec.match.processExecutables, ["/usr/bin/client"]);
-  assert.equal(rows[3].kind, "GeoIpDatabase");
+  assert.equal(rows.length,3);
 });
 
 test("TUN capture needs fresh session consent and a physical interface", async (t) => {
@@ -969,9 +968,8 @@ test("geodata downloads offer V2Fly mirrors, retry and keep URLs out of drafts",
       return invoke(cmd, args);
     };
   });
-  await btn("Routes").click();
-  await btn("Visual routing editor").click();
-  await btn("1 · Resources").click();
+  await btn("Configuration").click();
+  await btn("Advanced settings").click();
   const add = page.getByLabel("Resource type");
   const source = page.getByLabel("Download source");
   const url = page.getByLabel("Download URL");
@@ -992,7 +990,7 @@ test("geodata downloads offer V2Fly mirrors, retry and keep URLs out of drafts",
   await page.getByText(/public HTTPS/).waitFor();
   await url.fill("https://cdn.example.org/geoip.dat");
   await btn("Download").click();
-  await btn("Full settings YAML").click();
+  await btn("Advanced YAML").click();
   await page.getByLabel("Settings YAML").waitFor();
   const [requests, rows] = await page.evaluate(() => [window.downloads, window.edited]);
   assert.equal(requests.length, 3);
@@ -1043,12 +1041,12 @@ test("prepare resources before choosing an Egress in the same routing draft", as
 test("local MCP requires opt-in and hides configuration on disable", async (t) => {
   const { btn } = await desktop(t);
   await btn("Settings").click();
-  await btn("Enable read-only MCP").waitFor();
+  await btn("Enable MCP").waitFor();
   assert.equal(await btn("Copy MCP configuration").count(), 0);
-  await btn("Enable read-only MCP").click();
+  await btn("Enable MCP").click();
   await btn("Copy MCP configuration").waitFor();
   await btn("Disable MCP").click();
-  await btn("Enable read-only MCP").waitFor();
+  await btn("Enable MCP").waitFor();
   assert.equal(await btn("Copy MCP configuration").count(), 0);
 });
 
@@ -1058,7 +1056,14 @@ test("remote MCP is separate and the token disappears after review", async (t) =
   await btn("Refresh").click();
   await btn("Settings").click();
   await page.getByLabel("Listen address and port").fill("127.0.0.1:9843");
-  await btn("Start HTTPS listener").click();
+  await btn("Generate certificate").click();
+  await btn("View certificate").click();
+  await page.getByText("PUBLIC CERTIFICATE",{exact:true}).waitFor();
+  await btn("Cancel").click();
+  assert.equal(await page.evaluate(() => window.calls.includes("remoteMcp")), false);
+  await btn("Start Remote MCP").click();
+  await btn("Download certificate").click();
+  await page.waitForFunction(() => window.calls.includes("exportMcpCertificate"));
   await btn("New node management token").click();
   await btn("Authorize").click();
   await page.getByText("one-time-test-token").waitFor();
@@ -1068,30 +1073,51 @@ test("remote MCP is separate and the token disappears after review", async (t) =
   await btn("Revoke").click();
   await page.getByText("test-client").waitFor({state:"detached"});
   await btn("Stop remote MCP").click();
-  await btn("Start HTTPS listener").waitFor();
-  await btn("Enable read-only MCP").waitFor();
+  await btn("View certificate").waitFor();
+  await btn("Start Remote MCP").waitFor();
+  await btn("Enable MCP").waitFor();
 });
 
-test("custom local permissions and one-shot review stay in trusted settings", async t => {
-  const {btn,page}=await desktop(t);
-  await page.evaluate(()=>{
-    window.fake.management={
-      scopes:["status:read","config:read","config:apply"],
-      reviews:[{id:"review",request:{client:"operator",operation:"commit_transaction",
-        target:"local",description:{name:"<img src=invalid>"},expires:2000000000}}],
+test("custom local permissions and one-shot review stay in trusted settings", async (t) => {
+  const { btn, page } = await desktop(t);
+  await page.evaluate(() => {
+    window.fake.management = {
+      scopes: ["status:read", "config:read", "config:apply"],
+      reviews: [
+        {
+          id: "review",
+          request: {
+            client: "operator",
+            operation: "commit_transaction",
+            target: "local",
+            description: { name: "<img src=invalid>" },
+            expires: 2000000000,
+          },
+        },
+      ],
     };
   });
   await btn("Refresh").click();
   await btn("Settings").click();
-  await btn("Enable read-only MCP").click();
+  await btn("Enable MCP").click();
   await btn("Local permissions").click();
-  await page.getByLabel("config:apply").selectOption("review");
+  await page.setViewportSize({ width: 390, height: 760 });
+  const permissions = page.getByRole("dialog");
+  await permissions.getByRole("switch", { name: /config:read/ }).click();
+  const choices = permissions.getByRole("radiogroup", { name: /config:apply/ });
+  for (const name of ["Allow", "Deny", "Ask first"]) {
+    const option = choices.getByRole("radio", { name, exact: true });
+    await option.check();
+    assert(await option.isChecked());
+  }
   await btn("Apply").click();
-  await page.waitForFunction(()=>window.fake.management.local?.review.includes("config:apply"));
+  await page.waitForFunction(() =>
+    window.fake.management.local?.review.includes("config:apply"),
+  );
   await page.getByText("commit_transaction").waitFor();
-  assert.equal(await page.locator('img[src="invalid"]').count(),0);
+  assert.equal(await page.locator('img[src="invalid"]').count(), 0);
   await btn("Approve once").click();
-  await btn("Approve once").waitFor({state:"detached"});
+  await btn("Approve once").waitFor({ state: "detached" });
 });
 
 test("configuration shows the current directory and confirms a service restart", async (t) => {
@@ -1169,4 +1195,146 @@ test("core navigation stays usable without overflow or placeholder text", async 
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, name);
     assert.equal(await page.evaluate(() => !/undefined|NaN/.test(document.body.innerText)), true, name);
   }
+});
+
+test("subscription details isolate namespaced nodes and preserve hidden URLs", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    window.fake.owner = "desktop";
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile")
+        return {
+          revision: "1",
+          cacheFiles: { "one.snapshot": 1000000 },
+          rows: [
+            {
+              kind: "Subscription",
+              metadata: { name: "demo", namespace: "office" },
+              spec: {
+                source: { type: "auto", url: "<keep-private>" },
+                cache: { path: "one.snapshot", maxAgeSeconds: 600 },
+              },
+            },
+          ],
+        };
+      if (a.type === "inventory")
+        return {
+          items:
+            a.kind === "nodes"
+              ? [
+                  { name: "other", "source.subscription": "demo" },
+                  ...Array.from({ length: 12 }, (_, i) => ({
+                    name: "server-" + i,
+                    "source.subscription": "@6:office/demo",
+                    protocol: "https",
+                    "observed.state": "up",
+                  })),
+                ]
+              : [],
+          more: false,
+        };
+      if (a.type === "checkProfile") {
+        window.checked = a.draft;
+        throw "invalid";
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Subscriptions").click();
+  await page.getByText("Provided nodes · 12").click();
+  await page.getByText("server-11", { exact: true }).waitFor();
+  assert.equal(await page.getByText("other", { exact: true }).count(), 0);
+  await page.getByText("state/subscriptions/one.snapshot").waitFor();
+  await btn("Edit").click();
+  assert.equal(await page.getByLabel("Subscription URL").inputValue(), "");
+  await page.getByLabel("Maximum attempts").fill("5");
+  await btn("Save and restart").click();
+  const spec = await page.evaluate(() => window.checked[0].spec);
+  assert.equal(spec.source.url, "<keep-private>");
+  assert.equal(spec.refresh.maxAttempts, 5);
+  assert.equal(spec.cache.maxAgeSeconds, 600);
+});
+
+test("audit records show an empty state, then structured events and a single close action", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    window.fake.management = { scopes: ["status:read"], reviews: [] };
+    window.events = [];
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = (cmd, args) =>
+      args.action.type === "mcpEvents"
+        ? { events: window.events }
+        : invoke(cmd, args);
+  });
+  await btn("Settings").click();
+  await btn("Audit history").click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("No audit records yet").waitFor();
+  assert.equal(await dialog.getByRole("button").count(), 1);
+  assert.equal((await dialog.innerText()).includes("[]"), false);
+  await btn("Close").click();
+  await page.evaluate(() =>
+    window.events.push({
+      time: 1700000000,
+      client: "demo",
+      action: "get_status",
+      outcome: "ok",
+    }),
+  );
+  await btn("Audit history").click();
+  await dialog.getByText("get_status").waitFor();
+  await dialog.getByText("Succeeded").waitFor();
+  await dialog.getByText(/Client · demo/).waitFor();
+  await btn("Close").click();
+  await btn("Enable MCP").click();
+  await btn("Local permissions").click();
+  await btn("Cancel").click();
+});
+
+test("visual routes separate traffic matching from proxy choice and serialize direct correctly", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.setViewportSize({ width: 831, height: 901 });
+  await page.evaluate(() => {
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile")
+        return {
+          revision: "r",
+          rows: [
+            {
+              kind: "ProxyRule",
+              metadata: { name: "office" },
+              spec: { order: 30, catchAll: true, select: "any" },
+            },
+          ],
+        };
+      if (a.type === "parseProfile")
+        return { rows: a.draft, yaml: JSON.stringify(a.draft) };
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Routes").click();
+  const target = page.getByLabel("Connection method");
+  assert.equal(await target.inputValue(), "any");
+  await target.selectOption("direct");
+  await page.getByLabel("Match field").selectOption("targetPorts");
+  await page.getByLabel("targetPorts", { exact: true }).fill("443, 8443");
+  assert.equal(await target.inputValue(), "direct");
+  await page
+    .locator(".route-preview")
+    .getByText("targetPorts 443, 8443 → Direct")
+    .waitFor();
+  await btn("Full settings YAML").click();
+  const [rule] = JSON.parse(
+    await page.getByLabel("Settings YAML").inputValue(),
+  );
+  assert.deepEqual(rule.spec, {
+    order: 30,
+    catchAll: false,
+    proxy: "direct",
+    match: { targetPorts: [443, 8443] },
+  });
 });

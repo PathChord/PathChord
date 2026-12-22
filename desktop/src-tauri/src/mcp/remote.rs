@@ -68,6 +68,7 @@ struct ServiceGrant {
 pub struct Remote {
     service_root: Option<std::path::PathBuf>,
     certificate_until: u64,
+    public_pem: String,
     activity: BTreeMap<String, u64>,
     address: SocketAddr,
     issuer: Option<Arc<Issuer>>,
@@ -94,11 +95,73 @@ impl Grant {
         now() < self.expires && Instant::now() < self.deadline
     }
 }
+// Export only the parsed leaf, even if an operator supplied a combined PEM.
+pub fn public_certificate(h: &Host) -> Result<String> {
+    if let Some(remote) = &h.remote {
+        return Ok(remote.public_pem.clone());
+    }
+    let cert = profiles::read(&h.root.join("mcp-cert.pem"))?;
+    let leaf = CertificateDer::from_pem_slice(cert.as_bytes()).map_err(|_| "mcpTls")?;
+    public_pem(&leaf)
+}
+
+fn public_pem(leaf: &CertificateDer<'_>) -> Result<String> {
+    let (rest, _) = x509_parser::parse_x509_certificate(leaf).map_err(|_| "mcpTls")?;
+    if !rest.is_empty() {
+        return Err("mcpTls");
+    }
+    Ok(pem::encode(&pem::Pem::new("CERTIFICATE", leaf.to_vec())))
+}
+
+fn create_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|_| "storage")?;
+    if file.write_all(bytes).and_then(|_| file.sync_all()).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err("storage");
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_certificate(h: &Host, address: SocketAddr) -> Result<()> {
+    if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
+        return Err("invalid");
+    }
+    let cert = h.root.join("mcp-cert.pem");
+    let key = h.root.join("mcp-key.pem");
+    match (cert.try_exists(), key.try_exists()) {
+        (Ok(true), Ok(true)) => return Ok(()),
+        (Ok(false), Ok(false)) if !h.management.service => {}
+        _ => return Err("mcpTls"),
+    }
+    let mut params =
+        rcgen::CertificateParams::new(vec![address.ip().to_string()]).map_err(|_| "mcpTls")?;
+    params.not_after = (SystemTime::now() + Duration::from_secs(365 * 86400)).into();
+    let signing = rcgen::KeyPair::generate().map_err(|_| "mcpTls")?;
+    let certificate = params.self_signed(&signing).map_err(|_| "mcpTls")?;
+    let private = zeroize::Zeroizing::new(signing.serialize_pem());
+    create_private(&key, private.as_bytes())?;
+    if let Err(err) = create_private(&cert, certificate.pem().as_bytes()) {
+        let _ = std::fs::remove_file(key);
+        return Err(err);
+    }
+    Ok(())
+}
+
 impl Remote {
     pub async fn start(shared: &Shared, h: &Host, address: SocketAddr) -> Result<Self> {
         if address.port() == 0 || address.ip().is_unspecified() || address.ip().is_multicast() {
             return Err("invalid");
         }
+        let listener = TcpListener::bind(address).await.map_err(|_| "control")?;
+        ensure_certificate(h, address)?;
         let cert = profiles::read(&h.root.join("mcp-cert.pem"))?;
         let key = zeroize::Zeroizing::new(profiles::read(&h.root.join("mcp-key.pem"))?);
         let tls = tls_acceptor(cert.as_bytes(), key.as_bytes())?;
@@ -115,12 +178,12 @@ impl Remote {
         if !parsed.validity().is_valid() || !names.value.general_names.iter().any(|n|matches!(n,x509_parser::extensions::GeneralName::IPAddress(v) if *v==ip.as_slice())){return Err("mcpTls")}
         let certificate_until = parsed.validity().not_after.timestamp() as u64;
         let issuer = Issuer::load(&h.root).await?.map(Arc::new);
-        let listener = TcpListener::bind(address).await.map_err(|_| "control")?;
         let owner = std::sync::Arc::downgrade(shared);
         let server = super::Server(tokio::spawn(serve(listener, tls, owner)));
         Ok(Self {
             address,
             certificate_until,
+            public_pem: public_pem(&leaf)?,
             activity: BTreeMap::new(),
             service_root: h.management.service.then(|| h.root.clone()),
             issuer,
@@ -463,6 +526,42 @@ async fn handle(req: Request<Incoming>, owner: Weak<Mutex<Host>>) -> Reply {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn desktop_generates_once_and_only_exports_public_certificate() {
+        let root =
+            std::env::temp_dir().join(format!("pc-cert-{:032x}", crate::random_id().unwrap()));
+        let shared = Arc::new(Mutex::new(Host::open(root.clone()).unwrap()));
+        let mut h = shared.lock().await;
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        h.management.service = true;
+        assert!(Remote::start(&shared, &h, addr).await.is_err());
+        h.management.service = false;
+        h.remote = Some(Remote::start(&shared, &h, addr).await.unwrap());
+        let pem = public_certificate(&h).unwrap();
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----"));
+        h.remote = None;
+        tokio::task::yield_now().await;
+        h.remote = Some(Remote::start(&shared, &h, addr).await.unwrap());
+        assert_eq!(public_certificate(&h).unwrap(), pem);
+        h.remote = None;
+        let key = std::fs::read_to_string(root.join("mcp-key.pem")).unwrap();
+        std::fs::write(root.join("mcp-cert.pem"), format!("{pem}{key}")).unwrap();
+        assert_eq!(public_certificate(&h).unwrap(), pem);
+        ensure_certificate(&h, addr).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("mcp-key.pem")).unwrap(),
+            key
+        );
+        std::fs::remove_file(root.join("mcp-cert.pem")).unwrap();
+        assert!(ensure_certificate(&h, addr).is_err());
+        drop(h);
+        drop(shared);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     #[ignore = "requires PATHCHORD_MCP_SDK_ROOT, isolated account and desktop sidecars"]
     fn remote_tls_and_node_grants() {
@@ -524,7 +623,6 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        assert!(Remote::start(&shared, &h, address).await.is_err());
         std::fs::write(root.join("mcp-key.pem"), "invalid").unwrap();
         std::fs::write(root.join("mcp-cert.pem"), "invalid").unwrap();
         assert!(Remote::start(&shared, &h, address).await.is_err());

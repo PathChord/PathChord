@@ -349,6 +349,11 @@ The recovery supervisor is independent of the agent connection and managed
 Ingress. It journals state before changes and restores owned state on loss
 of contact.
 
+Desktop remote MCP uses a dedicated TLS key pair per directory. The native
+host owns generation and validation. The renderer can request the public
+leaf certificate for independent verification. Local permission changes
+apply only after confirmation and expire on disable or exit.
+
 ### Client and service ownership
 
 An independent service belongs to its service manager. The desktop client

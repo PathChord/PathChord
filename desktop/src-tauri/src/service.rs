@@ -452,7 +452,15 @@ impl Host {
             ),
             "subscriptions" => (
                 "subscriptions.list",
-                &["id", "name", "revision", "state", "enabled"],
+                &[
+                    "id",
+                    "name",
+                    "revision",
+                    "state",
+                    "enabled",
+                    "last_refresh_at",
+                    "cache_metadata.cache_diagnostic",
+                ],
             ),
             "connections" => (
                 "connections.list",
@@ -475,7 +483,7 @@ impl Host {
             _ => return Err("invalid"),
         };
         let mut list = read(self.endpoint()?, operation).await?;
-        if kind == "nodes" {
+        if matches!(kind, "nodes" | "subscriptions") {
             for _ in 0..40 {
                 let Some(token) = list["next_page_token"].as_str().filter(|t| !t.is_empty()) else {
                     break;

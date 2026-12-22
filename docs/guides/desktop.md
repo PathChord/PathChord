@@ -53,6 +53,11 @@ after addressing the cause to query current status.
 **Configuration** shows the current private directory, device ID and saved
 resource counts. Rules include disabled entries. Manual nodes exclude nodes
 fetched from subscriptions. Open **Subscriptions** to add or refresh a provider.
+With local Ingress running, expand **Provided nodes** to see names, protocols
+and observed health. New subscriptions default to a private, 24-hour cache
+in `state/subscriptions/`. A successful refresh writes the snapshot. Save an
+existing uncached subscription to enable caching. File time indicates a write.
+Check runtime diagnostics for rejected snapshots and verify live node health.
 
 Choose **Choose directory** and select an empty folder or a trusted PathChord
 desktop directory. Check the destination device ID and resource counts before
@@ -128,7 +133,7 @@ pathchord-desktop --config-dir "$HOME/.local/share/pathchord-work"
   sort by latency. **Prefer** affects future eligible ordinary proxy flows in
   this process. To probe, add **Node probes** in the editor, supply
   a trusted target, save and choose **Probe nodes**.
-- In **Routes → Visual routing editor**, drag rules of the same kind or move
+- **Routes** opens the visual editor. Drag rules of the same kind or move
   them up and down. Copies start disabled. Disabled rules use reserved comments
   in the managed file and can be lost through external reformatting.
   For process routing, enable **Executable path** on the listener

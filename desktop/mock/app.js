@@ -8,7 +8,7 @@ const run = (type, args = {}) => window.__TAURI__.core.invoke("desktop", { actio
 const screen = $("screen"), dialog = $("dialog"), title = document.querySelector("h1");
 let model, page = 0, zh = navigator.language.startsWith("zh"), epoch = 0, busy = false;
 let editing = false;
-let draft;
+let editorDirty;
 const t = (en, cn) => (zh ? cn : en);
 const unknown = () => t("Unknown", "未知");
 function node(tag, text = "", cls = "") {
@@ -71,7 +71,8 @@ function errorText(reason) {
         pin: t("Conflicting Egress fingerprint. Check the existing Egress.", "Egress 指纹冲突，请核对现有配置。"),
         external: t("Use a self-contained YAML file with loopback listeners and no service settings.", "请使用独立配置，仅绑定回环地址且不含服务设置。"),
         startup: t("Startup failed. Check listener conflicts and settings.", "启动失败，请检查监听端口冲突和配置。"),
-        mcpTls: t("Check mcp-cert.pem and the PKCS#8 mcp-key.pem in the desktop directory.", "请检查桌面端目录中的 mcp-cert.pem 和 PKCS#8 格式的 mcp-key.pem。"),
+        export: t("Choose a new file in a writable directory.", "请选择可写目录中的新文件。"),
+        mcpTls: t("Check the certificate IP, expiry and matching PKCS#8 key. Existing files are never replaced automatically.", "请检查证书覆盖的 IP、有效期及配套的 PKCS#8 私钥。已有文件不会自动替换。"),
         geoUrl: t("Use a public HTTPS link without login details or fragments.", "请使用公开的 HTTPS 直链，不要包含登录信息或片段标识。"),
         geoDownload: t("Download failed. Try another source or a local file.", "下载失败，请切换下载源或选择本地文件。"),
         geoSize: t("The database exceeds 64 MiB.", "数据库超过 64 MiB。"),
@@ -101,6 +102,7 @@ function showDialog(label, body, confirm) {
     ok.textContent = confirm;
     ok.disabled = false;
     ok.onclick = null;
+    $("cancel").hidden = false;
     $("cancel").textContent = t("Cancel", "取消");
     $("cancel").onclick = () => dialog.close();
     dialog.showModal();
@@ -114,9 +116,10 @@ async function perform(operation, args = {}, message = "") {
     try {
         await run(operation, args);
         if (operation === "switchDirectory") {
+            recentMcpAddress = undefined;
             rates = [];
             previous = undefined;
-            draft = undefined;
+            editorDirty = undefined;
         }
         if (operation !== "quit") {
             await refresh();
@@ -146,17 +149,16 @@ const icons = [
     "M3 5h7l2 3h9v12H3zM3 10h18",
 ];
 function navigate(next) {
-    if ((editing || draft) &&
-        !confirm(editing
-            ? t("Discard edits?", "放弃配置修改？")
-            : t("Discard your unsaved rule changes?", "放弃未保存的规则修改？")))
+    if (editing &&
+        (editorDirty?.() ?? true) &&
+        !confirm(t("Discard edits?", "放弃配置修改？")))
         return;
     if (![0, 4].includes(next)) {
         previous = undefined;
         rates = [];
     }
     editing = false;
-    draft = undefined;
+    editorDirty = undefined;
     page = next;
     void refresh().then(() => title.focus());
 }
@@ -217,68 +219,207 @@ async function copy(value) {
 }
 function chooseGrant(m, local, submit) {
     const current = local ? m.local : undefined;
-    const form = group("stack", p(local
-        ? t("Applies to every process under this OS account until disabled or restarted.", "本次授权适用于此系统账户的所有进程，禁用或重启后重置。")
+    const form = group("permissions", p(local
+        ? t("Applies to all processes under your account. Disabling MCP or restarting resets permissions.", "授权适用于当前账户的所有进程，禁用 MCP 或重启后重置。")
         : t("This token expires in one hour.", "令牌有效期一小时。")));
-    const fields = m.scopes.map(scope => {
-        const field = node("select");
-        const write = /:(write|control|apply|rollback)$/.test(scope);
-        const options = [
-            ["off", t("Deny", "拒绝")],
-            ["allow", t("Allow", "允许")],
-        ];
-        if (write)
-            options.push(["review", t("Ask before applying", "执行前确认")]);
-        for (const [key, label] of options) {
-            const option = node("option", label);
-            option.value = key;
-            field.append(option);
+    const sections = [
+        [
+            t("Status and diagnostics", "状态与诊断"),
+            ["status", "metrics", "logs", "diagnostics"],
+        ],
+        [
+            t("Network and routing", "网络与路由"),
+            [
+                "listeners",
+                "nodes",
+                "subscriptions",
+                "routing",
+                "dns",
+                "geodata",
+                "enrollment",
+            ],
+        ],
+        [
+            t("Service and settings", "服务与配置"),
+            ["service", "system-proxy", "config"],
+        ],
+    ];
+    const labels = {
+        "status:read": t("Service status", "查看服务状态"),
+        "metrics:read": t("View metrics", "查看运行指标"),
+        "logs:read": t("View logs", "查看日志"),
+        "diagnostics:run": t("Run diagnostics", "运行诊断"),
+        "listeners:write": t("Edit listeners", "编辑监听器"),
+        "nodes:read": t("View nodes", "查看节点"),
+        "nodes:write": t("Manage nodes", "管理节点"),
+        "subscriptions:read": t("View subscriptions", "查看订阅"),
+        "subscriptions:write": t("Manage subscriptions", "管理订阅"),
+        "routing:read": t("View routes", "查看路由"),
+        "routing:write": t("Edit routes", "编辑路由"),
+        "dns:read": t("View DNS", "查看 DNS"),
+        "dns:write": t("Edit DNS", "编辑 DNS"),
+        "geodata:read": t("View geodata", "查看地理数据"),
+        "geodata:write": t("Update geodata", "更新地理数据"),
+        "enrollment:read": t("View enrollment", "查看登记信息"),
+        "enrollment:write": t("Manage enrollment", "管理设备登记"),
+        "service:control": t("Control Ingress", "控制 Ingress 服务"),
+        "system-proxy:write": t("Change system proxy", "修改系统代理"),
+        "config:read": t("View settings", "查看配置"),
+        "config:apply": t("Apply changes", "应用配置"),
+        "config:rollback": t("Roll back changes", "回滚配置"),
+    };
+    const modes = new Map();
+    const groups = sections.map(([title]) => group("grant-group", node("h3", title)));
+    for (const scope of m.scopes) {
+        const mode = scope === "status:read"
+            ? "allow"
+            : current?.review.includes(scope)
+                ? "review"
+                : current?.scopes.includes(scope)
+                    ? "allow"
+                    : "off";
+        modes.set(scope, mode);
+        const name = labels[scope] ?? scope;
+        const caption = group("grant-name", node("strong", name), node("small", scope));
+        const row = group("grant-row", caption);
+        const index = sections.findIndex(([, families]) => families.some((f) => scope.startsWith(f + ":")));
+        groups[index < 0 ? 2 : index].append(row);
+        if (scope === "status:read") {
+            row.append(node("small", t("Always allowed", "始终允许"), "mandatory"));
         }
-        field.value = scope === "status:read" ? "allow" : current?.review.includes(scope)
-            ? "review" : current?.scopes.includes(scope) ? "allow" : "off";
-        field.disabled = scope === "status:read";
-        const row = node("label", scope);
-        row.append(field);
-        form.append(row);
-        return { scope, field };
-    });
+        else if (/:(write|control|apply|rollback)$/.test(scope)) {
+            const choices = group("grant-options");
+            choices.setAttribute("role", "radiogroup");
+            choices.setAttribute("aria-label", name + " · " + scope);
+            for (const [value, text] of [
+                ["off", t("Deny", "拒绝")],
+                ["review", t("Ask first", "执行前确认")],
+                ["allow", t("Allow", "允许")],
+            ]) {
+                const input = node("input");
+                input.type = "radio";
+                input.name = scope;
+                input.value = value;
+                input.checked = mode === value;
+                input.onchange = () => modes.set(scope, value);
+                const option = node("label");
+                option.append(input, node("span", text));
+                choices.append(option);
+            }
+            row.append(choices);
+        }
+        else {
+            const toggle = node("input");
+            toggle.type = "checkbox";
+            toggle.setAttribute("role", "switch");
+            toggle.setAttribute("aria-label", name + " · " + scope);
+            toggle.checked = mode === "allow";
+            toggle.onchange = () => modes.set(scope, toggle.checked ? "allow" : "off");
+            const label = node("label");
+            label.className = "grant-toggle";
+            label.append(caption, toggle);
+            row.replaceChildren(label);
+        }
+    }
+    form.append(...groups.filter((g) => g.childElementCount > 1));
     review(t("Client permissions", "客户端权限"), form, t("Apply", "应用"), () => submit({
-        scopes: fields.filter(f => f.field.value !== "off").map(f => f.scope),
-        review: fields.filter(f => f.field.value === "review").map(f => f.scope),
+        scopes: m.scopes.filter((s) => modes.get(s) !== "off"),
+        review: m.scopes.filter((s) => modes.get(s) === "review"),
     }));
 }
+async function auditHistory() {
+    const { events } = await run("mcpEvents");
+    const list = group("audit-list");
+    if (!events.length) {
+        list.append(group("audit-empty", node("strong", t("No audit records yet", "暂无审计记录")), p(t("Recorded MCP actions will appear here.", "MCP 操作产生审计记录后，可在这里查看。"))));
+    }
+    const outcomes = new Map([
+        ["ok", t("Succeeded", "成功")],
+        ["denied", t("Denied", "已拒绝")],
+        ["failed", t("Failed", "失败")],
+        ["authorized", t("Authorized", "已授权")],
+        ["executing", t("Executing", "执行中")],
+        ["confirmed", t("Confirmed", "已确认")],
+        ["rolled_back", t("Rolled back", "已回滚")],
+    ]);
+    for (const event of events) {
+        const date = event.time === null ? undefined : new Date(event.time * 1000);
+        list.append(group("audit-entry", group("line", node("strong", event.action ?? unknown()), node("span", outcomes.get(event.outcome ?? "") ?? event.outcome ?? unknown())), node("small", date && Number.isFinite(date.getTime())
+            ? date.toLocaleString()
+            : unknown()), p(t("Client", "客户端") + " · " + (event.client ?? unknown()))));
+    }
+    review(t("Audit history", "审计记录"), list, t("Close", "关闭"), () => { });
+    $("cancel").hidden = true;
+}
 function managementSettings(m) {
-    const panel = section(t("MCP approvals and recovery", "MCP 审批与恢复"), actions(button(t("Refresh requests", "刷新请求"), () => refresh()), button(t("Audit history", "审计记录"), async () => {
-        const data = await run("mcpEvents");
-        review(t("Recent events", "最近事件"), node("pre", JSON.stringify(data.events, null, 2)), t("Done", "完成"), () => { });
-    })));
+    const panel = section(t("MCP approvals and recovery", "MCP 审批与恢复"), actions(button(t("Refresh requests", "刷新请求"), () => refresh()), button(t("Audit history", "审计记录"), auditHistory)));
     if (m.conflict)
         panel.append(p(t("Recovery needs attention. Check settings before retrying.", "恢复遇到冲突，请先检查配置再重试。")));
     if (m.pending)
-        panel.append(p(t("Awaiting confirmation until ", "等待确认，截止时间 ") + new Date(m.pending.deadline * 1000).toLocaleString()), node("code", m.pending.id), button(t("Roll back now", "立即回滚"), () => perform("recoverMcp")));
+        panel.append(p(t("Awaiting confirmation until ", "等待确认，截止时间 ") +
+            new Date(m.pending.deadline * 1000).toLocaleString()), node("code", m.pending.id), button(t("Roll back now", "立即回滚"), () => perform("recoverMcp")));
     for (const { id, request } of m.reviews) {
         const respond = (accept) => perform("reviewMcp", { id, accept });
-        panel.append(node("h3", request.operation), node("code", request.client), node("pre", JSON.stringify(request.description, null, 2)), p(t("Device ", "设备 ") + request.target + " · " + new Date(request.expires * 1000).toLocaleString()), actions(button(t("Approve once", "仅批准一次"), () => respond(true)), button(t("Reject", "拒绝"), () => respond(false))));
+        panel.append(node("h3", request.operation), node("code", request.client), node("pre", JSON.stringify(request.description, null, 2)), p(t("Device ", "设备 ") +
+            request.target +
+            " · " +
+            new Date(request.expires * 1000).toLocaleString()), actions(button(t("Approve once", "仅批准一次"), () => respond(true)), button(t("Reject", "拒绝"), () => respond(false))));
     }
     return panel;
 }
+let recentMcpAddress;
 function remoteSettings(m) {
     const panel = section(t("Remote MCP", "远程 MCP"));
     const remote = m.remoteMcp;
+    const certActions = actions(button(t("View certificate", "查看证书"), async () => {
+        const value = await run("mcpCertificate");
+        review(t("Remote MCP certificate", "远程 MCP 证书"), group("stack", p(t("Verify the public certificate independently before trusting it.", "请通过可信渠道核对公开证书后再信任。")), node("pre", value)), t("Copy certificate", "复制证书"), () => copy(value));
+    }), button(t("Download certificate", "下载证书"), async () => {
+        await run("exportMcpCertificate");
+        $("notice").textContent = t("Certificate exported.", "已导出公开证书。");
+    }));
     if (!remote) {
         const address = node("input");
         address.placeholder = "192.168.1.100:9843";
+        address.value =
+            recentMcpAddress && recentMcpAddress.directory === m.directory
+                ? recentMcpAddress.address
+                : "127.0.0.1:9843";
+        const configure = (operation) => {
+            const value = address.value.trim();
+            if (!value) {
+                address.focus();
+                return;
+            }
+            recentMcpAddress = { directory: m.directory, address: value };
+            return perform(operation, { address: value });
+        };
         const label = node("label", t("Listen address and port", "监听地址和端口"));
         label.append(address);
-        panel.append(p(t("Place mcp-cert.pem and mcp-key.pem (PKCS#8) in this directory. HTTPS and bearer authentication are required.", "将 mcp-cert.pem 和 PKCS#8 格式的 mcp-key.pem 放入此目录。强制使用 HTTPS 和 Bearer 鉴权。")), node("code", m.directory), label, button(t("Start HTTPS listener", "启动 HTTPS 监听"), () => perform("remoteMcp", { address: address.value.trim() })));
+        panel.append(p(m.mcpCertificateAvailable
+            ? t("Uses the existing certificate. Enter a local IP covered by it.", "将复用已有证书，请输入证书覆盖的本机 IP。")
+            : t("First start creates a self-signed certificate for this IP. The private key stays in this directory.", "首次启动时会为此 IP 生成自签名证书，私钥仅保存在当前目录。")), node("code", m.directory), label, actions(...(!m.mcpCertificateAvailable
+            ? [
+                button(t("Generate certificate", "生成证书"), () => configure("generateMcpCertificate")),
+            ]
+            : []), button(t("Start Remote MCP", "启动远程 MCP"), () => configure("remoteMcp"), true)));
+        if (m.mcpCertificateAvailable)
+            panel.append(certActions);
         return panel;
     }
+    panel.append(certActions);
     const issue = (write, rotate, access) => {
-        const description = access ? access.scopes.join(", ") : write
-            ? t("This client can read status, run configured probes and change proxy preferences without further prompts.", "此客户端可以读取状态、执行已配置的测速和更改节点偏好，无需再次确认。")
-            : t("This client can read Ingress health.", "此客户端可以读取 Ingress 健康状态。");
+        const description = access
+            ? access.scopes.join(", ")
+            : write
+                ? t("This client can read status, run configured probes and change proxy preferences without further prompts.", "此客户端可以读取状态、执行已配置的测速和更改节点偏好，无需再次确认。")
+                : t("This client can read Ingress health.", "此客户端可以读取 Ingress 健康状态。");
         review(t("Authorize for one hour", "授权一小时"), p(description), t("Authorize", "授权"), async () => {
-            const { token } = await run("issueMcp", { write, rotate, access });
+            const { token } = await run("issueMcp", {
+                write,
+                rotate,
+                access,
+            });
             const secret = node("code", token);
             review(t("Save this bearer token now", "请立即保存此 Bearer 令牌"), secret, t("Done", "完成"), () => { });
             const clearSecret = () => {
@@ -291,20 +432,27 @@ function remoteSettings(m) {
             await refresh();
         });
     };
-    panel.append(node("code", remote.url), button(t("Copy HTTPS configuration", "复制 HTTPS 配置"), () => copy(JSON.stringify({ mcpServers: { pathchord: { url: remote.url } } }, null, 2))), p(remote.certificateUntil ? t("Certificate expires ", "证书到期时间 ") + new Date(remote.certificateUntil * 1000).toLocaleString() : ""), p(t("Recent clients", "最近访问的客户端")), p(t("Stopping or quitting revokes desktop-issued tokens. Rotation invalidates the old token immediately.", "停止监听或退出会撤销桌面端签发的令牌。轮换后旧令牌立即失效。")), button(t("Stop remote MCP", "停止远程 MCP"), () => perform("remoteMcp", { address: null })));
+    panel.append(node("code", remote.url), button(t("Copy HTTPS configuration", "复制 HTTPS 配置"), () => copy(JSON.stringify({ mcpServers: { pathchord: { url: remote.url } } }, null, 2))), p(remote.certificateUntil
+        ? t("Certificate expires ", "证书到期时间 ") +
+            new Date(remote.certificateUntil * 1000).toLocaleString()
+        : ""), p(t("Recent clients", "最近访问的客户端")), p(t("Stopping or quitting revokes desktop-issued tokens. Rotation invalidates the old token immediately.", "停止监听或退出会撤销桌面端签发的令牌。轮换后旧令牌立即失效。")), button(t("Stop remote MCP", "停止远程 MCP"), () => perform("remoteMcp", { address: null })));
     if (!remote.running) {
         panel.append(p(t("Listener unavailable", "监听不可用")));
         return panel;
     }
     panel.append(actions(button(t("New read-only token", "新建只读令牌"), () => issue(false)), button(t("New node management token", "新建节点管理令牌"), () => issue(true))));
     if (m.management)
-        panel.append(button(t("Custom token", "自定义令牌"), () => chooseGrant(m.management, false, a => issue(a.scopes.includes("nodes:write"), undefined, a))));
+        panel.append(button(t("Custom token", "自定义令牌"), () => chooseGrant(m.management, false, (a) => issue(a.scopes.includes("nodes:write"), undefined, a))));
     for (const [client, seen] of Object.entries(remote.lastSeen ?? {})) {
-        panel.append(node("code", client), p(t("Last request ", "最近请求 ") + new Date(seen * 1000).toLocaleString()));
+        panel.append(node("code", client), p(t("Last request ", "最近请求 ") +
+            new Date(seen * 1000).toLocaleString()));
     }
     for (const { id, expires, write, access } of remote.clients) {
-        panel.append(node("code", id), p((access?.scopes.join(", ") ?? (write ? "status:read + nodes:write" : "status:read")) + " · " +
-            t("Expires ", "到期时间 ") + new Date(expires * 1000).toLocaleString()), actions(button(t("Rotate", "轮换"), () => issue(write, id, access)), button(t("Revoke", "撤销"), () => perform("revokeMcp", { id }))));
+        panel.append(node("code", id), p((access?.scopes.join(", ") ??
+            (write ? "status:read + nodes:write" : "status:read")) +
+            " · " +
+            t("Expires ", "到期时间 ") +
+            new Date(expires * 1000).toLocaleString()), actions(button(t("Rotate", "轮换"), () => issue(write, id, access)), button(t("Revoke", "撤销"), () => perform("revokeMcp", { id }))));
     }
     return panel;
 }
@@ -974,11 +1122,8 @@ async function camera() {
     }
 }
 async function openEditor(m, name, startOnRoutes, focus, selectKind) {
-    if (draft &&
-        !confirm(t("Discard your unsaved rule changes?", "放弃未保存的规则修改？")))
-        return;
-    const seq = ++epoch;
-    const panel = await editProfile(name, m.owner === "desktop", () => navigate(page), async () => {
+    const seq = epoch;
+    const panel = await editProfile(name, m.owner === "desktop", () => navigate(startOnRoutes ? 7 : page), async () => {
         editing = false;
         await refresh();
         $("notice").textContent =
@@ -988,7 +1133,7 @@ async function openEditor(m, name, startOnRoutes, focus, selectKind) {
     }, startOnRoutes, focus, selectKind);
     if (seq !== epoch)
         return;
-    draft = undefined;
+    editorDirty = panel.isDirty;
     editing = true;
     $("notice").textContent = "";
     screen.replaceChildren(panel);
@@ -1009,6 +1154,11 @@ async function localResources(m, seq, kind) {
     const view = await run("openProfile");
     if (seq !== epoch)
         return;
+    const [nodeInventory, providers] = kind === "Subscription" && m.owner === "desktop" && !m.unavailable
+        ? await Promise.all(["nodes", "subscriptions"].map((kind) => run("inventory", { kind }).catch(() => undefined)))
+        : [];
+    if (seq !== epoch)
+        return;
     let count = 0;
     view.rows.forEach((r, i) => {
         if (r.kind !== kind)
@@ -1027,6 +1177,57 @@ async function localResources(m, seq, kind) {
             spec.protocol ||
             spec.source?.type ||
             ""));
+        if (kind === "Subscription") {
+            info.classList.add("provider-info");
+            const ns = r.metadata.namespace;
+            const source = ns && ns !== "default"
+                ? "@" + new TextEncoder().encode(ns).length + ":" + id
+                : r.metadata.name;
+            const runtime = providers?.items.find((item) => item.id === source);
+            const cache = spec.cache;
+            if (cache?.path) {
+                const modified = view.cacheFiles?.[cache.path];
+                const diagnostic = runtime?.["cache_metadata.cache_diagnostic"];
+                info.append(node("code", "state/subscriptions/" + cache.path), node("small", [
+                    diagnostic
+                        ? t("Cache rejected", "缓存未采用") + " · " + diagnostic
+                        : modified
+                            ? t("Cache file updated", "缓存文件更新") +
+                                " " +
+                                new Date(modified).toLocaleString()
+                            : modified === null
+                                ? t("Waiting for first cache write", "尚未写入缓存")
+                                : t("Cache configured", "已配置缓存"),
+                    t("Max age", "有效期") +
+                        " " +
+                        (cache.maxAgeSeconds ?? 86400) +
+                        " s",
+                ].join(" · ")));
+            }
+            else
+                info.append(node("small", t("Save this subscription to enable local caching.", "保存此订阅即可启用本地缓存。")));
+            if (runtime?.last_refresh_at)
+                info.append(node("small", t("Last refresh", "最近刷新") +
+                    " · " +
+                    new Date(Number(runtime.last_refresh_at)).toLocaleString()));
+            if (nodeInventory) {
+                const items = nodeInventory.items.filter((item) => item["source.subscription"] === source);
+                const details = node("details");
+                details.append(node("summary", t("Provided nodes", "订阅节点") +
+                    " · " +
+                    items.length +
+                    (nodeInventory.more ? t(" (partial)", "（部分）") : "")));
+                if (!items.length)
+                    details.append(p(t("No nodes reported. Refresh this provider to retry.", "暂未获取到节点，请刷新订阅。")));
+                for (const item of items)
+                    details.append(group("line", node("span", String(item.name || item.id)), node("small", [item.protocol, item["observed.state"] ?? unknown()].join(" · "))));
+                info.append(details);
+            }
+            else
+                info.append(node("small", m.owner === "none"
+                    ? t("Start Ingress to see nodes.", "启动 Ingress 后查看订阅节点。")
+                    : t("Node inventory unavailable", "节点列表暂不可用")));
+        }
         if (spec.publicKey)
             info.append(node("code", spec.publicKey));
         panel.append(group("line", info, button(t("Edit", "编辑"), () => resourceEditor(m, kind, i))));
@@ -1038,19 +1239,46 @@ async function localResources(m, seq, kind) {
 async function resourceEditor(m, kind, selected) {
     if (m.owner === "external")
         return;
+    const seq = ++epoch;
     const original = await run("openProfile");
+    if (seq !== epoch)
+        return;
     const rows = structuredClone(original.rows);
-    const resource = selected === undefined ? {
-        apiVersion: "pathchord.io/v1", kind,
-        metadata: { name: kind === "Subscription" ? "subscription" : kind.toLowerCase() },
-        spec: kind === "Subscription"
-            ? { source: { type: "auto", url: "" }, refresh: { intervalSeconds: 3600, timeoutSeconds: 30, maxAttempts: 3, backoffSeconds: 5 } }
-            : kind === "Egress"
-                ? { endpoints: [{ host: "", port: 443 }], publicKey: "", capabilities: { tcp: true, udp: true }, pathPool: { minUsablePaths: 1, targetUsablePaths: 2 }, transit: { require: { capabilities: ["tcp"] } }, trafficPolicyRef: "default" }
-                : { protocol: "socks5", host: "", port: 1080, weight: 1 },
-    } : rows[selected];
+    const resource = selected === undefined
+        ? {
+            apiVersion: "pathchord.io/v1",
+            kind,
+            metadata: {
+                name: kind === "Subscription" ? "subscription" : kind.toLowerCase(),
+            },
+            spec: kind === "Subscription"
+                ? {
+                    source: { type: "auto", url: "" },
+                    refresh: {
+                        intervalSeconds: 3600,
+                        timeoutSeconds: 30,
+                        maxAttempts: 3,
+                        backoffSeconds: 5,
+                    },
+                }
+                : kind === "Egress"
+                    ? {
+                        endpoints: [{ host: "", port: 443 }],
+                        publicKey: "",
+                        capabilities: { tcp: true, udp: true },
+                        pathPool: { minUsablePaths: 1, targetUsablePaths: 2 },
+                        transit: { require: { capabilities: ["tcp"] } },
+                        trafficPolicyRef: "default",
+                    }
+                    : { protocol: "socks5", host: "", port: 1080, weight: 1 },
+        }
+        : rows[selected];
     const verb = selected === undefined ? t("Add", "添加") : t("Edit", "编辑");
-    const title = kind === "Subscription" ? `${verb} ${t("subscription", "订阅")}` : kind === "Egress" ? `${verb} Egress` : `${verb} ${t("manual node", "手动节点")}`;
+    const title = kind === "Subscription"
+        ? `${verb} ${t("subscription", "订阅")}`
+        : kind === "Egress"
+            ? `${verb} Egress`
+            : `${verb} ${t("manual node", "手动节点")}`;
     const panel = section(title), form = document.createElement("form");
     form.className = "resource-form";
     const input = (label, value, type = "text") => {
@@ -1066,7 +1294,13 @@ async function resourceEditor(m, kind, selected) {
     const name = input(t("Name", "名称"), String(resource.metadata.name || ""));
     let url, interval, timeout, attempts, backoff, host, port, key;
     if (kind === "Subscription") {
-        url = input(t("Subscription URL", "订阅地址"), String(resource.spec.source?.url || ""), "url");
+        const keep = resource.spec.source?.url === "<keep-private>";
+        url = input(t("Subscription URL", "订阅地址"), keep ? "" : String(resource.spec.source?.url || ""), "url");
+        if (keep) {
+            url.required = false;
+            url.placeholder = t("Leave blank to keep the saved URL", "留空保留原订阅地址");
+        }
+        form.append(node("small", t("A successful refresh saves a private node cache in this directory.", "刷新成功后将在当前目录保存私有节点缓存。")));
         const refresh = resource.spec.refresh || {};
         interval = input(t("Refresh interval (seconds)", "刷新间隔（秒）"), String(refresh.intervalSeconds || 3600), "number");
         timeout = input(t("Timeout (seconds)", "超时（秒）"), String(refresh.timeoutSeconds || 30), "number");
@@ -1074,51 +1308,119 @@ async function resourceEditor(m, kind, selected) {
         backoff = input(t("Backoff (seconds)", "退避（秒）"), String(refresh.backoffSeconds || 5), "number");
     }
     if (kind === "Egress") {
-        host = input(t("Server host", "服务器主机"), String(resource.spec.endpoints?.[0]?.host || ""));
-        port = input(t("Port", "端口"), String(resource.spec.endpoints?.[0]?.port || 443), "number");
+        host = input(t("Server host", "服务器主机"), String(resource.spec.endpoints?.[0]?.host || resource.spec.host || ""));
+        port = input(t("Port", "端口"), String(resource.spec.endpoints?.[0]?.port || resource.spec.port || 443), "number");
         key = input(t("Public key fingerprint", "公钥指纹"), String(resource.spec.publicKey || ""));
     }
-    if (kind === "TransitProxy") {
+    if (kind === "TransitProxy" && resource.spec.protocol !== "direct") {
         host = input(t("Host", "主机"), String(resource.spec.host || ""));
         port = input(t("Port", "端口"), String(resource.spec.port || 1080), "number");
     }
     form.append(p(t("This form edits only the current resource. Routes and other resources stay unchanged.", "此表单只编辑当前资源，路由和其他资源保持不变。")));
-    form.append(actions(button(t("Cancel", "取消"), () => { screen.replaceChildren(); void refresh(); }), button(t("Save", "保存"), () => form.requestSubmit(), true)));
+    const cancel = button(t("Cancel", "取消"), () => {
+        editing = false;
+        void refresh();
+    });
+    cancel.type = "button";
+    const submit = node("button", m.owner === "desktop"
+        ? t("Save and restart", "保存并重启")
+        : t("Save", "保存"), "primary");
+    submit.type = "submit";
+    form.append(actions(cancel, submit));
     form.onsubmit = async (event) => {
         event.preventDefault();
         resource.metadata.name = name.value.trim();
         if (kind === "Subscription") {
-            resource.spec.source.url = url.value.trim();
-            resource.spec.refresh = { intervalSeconds: Number(interval.value), timeoutSeconds: Number(timeout.value), maxAttempts: Number(attempts.value), backoffSeconds: Number(backoff.value) };
+            if (url.value.trim())
+                resource.spec.source.url = url.value.trim();
+            if (selected !== undefined && !resource.spec.cache)
+                resource.spec.cache = {
+                    path: crypto.randomUUID() + ".snapshot",
+                    maxAgeSeconds: 86400,
+                };
+            resource.spec.refresh = {
+                ...resource.spec.refresh,
+                intervalSeconds: Number(interval.value),
+                timeoutSeconds: Number(timeout.value),
+                maxAttempts: Number(attempts.value),
+                backoffSeconds: Number(backoff.value),
+            };
         }
         if (kind === "Egress") {
-            resource.spec.endpoints = [{ host: host.value.trim(), port: Number(port.value) }];
+            const endpoint = { host: host.value.trim(), port: Number(port.value) };
+            if (resource.spec.host)
+                Object.assign(resource.spec, endpoint);
+            else
+                resource.spec.endpoints = [
+                    endpoint,
+                    ...(resource.spec.endpoints || []).slice(1),
+                ];
             resource.spec.publicKey = key.value.trim();
+            if (!confirm(t("Have you independently verified the server ID, endpoints and fingerprint?", "已通过可信渠道核对服务器 ID、端点和指纹？")))
+                return;
         }
-        if (kind === "TransitProxy") {
+        if (kind === "TransitProxy" && host) {
             resource.spec.host = host.value.trim();
             resource.spec.port = Number(port.value);
         }
+        const candidate = [...rows];
         if (selected === undefined) {
-            if (kind === "Egress" && !rows.some(r => r.kind === "TrafficPolicy")) {
-                rows.push({ apiVersion: "pathchord.io/v1", kind: "TrafficPolicy", metadata: { name: "default" }, spec: { scheduler: "effectiveCapacityWeighted" } });
+            const local = rows.filter((r) => (r.metadata.namespace ?? "default") === "default");
+            const policy = local.find((r) => r.kind === "TrafficPolicy");
+            if (kind === "Egress" && policy)
+                resource.spec.trafficPolicyRef = policy.metadata.name;
+            if (kind === "Egress" && !policy) {
+                candidate.push({
+                    apiVersion: "pathchord.io/v1",
+                    kind: "TrafficPolicy",
+                    metadata: { name: "default" },
+                    spec: { scheduler: "effectiveCapacityWeighted" },
+                });
             }
-            if (kind === "Egress" && !rows.some(r => r.kind === "TransitProxy" && r.spec?.protocol === "direct")) {
-                rows.push({ apiVersion: "pathchord.io/v1", kind: "TransitProxy", metadata: { name: "direct-path" }, spec: { protocol: "direct" } });
+            if (kind === "Egress" &&
+                !local.some((r) => r.kind === "TransitProxy" || r.kind === "Subscription")) {
+                candidate.push({
+                    apiVersion: "pathchord.io/v1",
+                    kind: "TransitProxy",
+                    metadata: { name: "direct-path" },
+                    spec: { protocol: "direct" },
+                });
             }
-            rows.push(resource);
+            candidate.push(resource);
         }
+        if (form.inert)
+            return;
+        form.inert = true;
         try {
-            const checked = await run("checkProfile", { revision: original.revision, draft: rows });
+            const checked = await run("checkProfile", {
+                revision: original.revision,
+                draft: candidate,
+            });
+            if (!form.isConnected)
+                return;
             if (checked.error)
                 throw checked.error;
-            await run("applyProfile", { revision: original.revision, yaml: checked.yaml, running: m.owner === "desktop" });
+            if (m.owner === "desktop" &&
+                !confirm(t("Restart Ingress and close active connections?", "重启 Ingress 并断开当前连接？")))
+                return;
+            await run("applyProfile", {
+                revision: original.revision,
+                yaml: checked.yaml,
+                running: m.owner === "desktop",
+            });
+            editing = false;
             await refresh();
             $("notice").textContent = t("Saved.", "已保存。");
         }
         catch (e) {
             error(e);
         }
+        finally {
+            form.inert = false;
+        }
+    };
+    form.oninput = () => {
+        editing = true;
     };
     panel.append(form);
     screen.replaceChildren(panel);
@@ -1227,34 +1529,12 @@ async function resources(m, seq, kind, name) {
         panel.lastChild.textContent = t("Unavailable · retry refresh", "不可用 · 请刷新重试");
     }
 }
-async function rules(m, seq) {
+async function rules(m, _seq) {
     if (m.owner === "external") {
         screen.append(p(t("This service is managed independently. Edit rules in its Console.", "独立服务的规则请在对应控制台中编辑。")));
         return;
     }
-    const data = await run("rules");
-    if (seq !== epoch)
-        return;
-    const editor = node("textarea");
-    editor.spellcheck = false;
-    editor.rows = 14;
-    editor.setAttribute("aria-label", t("Routing rules YAML", "路由规则 YAML"));
-    editor.value = draft?.yaml ?? data.yaml;
-    const revision = draft?.revision ?? data.revision;
-    const save = button(t("Validate and save", "校验并保存"), async () => {
-        await run("saveRules", { revision, yaml: editor.value });
-        draft = undefined;
-        await refresh();
-        $("notice").textContent = t("Saved. Check the reload result before relying on the new route.", "已保存，请查看重载结果以确认路由生效。");
-    }, true);
-    save.disabled = !draft;
-    editor.oninput = () => {
-        draft = { yaml: editor.value, revision };
-        save.disabled = false;
-    };
-    screen.append(section(t("Routing rules", "路由规则"), button(t("Visual routing editor", "可视化分流编辑"), () => openEditor(m, t("Routing", "分流"), true), true), p(t("Only EgressRule, ProxyRule and FallbackPolicy documents.", "仅编辑 EgressRule、ProxyRule 和 FallbackPolicy。")), editor, actions(save, button(t("Discard and reload", "放弃并重载"), () => navigate(page))), p(t("Reload", "重载状态") + " · " + (m.reload ?? "—"))));
-    if (revision !== data.revision)
-        error("conflict");
+    await openEditor(m, t("Routing", "路由"), true);
 }
 async function chooseDirectory(useDefault = false) {
     const next = await run("pickDirectory", { default: useDefault });
@@ -1329,7 +1609,7 @@ function settings(m) {
         theme: theme.field.value,
         login: login.checked,
     }), true))));
-    const mcp = section(t("Local MCP", "本地 MCP"), node("p", t("Allow local agents running under your account to read Ingress health. Quitting the desktop ends access.", "允许以当前账户运行的本地 Agent 读取 Ingress 健康状态。退出桌面客户端后访问终止。")), button(prefs.mcp ? t("Disable MCP", "禁用 MCP") : t("Enable read-only MCP", "启用只读 MCP"), () => perform("setMcp", { enabled: !prefs.mcp })));
+    const mcp = section(t("Local MCP", "本地 MCP"), node("p", t("Allow local agents running under your account to read Ingress health. Quitting the desktop ends access.", "允许以当前账户运行的本地 Agent 读取 Ingress 健康状态。退出桌面客户端后访问终止。")), button(prefs.mcp ? t("Disable MCP", "禁用 MCP") : t("Enable MCP", "启用 MCP"), () => perform("setMcp", { enabled: !prefs.mcp })));
     if (prefs.mcp && m.mcpConfig) {
         mcp.append(button(t("Copy MCP configuration", "复制 MCP 配置"), () => copy(JSON.stringify(m.mcpConfig, null, 2))));
     }
@@ -1467,7 +1747,7 @@ function quit() {
             ? t("The independent service will continue running.", "独立服务将继续运行。")
             : t("Quit PathChord?", "退出 PathChord？");
     review(t("Quit", "退出"), p(warning +
-        (editing || draft
+        (editing && (editorDirty?.() ?? true)
             ? t(" Unsaved changes will be lost.", " 未保存的更改会丢失。")
             : "")), t("Quit", "退出"), () => perform("quit"));
 }

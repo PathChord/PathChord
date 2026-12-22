@@ -197,7 +197,25 @@ impl Host {
     pub fn open_profile(&self) -> Result<Value> {
         let (before, key) = self.edit_source()?;
         inspect_at(&before, Some(&self.directory()?))?;
-        let mut view = render(project(Self::editor_rows(&before)?))?;
+        let rows = Self::editor_rows(&before)?;
+        let mut view = render(project(rows.clone()))?;
+        let mut files = serde_json::Map::new();
+        for row in rows.iter().filter(|r| r["kind"] == "Subscription") {
+            if let Some(path) = row["spec"]["cache"]["path"].as_str() {
+                let modified = self
+                    .root
+                    .join("state/subscriptions")
+                    .join(path)
+                    .symlink_metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64);
+                files.insert(path.into(), json!(modified));
+            }
+        }
+        view["cacheFiles"] = Value::Object(files);
         view["revision"] = json!(key);
         Ok(view)
     }
@@ -232,7 +250,27 @@ impl Host {
         if expected != key {
             return Err("conflict");
         }
-        let after = restore(&Self::editor_rows(&before)?, rows)?;
+        let original = Self::editor_rows(&before)?;
+        let mut rows = rows;
+        let unchanged: std::collections::BTreeSet<_> = project(
+            original
+                .iter()
+                .filter(|r| r["kind"] == "Subscription" && r["spec"]["cache"].is_null())
+                .cloned()
+                .collect(),
+        )
+        .iter()
+        .map(Value::to_string)
+        .collect();
+        for row in &mut rows {
+            if row["kind"] == "Subscription"
+                && row["spec"]["cache"].is_null()
+                && !unchanged.contains(&row.to_string())
+            {
+                default_caches(std::slice::from_mut(row))?;
+            }
+        }
+        let after = restore(&original, rows)?;
         let summary = inspect_at(&after, Some(&self.directory()?))?;
         self.check_pins(&summary)?;
         Ok((before, after, summary))

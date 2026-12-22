@@ -929,6 +929,34 @@ Windows 与 Linux 桌面包必须同时提供本地 stdio 启动器和可选装�
 - **WHEN** 完成目录核对后，目标目录中保存的设置、偏好或设备密钥发生变化
 - **THEN** 桌面端在停止当前服务前拒绝已过期的选择
 
+### Requirement: Desktop subscription details and routing
+
+桌面端 SHALL 默认将新订阅的私有缓存保存在当前目录下，最长有效期为 86400 秒，保留显式缓存设置，并使用规范订阅标识关联运行中的节点。本地路由 SHALL 默认使用可视化编辑器，并提供可选的 YAML 视图。
+
+#### Scenario: Subscription inventory
+
+- **WHEN** 不同命名空间中的同名订阅提供节点
+- **THEN** 每份列表只展示所属节点，并标明观测结果是否完整
+
+#### Scenario: Open routing
+
+- **WHEN** 桌面端所有者打开路由页
+- **THEN** 直接显示可视化规则编辑器，无须先进入 YAML 页面
+
+### Requirement: Desktop remote MCP certificate lifecycle
+
+桌面端 SHALL 支持为指定监听 IP 生成自签名证书，无须启动监听。显式启动远程 MCP 时，如两个文件均不存在，桌面端 SHALL 生成证书和密钥。已有凭据 SHALL NOT 被覆盖。本地 MCP SHALL 保持默认只读访问。
+
+#### Scenario: Export the public certificate
+
+- **WHEN** 操作员查看、复制或导出证书
+- **THEN** 只展示解析得到的公开叶证书，不包含任何私钥材料
+
+#### Scenario: Incomplete credentials
+
+- **WHEN** 已有证书和密钥中缺少任一文件
+- **THEN** 启动失败并保留剩余文件
+
 ## Detailed contract
 
 ### MCP 进程边界
@@ -938,6 +966,10 @@ stdio 适配器为 `pathchordctl mcp-stdio <endpoint>`，必须只使用显式�
 操作系统服务入口为 `--mcp-service <root> <address>`。每个主机必须独占锁定独立的私有
 状态目录。服务不得继承交互式授权、请求提权或接管独立启动的 Ingress。
 服务关闭时先停止接收请求并恢复待确认变更。登录启动不赋予服务权限。
+
+桌面远程 MCP 使用私有目录下的 `mcp-cert.pem` 和 `mcp-key.pem`。生成的证书覆盖所选 IP，有效期一年。
+启动时 MUST 校验证书有效期、IP 和密钥配对关系。独立服务要求预先部署凭据。
+监听期间导出 MUST 使用正在生效的叶证书，且 MUST NOT 覆盖已有目标文件。
 
 ### Linux 托管投递
 

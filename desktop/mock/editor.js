@@ -249,9 +249,8 @@ const matchKeys = [
     "processExecutables",
     "authenticationIdentities",
 ];
-function fields(data, kind, redraw, path = "", references = {}) {
-    const box = group("edit-fields");
-    const labels = {
+function fieldLabels() {
+    return {
         name: "名称",
         match: "匹配条件",
         targetHosts: "目标主机",
@@ -305,17 +304,99 @@ function fields(data, kind, redraw, path = "", references = {}) {
         order: "顺序",
         egressRef: "Egress 名称",
         catchAll: "匹配全部",
-        select: "选择方式",
+        select: "节点筛选条件",
+        egressSelector: "Egress 筛选条件",
+        mode: "路由模式",
     };
+}
+function routeSummary(row) {
+    const { spec, kind } = row;
+    const labels = fieldLabels();
+    const conditions = Object.entries(spec.match || {}).map(([key, value]) => {
+        const name = t(key, labels[key] ?? key);
+        if (!Array.isArray(value) || !value.length || value.includes(""))
+            return name + " " + t("(incomplete)", "（待填写）");
+        const first = value
+            .slice(0, 3)
+            .map((v) => String(v))
+            .join(t(", ", "、"));
+        return name + " " + first + (value.length > 3 ? " …" : "");
+    });
+    const traffic = kind === "FallbackPolicy"
+        ? t("Unmatched traffic", "未匹配的流量")
+        : spec.catchAll
+            ? t("All traffic reaching this rule", "所有到达此规则的流量")
+            : conditions.length
+                ? conditions.join(t(" and ", " 且 "))
+                : t("No conditions set", "待设置条件");
+    const target = kind === "FallbackPolicy"
+        ? spec.action === "direct"
+            ? t("Direct", "直连")
+            : t("Reject", "拒绝连接")
+        : kind === "EgressRule"
+            ? spec.mode === "none"
+                ? t("Proxy rules", "代理路由")
+                : String(spec.egressRef || t("Filtered Egress", "按条件选择 Egress"))
+            : spec.proxy === "direct"
+                ? t("Direct", "直连")
+                : typeof spec.select === "object" || spec.require
+                    ? t("Filtered proxies", "按条件选择代理")
+                    : t("Automatic proxy", "自动选择代理节点");
+    return traffic + " → " + target;
+}
+function proxyDestination(spec, redraw) {
+    const select = node("select");
+    const direct = spec.proxy === "direct";
+    const constrained = typeof spec.select === "object" ||
+        (spec.require && Object.keys(spec.require).length > 0);
+    select.add(new Option(t("Automatically select a proxy", "自动选择代理节点"), "any"));
+    select.add(new Option(t("Connect directly", "直连"), "direct"));
+    select.value = direct ? "direct" : "any";
+    select.onchange = () => {
+        if (select.value === "direct") {
+            if (constrained &&
+                !confirm(t("Switch to direct and remove the node filters?", "切换为直连并移除节点筛选条件？"))) {
+                select.value = "any";
+                return;
+            }
+            delete spec.select;
+            delete spec.require;
+            spec.proxy = "direct";
+        }
+        else {
+            delete spec.proxy;
+            spec.select = "any";
+        }
+        redraw();
+    };
+    const label = node("label", t("Connection method", "连接方式"));
+    label.append(select);
+    return group("edit-field route-target", label, node("small", direct
+        ? t("Connect to the destination without a proxy.", "直接连接目标，不经过代理节点。")
+        : t("Try the highest-scoring eligible node first. Nodes can come from subscriptions or manual entries.", "从符合条件的订阅节点和手动节点中，优先尝试评分最高的节点。")));
+}
+function fields(data, kind, redraw, path = "", references = {}) {
+    const box = group("edit-fields");
+    const labels = fieldLabels();
     const entries = data;
     const ruleSpec = !path && (kind === "EgressRule" || kind === "ProxyRule");
-    let conditions;
+    const matchBox = group("route-block", node("h4", t("Which traffic matches?", "匹配哪些流量")));
+    const targetBox = group("route-block", node("h4", t("Where does it go?", "流量去向")));
+    const orderBox = group("route-order");
+    if (ruleSpec) {
+        if (kind === "ProxyRule")
+            targetBox.append(proxyDestination(entries, redraw));
+        if (!entries.catchAll &&
+            !Object.keys(entries.match || {}).length)
+            matchBox.append(node("small", t("Add a condition or choose all traffic.", "请添加条件，或勾选匹配全部。")));
+        else if (entries.catchAll)
+            matchBox.append(node("small", t("Adding a condition narrows this rule.", "添加条件后，仅匹配符合条件的流量。")));
+    }
     const order = ["type", "bind", "platform", "authentication"];
     const items = Object.entries(entries);
     if (ruleSpec &&
         !("catchAll" in entries) &&
-        entries.match &&
-        !Object.keys(entries.match).length)
+        !Object.keys(entries.match || {}).length)
         items.push(["catchAll", false]);
     if (!path && kind === "Listener") {
         const rank = (key) => order.includes(key) ? order.indexOf(key) : order.length;
@@ -323,6 +404,12 @@ function fields(data, kind, redraw, path = "", references = {}) {
     }
     for (const [key, value] of items) {
         if (!path && kind === "Listener" && key === "processMetadata")
+            continue;
+        if (ruleSpec &&
+            kind === "ProxyRule" &&
+            (key === "proxy" || (key === "select" && typeof value === "string")))
+            continue;
+        if (ruleSpec && key === "match" && value && !Object.keys(value).length)
             continue;
         if (ruleSpec &&
             key === "catchAll" &&
@@ -389,10 +476,11 @@ function fields(data, kind, redraw, path = "", references = {}) {
             wrap.classList.add("wide");
             const nested = fields(value, kind, redraw, full);
             if (ruleSpec && full === "match") {
-                conditions = nested;
                 nested.prepend(node("small", t("Match all conditions. Enter alternatives on separate lines.", "同时满足所有条件。同一条件下每行一个备选值。")));
             }
-            wrap.append(node("strong", label), nested);
+            if (!(ruleSpec && full === "match"))
+                wrap.append(node("strong", label));
+            wrap.append(nested);
         }
         else {
             const targets = Object.hasOwn(references, full)
@@ -431,7 +519,11 @@ function fields(data, kind, redraw, path = "", references = {}) {
                         : item;
                     control.add(new Option(sourceTypes && item === "auto"
                         ? t("Auto-detect", "自动识别")
-                        : title, item));
+                        : kind === "FallbackPolicy" && full === "action"
+                            ? item === "direct"
+                                ? t("Connect directly", "直连")
+                                : t("Reject connection", "拒绝连接")
+                            : title, item));
                 }
             }
             else {
@@ -467,8 +559,9 @@ function fields(data, kind, redraw, path = "", references = {}) {
                 if (control instanceof HTMLInputElement &&
                     control.type === "checkbox") {
                     entries[key] = control.checked;
-                    if (ruleSpec && full === "catchAll" && control.checked) {
-                        delete entries.match;
+                    if (ruleSpec && full === "catchAll") {
+                        if (control.checked)
+                            delete entries.match;
                         redraw();
                     }
                 }
@@ -501,7 +594,16 @@ function fields(data, kind, redraw, path = "", references = {}) {
                 data.splice(Number(key), 1);
                 redraw();
             }));
-        box.append(wrap);
+        if (ruleSpec) {
+            if (key === "order")
+                orderBox.append(wrap);
+            else if (key === "catchAll" || key === "match")
+                matchBox.append(wrap);
+            else
+                targetBox.append(wrap);
+        }
+        else
+            box.append(wrap);
     }
     if (ruleSpec) {
         const match = node("select");
@@ -547,10 +649,10 @@ function fields(data, kind, redraw, path = "", references = {}) {
                 match.setCustomValidity("");
             }
         };
-        if (conditions)
-            conditions.before(match);
-        else
-            box.append(match);
+        matchBox.append(match);
+        box.className = "route-sections";
+        box.append(matchBox, targetBox, orderBox);
+        orderBox.append(node("small", t("Lower numbers run first within the same rule type.", "同类规则中，顺序数字越小越先匹配。")));
         match.className = "add-condition";
     }
     if (!path && kind === "Listener")
@@ -631,7 +733,9 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
     const hits = running
         ? (await run("payload").catch(() => undefined))?.hits
         : undefined;
-    let rows = structuredClone(original.rows), advanced = false, index = typeof focus === "number" ? focus : Math.max(0, rows.findIndex(r => r.kind === selectKind));
+    let rows = structuredClone(original.rows), advanced = false, index = typeof focus === "number"
+        ? focus
+        : Math.max(0, rows.findIndex((r) => r.kind === selectKind));
     const routeKinds = new Set(["EgressRule", "ProxyRule", "FallbackPolicy"]);
     let routing = startOnRoutes;
     const selected = new Map();
@@ -663,7 +767,7 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
     const format = button(t("Format", "格式化"), () => convert("format"));
     const check = button(t("Validate", "校验"), () => convert("check"));
     const privateHint = node("small", t("Private fields use <keep-private>. Saving normalizes YAML and removes comments.", "受保护字段以 <keep-private> 代替。保存会规范化 YAML 并移除注释。"));
-    const panel = section(name, actions(form, yaml, format), privateHint, steps, content, notice, actions(button(t("Exit editor", "退出编辑"), close), previous, check, save, next));
+    const panel = section(name, actions(form, yaml, format), privateHint, steps, content, notice, actions(...(startOnRoutes ? [] : [button(t("Exit editor", "退出编辑"), close)]), previous, check, save, next));
     if (startOnRoutes)
         yaml.textContent = t("Full settings YAML", "完整配置 YAML");
     panel.className = "profile-editor";
@@ -676,9 +780,9 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
         yaml.hidden = advanced;
         privateHint.hidden = !advanced;
         format.hidden = !advanced;
-        steps.hidden = advanced;
+        steps.hidden = advanced || startOnRoutes;
         next.hidden = advanced || routing;
-        previous.hidden = advanced || !routing;
+        previous.hidden = advanced || !routing || startOnRoutes;
         save.classList.toggle("primary", routing || advanced);
         resources.setAttribute("aria-pressed", String(!routing));
         routes.setAttribute("aria-pressed", String(routing));
@@ -725,20 +829,34 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
             index = rows.indexOf(from);
             draw();
         }
-        rows.forEach((row, i) => {
-            if (!visible(row))
-                return;
+        const entries = rows
+            .map((row, i) => ({ row, i }))
+            .filter(({ row }) => visible(row));
+        if (routing) {
+            const phase = ["EgressRule", "ProxyRule", "FallbackPolicy"];
+            entries.sort((a, b) => phase.indexOf(a.row.kind) - phase.indexOf(b.row.kind) ||
+                Number(a.row.spec.order) - Number(b.row.spec.order));
+        }
+        const summaries = new Map();
+        entries.forEach(({ row, i }) => {
             const b = button((Object.hasOwn(kinds, row.kind) ? kinds[row.kind][0] : row.kind) +
                 " · " +
                 row.metadata.name +
                 (rule(row)
                     ? " · " +
+                        t("Order ", "顺序 ") +
                         row.spec.order +
                         (row.desktopDisabled ? t(" (off)", "（停用）") : "")
                     : ""), () => {
                 index = i;
                 draw();
+                revealRule();
             });
+            if (routing) {
+                const summary = node("small", routeSummary(row), "route-list-summary");
+                summaries.set(row, summary);
+                b.append(summary);
+            }
             b.setAttribute("aria-pressed", String(i === index));
             if (rule(row)) {
                 b.draggable = true;
@@ -786,13 +904,23 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
             if (kind)
                 create(kind);
         };
+        function revealRule() {
+            if (routing && matchMedia("(max-width: 850px)").matches)
+                content
+                    .querySelector(".route-detail")
+                    ?.scrollIntoView({ block: "start" });
+        }
         function create(kind) {
             const firstExit = rows.find((r) => r.kind === "Egress" && r.metadata.name);
             const namespace = kind === "EgressRule" && !names("Egress").length
                 ? firstExit?.metadata.namespace
                 : undefined;
             if (kind === "EgressRule" && !firstExit) {
-                notice.textContent = t("Add a named Egress in Resources first.", "请先在“准备资源”中添加并命名 Egress。");
+                notice.textContent = t(startOnRoutes
+                    ? "Add an Egress on the Egress page first."
+                    : "Add a named Egress in Resources first.", startOnRoutes
+                    ? "请先在 Egress 页添加服务器。"
+                    : "请先在“准备资源”中添加并命名 Egress。");
                 return;
             }
             let n = 1;
@@ -827,6 +955,7 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
                     spec,
                 }) - 1;
             draw();
+            revealRule();
         }
         if (typeof focus === "string") {
             const kind = focus;
@@ -843,6 +972,17 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
         }
         else {
             detail.append(node("h3", Object.hasOwn(kinds, row.kind) ? kinds[row.kind][0] : row.kind));
+            if (routing) {
+                detail.classList.add("route-detail");
+                const summary = node("div", routeSummary(row), "route-preview");
+                summary.setAttribute("aria-live", "polite");
+                detail.append(summary);
+                detail.oninput = detail.onchange = () => {
+                    const description = routeSummary(row);
+                    summary.textContent = description;
+                    summaries.get(row).textContent = description;
+                };
+            }
             if (rule(row)) {
                 const ordered = rows
                     .filter((r) => r.kind === row.kind)
@@ -876,7 +1016,7 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
                 };
                 const status = node("label", t("Rule enabled", "启用规则"));
                 status.prepend(enabled);
-                detail.append(group("edit-field", actions(status, up, down, copy)));
+                detail.append(group("edit-field", actions(status, ...(ordered.length > 1 ? [up, down] : []), copy)));
                 if (hits) {
                     const ns = String(row.metadata.namespace ?? "default");
                     const key = ns === "default"
@@ -897,13 +1037,22 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
             if (row.kind === "Listener" &&
                 ["tproxy", "redirect"].includes(String(row.spec.type)))
                 detail.append(node("p", t("Requires network privileges and OS routing. Windows TUN requires Wintun. Creating an adapter alone does not reroute applications.", "需要网络权限和系统路由。Windows TUN 还需要 Wintun。仅创建网卡不会接管应用流量。")));
-            detail.append(fields(row.metadata, row.kind, draw, "metadata"), fields(row.spec, row.kind, draw, "", row.kind === "EgressRule"
+            const metadata = fields(row.metadata, row.kind, draw, "metadata");
+            const controls = fields(row.spec, row.kind, draw, "", row.kind === "EgressRule"
                 ? { egressRef: names("Egress", row.metadata.namespace) }
                 : row.kind === "Egress"
                     ? {
                         trafficPolicyRef: names("TrafficPolicy", row.metadata.namespace),
                     }
-                    : {}), button(routing
+                    : {});
+            if (rule(row)) {
+                const order = controls.querySelector(".route-order");
+                order.prepend(node("h4", t("Name and priority", "名称与优先级")), metadata);
+                detail.append(controls);
+            }
+            else
+                detail.append(metadata, controls);
+            detail.append(button(routing
                 ? t("Remove rule", "删除规则")
                 : t("Remove resource", "删除资源"), () => {
                 if (confirm(t("Remove from draft?", "从草稿中删除？"))) {
@@ -918,10 +1067,10 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
                 ?.after(node("p", t("Verify the endpoint and public key independently. The first Egress uses a default scheduling policy if none exists.", "请独立核验端点与公钥指纹。首次添加 Egress 时，若没有路径调度策略，会一并创建默认策略。")));
         }
         const hint = routing
-            ? t("Egress rules run first, then proxy rules, then the fallback. Subscriptions supply proxy nodes.", "依次匹配 Egress 路由、代理路由和兜底策略。订阅提供代理节点。")
+            ? t("Egress rules run first. Proxy rules handle remaining traffic, then the fallback applies.", "先匹配 Egress 路由，剩余流量再匹配代理路由，最后执行兜底策略。")
             : t("Add an Egress for a named exit or a subscription for proxy nodes. You can return here without losing changes.", "按需添加 Egress 或订阅。两步共用一份草稿，可随时返回修改。");
         const summary = routing
-            ? ["Egress", "Subscription", "TransitProxy"]
+            ? ["EgressRule", "ProxyRule"]
                 .map((kind) => kinds[kind][0] +
                 " " +
                 rows.filter((row) => row.kind === kind).length)
@@ -1010,7 +1159,7 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
                 throw "invalid";
             rows = view.rows;
             advanced = mode !== "form";
-            input.value = view.yaml;
+            input.defaultValue = input.value = view.yaml;
             draw();
         }
         catch (e) {
@@ -1021,5 +1170,8 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
         }
     }
     draw();
-    return panel;
+    return Object.assign(panel, {
+        isDirty: () => JSON.stringify(rows) !== JSON.stringify(original.rows) ||
+            (advanced && input.value !== input.defaultValue),
+    });
 }

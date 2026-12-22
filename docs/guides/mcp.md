@@ -6,7 +6,7 @@
 
 ## Local MCP access
 
-Open **Settings** and choose **Enable read-only MCP**, then **Copy MCP
+Open **Settings** and choose **Enable MCP**, then **Copy MCP
 configuration**. Merge the generated `mcpServers.pathchord` entry into
 your local agent configuration and reconnect. The packaged CLI runs
 `mcp-stdio` over a private desktop endpoint. No network port opens.
@@ -21,13 +21,20 @@ check the setting and reconnect.
 
 ## Remote MCP access
 
-In **Settings → Remote MCP**, locate the private client directory. Put the
-PEM certificate chain in `mcp-cert.pem` and its unencrypted PKCS#8 key in
-`mcp-key.pem` there. Restrict access to the desktop account. Choose a
-specific local IP and port such as `192.168.1.100:9843`. Use a certificate
-valid for that IP and a CA trusted by the agent. Restrict firewall access to
-the required clients. Start the listener and connect a native Streamable HTTP
-client to the displayed URL. Browser origins are rejected.
+In **Settings → Remote MCP**, enter a specific local IP and port, for example
+`192.168.1.100:9843`. Loopback allows only local connections. Choose **Generate
+certificate** to prepare a self-signed certificate without listening. **Start
+Remote MCP** also generates one if both files are absent. The certificate
+covers the chosen IP for one year. Use **View certificate** to inspect or
+copy it, or **Download certificate** to save a new public PEM file. Verify
+the certificate independently before configuring trust in the agent.
+
+The private directory holds the PEM chain in `mcp-cert.pem` and its unencrypted
+PKCS#8 key in `mcp-key.pem`. Keep the key private. Existing pairs are reused.
+For a different IP or an expired certificate, provision a matching trusted
+pair while stopped. A missing half of a pair must be repaired manually.
+Restrict firewall access to the required clients. Use a native Streamable
+HTTP client with the displayed URL. Browser origins are rejected.
 
 - For automation, issue a **New read-only token** or **New node management
   token**. Store the one-time value in the agent's credential store. Send

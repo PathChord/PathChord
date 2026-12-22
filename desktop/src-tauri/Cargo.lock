@@ -3027,6 +3027,7 @@ dependencies = [
  "pathchord-control",
  "pathchord-core",
  "pathchord-policy",
+ "pem",
  "png",
  "qrcodegen",
  "quircs",

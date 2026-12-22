@@ -59,6 +59,27 @@ pub(crate) fn objects(s: &str) -> Result<Vec<Value>> {
         .map(|v| serde_json::to_value(v).map_err(|_| "invalid"))
         .collect()
 }
+// Keep normalized snapshots in the daemon's private state/subscriptions root.
+// Hash the complete canonical id so namespaces and filesystem separators are safe.
+fn default_caches(rows: &mut [Value]) -> Result<()> {
+    for row in rows
+        .iter_mut()
+        .filter(|r| r["kind"] == "Subscription" && r["spec"]["cache"].is_null())
+    {
+        let id = pathchord_policy::ResourceIdentity {
+            namespace: row["metadata"]["namespace"].as_str().unwrap_or("default"),
+            name: row["metadata"]["name"].as_str().ok_or("invalid")?,
+        }
+        .into_id();
+        let spec = row["spec"].as_object_mut().ok_or("invalid")?;
+        spec.insert(
+            "cache".into(),
+            json!({"path":format!("{}.snapshot",revision(&id)), "maxAgeSeconds":86400}),
+        );
+    }
+    Ok(())
+}
+
 fn is_rule(v: &Value) -> bool {
     matches!(
         v["kind"].as_str(),
@@ -339,6 +360,7 @@ impl Host {
             if items.iter().any(|v| v["kind"] == "IngressService") {
                 return Err("external");
             }
+            default_caches(&mut items)?;
             items.push(self.managed_service());
             documents(&items)?
         };
@@ -572,6 +594,96 @@ mod tests {
         drop(reopened);
         fs::remove_dir_all(other_root).unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires role binaries and isolated runtime"]
+    async fn desktop_subscription_writes_a_private_snapshot_and_reports_nodes() {
+        use std::{io::Write, net::TcpListener};
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let root =
+            std::env::temp_dir().join(format!("pc-cache-{:032x}", crate::random_id().unwrap()));
+        let mut host = Host::open(root.clone()).unwrap();
+        let input = format!(
+            "{}\n---\napiVersion: pathchord.io/v1\nkind: Subscription\nmetadata: {{name: provider}}\nspec:\n  source: {{type: clash, url: 'http://{address}/nodes'}}",
+            DEFAULT.replace(":7890", &format!(":{port}"))
+        );
+        let preview = host.preview("local".into(), input).unwrap();
+        host.save(preview["token"].as_str().unwrap().into())
+            .await
+            .unwrap();
+        let view = host.open_profile().unwrap();
+        let cache = view["cacheFiles"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        assert!(view["cacheFiles"][cache].is_null());
+        std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            use std::io::{BufRead, BufReader};
+            let mut request = BufReader::new(&stream);
+            let mut line = String::new();
+            while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let body = "proxies: [{name: test, type: socks5, server: 127.0.0.1, port: 1080}]\n";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        host.start().await.unwrap();
+        let snapshot = root.join("state/subscriptions").join(cache);
+        for _ in 0..100 {
+            if snapshot.exists()
+                && host.inventory("nodes").await.unwrap()["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["source.subscription"] == "provider")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let nodes = host.inventory("nodes").await.unwrap();
+        let status = host.inventory("subscriptions").await.unwrap();
+        host.stop().await.unwrap();
+        assert!(snapshot.is_file(), "{status}");
+        assert!(host.open_profile().unwrap()["cacheFiles"][cache].is_number());
+        assert_eq!(nodes["items"][0]["source.subscription"], "provider");
+        assert_eq!(nodes["items"][0]["protocol"], "socks5");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(snapshot.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
+        drop(host);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn caches_are_private_per_namespace_and_preserve_explicit_paths() {
+        let mut rows = vec![json!({"kind":"Subscription","metadata":{"name":"one"},"spec":{}}); 3];
+        rows[1]["metadata"]["namespace"] = json!("office");
+        rows[2]["spec"]["cache"] = json!({"path":"custom.json","maxAgeSeconds":600});
+        default_caches(&mut rows).unwrap();
+        assert_ne!(rows[0]["spec"]["cache"], rows[1]["spec"]["cache"]);
+        assert_eq!(rows[0]["spec"]["cache"]["maxAgeSeconds"], 86400);
+        assert_eq!(rows[2]["spec"]["cache"]["path"], "custom.json");
+        let saved = rows.clone();
+        default_caches(&mut rows).unwrap();
+        assert_eq!(rows, saved);
     }
 
     #[test]

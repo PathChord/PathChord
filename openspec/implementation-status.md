@@ -28,6 +28,11 @@ and [deferred work](#deferred-work) for limits on those capabilities.
 
 ## Desktop MCP
 
+The desktop can generate an IP-bound self-signed certificate before listening
+or on first remote start. Tests covered reuse, failure on an incomplete pair
+and isolation of the public leaf from a combined PEM. Chromium exercised
+the simulated certificate controls at widths of 390 and 831 pixels.
+
 The desktop exposes an opt-in stdio bridge and a separately enabled HTTPS
 Streamable HTTP resource. Its registry omits profile management. Per-client scopes,
 approval, snapshot references, private replay receipts and journaled
@@ -91,6 +96,11 @@ copy, route preservation and VPN smoke tests. The debug APK contains both
 arm64-v8a and x86_64. The editor uses a separate encrypted copy for recovery.
 
 ## Desktop profile editing
+
+Routes opens visually. Subscriptions lists live nodes by source and reports
+cache timestamps. An isolated Linux Ingress fetched a local Clash fixture,
+published a private snapshot and reported the imported SOCKS5 node.
+Chromium covered namespaced lists and editing a redacted subscription URL.
 
 The desktop uses one private graph per directory. The Configuration page shows
 the active root and saved resource counts. Switching roots replaces the device

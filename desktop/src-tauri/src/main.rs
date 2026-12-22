@@ -253,6 +253,11 @@ enum Action {
     SetMcp {
         enabled: bool,
     },
+    GenerateMcpCertificate {
+        address: std::net::SocketAddr,
+    },
+    ExportMcpCertificate,
+    McpCertificate,
     ReviewProxy,
     Proxy {
         enabled: bool,
@@ -317,6 +322,27 @@ async fn desktop(
         return Ok(Value::Null);
     }
     let shared = state.host.read().await;
+    if matches!(action, Action::ExportMcpCertificate) {
+        let pem = mcp::remote::public_certificate(&*shared.lock().await)?;
+        let app = window.app_handle().clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let path = app
+                .dialog()
+                .file()
+                .set_file_name("pathchord-mcp.pem")
+                .blocking_save_file()
+                .ok_or("cancel")?
+                .into_path()
+                .map_err(|_| "file")?;
+            let mut file = std::fs::File::create_new(path).map_err(|_| "export")?;
+            file.write_all(pem.as_bytes())
+                .and_then(|_| file.sync_all())
+                .map_err(|_| "storage")?;
+            Ok(Value::Null)
+        })
+        .await
+        .map_err(|_| "file")?;
+    }
     if let Action::PickDirectory { default } = &action {
         let app = window.app_handle().clone();
         let path = if *default {
@@ -459,6 +485,12 @@ async fn desktop(
             prefs.links = links;
             host.store(prefs)?;
         }
+        Action::GenerateMcpCertificate { address } => {
+            if host.remote.is_some() || host.root.join("mcp-cert.pem").exists() {
+                return Err("conflict");
+            }
+            mcp::remote::ensure_certificate(&host, address)?;
+        }
         Action::RemoteMcp { address } => {
             if address.is_some() && host.remote.is_some() {
                 return Err("denied");
@@ -512,6 +544,8 @@ async fn desktop(
                 host.mcp = server;
             }
         }
+        Action::McpCertificate => return mcp::remote::public_certificate(&host).map(Value::String),
+        Action::ExportMcpCertificate => unreachable!(),
         Action::DirectoryStats => return host.counts(),
         Action::PickDirectory { .. } | Action::SwitchDirectory { .. } => unreachable!(),
         Action::Status => {
@@ -519,6 +553,7 @@ async fn desktop(
             value["management"] = host.management.view();
             value["customDirectory"] = json!(app_default(window.app_handle())? != host.root);
             value["directory"] = json!(host.root);
+            value["mcpCertificateAvailable"] = json!(host.root.join("mcp-cert.pem").is_file());
             value["remoteMcp"] = json!(host.remote.as_ref().map(|r| r.view()));
             if host.mcp.is_some() {
                 value["mcpConfig"] = mcp::config(&host).unwrap_or(Value::Null);

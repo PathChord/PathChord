@@ -675,3 +675,154 @@ details > summary {
   nav button { padding-block: 8px; }
   aside { overflow-y: auto; }
 }
+
+.provider-info { flex: 1 1 280px; min-width: 0; gap: 6px; }
+.provider-info summary { cursor: pointer; color: var(--accent); padding-block: 8px; }
+.provider-info details[open] { max-height: 350px; overflow: auto; }
+.resource-form label { display: grid; gap: 5px; min-width: 0; }
+.resource-form input { width: 100%; min-width: 0; }
+dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+dialog[open]:has(.permissions, .audit-list) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  width: min(640px, 94vw);
+}
+dialog:has(.permissions, .audit-list) #body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-inline: 4px;
+}
+dialog:has(.permissions, .audit-list) > .actions {
+  justify-content: flex-end;
+  border-top: 1px solid var(--edge);
+  padding-top: 14px;
+  margin-top: 4px;
+}
+.grant-group h3 {
+  color: var(--accent);
+  margin-top: 18px;
+  padding-bottom: 6px;
+}
+.grant-row, dialog .grant-row label.grant-toggle:has(input[type="checkbox"]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.grant-row {
+  border-top: 1px solid var(--edge);
+  padding: 9px 0;
+  flex-wrap: wrap;
+}
+.grant-name { display: grid; font-size: 15px; }
+.grant-name small { font: 12px/1.5 monospace; }
+.grant-toggle { width: 100%; margin: 0; cursor: pointer; }
+dialog .grant-toggle input[role="switch"] {
+  appearance: none;
+  width: 42px;
+  height: 24px;
+  border-radius: 14px;
+  background: var(--soft);
+  cursor: pointer;
+  padding: 3px;
+  border: none;
+  margin: 0;
+}
+.grant-toggle input::before {
+  content: "";
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--paper);
+}
+dialog .grant-toggle input:checked { background: var(--accent); }
+.grant-toggle input:checked::before { transform: translateX(18px); }
+.grant-options {
+  display: flex;
+  padding: 3px;
+  background: var(--bg);
+  border-radius: 10px;
+}
+.grant-options label { cursor: pointer; position: relative; margin: 0; }
+.grant-options input {
+  inset: 0;
+  box-sizing: border-box;
+  padding: 0;
+  position: absolute;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  cursor: pointer;
+}
+.grant-options span {
+  display: block;
+  padding: 7px 12px;
+  font-size: 14px;
+  border-radius: 8px;
+}
+.grant-options input:checked + span {
+  color: var(--on);
+  background: var(--accent);
+  font-weight: 600;
+}
+.grant-options input[value="off"]:checked + span {
+  background: var(--soft);
+  color: var(--paper);
+}
+.grant-options input[value="review"]:checked + span {
+  background: var(--wash);
+  color: var(--warn);
+}
+.grant-options input:focus-visible + span { outline: 3px solid #3289cc; }
+.audit-empty { text-align: center; padding: 26px 0; }
+.audit-entry { padding-block: 8px; border-top: 1px solid var(--edge); }
+.audit-entry .line { border: none; padding: 0; }
+@media (max-width: 520px) {
+  .grant-options { width: 100%; }
+  .grant-options label { flex: 1 0 auto; text-align: center; }
+}
+
+.route-detail {
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  padding: 16px;
+}
+.route-preview {
+  padding: 10px 12px;
+  background: var(--tint);
+  color: var(--accent);
+  border-radius: 8px;
+  font-weight: 600;
+}
+.route-block, .route-order {
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid var(--edge);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+.route-block h4 { margin: 0; }
+.route-block > .edit-field.wide { padding-left: 0; border: none; }
+.route-block > .add-condition { max-width: 100%; margin: 0; }
+.route-order {
+  grid-template-columns: minmax(0, 2fr) minmax(92px, 1fr);
+  margin-bottom: 14px;
+}
+.route-order .edit-fields { margin: 0; }
+.route-order > small { grid-column: 1/-1; }
+.edit-list button small { font-weight: normal; margin-top: 3px; }
+@media (max-width: 850px) {
+  .edit-list:has(button small) { max-height: 310px; }
+}
+.route-order h4 { grid-column: 1/-1; margin: 0; }
+.route-detail { scroll-margin-top: 12px; }
+.route-list-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
