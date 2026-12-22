@@ -97,6 +97,18 @@ arm64-v8a and x86_64. The editor uses a separate encrypted copy for recovery.
 
 ## Desktop profile editing
 
+The desktop resource editors and Web rule editor support public Unicode display
+names on stable IDs. Desktop references resolve by kind, namespace and ID.
+Chromium tests covered Egress aliases, listener and traffic policy references,
+manual node renames and rule copies. Web store tests checked private metadata
+preservation and rejection of unapproved annotations.
+
+The desktop subscription form separates Unicode display names from resource IDs
+and masks new URLs. Chromium covered duplicate names, URL validation and renames.
+An isolated Linux desktop bridge reopened a renamed subscription, refreshed a
+local fixture and retained the node association and cache path. Windows x64
+passed a cross-target check without native WebView validation.
+
 Routes opens visually. Subscriptions lists live nodes by source and reports
 cache timestamps. An isolated Linux Ingress fetched a local Clash fixture,
 published a private snapshot and reported the imported SOCKS5 node.

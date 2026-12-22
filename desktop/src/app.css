@@ -680,7 +680,9 @@ details > summary {
 .provider-info summary { cursor: pointer; color: var(--accent); padding-block: 8px; }
 .provider-info details[open] { max-height: 350px; overflow: auto; }
 .resource-form label { display: grid; gap: 5px; min-width: 0; }
-.resource-form input { width: 100%; min-width: 0; }
+.resource-form input:not([type="checkbox"]) { width: 100%; min-width: 0; }
+.resource-form label:has(input[type="checkbox"]) { display: flex; align-items: center; cursor: pointer; }
+.resource-form input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); }
 dialog pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 dialog[open]:has(.permissions, .audit-list) {

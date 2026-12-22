@@ -1,4 +1,4 @@
-import { editProfile } from "./editor.js";
+import { editProfile,resourceName,idProblem,nameProblem,validResourceId } from "./editor.js";
 export { node, group, actions, button, section, t, run, review, showDialog, errorText };
 export type { Preview };
 export function platform() {
@@ -22,6 +22,7 @@ type Management = {
   conflict:boolean;
 };
 type Model = {
+  displayNames?: Record<string,string>;
   management?: Management;
   mcpConfig?: object;
   directory?: string;
@@ -173,6 +174,10 @@ function errorText(reason: unknown) {
     sameDirectory: t("This directory is already open.", "当前已使用此目录。"),
     nestedDirectory: t("Select a separate directory outside the current one.", "请选择与当前目录互不嵌套的独立目录。"),
     notEmpty: t("Choose an empty folder or a PathChord desktop directory.", "请选择空目录或已有的 PathChord 桌面端目录。"),
+    displayName: t(
+      "Enter a name up to 256 UTF-8 bytes without control characters.",
+      "请填写显示名称，不能包含控制字符，长度不超过 256 个 UTF-8 字节。",
+    ),
     privateField: t(
       "Replace protected fields before renaming or redirecting this resource.",
       "重命名或更改目标前，请替换该资源的受保护字段。",
@@ -1028,7 +1033,19 @@ function chart(m: Model) {
 let search = "",
   health = "",
   sort = "name";
-function nodeList(panel: HTMLElement, list: Rows, m: Model) {
+function namedRoute(value: string) {
+  const names = model?.displayNames;
+  if (!names) return value;
+  const key = value.replace(/^Proxy\//, "TransitProxy/");
+  const alias = names[key];
+  return alias ? value.slice(0, value.indexOf("/") + 1) + alias : value;
+}
+function nodeList(
+  panel: HTMLElement,
+  list: Rows,
+  m: Model,
+  aliases?: Map<string, string>,
+) {
   const input = node("input");
   input.type = "search";
   input.placeholder = t("Search nodes or providers", "搜索节点或订阅");
@@ -1083,7 +1100,14 @@ function nodeList(panel: HTMLElement, list: Rows, m: Model) {
             (health === "eligible"
               ? r.eligible
               : r["observed.state"] === health)) &&
-          [r.id, r.name, r.protocol, r["source.subscription"]]
+          [
+            r.id,
+            r.name,
+            aliases?.get(String(r.id)),
+            r.protocol,
+            r["source.subscription"],
+            m.displayNames?.["Subscription/" + r["source.subscription"]],
+          ]
             .join(" ")
             .toLowerCase()
             .includes(search.toLowerCase()),
@@ -1099,11 +1123,12 @@ function nodeList(panel: HTMLElement, list: Rows, m: Model) {
     for (const r of visible) {
       const row = group(
         "line",
-        node("strong", String(r.id)),
+        node("strong", aliases?.get(String(r.id)) ?? String(r.id)),
         p(
           [
             r.protocol,
-            r["source.subscription"],
+            m.displayNames?.["Subscription/" + r["source.subscription"]] ??
+              r["source.subscription"],
             r["observed.state"],
             Number.isFinite(latency(r)) ? latency(r) + " ms" : "—",
             r["observed.diagnostic.code"],
@@ -1146,9 +1171,15 @@ async function liveFlows(seq: number) {
           "line",
           node(
             "code",
-            "#" + item.id + " · " + item.listener + " · " + item.protocol,
+            "#" +
+              item.id +
+              " · " +
+              (model?.displayNames?.["Listener/" + item.listener] ??
+                item.listener) +
+              " · " +
+              item.protocol,
           ),
-          node("strong", String(item.route)),
+          node("strong", namedRoute(String(item.route))),
           p("↑ " + volume(Number(item.up)) + " ↓ " + volume(Number(item.down))),
         ),
       );
@@ -1161,7 +1192,11 @@ async function liveFlows(seq: number) {
         section(
           t("Rule matches since start", "启动后规则命中"),
           ...Object.entries(data.hits).map(([id, n]) =>
-            group("line", node("code", id), node("strong", String(n))),
+            group(
+              "line",
+              node("code", namedRoute(id)),
+              node("strong", String(n)),
+            ),
           ),
         ),
       );
@@ -1264,7 +1299,7 @@ function overview(m: Model) {
   const address = metric(
     t("Local listener", "本地监听"),
     l?.bind,
-    String(l?.kind ?? unknown()),
+    [m.displayNames?.["Listener/"+l?.id], l?.kind??unknown()].filter(Boolean).join(" · "),
   );
   if (l)
     address.append(
@@ -1856,7 +1891,20 @@ async function openEditor(
   $("notice").textContent = "";
   screen.replaceChildren(panel);
 }
+function resourceId({
+  name,
+  namespace: ns,
+}: {
+  name: string;
+  namespace?: string;
+}) {
+  return ns && ns !== "default"
+    ? "@" + new TextEncoder().encode(ns).length + ":" + ns + "/" + name
+    : name;
+}
+
 async function localResources(m: Model, seq: number, kind: string) {
+  const aliases = new Map<string, string>();
   const label =
     kind === "Subscription"
       ? t("Subscriptions", "订阅")
@@ -1874,6 +1922,7 @@ async function localResources(m: Model, seq: number, kind: string) {
   const view = await run<{
     cacheFiles?: Record<string, number | null>;
     rows: {
+      desktopDisplayName?: string;
       kind: string;
       metadata: { name: string; namespace?: string };
       spec: {
@@ -1905,12 +1954,16 @@ async function localResources(m: Model, seq: number, kind: string) {
     const id =
       (r.metadata.namespace ? r.metadata.namespace + "/" : "") +
       r.metadata.name;
+    const ns = r.metadata.namespace;
+    const source = resourceId(r.metadata);
+    const display = (ns && ns !== "default" ? ns + "/" : "") + resourceName(r);
+    if (r.desktopDisplayName) aliases.set(source, display);
     const endpoints =
       spec.endpoints ||
       (spec.host ? [{ host: spec.host, port: spec.port }] : []);
     const info = group(
       "stack",
-      node("strong", id),
+      node("strong", display),
       p(
         endpoints
           .map(
@@ -1927,11 +1980,6 @@ async function localResources(m: Model, seq: number, kind: string) {
     );
     if (kind === "Subscription") {
       info.classList.add("provider-info");
-      const ns = r.metadata.namespace;
-      const source =
-        ns && ns !== "default"
-          ? "@" + new TextEncoder().encode(ns).length + ":" + id
-          : r.metadata.name;
       const runtime = providers?.items.find((item) => item.id === source);
       const cache = spec.cache;
       if (cache?.path) {
@@ -2027,25 +2075,35 @@ async function localResources(m: Model, seq: number, kind: string) {
           ),
         );
     }
-    if (spec.publicKey) info.append(node("code", spec.publicKey));
+    if (spec.publicKey)
+      info.append(
+        node("code", "Egress ID · " + id),
+        node("code", spec.publicKey),
+      );
     panel.append(
       group(
         "line",
         info,
-        button(t("Edit", "编辑"), () => resourceEditor(m, kind, i)),
+        button(t("Edit", "编辑"), () => resourceEditor(m, kind, source)),
       ),
     );
   });
   if (!count) panel.append(p(t("No entries yet", "暂无记录")));
   panel.append(actions(button(add, () => resourceEditor(m, kind), true)));
+  return aliases;
 }
 
-async function resourceEditor(m: Model, kind: string, selected?: number) {
+async function resourceEditor(m: Model, kind: string, id?: string) {
   if (m.owner === "external") return;
   const seq = ++epoch;
   const original = await run<{ rows: any[]; revision: string }>("openProfile");
   if (seq !== epoch) return;
   const rows = structuredClone(original.rows);
+  const selected =
+    id === undefined
+      ? undefined
+      : rows.findIndex((r) => r.kind === kind && resourceId(r.metadata) === id);
+  if (selected === -1) throw "conflict";
   const resource =
     selected === undefined
       ? {
@@ -2080,7 +2138,7 @@ async function resourceEditor(m: Model, kind: string, selected?: number) {
   const verb = selected === undefined ? t("Add", "添加") : t("Edit", "编辑");
   const title =
     kind === "Subscription"
-      ? `${verb} ${t("subscription", "订阅")}`
+      ? t(verb + " subscription", verb + "订阅")
       : kind === "Egress"
         ? `${verb} Egress`
         : `${verb} ${t("manual node", "手动节点")}`;
@@ -2098,7 +2156,63 @@ async function resourceEditor(m: Model, kind: string, selected?: number) {
     form.append(wrap);
     return field;
   };
-  const name = input(t("Name", "名称"), String(resource.metadata.name || ""));
+  const isProvider = kind === "Subscription";
+  const ns = resource.metadata.namespace ?? "default";
+  const peers = rows.filter(
+    (row, i) =>
+      i !== selected &&
+      row.kind === kind &&
+      (row.metadata.namespace ?? "default") === ns,
+  );
+  const occupied = new Set(peers.map((row) => row.metadata.name));
+  const displayNames = new Set(
+    peers.map((row) => row.desktopDisplayName ?? row.metadata.name),
+  );
+  if (kind !== "Egress" && selected === undefined) {
+    let n = 1;
+    while (
+      occupied.has(resource.metadata.name) ||
+      displayNames.has(resource.metadata.name)
+    )
+      resource.metadata.name = kind.toLowerCase() + "-" + ++n;
+  }
+  const egressId =
+    kind === "Egress"
+      ? input("Egress ID", selected === undefined ? "" : resource.metadata.name)
+      : undefined;
+  if (egressId) {
+    egressId.readOnly = selected !== undefined;
+    egressId.oninput = () => {
+      egressId.setCustomValidity("");
+      name.setCustomValidity("");
+    };
+    form.append(
+      node(
+        "small",
+        t(
+          "Use the exact ID configured on the server.",
+          "必须与服务器配置的 Egress ID 一致。",
+        ),
+      ),
+    );
+  }
+  const name = input(
+    egressId
+      ? t("Local alias (optional)", "本地备注（可选）")
+      : t("Name", "名称"),
+    egressId ? (resource.desktopDisplayName ?? "") : resourceName(resource),
+  );
+  name.required = !egressId;
+  name.oninput = () => name.setCustomValidity("");
+  form.append(
+    node(
+      "small",
+      t(
+        "Chinese characters and spaces are supported. Renaming keeps the ID.",
+        "支持中文和空格，改名不会改变资源 ID。",
+      ),
+    ),
+  );
   let url: HTMLInputElement | undefined,
     interval: HTMLInputElement | undefined,
     timeout: HTMLInputElement | undefined,
@@ -2112,8 +2226,19 @@ async function resourceEditor(m: Model, kind: string, selected?: number) {
     url = input(
       t("Subscription URL", "订阅地址"),
       keep ? "" : String(resource.spec.source?.url || ""),
-      "url",
+      "password",
     );
+    url.inputMode = "url";
+    url.spellcheck = false;
+    url.oninput = () => url!.setCustomValidity("");
+    const reveal = node("input");
+    reveal.type = "checkbox";
+    reveal.onchange = () => {
+      url!.type = reveal.checked ? "text" : "password";
+    };
+    const show = node("label", t("Show subscription URL", "显示订阅地址"));
+    show.prepend(reveal);
+    form.append(show);
     if (keep) {
       url.required = false;
       url.placeholder = t(
@@ -2151,6 +2276,15 @@ async function resourceEditor(m: Model, kind: string, selected?: number) {
       String(refresh.backoffSeconds || 5),
       "number",
     );
+    for (const [field, min, max] of [
+      [interval, 60, 604800],
+      [timeout, 1, 300],
+      [attempts, 1, 10],
+      [backoff, 1, 3600],
+    ] as const) {
+      field.min = String(min);
+      field.max = String(max);
+    }
   }
   if (kind === "Egress") {
     host = input(
@@ -2199,9 +2333,54 @@ async function resourceEditor(m: Model, kind: string, selected?: number) {
   form.append(actions(cancel, submit));
   form.onsubmit = async (event) => {
     event.preventDefault();
-    resource.metadata.name = name.value.trim();
-    if (kind === "Subscription") {
-      if (url!.value.trim()) resource.spec.source.url = url!.value.trim();
+    if (egressId) {
+      const id = egressId.value.trim();
+      const problem = idProblem(id, occupied.has(id));
+      if (problem) {
+        egressId.setCustomValidity(problem);
+        egressId.reportValidity();
+        return;
+      }
+      resource.metadata.name = id;
+    }
+    const display =
+      name.value.trim() || (egressId ? resource.metadata.name : "");
+    const problem = nameProblem(display, displayNames.has(display));
+    if (problem) {
+      name.setCustomValidity(problem);
+      name.reportValidity();
+      return;
+    }
+    if (!egressId && selected === undefined)
+      resource.metadata.name =
+        validResourceId(display) && !occupied.has(display)
+          ? display
+          : (isProvider ? "sub-" : "node-") + crypto.randomUUID();
+    if (display !== resource.metadata.name || resource.desktopDisplayName)
+      resource.desktopDisplayName = display;
+    if (isProvider) {
+      const address = url!.value.trim();
+      try {
+        if (address || url!.required) {
+          const parsed = new URL(address);
+          if (
+            !["http:", "https:"].includes(parsed.protocol) ||
+            parsed.username ||
+            parsed.password
+          )
+            throw "invalid";
+        }
+      } catch {
+        url!.setCustomValidity(
+          t(
+            "Use an HTTP or HTTPS URL without a username or password.",
+            "请填写 HTTP 或 HTTPS 订阅地址，不能包含用户名或密码。",
+          ),
+        );
+        url!.reportValidity();
+        return;
+      }
+      resource.spec.source.url = address || "<keep-private>";
       if (selected !== undefined && !resource.spec.cache)
         resource.spec.cache = {
           path: crypto.randomUUID() + ".snapshot",
@@ -2398,14 +2577,20 @@ function enrollment(m: Model) {
     ),
   );
 }
-async function resources(m: Model, seq: number, kind: string, name: string) {
+async function resources(
+  m: Model,
+  seq: number,
+  kind: string,
+  name: string,
+  aliases?: Map<string, string>,
+) {
   const panel = section(name, p(t("Loading…", "加载中…")));
   screen.append(panel);
   try {
     const list = await run<Rows>("inventory", { kind });
     if (seq !== epoch) return;
     panel.lastChild?.remove();
-    if (kind === "nodes") return nodeList(panel, list, m);
+    if (kind === "nodes") return nodeList(panel, list, m, aliases);
     if (!list.items.length) panel.append(p(t("No records", "暂无记录")));
     for (const item of list.items) {
       const row = group(
@@ -2413,7 +2598,13 @@ async function resources(m: Model, seq: number, kind: string, name: string) {
         node(
           "code",
           String(
-            item.name ?? item.egress_id ?? item.id ?? item.connection_id ?? "—",
+            aliases?.get(String(item.id ?? item.egress_id)) ??
+              m.displayNames?.["Egress/" + item.egress_id] ??
+              item.name ??
+              item.egress_id ??
+              item.id ??
+              item.connection_id ??
+              "—",
           ),
         ),
       );
@@ -2435,7 +2626,8 @@ async function resources(m: Model, seq: number, kind: string, name: string) {
         row.append(
           p(
             [
-              item.listener_id,
+              m.displayNames?.["Listener/" + item.listener_id] ??
+                item.listener_id,
               item.target_kind,
               item.opened_at,
               item.closed_at,
@@ -2850,9 +3042,10 @@ async function refresh(background = false) {
       overview(next);
       chart(next);
     } else if (page === 1 || page === 6 || page === 2) {
+      let aliases: Map<string, string> | undefined;
       if (next.owner !== "external") {
         if (page === 1) enrollment(next);
-        await localResources(
+        aliases = await localResources(
           next,
           seq,
           page === 1 ? "Egress" : page === 6 ? "Subscription" : "TransitProxy",
@@ -2861,16 +3054,29 @@ async function refresh(background = false) {
       if (seq !== epoch) return;
       if (next.owner !== "none" && !next.unavailable) {
         if (page === 1)
-          await resources(next, seq, "sessions", t("Sessions", "会话"));
+          await resources(
+            next,
+            seq,
+            "sessions",
+            t("Sessions", "会话"),
+            aliases,
+          );
         else if (page === 6)
           await resources(
             next,
             seq,
             "subscriptions",
             t("Provider status", "订阅状态"),
+            aliases,
           );
         else
-          await resources(next, seq, "nodes", t("Transit nodes", "中转节点"));
+          await resources(
+            next,
+            seq,
+            "nodes",
+            t("Transit nodes", "中转节点"),
+            aliases,
+          );
       } else if (next.owner === "external") screen.append(p(unknown()));
     } else if (page === 7) await configuration(next, seq);
     else if (page === 5) settings(next);

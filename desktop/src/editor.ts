@@ -15,8 +15,52 @@ import {
 
 type Field = string | number | boolean | null | Fields | Field[];
 type Fields = { [key: string]: Field };
-type Resource = {
+type NamedResource = {
   kind: string;
+  metadata: { name?: Field; namespace?: Field };
+  desktopDisplayName?: string;
+};
+
+export function resourceName(row: NamedResource) {
+  return typeof row.desktopDisplayName === "string"
+    ? row.desktopDisplayName
+    : String(row.metadata.name ?? "");
+}
+
+export function validResourceId(name: string) {
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(name);
+}
+
+export function nameProblem(value: string, duplicate: boolean) {
+  if (
+    !value.trim() ||
+    /[\p{Cc}]/u.test(value) ||
+    new TextEncoder().encode(value).length > 256
+  )
+    return t(
+      "Enter a name up to 256 UTF-8 bytes without control characters.",
+      "名称不能为空，不能包含控制字符，最长 256 个 UTF-8 字节。",
+    );
+  return duplicate
+    ? t(
+        "A resource of this type already uses this name in this namespace.",
+        "当前命名空间中已有同名的同类资源，请换一个名称。",
+      )
+    : "";
+}
+
+export function idProblem(value: string, duplicate: boolean) {
+  if (!validResourceId(value))
+    return t(
+      "Use 1–63 lowercase letters (a–z), digits or hyphens. Start and end with a letter or digit.",
+      "ID 限 1–63 个小写英文字母、数字或连字符，首尾不能是连字符。",
+    );
+  return duplicate
+    ? t("This resource ID is already in use.", "此资源 ID 已被占用。")
+    : "";
+}
+
+type Resource = NamedResource & {
   metadata: Fields;
   spec: Fields;
   apiVersion: string;
@@ -359,7 +403,10 @@ function fieldLabels(): Record<string, string> {
   };
 }
 
-function routeSummary(row: Resource) {
+function routeSummary(
+  row: Resource,
+  lookup: (kind: string, id: string, owner: Resource) => string,
+) {
   const { spec, kind } = row;
   const labels = fieldLabels();
   const conditions = Object.entries((spec.match as Fields) || {}).map(
@@ -369,7 +416,11 @@ function routeSummary(row: Resource) {
         return name + " " + t("(incomplete)", "（待填写）");
       const first = value
         .slice(0, 3)
-        .map((v) => String(v))
+        .map((v) =>
+          key === "listenerRefs"
+            ? lookup("Listener", String(v), row)
+            : String(v),
+        )
         .join(t(", ", "、"));
       return name + " " + first + (value.length > 3 ? " …" : "");
     },
@@ -390,7 +441,9 @@ function routeSummary(row: Resource) {
       : kind === "EgressRule"
         ? spec.mode === "none"
           ? t("Proxy rules", "代理路由")
-          : String(spec.egressRef || t("Filtered Egress", "按条件选择 Egress"))
+          : spec.egressRef
+            ? lookup("Egress", String(spec.egressRef), row)
+            : t("Filtered Egress", "按条件选择 Egress")
         : spec.proxy === "direct"
           ? t("Direct", "直连")
           : typeof spec.select === "object" || spec.require
@@ -459,6 +512,7 @@ function fields(
   redraw: () => void,
   path = "",
   references: Record<string, string[]> = {},
+  referenceText: (id: string, field: string) => string = (id) => id,
 ): HTMLElement {
   const box = group("edit-fields");
   const labels = fieldLabels();
@@ -560,6 +614,31 @@ function fields(
       }
       wrap.append(protocols);
     } else if (
+      full === "match.listenerRefs" &&
+      Array.isArray(value) &&
+      references[full]?.length
+    ) {
+      const options = group("stack", node("strong", label));
+      for (const id of new Set([
+        ...references[full],
+        ...value.map(String).filter(Boolean),
+      ])) {
+        const check = node("input");
+        check.type = "checkbox";
+        check.value = id;
+        check.checked = value.includes(id);
+        check.onchange = () => {
+          entries[key] = Array.from(
+            options.querySelectorAll<HTMLInputElement>("input:checked"),
+            (e) => e.value,
+          );
+        };
+        const option = node("label", referenceText(id, full));
+        option.prepend(check);
+        options.append(option);
+      }
+      wrap.append(options);
+    } else if (
       path === "match" &&
       matchKeys.includes(key) &&
       Array.isArray(value) &&
@@ -596,7 +675,14 @@ function fields(
       wrap.append(caption);
     } else if (value !== null && typeof value === "object") {
       wrap.classList.add("wide");
-      const nested = fields(value, kind, redraw, full);
+      const nested = fields(
+        value,
+        kind,
+        redraw,
+        full,
+        references,
+        referenceText,
+      );
       if (ruleSpec && full === "match") {
         nested.prepend(
           node(
@@ -642,12 +728,15 @@ function fields(
       const control =
         targets || choices.length ? node("select") : node("input");
       if (control instanceof HTMLSelectElement) {
+        control.setAttribute("aria-label", label);
         for (const item of new Set([...choices, String(value)])) {
           const missing = targets && !targets.includes(item);
           const title = missing
             ? (item || t("Select a resource", "请选择资源")) +
               t(" (missing)", "（未配置）")
-            : item;
+            : targets
+              ? referenceText(item, full)
+              : item;
           control.add(
             new Option(
               sourceTypes && item === "auto"
@@ -707,8 +796,12 @@ function fields(
               ? value
               : control.value;
       };
+      if (full === "metadata.name") control.dataset.resourceName = "true";
       if (full === "metadata.namespace") control.onchange = redraw;
-      const caption = node("label", label);
+      const caption = node(
+        "label",
+        full === "metadata.name" && kind === "Egress" ? "Egress ID" : label,
+      );
       caption.append(control);
       wrap.append(caption);
     }
@@ -937,6 +1030,44 @@ export async function editProfile(
       .map((row) => String(row.metadata.name))
       .filter(Boolean);
   }
+  function sameNamespace(a: NamedResource, b: NamedResource) {
+    return (
+      (a.metadata.namespace ?? "default") ===
+      (b.metadata.namespace ?? "default")
+    );
+  }
+  function lookup(kind: string, id: string, owner: Resource) {
+    const match = rows.find(
+      (r) =>
+        r.kind === kind && r.metadata.name === id && sameNamespace(r, owner),
+    );
+    return match ? resourceName(match) : id;
+  }
+  function validateNames() {
+    const ids = new Set<string>(),
+      labels = new Set<string>();
+    for (const row of rows) {
+      const key = [row.kind, row.metadata.namespace ?? "default"];
+      const id = String(row.metadata.name ?? "");
+      const label = resourceName(row);
+      const identity = JSON.stringify([...key, id]),
+        display = JSON.stringify([...key, label]);
+      const issue =
+        idProblem(id, ids.has(identity)) ||
+        nameProblem(label, labels.has(display));
+      if (issue) return row.kind + " · " + id + " · " + issue;
+      ids.add(identity);
+      labels.add(display);
+    }
+  }
+  function savedResource(row: Resource) {
+    return original.rows.find(
+      (r) =>
+        r.kind === row.kind &&
+        r.metadata.name === row.metadata.name &&
+        sameNamespace(r, row),
+    );
+  }
   const input = node("textarea"),
     content = group("edit-content"),
     notice = node("p");
@@ -1059,25 +1190,34 @@ export async function editProfile(
       );
     }
     const summaries = new Map<Resource, HTMLElement>();
+    const captions = new Map<Resource, HTMLElement>();
+    function captionFor(row: Resource) {
+      const title = Object.hasOwn(kinds, row.kind)
+        ? kinds[row.kind][0]
+        : row.kind;
+      const priority = rule(row)
+        ? " · " +
+          t("Order ", "顺序 ") +
+          row.spec.order +
+          (row.desktopDisabled ? t(" (off)", "（停用）") : "")
+        : "";
+      return title + " · " + resourceName(row) + priority;
+    }
     entries.forEach(({ row, i }) => {
-      const b = button(
-        (Object.hasOwn(kinds, row.kind) ? kinds[row.kind][0] : row.kind) +
-          " · " +
-          row.metadata.name +
-          (rule(row)
-            ? " · " +
-              t("Order ", "顺序 ") +
-              row.spec.order +
-              (row.desktopDisabled ? t(" (off)", "（停用）") : "")
-            : ""),
-        () => {
-          index = i;
-          draw();
-          revealRule();
-        },
-      );
+      const b = button("", () => {
+        index = i;
+        draw();
+        revealRule();
+      });
+      const caption = node("span", captionFor(row));
+      b.replaceChildren(caption);
+      captions.set(row, caption);
       if (routing) {
-        const summary = node("small", routeSummary(row), "route-list-summary");
+        const summary = node(
+          "small",
+          routeSummary(row, lookup),
+          "route-list-summary",
+        );
         summaries.set(row, summary);
         b.append(summary);
       }
@@ -1152,7 +1292,7 @@ export async function editProfile(
       }
       let n = 1;
       let id = kind === "TrafficPolicy" ? "default" : kind.toLowerCase();
-      while (rows.some((r) => r.metadata.name === id))
+      while (rows.some((r) => r.metadata.name === id || resourceName(r) === id))
         id = kind.toLowerCase() + "-" + n++;
       const spec = structuredClone(kinds[kind][1]);
       if (kind === "EgressRule") spec.egressRef = names("Egress", namespace)[0];
@@ -1215,11 +1355,11 @@ export async function editProfile(
       );
       if (routing) {
         detail.classList.add("route-detail");
-        const summary = node("div", routeSummary(row), "route-preview");
+        const summary = node("div", routeSummary(row, lookup), "route-preview");
         summary.setAttribute("aria-live", "polite");
         detail.append(summary);
         detail.oninput = detail.onchange = () => {
-          const description = routeSummary(row);
+          const description = routeSummary(row, lookup);
           summary.textContent = description;
           summaries.get(row)!.textContent = description;
         };
@@ -1242,7 +1382,15 @@ export async function editProfile(
           let n = 1;
           do {
             clone.metadata.name = "copy-" + n++;
-          } while (rows.some((r) => r.metadata.name === clone.metadata.name));
+          } while (
+            rows.some(
+              (r) =>
+                r.metadata.name === clone.metadata.name ||
+                resourceName(r) === clone.metadata.name,
+            )
+          );
+          delete clone.desktopDisplayName;
+          delete clone.metadata.annotations;
           clone.spec.order =
             Math.max(...rows.filter(rule).map((r) => Number(r.spec.order))) +
             10;
@@ -1311,13 +1459,57 @@ export async function editProfile(
           ),
         );
       const metadata = fields(row.metadata, row.kind, draw, "metadata");
+      const nameInput = metadata.querySelector<HTMLInputElement>(
+        "[data-resource-name]",
+      );
+      if (!nameInput) throw "invalid";
+      const isEgress = row.kind === "Egress";
+      const originalRow = savedResource(row);
+      const alias = isEgress ? node("input") : nameInput;
+      const caption = captions.get(row)!;
+      if (isEgress) {
+        nameInput.readOnly = !!originalRow;
+        nameInput.oninput = () => {
+          row.metadata.name = nameInput.value.trim();
+          nameInput.setCustomValidity(idProblem(row.metadata.name, false));
+          caption.textContent = captionFor(row);
+        };
+        const label = node(
+          "label",
+          t("Local alias (optional)", "本地备注（可选）"),
+        );
+        label.append(alias);
+        metadata.append(group("edit-field", label));
+      }
+      alias.value = isEgress
+        ? (row.desktopDisplayName ?? "")
+        : resourceName(row);
+      alias.oninput = () => {
+        const display =
+          alias.value.trim() || (isEgress ? String(row.metadata.name) : "");
+        if (display === row.metadata.name && !originalRow?.desktopDisplayName)
+          delete row.desktopDisplayName;
+        else row.desktopDisplayName = display;
+        const duplicate = rows.some(
+          (r) =>
+            r !== row &&
+            r.kind === row.kind &&
+            sameNamespace(r, row) &&
+            resourceName(r) === display,
+        );
+        alias.setCustomValidity(nameProblem(display, duplicate));
+        caption.textContent = captionFor(row);
+      };
       const controls = fields(
         row.spec,
         row.kind,
         draw,
         "",
-        row.kind === "EgressRule"
-          ? { egressRef: names("Egress", row.metadata.namespace) }
+        rule(row)
+          ? {
+              egressRef: names("Egress", row.metadata.namespace),
+              "match.listenerRefs": names("Listener", row.metadata.namespace),
+            }
           : row.kind === "Egress"
             ? {
                 trafficPolicyRef: names(
@@ -1326,6 +1518,16 @@ export async function editProfile(
                 ),
               }
             : {},
+        (id, field) =>
+          lookup(
+            field === "match.listenerRefs"
+              ? "Listener"
+              : field === "egressRef"
+                ? "Egress"
+                : "TrafficPolicy",
+            id,
+            row,
+          ),
       );
       if (rule(row)) {
         const order = controls.querySelector(".route-order")!;
@@ -1394,6 +1596,13 @@ export async function editProfile(
     notice.textContent = "";
     try {
       const validate = mode === "review" || mode === "check";
+      if (!advanced && validate) {
+        const problem = validateNames();
+        if (problem) {
+          notice.textContent = problem;
+          return;
+        }
+      }
       const draft = advanced ? input.value : rows;
       const view = await run<View>(
         validate ? "checkProfile" : "parseProfile",

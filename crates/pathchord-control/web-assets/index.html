@@ -142,6 +142,7 @@
               <div id="proxy-rules" class="rule-list"></div>
               <div class="rule-fallback">
                 <div><h2><label for="rules-fallback">Fallback</label></h2><p>When no rule selects a route</p></div>
+                <label>Display name<input id="fallback-name" autocomplete="off"></label>
                 <select id="rules-fallback">
                   <option value="reject">Reject connection</option>
                   <option value="direct">Connect directly</option>
@@ -173,9 +174,10 @@
                   <details id="rule-require"><summary>Require additional proxy properties</summary><div id="rule-required"></div></details>
                   <p id="rule-action-note"></p>
                 </fieldset>
+                <label>Display name<input id="rule-name" required autocomplete="off" placeholder="work"></label>
                 <details id="rule-advanced"><summary>Advanced settings</summary>
                   <div class="rule-identity">
-                    <label>Name<input id="rule-name" required autocomplete="off" placeholder="work"></label>
+                    <div>ID · <code id="rule-id"></code></div>
                     <label>Namespace<input id="rule-namespace" autocomplete="off" placeholder="default"></label>
                     <label>Order<input id="rule-order" type="number" required min="0" max="4294967295"></label>
                   </div>
@@ -230,6 +232,7 @@
         <p>Share the public request with the Egress administrator for approval.</p>
         <textarea id="public-request" readonly rows="4" aria-label="Public device request"></textarea>
         <form id="add-server">
+          <label>Local alias (optional)<input id="egress-alias" autocomplete="off"></label>
           <label>Connection card JSON<textarea id="connection-json" required rows="5" maxlength="16384" autocomplete="off"></textarea></label>
           <button class="button primary" type="submit" disabled>Review card</button>
         </form>
@@ -312,7 +315,7 @@
   <dialog id="subscription-dialog">
     <form id="subscription-form" method="dialog" class="dialog-form">
       <div class="dialog-head"><h2>New subscription</h2><button class="close" value="cancel" formnovalidate aria-label="Close" type="submit">Close</button></div>
-      <label for="subscription-id">ID</label><input id="subscription-id" required>
+      <details><summary>Advanced settings</summary><label for="subscription-id">ID</label><input id="subscription-id" placeholder="Automatic"></details>
       <label for="subscription-name">Display name</label><input id="subscription-name" required>
       <label for="subscription-type">Source type</label><select id="subscription-type"><option value="auto">Automatic</option><option value="uri">Share links / Base64</option><option value="sing_box">sing-box</option><option value="surge">Surge</option><option value="quantumult">Quantumult X</option><option value="loon">Loon</option><option value="clash">Clash</option><option value="sip008">SIP008</option><option value="static">Static</option></select>
       <label for="subscription-url">Source URL</label><input id="subscription-url" type="url" placeholder="https://provider.example/subscription" required>

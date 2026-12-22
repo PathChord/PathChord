@@ -1,5 +1,5 @@
 use super::*;
-use pathchord_policy::ConfigError;
+use pathchord_policy::{ConfigError, DISPLAY_NAME_ANNOTATION as DISPLAY_NAME};
 
 pub(super) const DISABLED: &str = "# pathchord-disabled-rule ";
 const KEEP: &str = "<keep-private>";
@@ -21,6 +21,12 @@ fn protected(row: &Value) -> &'static [&'static str] {
 fn project(mut rows: Vec<Value>) -> Vec<Value> {
     rows.retain(|r| r["kind"] != "IngressService");
     for row in &mut rows {
+        if row["metadata"]["annotations"][DISPLAY_NAME]
+            .as_str()
+            .is_some_and(pathchord_policy::valid_display_name)
+        {
+            row["desktopDisplayName"] = row["metadata"]["annotations"][DISPLAY_NAME].clone();
+        }
         for path in protected(row) {
             if let Some(value) = row.pointer_mut(path) {
                 *value = json!(KEEP);
@@ -59,6 +65,29 @@ fn restore(original: &[Value], mut rows: Vec<Value>) -> Result<String> {
             }
             *row.pointer_mut(path).ok_or("invalid")? =
                 old.pointer(path).ok_or("privateField")?.clone();
+        }
+        // Merge the public alias only after restoring all hidden annotations.
+        if let Some(name) = row
+            .as_object_mut()
+            .and_then(|r| r.remove("desktopDisplayName"))
+        {
+            let name = name
+                .as_str()
+                .filter(|s| pathchord_policy::valid_display_name(s))
+                .map(str::trim)
+                .ok_or("displayName")?;
+            let meta = row["metadata"].as_object_mut().ok_or("invalid")?;
+            if meta.get("name").and_then(Value::as_str) == Some(name) {
+                if let Some(map) = meta.get_mut("annotations").and_then(Value::as_object_mut) {
+                    map.remove(DISPLAY_NAME);
+                }
+                continue;
+            }
+            meta.entry("annotations")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or("invalid")?
+                .insert(DISPLAY_NAME.into(), json!(name));
         }
     }
     let mut comments = String::new();
@@ -194,6 +223,30 @@ impl Host {
         }
         Ok(rows)
     }
+    // Only expose public aliases to the desktop, never an entire graph to status readers.
+    pub fn display_names(&self) -> Result<Value> {
+        let source = self.edit_source()?.0;
+        let mut names = serde_json::Map::new();
+        if source.contains(DISPLAY_NAME) {
+            for row in objects(&source)? {
+                let meta = &row["metadata"];
+                if let Some(name) = meta["annotations"][DISPLAY_NAME]
+                    .as_str()
+                    .filter(|v| pathchord_policy::valid_display_name(v))
+                {
+                    let kind = row["kind"].as_str().ok_or("invalid")?;
+                    let id = pathchord_policy::ResourceIdentity {
+                        namespace: meta["namespace"].as_str().unwrap_or("default"),
+                        name: meta["name"].as_str().ok_or("invalid")?,
+                    }
+                    .into_id();
+                    names.insert(format!("{kind}/{id}"), json!(name));
+                }
+            }
+        }
+        Ok(Value::Object(names))
+    }
+
     pub fn open_profile(&self) -> Result<Value> {
         let (before, key) = self.edit_source()?;
         inspect_at(&before, Some(&self.directory()?))?;
@@ -350,6 +403,56 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subscription_alias_survives_validation_and_rename_without_exposing_private_fields() {
+        let mut rows = objects(include_str!(
+            "../../../../examples/ingress-subscriptions.yaml"
+        ))
+        .unwrap();
+        rows[0]["metadata"]["annotations"] = json!({"internal":"sensitive"});
+        let mut draft = project(rows.clone());
+        for name in ["示例机场", "工作线路 A"] {
+            draft[0]["desktopDisplayName"] = json!(name);
+            let yaml = render(draft).unwrap()["yaml"].as_str().unwrap().to_owned();
+            let source = restore(&rows, objects(&yaml).unwrap()).unwrap();
+            inspect(&source).unwrap();
+            let saved = objects(&source).unwrap();
+            assert_eq!(saved[0]["spec"], rows[0]["spec"]);
+            assert_eq!(saved[0]["metadata"]["name"], "provider");
+            assert_eq!(saved[0]["metadata"]["annotations"]["internal"], "sensitive");
+            rows = saved;
+            draft = project(rows.clone());
+            assert_eq!(draft[0]["desktopDisplayName"], name);
+            assert!(!json!(draft).to_string().contains("provider.example"));
+            assert!(!json!(draft).to_string().contains("sensitive"));
+        }
+        draft[0]["desktopDisplayName"] = json!("中".repeat(86));
+        assert_eq!(restore(&rows, draft), Err("displayName"));
+    }
+
+    #[test]
+    fn aliases_round_trip_without_changing_references_or_credentials() {
+        let source = include_str!("../../../../examples/ingress-egress.yaml").replace(
+            "REPLACE_WITH_EGRESS_PUBLIC_KEY",
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+        );
+        let original = objects(&source).unwrap();
+        let mut draft = project(original.clone());
+        for row in &mut draft {
+            row["desktopDisplayName"] = json!(format!("上海 · {}", row["kind"].as_str().unwrap()));
+        }
+        let saved = restore(&original, draft.clone()).unwrap();
+        inspect(&saved).unwrap();
+        let rows = objects(&saved).unwrap();
+        for (old, new) in original.iter().zip(&rows) {
+            assert_eq!(old["metadata"]["name"], new["metadata"]["name"]);
+            assert_eq!(old["spec"], new["spec"]);
+        }
+        let reopened = project(rows.clone());
+        assert_eq!(reopened[0]["desktopDisplayName"], "上海 · Egress");
+        assert_eq!(objects(&restore(&rows, reopened).unwrap()).unwrap(), rows);
+    }
+
     #[test]
     fn projections_preserve_private_material_and_service() {
         let mut rows = objects(include_str!(

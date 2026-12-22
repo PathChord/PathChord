@@ -10,7 +10,8 @@ use pathchord_config::{
 };
 use pathchord_control::{ErrorCode, WebRuleRequest, WebRuleStore};
 use pathchord_policy::{
-    CompiledPolicy, Generation, KubeConfig, decode_resource_yaml, resource_objects,
+    CompiledPolicy, DISPLAY_NAME_ANNOTATION as DISPLAY_NAME, Generation, KubeConfig,
+    decode_resource_yaml, resource_objects, valid_display_name,
 };
 use serde_json::{Value, json};
 
@@ -138,8 +139,24 @@ fn egress_view(
     {
         return Err((ErrorCode::CapabilityDenied, "resource editing disabled"));
     }
-    let items=cfg.egresses.iter().map(|e|json!({"name":e.id.as_str(),"publicKey":e.public_key,
-        "endpoints":e.endpoints.iter().map(|a|json!({"host":a.host,"port":a.port})).collect::<Vec<_>>() })).collect::<Vec<_>>();
+    let mut items = Vec::new();
+    for text in &files.documents {
+        for row in resource_objects(text).map_err(|_| INVALID)? {
+            let row = serde_json::to_value(row).map_err(|_| INVALID)?;
+            if row["kind"] != "Egress" {
+                continue;
+            }
+            let id = canonical_id(&row)?;
+            let e = cfg
+                .egresses
+                .iter()
+                .find(|e| e.id.as_str() == id)
+                .ok_or(INVALID)?;
+            let name = public_name(&row);
+            items.push(json!({"name":id,"displayName":name,"publicKey":e.public_key,
+                "endpoints":e.endpoints.iter().map(|a|json!({"host":a.host,"port":a.port})).collect::<Vec<_>>() }));
+        }
+    }
     let result =
         json!({"revision":revision,"editable":request.is_some(),"request":request,"items":items});
     if result.to_string().len() > 1024 * 1024 - 1024 {
@@ -158,7 +175,12 @@ fn append_card(
     if body["revision"] != revision {
         return Err(STALE);
     }
-    if body["verified"] != true || body.as_object().is_none_or(|o| o.len() != 3) {
+    if body["verified"] != true
+        || body.as_object().is_none_or(|o| {
+            o.keys()
+                .any(|k| !matches!(k.as_str(), "revision" | "card" | "verified" | "displayName"))
+        })
+    {
         return Err(INVALID);
     }
     let card =
@@ -169,12 +191,23 @@ fn append_card(
             rows.extend_from_slice(doc.objects());
         }
     }
-    let additions = connection_resources(&card, &rows).map_err(|_| {
+    let mut additions = connection_resources(&card, &rows).map_err(|_| {
         (
             ErrorCode::ValidationFailed,
             "invalid card or conflicting Egress identity",
         )
     })?;
+    if let Some(value) = body.get("displayName") {
+        let name = value
+            .as_str()
+            .filter(|s| valid_display_name(s))
+            .ok_or(INVALID)?;
+        let egress = additions
+            .iter_mut()
+            .find(|r| r["kind"] == "Egress")
+            .ok_or((ErrorCode::ValidationFailed, "Egress already exists"))?;
+        egress["metadata"]["annotations"] = json!({(DISPLAY_NAME):name});
+    }
     if additions.is_empty() {
         return Ok(Vec::new());
     }
@@ -238,10 +271,28 @@ fn key(rule: &Value) -> Option<Key> {
     ))
 }
 
+fn public_name(row: &Value) -> Option<&str> {
+    row["metadata"]["annotations"][DISPLAY_NAME]
+        .as_str()
+        .filter(|v| valid_display_name(v))
+}
+
+fn canonical_id(row: &Value) -> Result<String> {
+    let meta = &row["metadata"];
+    Ok(pathchord_policy::ResourceIdentity {
+        namespace: meta["namespace"].as_str().unwrap_or("default"),
+        name: meta["name"].as_str().ok_or(INVALID)?,
+    }
+    .into_id())
+}
+
 fn visible(rule: &Value) -> Value {
     let mut projected = rule.clone();
     if let Some(meta) = projected["metadata"].as_object_mut() {
         meta.retain(|name, _| matches!(name.as_str(), "name" | "namespace"));
+        if let Some(name) = public_name(rule) {
+            meta.insert("annotations".into(), json!({(DISPLAY_NAME):name}));
+        }
     }
     projected
 }
@@ -306,9 +357,16 @@ fn view(
         .and_then(|s| s.web.as_ref())
         .is_some_and(|web| web.edit_rules);
     let mut rules = Vec::new();
+    let mut display_names = Vec::new();
     for text in &files.documents {
         for doc in documents(text)? {
             for rule in doc.objects() {
+                if matches!(rule["kind"].as_str(), Some("Egress" | "TransitProxy"))
+                    && let Some(name) = public_name(rule)
+                {
+                    let id = canonical_id(rule)?;
+                    display_names.push(json!({"kind":rule["kind"],"id":id,"displayName":name}));
+                }
                 if key(rule).is_some() {
                     rules.push(visible(rule));
                 }
@@ -337,7 +395,7 @@ fn view(
         .iter()
         .map(|n| n.id.as_str())
         .collect::<Vec<_>>();
-    let result = json!({ "yaml":yaml, "rules":rules,"revision":revision,"egresses":egresses,"nodes":nodes,"editable":editable });
+    let result = json!({ "yaml":yaml, "rules":rules,"revision":revision,"egresses":egresses,"nodes":nodes,"displayNames":display_names,"editable":editable });
     if result.to_string().len() > 1024 * 1024 - 1024 {
         return Err((ErrorCode::ResourceLimit, "routing response too large"));
     }
@@ -370,10 +428,14 @@ impl Document {
             if let Some(id) = key(old) {
                 owns_fallback |= id.0 == "FallbackPolicy";
                 if let Some(mut updated) = pending.remove(&id) {
+                    let display = updated["metadata"]["annotations"][DISPLAY_NAME].clone();
                     for field in ["labels", "annotations"] {
                         if let Some(value) = old["metadata"].get(field) {
                             updated["metadata"][field] = value.clone();
                         }
+                    }
+                    if !display.is_null() {
+                        updated["metadata"]["annotations"][DISPLAY_NAME] = display;
                     }
                     objects.push(updated);
                 }
@@ -530,6 +592,28 @@ spec:
             .await
             .unwrap();
         (dir, RuleStore::new(source))
+    }
+
+    #[tokio::test]
+    async fn only_the_public_alias_can_be_changed_by_rule_editors() {
+        let (dir, store) = setup().await;
+        let mut view = store.handle(WebRuleRequest::View).await.unwrap();
+        view["rules"][0]["metadata"]["annotations"] = json!({(DISPLAY_NAME):"未匹配流量"});
+        let edit = |v: &Value| {
+            WebRuleRequest::Replace(json!({"revision":v["revision"],"rules":v["rules"]}))
+        };
+        let saved = store.handle(edit(&view)).await.unwrap();
+        assert_eq!(
+            saved["rules"][0]["metadata"]["annotations"][DISPLAY_NAME],
+            "未匹配流量"
+        );
+        assert!(!saved.to_string().contains("private-value"));
+        let mut invalid = saved.clone();
+        invalid["rules"][0]["metadata"]["annotations"]["memo"] = json!("injected");
+        assert!(store.handle(edit(&invalid)).await.is_err());
+        let yaml = fs::read_to_string(dir.path().join("policy.yaml")).unwrap();
+        assert!(yaml.contains("private-value") && yaml.contains("未匹配流量"));
+        assert_eq!(store.handle(WebRuleRequest::View).await.unwrap(), saved);
     }
 
     #[tokio::test]
@@ -714,11 +798,13 @@ spec:
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         body["verified"] = json!(true);
+        body["displayName"] = json!("东京出口");
         let saved = store
             .handle(WebRuleRequest::AddEgress(body.clone()))
             .await
             .unwrap();
         assert_eq!(saved["items"][0]["name"], "exit");
+        assert_eq!(saved["items"][0]["displayName"], "东京出口");
         assert_eq!(
             store
                 .handle(WebRuleRequest::AddEgress(body))

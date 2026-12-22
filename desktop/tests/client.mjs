@@ -1012,7 +1012,7 @@ test("prepare resources before choosing an Egress in the same routing draft", as
   });
   await btn("Configuration").click();
   await btn("Advanced settings").click();
-  const name = page.getByLabel("name", { exact: true });
+  const name = page.getByLabel("Egress ID", { exact: true });
   const resource = page.getByLabel("Resource type");
   assert.equal(await resource.locator('option[value="ProxyRule"]').count(), 0);
   await btn("+ Add Egress").click();
@@ -1248,7 +1248,7 @@ test("subscription details isolate namespaced nodes and preserve hidden URLs", a
   assert.equal(await page.getByText("other", { exact: true }).count(), 0);
   await page.getByText("state/subscriptions/one.snapshot").waitFor();
   await btn("Edit").click();
-  assert.equal(await page.getByLabel("Subscription URL").inputValue(), "");
+  assert.equal(await page.getByLabel("Subscription URL",{exact:true}).inputValue(), "");
   await page.getByLabel("Maximum attempts").fill("5");
   await btn("Save and restart").click();
   const spec = await page.evaluate(() => window.checked[0].spec);
@@ -1337,4 +1337,201 @@ test("visual routes separate traffic matching from proxy choice and serialize di
     proxy: "direct",
     match: { targetPorts: [443, 8443] },
   });
+});
+
+test("localized subscriptions use stable IDs, validate inputs and hide private addresses", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    const invoke = window.__TAURI__.core.invoke;
+    window.savedRows = [];
+    window.__TAURI__.core.invoke = (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile")
+        return { revision: "r", rows: structuredClone(window.savedRows) };
+      if (a.type === "checkProfile") return { yaml: JSON.stringify(a.draft) };
+      if (a.type === "applyProfile") {
+        window.savedRows = JSON.parse(a.yaml);
+        for (const row of window.savedRows)
+          row.spec.source.url = "<keep-private>";
+        return;
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Subscriptions").click();
+  await btn("Add subscription").click();
+  const name = page.getByLabel("Name", { exact: true });
+  const url = page.getByLabel("Subscription URL", { exact: true });
+  await name.fill("测试机场");
+  await url.fill("ftp://example.net/test");
+  await btn("Save").click();
+  assert(await url.evaluate((el) => el.validity.customError));
+  await url.fill("https://example.net/fixture");
+  assert.equal(await url.getAttribute("type"), "password");
+  await page.getByLabel("Show subscription URL").check();
+  assert.equal(await url.getAttribute("type"), "text");
+  await btn("Save").click();
+  await page.getByText("测试机场", { exact: true }).waitFor();
+  const id = await page.evaluate(() => window.savedRows[0].metadata.name);
+  assert.match(id, /^sub-[a-z0-9-]+$/);
+  await btn("Edit").click();
+  assert.equal(await name.inputValue(), "测试机场");
+  assert.equal(await url.inputValue(), "");
+  await name.fill("工作线路 A");
+  await btn("Save").click();
+  await page.getByText("工作线路 A", { exact: true }).waitFor();
+  assert.equal(
+    await page.evaluate(() => window.savedRows[0].metadata.name),
+    id,
+  );
+  await btn("Add subscription").click();
+  await name.fill("工作线路 A");
+  await url.fill("https://example.net/other");
+  await btn("Save").click();
+  assert(await name.evaluate((el) => el.validity.customError));
+  assert.equal(await page.evaluate(() => window.savedRows.length), 1);
+});
+
+test("resource aliases stay distinct from authentication and routing IDs", async (t) => {
+  const { page, btn } = await desktop(t);
+  page.setDefaultTimeout(4000);
+  await page.evaluate(() => {
+    const invoke = window.__TAURI__.core.invoke;
+    window.rows = [];
+    window.__TAURI__.core.invoke = (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile")
+        return { revision: "1", rows: structuredClone(window.rows) };
+      if (["parseProfile", "checkProfile"].includes(a.type))
+        return { yaml: JSON.stringify(a.draft), rows: a.draft, peers: [] };
+      if (a.type === "applyProfile") {
+        window.rows = JSON.parse(a.yaml);
+        return;
+      }
+      return invoke(cmd, args);
+    };
+  });
+  const field = (name) => page.getByLabel(name, { exact: true });
+  await btn("Nodes").click();
+  await btn("Add node").click();
+  await field("Name").fill("代理节点 · 香港");
+  await field("Host").fill("proxy.example");
+  await btn("Save").click();
+  await page.getByText("代理节点 · 香港", { exact: true }).waitFor();
+  const nodeId = await page.evaluate(() => window.rows[0].metadata.name);
+  assert.match(nodeId, /^node-[a-z0-9-]+$/);
+  await btn("Edit").click();
+  await field("Name").fill("東京 2");
+  await btn("Save").click();
+  await page.getByText("東京 2", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.rows[0].metadata.name), nodeId);
+  await btn("Egress").click();
+  await btn("Enter manually").click();
+  await field("Egress ID").fill("不能当 ID");
+  await field("Local alias (optional)").fill("东京出口");
+  await field("Server host").fill("example.org");
+  await field("Public key fingerprint").fill(
+    "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+  );
+  await btn("Save").click();
+  assert(await field("Egress ID").evaluate((el) => el.validity.customError));
+  await field("Egress ID").fill("east");
+  page.once("dialog", (d) => d.accept());
+  await btn("Save").click();
+  await page.getByText("东京出口", { exact: true }).waitFor();
+  await btn("Edit").click();
+  assert(await field("Egress ID").evaluate((el) => el.readOnly));
+  await btn("Cancel").click();
+  await btn("Routes").click();
+  await field("Rule type").selectOption("EgressRule");
+  await field("name").fill("办公网络");
+  assert.equal(await field("egressRef").inputValue(), "east");
+  assert.equal(
+    await field("egressRef").locator("option:checked").innerText(),
+    "东京出口",
+  );
+  await page
+    .locator(".route-preview")
+    .getByText(/东京出口/)
+    .waitFor();
+  await btn("Full settings YAML").click();
+  const rule = JSON.parse(await field("Settings YAML").inputValue()).at(-1);
+  assert.equal(rule.metadata.name, "egressrule");
+  assert.equal(rule.desktopDisplayName, "办公网络");
+  assert.equal(rule.spec.egressRef, "east");
+});
+
+test("listener and policy aliases resolve within their namespace and keep stored references", async (t) => {
+  const { page, btn } = await desktop(t);
+  page.setDefaultTimeout(4000);
+  await page.evaluate(() => {
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile")
+        return {
+          revision: "v",
+          rows: [
+            {
+              kind: "Listener",
+              metadata: { name: "local" },
+              spec: { type: "mixed" },
+            },
+            {
+              kind: "Listener",
+              metadata: { name: "local", namespace: "team" },
+              desktopDisplayName: "其他入口",
+              spec: { type: "mixed" },
+            },
+            {
+              kind: "TrafficPolicy",
+              metadata: { name: "default" },
+              desktopDisplayName: "均衡策略",
+              spec: { scheduler: "effectiveCapacityWeighted" },
+            },
+            {
+              kind: "Egress",
+              metadata: { name: "east" },
+              desktopDisplayName: "办公出口",
+              spec: { trafficPolicyRef: "default" },
+            },
+            {
+              kind: "EgressRule",
+              metadata: { name: "office", annotations: "<keep-private>" },
+              desktopDisplayName: "办公流量",
+              spec: { egressRef: "east", order: 10, catchAll: true },
+            },
+          ],
+        };
+      if (a.type === "parseProfile")
+        return { rows: a.draft, yaml: JSON.stringify(a.draft) };
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Configuration").click();
+  await btn("Advanced settings").click();
+  await page.getByLabel("name", { exact: true }).fill("本地入口");
+  await page
+    .locator(".edit-list button")
+    .filter({ hasText: "办公出口" })
+    .click();
+  const policy = page.getByLabel("trafficPolicyRef");
+  assert.equal(await policy.inputValue(), "default");
+  assert.equal(await policy.locator("option:checked").innerText(), "均衡策略");
+  await btn("Next · Routing rules").click();
+  await page.getByLabel("Match field").selectOption("listenerRefs");
+  await page.getByLabel("本地入口").check();
+  assert.equal(await page.getByLabel("其他入口").count(), 0);
+  await page
+    .locator(".route-preview")
+    .getByText(/本地入口.*办公出口/)
+    .waitFor();
+  await btn("Duplicate").click();
+  await btn("Advanced YAML").click();
+  const rows = JSON.parse(await page.getByLabel("Settings YAML").inputValue());
+  assert.equal(rows[0].metadata.name, "local");
+  assert.deepEqual(rows.at(-1).spec.match.listenerRefs, ["local"]);
+  assert.equal(rows.at(-1).desktopDisplayName, undefined);
+  assert.equal(rows.at(-1).metadata.annotations, undefined);
+  assert.equal(rows.at(-2).metadata.annotations, "<keep-private>");
 });

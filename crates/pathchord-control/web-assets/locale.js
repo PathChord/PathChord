@@ -1,4 +1,7 @@
 const zh = {
+  "Local alias (optional)":"本地备注（可选）",
+  "Invalid display name":"名称不能为空，不能包含控制字符，最长 256 个 UTF-8 字节。",
+  "Duplicate display name":"当前命名空间中已有同名规则，请换一个名称。",
   "Device enrollment":"设备登记","Connection card JSON":"连接卡 JSON","Review card":"核对连接卡",
   "Saved servers. Check Sessions for connectivity.":"已保存的服务器。请在会话页检查连接状态。",
   "Share the public request with the Egress administrator for approval.":"将公开登记请求交给 Egress 管理员审批。",

@@ -37,6 +37,13 @@ pub use config::{
 };
 pub use resource::ResourceIdentity;
 
+/// The one public metadata annotation shared by resource editors.
+pub const DISPLAY_NAME_ANNOTATION: &str = "pathchord.io/display-name";
+
+pub fn valid_display_name(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
 macro_rules! id_type {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

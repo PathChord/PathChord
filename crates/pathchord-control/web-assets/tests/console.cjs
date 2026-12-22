@@ -217,7 +217,7 @@ const server = http.createServer((req,res) => {
     await page.keyboard.press("Escape");
     await click("add-proxy-rule");
     await page.click("#rule-advanced summary");
-    await page.fill("#rule-name","web");
+    await page.fill("#rule-name","工作线路 A");
     await page.selectOption("#condition-options","targetPorts");
     await page.fill("#rule-common .tokens input:visible","65536");
     await page.click("#rule-form [type=submit]");
@@ -231,9 +231,13 @@ const server = http.createServer((req,res) => {
     await page.selectOption("#condition-options","protocols");
     await page.check('#rule-common input[value="tcp"]');
     await page.click("#rule-form [type=submit]");
+    await wait("#proxy-rules","工作线路 A");
     await wait("#proxy-rules","目标端口 · 443, 8443");
     await wait("#proxy-rules","协议 · tcp");
     await page.click('#proxy-rules button[aria-label^="编辑"]');
+    assert.equal(await page.inputValue("#rule-name"),"工作线路 A");
+    assert.equal(await page.textContent("#rule-id"),"proxy-1");
+    await page.fill("#rule-name","工作线路 B");
     assert(await page.isChecked('#rule-common input[value="tcp"]'));
     await page.click('button[aria-label="移除 协议"]');
     await page.click("#rule-form [type=submit]");

@@ -341,7 +341,7 @@ function bindDevices() {
 // Standalone Ingress only. Enrollment on Egress remains a separate decision.
 function resetEgresses() {
   $("saved-egresses").replaceChildren();
-  $("public-request").value = $("connection-json").value = "";
+  $("public-request").value = $("egress-alias").value = $("connection-json").value = "";
   $("add-server").querySelector("button").disabled = true;
   $("add-server").onsubmit = null;
 }
@@ -356,7 +356,7 @@ function renderEgresses(snapshot) {
   for (const entry of snapshot.items) {
     const row = document.createElement("div");
     row.className = "device-item";
-    row.append(deviceElement("strong", entry.name), deviceElement("p", cardAddresses(entry.endpoints)), deviceElement("code", entry.publicKey));
+    row.append(deviceElement("strong", entry.displayName ? entry.displayName + " · " + entry.name : entry.name), deviceElement("p", cardAddresses(entry.endpoints)), deviceElement("code", entry.publicKey));
     list.append(row);
   }
   $("public-request").value = snapshot.request ? JSON.stringify(snapshot.request) : t("Set up an Ingress identity and restart first.");
@@ -366,6 +366,8 @@ function renderEgresses(snapshot) {
     event.preventDefault();
     if (submit.disabled || !canWrite("egresses")) return;
     const card = $("connection-json").value;
+    const displayName = $("egress-alias").value.trim();
+    if (displayName && !validDisplay(displayName)) return showNotice("Invalid display name","error");
     try {
       const value = JSON.parse(card);
       if (value.kind !== "connection" || !value.egressId || !value.publicKey) throw new Error();
@@ -377,8 +379,8 @@ function renderEgresses(snapshot) {
     submit.disabled = true;
     const scope = context;
     try {
-      const updated = await api("/api/v1/egresses", {method:"POST",body:JSON.stringify({revision:snapshot.revision,card,verified:true})});
-      $("connection-json").value = "";
+      const updated = await api("/api/v1/egresses", {method:"POST",body:JSON.stringify({revision:snapshot.revision,card,verified:true,displayName:displayName || undefined})});
+      $("egress-alias").value = $("connection-json").value = "";
       renderEgresses(updated);
       if (!routing.dirty && !editing) routing.revision = null;
       showNotice("Saved. Check the reload result and restart Ingress if required.", "success");

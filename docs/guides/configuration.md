@@ -116,7 +116,7 @@ card JSON and independently verify the ID, addresses and full fingerprint.
 Saving requires a writable YAML source. Existing routes stay intact but selectors
 may match the server. Check reload status, restart if necessary and verify Sessions and Paths.
 
-Add or edit an EgressRule or ProxyRule in the visual form and apply it to the draft. Within each stage, use the arrows or explicit order. Egress rules run before ordinary proxy rules. Keep one FallbackPolicy. YAML shows the same rules as separate documents, with identity and spec only. Labels and annotations stay on disk for unchanged identities. A rewritten document can lose comments and formatting. Avoid aliases in rule documents.
+Add or edit an EgressRule or ProxyRule in the visual form and apply it to the draft. Within each stage, use the arrows or explicit order. Egress rules run before ordinary proxy rules. Keep one FallbackPolicy. Use **Display name** to rename a rule without changing its ID. YAML shows identity, spec and the optional public `pathchord.io/display-name` annotation. Keep secrets out of display names. Other annotations and labels stay on disk for unchanged identities. A rewritten document can lose comments and formatting. Avoid YAML anchors and aliases in rule documents.
 
 Use **Validate** to check the full graph without saving. **Save rules** persists the draft. Check reload diagnostics to confirm activation. Each request is limited to 64 KiB and a save may touch at most two files. On conflict, copy the draft before reloading and reapply your changes to the latest rules.
 

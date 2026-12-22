@@ -551,6 +551,11 @@ async fn desktop(
         Action::Status => {
             let mut value = host.state().await?;
             value["management"] = host.management.view();
+            if host.owned.is_some()
+                && let Ok(names) = host.display_names()
+            {
+                value["displayNames"] = names;
+            }
             value["customDirectory"] = json!(app_default(window.app_handle())? != host.root);
             value["directory"] = json!(host.root);
             value["mcpCertificateAvailable"] = json!(host.root.join("mcp-cert.pem").is_file());

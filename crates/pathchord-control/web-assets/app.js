@@ -71,9 +71,29 @@ function text(value, fallback = "-") {
   return value === null || value === undefined || value === "" ? fallback : String(value);
 }
 
-function resourceName(item) {
-  if (!item.name) return item.id;
-  return item.namespace && item.namespace !== "default" ? `${item.namespace}/${item.name}` : item.name;
+const displayKey = "pathchord.io/display-name";
+function displayName(metadata) {
+  return metadata.annotations?.[displayKey] || metadata.name;
+}
+
+function validDisplay(value) {
+  return !!value && !/\p{Cc}/u.test(value) && new TextEncoder().encode(value).length <= 256;
+}
+
+function qualifiedId(name, namespace) {
+  return !namespace || namespace === "default" ? name : "@" + new TextEncoder().encode(namespace).length + ":" + namespace + "/" + name;
+}
+
+function resourceName(item, kind) {
+  const id = item.id || qualifiedId(item.name, item.namespace);
+  const alias = kind && routing.displayNames?.find(r => r.kind === kind && r.id === id)?.displayName;
+  const name = alias || item.display_name || displayName(item);
+  if (!name) return id;
+  return item.namespace && item.namespace !== "default" ? item.namespace + "/" + name : name;
+}
+
+function egressLabel(name, namespace) {
+  return resourceName({name, id:qualifiedId(name,namespace)}, "Egress");
 }
 
 function tags(values, tone = "") {
@@ -151,7 +171,7 @@ function renderNodes(result) {
   body.replaceChildren();
   items.forEach((item) => {
     const row = body.insertRow();
-    cell(row, resourceName(item), "mono");
+    cell(row, resourceName(item, "TransitProxy"), "mono");
     cell(row, tags(item.admin?.labels));
     cell(row, tags(item.admin?.tags || [], "blue"));
     const diagnostic = item.observed?.diagnostic;
@@ -183,7 +203,7 @@ function renderSessions(result) {
   items.forEach((item) => {
     const row = body.insertRow();
     cell(row, item.session_id, "mono");
-    cell(row, grants.role === "egress" ? item.ingress_id : item.egress_id);
+    cell(row, grants.role === "egress" ? item.ingress_id : resourceName({id:item.egress_id}, "Egress"));
     cell(row, t(item.state), `state ${stateClass(item.state)}`);
     cell(row, item.ready_path_count);
     cell(row, grants.role === "egress" ? item.usable_path_count : item.admission_generation, "mono");
@@ -215,7 +235,7 @@ function renderListeners(result) {
     body.replaceChildren();
     items.forEach((item) => {
       const row = body.insertRow();
-      cell(row, resourceName(item), "mono");
+      cell(row, resourceName(item, "Listener"), "mono");
       cell(row, item.kind);
       const address = document.createElement("code");
     address.textContent = text(item.bind);
@@ -241,7 +261,7 @@ function renderSubscriptions(result) {
   body.replaceChildren();
   items.forEach((item) => {
     const row = body.insertRow();
-    cell(row, resourceName(item), "mono");
+    cell(row, resourceName(item, "Subscription"), "mono");
     cell(row, item.source_type);
     cell(row, item.source?.user_agent || "clash.meta", "mono");
     cell(row, t(item.state), `state ${stateClass(item.state)}`);
@@ -336,11 +356,13 @@ $("subscription-form").addEventListener("submit", async (event) => {
   if (event.submitter?.value === "cancel") return;
   event.preventDefault();
   try {
+    const display = $("subscription-name").value.trim();
+    if (!validDisplay(display)) throw new Error(t("Invalid display name"));
     await api("/api/v1/subscriptions", {
       method: "POST",
       body: JSON.stringify({
-        id: $("subscription-id").value.trim(),
-        display_name: $("subscription-name").value.trim(),
+        id: $("subscription-id").value.trim() || "sub-" + requestId(),
+        display_name: display,
         enabled: $("subscription-enabled").checked,
         source: {
           type: $("subscription-type").value,
@@ -437,7 +459,7 @@ function updateRulesControls() {
     $(`rules-${name}-pane`).hidden = !revision || mode !== name;
   }
   $("rules-source").readOnly = !ready || !editable;
-  $("rule-browser").querySelectorAll("button, select").forEach((field) => {
+  $("rule-browser").querySelectorAll("button, select, #fallback-name").forEach((field) => {
     field.disabled = busy || !editable || (!!editing && !field.matches(".edit-rule, #add-egress-rule, #add-proxy-rule"));
   });
 }
@@ -488,7 +510,9 @@ function renderProxyRuleRuntime(result) {
   body.replaceChildren();
   for (const item of items) {
     const row = body.insertRow();
-    cell(row, item.rule_id || item.id || item.name, "mono");
+    const id = item.rule_id || item.id || item.name;
+    const rule = routing.rules?.find(r => r.kind === "ProxyRule" && qualifiedId(r.metadata.name, r.metadata.namespace) === id);
+    cell(row, rule ? resourceName(rule.metadata) : id, "mono");
     const pinned = item.selection_mode === "pinned" || item.pinned_node_id;
     cell(row, pinned ? "Pinned" : "Automatic", `state ${pinned ? "warn" : "good"}`);
     cell(row, item.selected_node_id || item.pinned_node_id || "—", "mono");
@@ -525,12 +549,12 @@ function renderRules() {
       const conditions = ruleText("div", "rule-conditions");
       conditions.append(ruleText("strong", "", name), ruleText("p", "", summaryFields(spec.match, matchFields) || t("All traffic")));
       const target = ruleText("div", "rule-target");
-      const destination = spec.egressRef || t(actions[kind][action]);
+      const destination = spec.egressRef ? egressLabel(spec.egressRef,metadata.namespace) : t(actions[kind][action]);
       target.append(ruleText("strong", "", destination));
       if (action === "select" || action === "egressSelector") target.append(ruleText("p", "", summaryFields(spec[action], selectorFields)));
       if (spec.require) target.append(ruleText("p", "", summaryFields(spec.require, selectorFields)));
       row.append(ruleText("span", "rule-order mono", spec.order), conditions, target);
-      row.dataset.search = [spec.order, ...conditions.children, ...target.children].map(el => el.textContent ?? el).join(" ").toLowerCase();
+      row.dataset.search = [metadata.name,spec.order, ...conditions.children, ...target.children].map(el => el.textContent ?? el).join(" ").toLowerCase();
       if (routing.editable) {
         const buttons = ruleText("div", "row-actions");
         function button(label, title, handler) {
@@ -592,6 +616,7 @@ function renderRules() {
   }
   const fallback = routing.rules.find((rule) => rule.kind === "FallbackPolicy");
   $("rules-fallback").value = fallback?.spec.action || "";
+  $("fallback-name").value = fallback ? displayName(fallback.metadata) : "";
   filterRules();
 }
 
@@ -626,6 +651,7 @@ async function rulesRequest(operation, switchTo) {
       draft.mode ||= "visual";
       draft.editable = result.editable;
       draft.egresses = result.egresses;
+      draft.displayNames = result.displayNames;
     }
     // Preview never replaces the optimistic revision or the user's YAML text.
     if (read || save || draft.mode === "yaml") draft.rules = result.rules;
@@ -856,7 +882,7 @@ function previewRule() {
     const conditions = match ? Object.entries(match).map(([key, values]) =>
       t(matchFields[key]?.[0] || key) + " " + values.join(t(" or "))).join(t(" and ")) : t("All traffic");
     const target = [t(actions[editing.kind][action])];
-    if (action === "egressRef") target.push($("rule-egress").value.trim());
+    if (action === "egressRef") target.push(egressLabel($("rule-egress").value.trim(), $("rule-namespace").value.trim()));
     if (["select", "egressSelector"].includes(action)) target.push(summaryFields(readFields("selector", selectorFields), selectorFields));
     if (["select", "any"].includes(action)) target.push(summaryFields(readFields("require", selectorFields), selectorFields));
     $("rule-summary").textContent = (conditions || t("Add condition")) + " → " + target.filter(Boolean).join(" · ");
@@ -897,10 +923,13 @@ function openRule(kind, current) {
   editing = { current, kind, changed: false };
   $("rule-title").textContent = t(`${current ? "Edit" : "New"} ${kind === "EgressRule" ? "Egress" : "proxy"} rule`);
   const prefix = kind === "EgressRule" ? "egress" : "proxy";
-  const names = new Set(routing.rules.map(rule => rule.metadata.name));
+  const names = new Set(routing.rules.flatMap(rule => [rule.metadata.name,displayName(rule.metadata)]));
   let number = 1;
   while (names.has(prefix + "-" + number)) number++;
-  $("rule-name").value = metadata.name || prefix + "-" + number;
+  editing.id = metadata.name || prefix + "-" + number;
+  $("rule-name").value = displayName(metadata) || editing.id;
+  $("rule-id").textContent = editing.id;
+  $("rule-namespace").readOnly = !!current;
   $("rule-advanced").open = false;
   $("proxy-tags").replaceChildren();
   for (const el of document.querySelectorAll("#rule-selector .tokens input, #rule-required .tokens input")) {
@@ -923,8 +952,11 @@ function openRule(kind, current) {
   const suggest = () => {
     const namespace = $("rule-namespace").value.trim() || "default";
     const names = (routing.egresses || []).filter((id) =>
-      id.includes("/") ? id.startsWith(namespace + "/") : namespace === "default");
-    egresses.replaceChildren(...names.map((id) => new Option(id.split("/").pop())));
+      qualifiedId(id.split("/").pop(), namespace) === id);
+    egresses.replaceChildren(...names.map(id => {
+      const name = id.split("/").pop();
+      return new Option(egressLabel(name,namespace),name);
+    }));
   };
   $("rule-namespace").oninput = suggest;
   suggest();
@@ -951,11 +983,16 @@ function applyRule(event) {
   event.preventDefault();
   try {
     const { current, kind } = editing;
-    const metadata = { ...current?.metadata, name: $("rule-name").value.trim() };
+    const display = $("rule-name").value.trim();
+    const metadata = { ...current?.metadata, name: editing.id };
     const namespace = $("rule-namespace").value.trim();
     if (namespace) metadata.namespace = namespace; else delete metadata.namespace;
     const spec = { ...current?.spec, order: $("rule-order").valueAsNumber };
-    if (!metadata.name) throw new Error("A rule name is required.");
+    if (!validDisplay(display)) throw new Error("Invalid display name");
+    const peers = routing.rules.filter(row => row !== current && row.kind === kind &&
+      (row.metadata.namespace || "default") === (namespace || "default"));
+    if (peers.some(row => displayName(row.metadata) === display)) throw new Error("Duplicate display name");
+    if (display !== metadata.name || metadata.annotations) metadata.annotations = {[displayKey]: display};
     if (routing.rules.some((item) => item !== current && item.spec.order === spec.order)) {
       throw new Error("Use a unique order across all Egress and proxy rules.");
     }
@@ -991,7 +1028,7 @@ function applyRule(event) {
     $("rule-search").value = "";
     changedRules();
   } catch (error) {
-    if (!$("rule-name").value.trim() || routing.rules.some(item => item !== editing.current && item.spec.order === $("rule-order").valueAsNumber)) $("rule-advanced").open = true;
+    if (["Invalid display name","Duplicate display name"].includes(error.message) || routing.rules.some(item => item !== editing.current && item.spec.order === $("rule-order").valueAsNumber)) $("rule-advanced").open = true;
     $("rule-error").textContent = t(error.message);
     if ($("rule-advanced").open) $("rule-advanced").scrollIntoView({ block: "center" });
   }
@@ -1037,6 +1074,17 @@ $("rule-dialog").onkeydown = event => {
 };
 $("add-egress-rule").onclick = () => openRule("EgressRule");
 $("add-proxy-rule").onclick = () => openRule("ProxyRule");
+$("fallback-name").onchange = () => {
+  const fallback = routing.rules.find(rule => rule.kind === "FallbackPolicy");
+  if (!fallback) return;
+  const name = $("fallback-name").value.trim();
+  if (!validDisplay(name)) {
+    $("fallback-name").value = displayName(fallback.metadata);
+    return rulesMessage("Invalid display name","bad");
+  }
+  fallback.metadata.annotations = {[displayKey]: name};
+  changedRules();
+};
 $("rules-fallback").onchange = (event) => {
   const fallback = routing.rules.find((rule) => rule.kind === "FallbackPolicy");
   if (fallback) fallback.spec.action = event.target.value;

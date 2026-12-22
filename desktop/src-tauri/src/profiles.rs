@@ -626,6 +626,33 @@ mod tests {
             .next()
             .unwrap();
         assert!(view["cacheFiles"][cache].is_null());
+        let mut draft = view["rows"].clone();
+        let provider = draft
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["kind"] == "Subscription")
+            .unwrap();
+        provider["desktopDisplayName"] = json!("测试机场");
+        let revision = view["revision"].as_str().unwrap();
+        let checked = host.check_profile(revision, draft).unwrap();
+        host.apply_profile(revision, checked["yaml"].as_str().unwrap().into(), false)
+            .await
+            .unwrap();
+        drop(host);
+        let mut host = Host::open(root.clone()).unwrap();
+        host.initialize().await.unwrap();
+        let reopened = host.open_profile().unwrap();
+        let provider = reopened["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == "Subscription")
+            .unwrap();
+        assert_eq!(provider["desktopDisplayName"], "测试机场");
+        assert_eq!(provider["metadata"]["name"], "provider");
+        assert_eq!(provider["spec"]["source"]["url"], "<keep-private>");
+        assert_eq!(provider["spec"]["cache"]["path"], *cache);
         std::thread::spawn(move || {
             let (mut stream, _) = server.accept().unwrap();
             use std::io::{BufRead, BufReader};

@@ -166,6 +166,11 @@ async function invoke(_cmd, { action: a } = {}) {
       return structuredClone({
         owner: running ? "desktop" : "none",
         preferences: prefs,
+        displayNames: Object.fromEntries(
+          rows
+            .filter((r) => r.desktopDisplayName)
+            .map((r) => [r.kind + "/" + r.metadata.name, r.desktopDisplayName]),
+        ),
         management,
         directory: "/home/demo/.local/share/pathchord/client",
         platform: "linux",
@@ -188,13 +193,38 @@ async function invoke(_cmd, { action: a } = {}) {
           : null,
       });
     case "openProfile":
-      return view(rows);
+      return view(
+        rows.map((r) =>
+          r.kind === "Subscription"
+            ? {
+                ...r,
+                spec: {
+                  ...r.spec,
+                  source: { ...r.spec.source, url: "<keep-private>" },
+                },
+              }
+            : r,
+        ),
+      );
     case "checkProfile":
     case "parseProfile":
       return view(a.draft);
     case "applyProfile":
       if (a.revision !== String(revision)) throw "conflict";
-      rows.splice(0, rows.length, ...JSON.parse(a.yaml));
+      const draft = JSON.parse(a.yaml);
+      for (const r of draft) {
+        if (r.kind !== "Subscription" || r.spec.source.url !== "<keep-private>")
+          continue;
+        const original = rows.find(
+          (old) =>
+            old.kind === r.kind &&
+            old.metadata.name === r.metadata.name &&
+            old.metadata.namespace === r.metadata.namespace,
+        );
+        if (!original) throw "privateField";
+        r.spec.source.url = original.spec.source.url;
+      }
+      rows.splice(0, rows.length, ...draft);
       for (const row of rows)
         if (row.kind === "Subscription")
           row.spec.cache ??= {

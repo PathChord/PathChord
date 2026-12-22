@@ -53,6 +53,18 @@ after addressing the cause to query current status.
 **Configuration** shows the current private directory, device ID and saved
 resource counts. Rules include disabled entries. Manual nodes exclude nodes
 fetched from subscriptions. Open **Subscriptions** to add or refresh a provider.
+Resource display names support Unicode and spaces, up to 256 UTF-8 bytes.
+Use distinct names within a kind and namespace. Renaming in the visual
+editor preserves the ID, references, private fields and cache path.
+For Egress, enter the exact **Egress ID** from the server and use **Local
+alias (optional)** for a friendly name. Verify the ID and fingerprint
+independently. Rules show the name and store the reference by ID.
+
+In **Add subscription**, enter a display name and an HTTP or HTTPS URL.
+The desktop generates a resource ID when the name cannot serve as one.
+Leave the masked URL blank when editing to keep it.
+Use **Show subscription URL** only in private.
+
 With local Ingress running, expand **Provided nodes** to see names, protocols
 and observed health. New subscriptions default to a private, 24-hour cache
 in `state/subscriptions/`. A successful refresh writes the snapshot. Save an
