@@ -1635,7 +1635,8 @@ async function resourceEditor(m: Model, kind: string, selected?: number) {
         ? { endpoints: [{ host: "", port: 443 }], publicKey: "", capabilities: { tcp: true, udp: true }, pathPool: { minUsablePaths: 1, targetUsablePaths: 2 }, transit: { require: { capabilities: ["tcp"] } }, trafficPolicyRef: "default" }
         : { protocol: "socks5", host: "", port: 1080, weight: 1 },
   } : rows[selected];
-  const title = kind === "Subscription" ? t("Add subscription", "添加订阅") : kind === "Egress" ? t("Add Egress", "添加 Egress") : t("Add manual node", "添加手动节点");
+  const verb = selected === undefined ? t("Add", "添加") : t("Edit", "编辑");
+  const title = kind === "Subscription" ? `${verb} ${t("subscription", "订阅")}` : kind === "Egress" ? `${verb} Egress` : `${verb} ${t("manual node", "手动节点")}`;
   const panel = section(title), form = document.createElement("form");
   form.className = "resource-form";
   const input = (label: string, value: string, type = "text") => {
@@ -1644,8 +1645,15 @@ async function resourceEditor(m: Model, kind: string, selected?: number) {
     wrap.append(field); form.append(wrap); return field;
   };
   const name = input(t("Name", "名称"), String(resource.metadata.name || ""));
-  let url: HTMLInputElement | undefined, host: HTMLInputElement | undefined, port: HTMLInputElement | undefined, key: HTMLInputElement | undefined;
-  if (kind === "Subscription") url = input(t("Subscription URL", "订阅地址"), String(resource.spec.source?.url || ""), "url");
+  let url: HTMLInputElement | undefined, interval: HTMLInputElement | undefined, timeout: HTMLInputElement | undefined, attempts: HTMLInputElement | undefined, backoff: HTMLInputElement | undefined, host: HTMLInputElement | undefined, port: HTMLInputElement | undefined, key: HTMLInputElement | undefined;
+  if (kind === "Subscription") {
+    url = input(t("Subscription URL", "订阅地址"), String(resource.spec.source?.url || ""), "url");
+    const refresh = resource.spec.refresh || {};
+    interval = input(t("Refresh interval (seconds)", "刷新间隔（秒）"), String(refresh.intervalSeconds || 3600), "number");
+    timeout = input(t("Timeout (seconds)", "超时（秒）"), String(refresh.timeoutSeconds || 30), "number");
+    attempts = input(t("Maximum attempts", "最大尝试次数"), String(refresh.maxAttempts || 3), "number");
+    backoff = input(t("Backoff (seconds)", "退避（秒）"), String(refresh.backoffSeconds || 5), "number");
+  }
   if (kind === "Egress") {
     host = input(t("Server host", "服务器主机"), String(resource.spec.endpoints?.[0]?.host || ""));
     port = input(t("Port", "端口"), String(resource.spec.endpoints?.[0]?.port || 443), "number");
@@ -1659,7 +1667,10 @@ async function resourceEditor(m: Model, kind: string, selected?: number) {
   form.append(actions(button(t("Cancel", "取消"), () => { screen.replaceChildren(); void refresh(); }), button(t("Save", "保存"), () => form.requestSubmit(), true)));
   form.onsubmit = async event => {
     event.preventDefault(); resource.metadata.name = name.value.trim();
-    if (kind === "Subscription") resource.spec.source.url = url!.value.trim();
+    if (kind === "Subscription") {
+      resource.spec.source.url = url!.value.trim();
+      resource.spec.refresh = { intervalSeconds: Number(interval!.value), timeoutSeconds: Number(timeout!.value), maxAttempts: Number(attempts!.value), backoffSeconds: Number(backoff!.value) };
+    }
     if (kind === "Egress") { resource.spec.endpoints = [{ host: host!.value.trim(), port: Number(port!.value) }]; resource.spec.publicKey = key!.value.trim(); }
     if (kind === "TransitProxy") { resource.spec.host = host!.value.trim(); resource.spec.port = Number(port!.value); }
     if (selected === undefined) {
