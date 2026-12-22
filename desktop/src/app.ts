@@ -1612,14 +1612,73 @@ async function localResources(m: Model, seq: number, kind: string) {
       group(
         "line",
         info,
-        button(t("Edit", "编辑"), () => openEditor(m, label, false, i)),
+        button(t("Edit", "编辑"), () => resourceEditor(m, kind, i)),
       ),
     );
   });
   if (!count) panel.append(p(t("No entries yet", "暂无记录")));
   panel.append(
-    actions(button(add, () => openEditor(m, label, false, kind), true)),
+    actions(button(add, () => resourceEditor(m, kind), true)),
   );
+}
+
+async function resourceEditor(m: Model, kind: string, selected?: number) {
+  if (m.owner === "external") return;
+  const original = await run<{ rows: any[]; revision: string }>("openProfile");
+  const rows = structuredClone(original.rows);
+  const resource = selected === undefined ? {
+    apiVersion: "pathchord.io/v1", kind,
+    metadata: { name: kind === "Subscription" ? "subscription" : kind.toLowerCase() },
+    spec: kind === "Subscription"
+      ? { source: { type: "auto", url: "" }, refresh: { intervalSeconds: 3600, timeoutSeconds: 30, maxAttempts: 3, backoffSeconds: 5 } }
+      : kind === "Egress"
+        ? { endpoints: [{ host: "", port: 443 }], publicKey: "", capabilities: { tcp: true, udp: true }, pathPool: { minUsablePaths: 1, targetUsablePaths: 2 }, transit: { require: { capabilities: ["tcp"] } }, trafficPolicyRef: "default" }
+        : { protocol: "socks5", host: "", port: 1080, weight: 1 },
+  } : rows[selected];
+  const title = kind === "Subscription" ? t("Add subscription", "添加订阅") : kind === "Egress" ? t("Add Egress", "添加 Egress") : t("Add manual node", "添加手动节点");
+  const panel = section(title), form = document.createElement("form");
+  form.className = "resource-form";
+  const input = (label: string, value: string, type = "text") => {
+    const wrap = node("label", label), field = document.createElement("input");
+    field.type = type; field.value = value; field.required = true; field.autocomplete = "off";
+    wrap.append(field); form.append(wrap); return field;
+  };
+  const name = input(t("Name", "名称"), String(resource.metadata.name || ""));
+  let url: HTMLInputElement | undefined, host: HTMLInputElement | undefined, port: HTMLInputElement | undefined, key: HTMLInputElement | undefined;
+  if (kind === "Subscription") url = input(t("Subscription URL", "订阅地址"), String(resource.spec.source?.url || ""), "url");
+  if (kind === "Egress") {
+    host = input(t("Server host", "服务器主机"), String(resource.spec.endpoints?.[0]?.host || ""));
+    port = input(t("Port", "端口"), String(resource.spec.endpoints?.[0]?.port || 443), "number");
+    key = input(t("Public key fingerprint", "公钥指纹"), String(resource.spec.publicKey || ""));
+  }
+  if (kind === "TransitProxy") {
+    host = input(t("Host", "主机"), String(resource.spec.host || ""));
+    port = input(t("Port", "端口"), String(resource.spec.port || 1080), "number");
+  }
+  form.append(p(t("This form edits only the current resource. Routes and other resources stay unchanged.", "此表单只编辑当前资源，路由和其他资源保持不变。")));
+  form.append(actions(button(t("Cancel", "取消"), () => { screen.replaceChildren(); void refresh(); }), button(t("Save", "保存"), () => form.requestSubmit(), true)));
+  form.onsubmit = async event => {
+    event.preventDefault(); resource.metadata.name = name.value.trim();
+    if (kind === "Subscription") resource.spec.source.url = url!.value.trim();
+    if (kind === "Egress") { resource.spec.endpoints = [{ host: host!.value.trim(), port: Number(port!.value) }]; resource.spec.publicKey = key!.value.trim(); }
+    if (kind === "TransitProxy") { resource.spec.host = host!.value.trim(); resource.spec.port = Number(port!.value); }
+    if (selected === undefined) {
+      if (kind === "Egress" && !rows.some(r => r.kind === "TrafficPolicy")) {
+        rows.push({ apiVersion: "pathchord.io/v1", kind: "TrafficPolicy", metadata: { name: "default" }, spec: { scheduler: "effectiveCapacityWeighted" } });
+      }
+      if (kind === "Egress" && !rows.some(r => r.kind === "TransitProxy" && r.spec?.protocol === "direct")) {
+        rows.push({ apiVersion: "pathchord.io/v1", kind: "TransitProxy", metadata: { name: "direct-path" }, spec: { protocol: "direct" } });
+      }
+      rows.push(resource);
+    }
+    try {
+      const checked = await run<any>("checkProfile", { revision: original.revision, draft: rows });
+      if (checked.error) throw checked.error;
+      await run("applyProfile", { revision: original.revision, yaml: checked.yaml, running: m.owner === "desktop" });
+      await refresh(); $("notice").textContent = t("Saved.", "已保存。");
+    } catch (e) { error(e); }
+  };
+  panel.append(form); screen.replaceChildren(panel);
 }
 function enrollment(m: Model) {
   if (m.owner === "external") return;

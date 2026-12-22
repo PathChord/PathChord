@@ -1153,10 +1153,20 @@ test("stopped users can add a subscription directly and inspect resources", asyn
   const { page, btn } = await desktop(t);
   await btn("Subscriptions").click();
   await btn("Add subscription").click();
-  await page.getByLabel("url", { exact: true }).waitFor();
-  assert.equal(
-    await page.getByLabel("name", { exact: true }).inputValue(),
-    "subscription",
-  );
+  await page.getByLabel("Subscription URL", { exact: true }).waitFor();
+  assert.equal(await page.getByLabel("Name", { exact: true }).inputValue(), "subscription");
+  assert.equal(await page.getByText("1 · Resources").count(), 0);
+  await page.getByLabel("Subscription URL", { exact: true }).fill("https://provider.example/sub");
+  await btn("Save").click();
+  await page.waitForFunction(() => window.calls.includes("checkProfile"));
   assert.equal(await page.evaluate(() => window.calls.includes("save")), false);
+});
+
+test("core navigation stays usable without overflow or placeholder text", async (t) => {
+  const { page, btn } = await desktop(t);
+  for (const name of ["Overview", "Egress", "Subscriptions", "Nodes", "Routes", "Traffic", "Settings", "Configuration"]) {
+    await btn(name).click();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, name);
+    assert.equal(await page.evaluate(() => !/undefined|NaN/.test(document.body.innerText)), true, name);
+  }
 });
