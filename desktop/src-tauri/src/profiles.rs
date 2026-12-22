@@ -1,4 +1,4 @@
-//! Private, single-source profiles with a redacted editor projection.
+//! Private local settings with a redacted editor projection.
 pub(crate) mod editor;
 use crate::{Host, Result, service::sidecar};
 pub use editor::validate_geo;
@@ -72,7 +72,11 @@ pub(crate) fn documents(rows: &[Value]) -> Result<String> {
         .map(|v| v.join("\n---\n"))
 }
 pub(crate) fn revision(s: &str) -> String {
-    orion::hazardous::hash::sha2::sha256::Sha256::digest(s.as_bytes())
+    revision_bytes(s.as_bytes())
+}
+
+pub(crate) fn revision_bytes(bytes: &[u8]) -> String {
+    orion::hazardous::hash::sha2::sha256::Sha256::digest(bytes)
         .expect("bounded profile")
         .as_ref()
         .iter()
@@ -80,6 +84,7 @@ pub(crate) fn revision(s: &str) -> String {
         .collect()
 }
 
+#[cfg(test)]
 fn inspect(s: &str) -> Result<Value> {
     inspect_at(s, None)
 }
@@ -208,32 +213,51 @@ pub fn validate(dir: &Path) -> Result<()> {
 pub struct Pending {
     pub pairing: Option<crate::invitation::Pairing>,
     pub summary: Value,
-    pub name: String,
+    pub base: Option<String>,
+    pub running: bool,
     pub source: String,
     pub token: String,
 }
 
 impl Host {
     pub fn directory(&self) -> Result<std::path::PathBuf> {
-        if self.prefs.selected.is_empty() {
-            return Err("profile");
+        Ok(self.root.join("config"))
+    }
+
+    pub async fn initialize(&mut self) -> Result<()> {
+        let dir = self.directory()?;
+        private_dir(&dir)?;
+        if dir.join(MANAGED).try_exists().map_err(|_| "storage")? {
+            let rows = objects(&read(&dir.join(MANAGED))?)?;
+            let service = rows
+                .iter()
+                .find(|row| row["kind"] == "IngressService")
+                .ok_or("external")?;
+            if service["spec"] != self.managed_service()["spec"] {
+                return Err("external");
+            }
+            if !self
+                .root
+                .join("identity.key")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+            {
+                return Err("identity");
+            }
+        } else {
+            let view = self.preview("Ingress".into(), DEFAULT.into())?;
+            self.save(view["token"].as_str().ok_or("invalid")?.into())
+                .await?;
         }
-        self.profile_dir(&self.prefs.selected)
+        Ok(())
     }
-    fn profile_dir(&self, id: &str) -> Result<std::path::PathBuf> {
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("profile");
-        }
-        Ok(self.root.join(id).join("config"))
+
+    fn managed_service(&self) -> Value {
+        json!({"apiVersion":"pathchord.io/v1","kind":"IngressService","metadata":{"name":"desktop"},"spec":{
+            "ingressId":self.prefs.device,"dataDir":"../state","credentialsDir":"../credentials","identity":"../identity.key"
+        }})
     }
-    pub fn profiles(&self) -> Result<Vec<Value>> {
-        Ok(self
-            .prefs
-            .profiles
-            .iter()
-            .map(|(id, name)| json!({"id":id,"name":name}))
-            .collect())
-    }
+
     pub fn public_request(&self) -> Result<String> {
         let key = self.root.join("identity.key");
         let mut ctl = sidecar("pathchordctl")?;
@@ -292,50 +316,44 @@ impl Host {
         {
             return Err("invalid");
         }
-        let mut items = if text.trim_start().starts_with('{')
-            && serde_json::from_str::<Value>(&text)
-                .is_ok_and(|v| v.get("kind") == Some(&json!("connection")))
-        {
-            let doc = Document::decode(text.as_bytes()).map_err(|_| "invalid")?;
-            let Document::Connection {
-                egress_id,
-                public_key,
-                endpoints,
-                ..
-            } = doc
-            else {
-                return Err("invalid");
-            };
-            let mut values = objects(include_str!("../../../examples/ingress-egress.yaml"))?;
-            for v in &mut values {
-                if v["kind"] == "Egress" {
-                    v["metadata"]["name"] = json!(egress_id);
-                    v["spec"]["publicKey"] = json!(public_key);
-                    v["spec"]["endpoints"] = json!(endpoints);
-                } else if v["kind"] == "EgressRule" {
-                    v["spec"]["egressRef"] = json!(egress_id)
-                }
-            }
-            values
+        let dir = self.directory()?;
+        let path = dir.join(MANAGED);
+        let before = if path.try_exists().map_err(|_| "storage")? {
+            Some(read(&path)?)
         } else {
-            objects(&text)?
+            None
         };
-        if items.iter().any(|v| v["kind"] == "IngressService") {
-            return Err("external");
-        }
-        items.push(json!({"apiVersion":"pathchord.io/v1","kind":"IngressService","metadata":{"name":"desktop"},"spec":{
-            "ingressId":self.prefs.device,"dataDir":"../state","credentialsDir":"../credentials","identity":"../../identity.key"
-        }}));
-        let source = documents(&items)?;
-        let mut summary = inspect(&source)?;
+        let card = text.trim_start().starts_with('{')
+            && serde_json::from_str::<Value>(&text).is_ok_and(|v| v["kind"] == "connection");
+        let source = if card {
+            let doc = Document::decode(text.as_bytes()).map_err(|_| "invalid")?;
+            let current = before.as_deref().ok_or("conflict")?;
+            let extra = pathchord_policy::pairing::connection_resources(&doc, &objects(current)?)?;
+            if extra.is_empty() {
+                current.to_owned()
+            } else {
+                format!("{current}\n---\n{}", documents(&extra)?)
+            }
+        } else {
+            let mut items = objects(&text)?;
+            if items.iter().any(|v| v["kind"] == "IngressService") {
+                return Err("external");
+            }
+            items.push(self.managed_service());
+            documents(&items)?
+        };
+        let mut summary = inspect_at(&source, card.then_some(dir.as_path()))?;
         self.check_pins(&summary)?;
+        summary["card"] = json!(card);
+        summary["running"] = json!(self.owned.is_some());
         let token = format!("{:032x}", crate::random_id().map_err(|_| "storage")?);
         summary["token"] = json!(token);
         summary["name"] = json!(name);
         self.pending = Some(Pending {
             pairing: None,
             summary: summary.clone(),
-            name,
+            base: before.as_deref().map(revision),
+            running: self.owned.is_some(),
             source,
             token,
         });
@@ -343,8 +361,8 @@ impl Host {
     }
 
     pub fn check_pins(&self, summary: &Value) -> Result<()> {
-        for id in self.prefs.profiles.keys() {
-            let dir = self.profile_dir(id)?;
+        let dir = self.directory()?;
+        if dir.join(MANAGED).try_exists().map_err(|_| "storage")? {
             let saved = inspect_at(&read(&dir.join(MANAGED))?, Some(&dir))?;
             for peer in summary["peers"].as_array().ok_or("invalid")? {
                 if saved["peers"].as_array().is_some_and(|rows| {
@@ -359,7 +377,7 @@ impl Host {
     }
 
     pub async fn save(&mut self, token: String) -> Result<()> {
-        if self.owned.is_some() || self.attached.is_some() {
+        if self.attached.is_some() {
             return Err("stopFirst");
         }
         let review = self
@@ -367,17 +385,32 @@ impl Host {
             .as_ref()
             .filter(|p| p.token == token)
             .ok_or("conflict")?;
+        if review.running != self.owned.is_some() {
+            return Err("conflict");
+        }
         self.check_pins(&review.summary)?;
         let identity = self.request_document()?;
         if let Some(pairing) = &review.pairing {
             pairing.can_save(&identity)?;
         }
         let pending = self.pending.take().ok_or("conflict")?;
-        let dir = self.profile_dir(&token)?;
+        if let Some(expected) = pending.base {
+            let (before, actual) = self.edit_source()?;
+            if actual != expected {
+                return Err("conflict");
+            }
+            if pending.source == before {
+                return Ok(());
+            }
+            return self
+                .apply_source(before, pending.source, pending.running)
+                .await;
+        }
+        let dir = self.directory()?;
         private_dir(&dir)?;
-        let profile = dir.parent().ok_or("storage")?;
-        private_dir(&profile.join("state"))?;
-        private_dir(&profile.join("credentials"))?;
+
+        private_dir(&self.root.join("state"))?;
+        private_dir(&self.root.join("credentials"))?;
         SourceTransaction::begin(dir.clone())
             .await
             .map_err(|_| "storage")?
@@ -387,11 +420,7 @@ impl Host {
                 after: pending.source,
             }])
             .map_err(|_| "storage")?;
-        validate(&dir)?;
-        let mut prefs = self.prefs.clone();
-        prefs.profiles.insert(token.clone(), pending.name);
-        prefs.selected = token;
-        self.store(prefs)
+        validate(&dir)
     }
 
     pub fn rules(&self) -> Result<Value> {
@@ -484,6 +513,65 @@ mod tests {
             inspect(&profile).unwrap()["peers"][0]["endpoints"],
             json!(["127.0.0.1:9443", "[::1]:8443", "egress.example.net:443"])
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires packaged pathchordctl in PATHCHORD_TEST_BIN_DIR"]
+    async fn enrollment_preserves_local_graph_and_rejects_stale_reviews() {
+        let root =
+            std::env::temp_dir().join(format!("pc-single-{:032x}", crate::random_id().unwrap()));
+        let mut host = Host::open(root.clone()).unwrap();
+        host.initialize().await.unwrap();
+        let initial = host.edit_source().unwrap();
+        let other_root = root.with_extension("other");
+        let mut other = Host::open(other_root.clone()).unwrap();
+        other.initialize().await.unwrap();
+        assert_ne!(host.prefs.device, other.prefs.device);
+        assert_ne!(
+            fs::read(root.join("identity.key")).unwrap(),
+            fs::read(other_root.join("identity.key")).unwrap()
+        );
+        let other_source = other.edit_source().unwrap();
+        drop(other);
+        host.initialize().await.unwrap();
+        assert_eq!(host.edit_source().unwrap(), initial);
+        let source = include_str!("../../../examples/ingress-subscriptions.yaml");
+        let imported = host.preview("office".into(), source.into()).unwrap();
+        host.save(imported["token"].as_str().unwrap().into())
+            .await
+            .unwrap();
+        let before = host.edit_source().unwrap();
+        let card = r#"{"v":1,"kind":"connection","egressId":"exit","publicKey":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","endpoints":[{"host":"exit.example","port":443}]}"#;
+        let review = host.pairing_preview(card).unwrap();
+        assert!(!review.to_string().contains("provider.example"));
+        let path = host.directory().unwrap().join(MANAGED);
+        let edited = format!("{}\n# local edit\n", before.0);
+        fs::write(&path, &edited).unwrap();
+        assert_eq!(
+            host.save(review["token"].as_str().unwrap().into()).await,
+            Err("conflict")
+        );
+        assert_eq!(read(&path).unwrap(), edited);
+        for id in ["exit", "remote", "remote"] {
+            let review = host.pairing_preview(&card.replace("exit", id)).unwrap();
+            host.save(review["token"].as_str().unwrap().into())
+                .await
+                .unwrap();
+        }
+        let after = read(&path).unwrap();
+        assert!(after.starts_with(&edited));
+        assert_eq!(after.matches("kind: Egress\n").count(), 2);
+        assert!(!after.contains("kind: EgressRule"));
+        assert_eq!(
+            host.pairing_preview(&card.replace("AQEB", "BQEB")),
+            Err("pin")
+        );
+        drop(host);
+        let reopened = Host::open(other_root.clone()).unwrap();
+        assert_eq!(reopened.edit_source().unwrap(), other_source);
+        drop(reopened);
+        fs::remove_dir_all(other_root).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

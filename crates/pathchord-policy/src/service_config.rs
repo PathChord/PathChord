@@ -33,6 +33,8 @@ pub struct IngressWebSettings {
     /// Allow a bearer-authenticated web operator to change persisted routing rules.
     #[serde(default)]
     pub edit_rules: bool,
+    #[serde(default)]
+    pub edit_resources: bool,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

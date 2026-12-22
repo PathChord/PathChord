@@ -53,11 +53,6 @@ tools! {
 "list_connections","metrics:read","Read bounded connection counters without targets.","",false;
 "get_recent_events","logs:read","Read recent sanitized management outcomes.","",false;
 "diagnose","diagnostics:run","Check readiness and suggest a repair without executing it.","",false;
-"list_profiles","profiles:read","List profile identifiers and names.","",false;
-"create_profile","profiles:write","Create a direct profile while stopped.","name",true;
-"clone_profile","profiles:write","Clone the selected profile while stopped.","name",true;
-"select_profile","profiles:write","Select a saved profile while stopped.","profile",true;
-"delete_profile","profiles:write","Remove an inactive profile from the catalog.","profile",true;
 "list_nodes","nodes:read","Read node identifiers and health.","",false;
 "probe_nodes","nodes:write","Run configured node probes.","generation",true;
 "set_node_preference","nodes:write","Prefer an eligible ordinary proxy or pass null to clear.","generation node_id",true;
@@ -66,24 +61,24 @@ tools! {
 "list_subscriptions","subscriptions:read","Read subscription identifiers, revisions and state.","",false;
 "refresh_subscription","subscriptions:write","Refresh an existing subscription at its observed revision.","generation id revision",true;
 "list_routes","routing:read","List configured routing rules in order.","",false;
-"explain_route","routing:read","Simulate a flow against the selected profile with static candidates ready. No target connection.","listener host port protocol",false;
+"explain_route","routing:read","Simulate a flow against local settings with static candidates ready. No target connection.","listener host port protocol",false;
 "get_dns","dns:read","Read resolver policy summaries.","",false;
 "list_geodata","geodata:read","Read local dataset metadata.","",false;
 "download_geodata","geodata:write","Validate a public HTTPS dataset and stage a private file reference.","url site",true;
 "list_egresses","enrollment:read","List explicitly enrolled Egress associations.","",false;
 "get_enrollment_request","enrollment:read","Build a public device enrollment request.","",false;
 "get_config_summary","config:read","Inspect the resource names and revision without secrets.","",false;
-"begin_transaction","config:read","Create an isolated draft of the current profile.","",false;
+"begin_transaction","config:read","Create an isolated draft of the local graph.","",false;
 "stage_resource","config:apply","Insert, replace or delete a typed resource at an index. An insert at the length appends.","draft operation index resource",false;
 "preview_changes","config:read","Validate the draft graph and show resource changes.","draft",false;
-"validate_config","config:read","Validate a draft against the current profile revision.","draft",false;
+"validate_config","config:read","Validate a draft against the local graph revision.","draft",false;
 "discard_transaction","config:read","Discard the caller's draft.","draft",false;
 "commit_transaction","config:apply","Apply a validated draft. Confirm the returned transaction within 120 seconds.","draft",true;
-"create_snapshot","config:read","Store a private profile snapshot and return an opaque identifier.","",true;
-"restore_snapshot","config:rollback","Restore an owned snapshot to its original profile.","snapshot",true;
+"create_snapshot","config:read","Store a private snapshot and return an opaque identifier.","",true;
+"restore_snapshot","config:rollback","Restore an owned snapshot to local settings.","snapshot",true;
 "confirm_transaction","status:read","Confirm a verified change before its deadline.","transaction generation",false;
 "rollback_transaction","status:read","Undo your pending change immediately.","transaction",false;
-"start_service","service:control","Start the selected desktop profile.","",true;
+"start_service","service:control","Start local Ingress.","",true;
 "stop_service","service:control","Stop owned Ingress.","generation",true;
 "restart_service","service:control","Restart owned Ingress.","generation",true;
 "get_system_proxy","status:read","Read OS proxy activation availability and state.","",false;
@@ -102,7 +97,7 @@ impl Tool {
             if h.attached.is_some()
                 && (t.mutation
                     || t.scope.starts_with("config:")
-                    || t.scope.starts_with("profiles:")
+                    || t.scope.starts_with("listeners:")
                     || t.scope.starts_with("enrollment:")
                     || t.scope.starts_with("routing:")
                     || t.scope.starts_with("dns:")
@@ -126,8 +121,7 @@ impl Tool {
                 | "refresh_subscription"
                 | "stop_service"
                 | "restart_service" => h.owned.is_some(),
-                "start_service" | "create_profile" | "clone_profile" | "select_profile"
-                | "delete_profile" => h.owned.is_none(),
+                "start_service" => h.owned.is_none(),
                 "list_nodes" | "list_subscriptions" | "list_sessions" | "list_paths"
                 | "list_connections" | "get_metrics" => h.endpoint().is_ok(),
                 "confirm_transaction" | "rollback_transaction" => h.management.pending.is_some(),

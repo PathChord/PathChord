@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod directory;
 mod geo_download;
 mod invitation;
 mod mcp;
@@ -10,7 +11,6 @@ mod startup;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     io::Write,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
@@ -22,8 +22,6 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Clone, Serialize, Deserialize)]
 struct Preferences {
     device: String,
-    selected: String,
-    profiles: BTreeMap<String, String>,
     language: String,
     theme: String,
     login: bool,
@@ -75,6 +73,7 @@ struct Host {
     offered: Option<PathBuf>,
     attached: Option<PathBuf>,
     pending: Option<profiles::Pending>,
+    selection: Option<directory::Selection>,
 }
 
 impl Host {
@@ -88,7 +87,8 @@ impl Host {
             .map_err(|_| "storage")?;
         owner_lock.try_lock().map_err(|_| "existing")?;
         let file = root.join("preferences.json");
-        let prefs = if file.try_exists().map_err(|_| "storage")? {
+        let existing = file.try_exists().map_err(|_| "storage")?;
+        let prefs = if existing {
             serde_json::from_str(&profiles::read(&file)?).map_err(|_| "storage")?
         } else {
             Preferences {
@@ -96,8 +96,6 @@ impl Host {
                     "desktop-{:032x}",
                     crate::random_id().map_err(|_| "storage")?
                 ),
-                selected: String::new(),
-                profiles: BTreeMap::new(),
                 language: "auto".into(),
                 theme: "auto".into(),
                 login: false,
@@ -116,8 +114,11 @@ impl Host {
             attached: None,
             offered: None,
             pending: None,
+            selection: None,
         };
-        h.store(h.prefs.clone())?;
+        if !existing {
+            h.store(h.prefs.clone())?;
+        }
         Ok(h)
     }
 
@@ -135,7 +136,8 @@ impl Host {
 
 struct Desktop {
     geo_download: tokio::sync::Mutex<()>,
-    host: mcp::Shared,
+    host: tokio::sync::RwLock<mcp::Shared>,
+    selection_file: PathBuf,
     tray: AtomicBool,
     exiting: AtomicBool,
 }
@@ -144,6 +146,13 @@ struct Desktop {
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum Action {
     Status,
+    DirectoryStats,
+    PickDirectory {
+        default: bool,
+    },
+    SwitchDirectory {
+        token: String,
+    },
     Attach,
     Detach,
     Start,
@@ -154,11 +163,8 @@ enum Action {
     Stop,
     Quit,
     Hide,
-    Select {
-        id: String,
-    },
-    Setup,
     Import,
+    CardFile,
     Qr,
     SubmitInvitation {
         token: String,
@@ -288,13 +294,14 @@ async fn scan_qr(
     if data.len() > qr::MAX_FILE as usize {
         return Err("qrImage");
     }
+    let shared = state.host.read().await;
     let bytes = zeroize::Zeroizing::new(data.clone());
     let text = tauri::async_runtime::spawn_blocking(move || {
         qr::decode(&bytes).map(zeroize::Zeroizing::new)
     })
     .await
     .map_err(|_| "qrImage")??;
-    state.host.lock().await.pairing_preview(&text)
+    shared.lock().await.pairing_preview(&text)
 }
 
 #[tauri::command]
@@ -304,6 +311,30 @@ async fn desktop(
     state: tauri::State<'_, Desktop>,
 ) -> Result<Value> {
     check_window(&window)?;
+    if let Action::SwitchDirectory { token } = &action {
+        let mut shared = state.host.write().await;
+        directory::switch(&mut shared, token, &state.selection_file).await?;
+        return Ok(Value::Null);
+    }
+    let shared = state.host.read().await;
+    if let Action::PickDirectory { default } = &action {
+        let app = window.app_handle().clone();
+        let path = if *default {
+            app_default(&app)?
+        } else {
+            tauri::async_runtime::spawn_blocking(move || {
+                app.dialog()
+                    .file()
+                    .blocking_pick_folder()
+                    .ok_or("cancel")?
+                    .into_path()
+                    .map_err(|_| "file")
+            })
+            .await
+            .map_err(|_| "file")??
+        };
+        return shared.lock().await.review_directory(path);
+    }
     if let Action::DownloadGeo {
         site,
         revision,
@@ -311,13 +342,13 @@ async fn desktop(
     } = action
     {
         let _download = state.geo_download.try_lock().map_err(|_| "geoDownload")?;
-        state.host.lock().await.check_geo_revision(&revision)?;
+        shared.lock().await.check_geo_revision(&revision)?;
         let bytes = geo_download::fetch(&url).await?;
         let bytes =
             tauri::async_runtime::spawn_blocking(move || profiles::validate_geo(bytes, site))
                 .await
                 .map_err(|_| "geoInvalid")??;
-        return state.host.lock().await.store_geo(&bytes, &revision);
+        return shared.lock().await.store_geo(&bytes, &revision);
     }
     // The native picker is the only file-input capability. No renderer path strings.
     if matches!(action, Action::PickGeo { .. } | Action::PickProcess) {
@@ -333,7 +364,7 @@ async fn desktop(
         .await
         .map_err(|_| "file")??;
         if let Action::PickGeo { site, revision } = action {
-            return state.host.lock().await.import_geo(&path, site, &revision);
+            return shared.lock().await.import_geo(&path, site, &revision);
         }
         if !path.is_file() {
             return Err("file");
@@ -345,8 +376,9 @@ async fn desktop(
         let executable = std::fs::canonicalize(path).map_err(|_| "file")?;
         return Ok(json!(executable.to_str().ok_or("file")?));
     }
+    let card_file = matches!(action, Action::CardFile);
     let qr_image = matches!(action, Action::Qr);
-    let imported = if matches!(action, Action::Import | Action::Qr) {
+    let imported = if matches!(action, Action::Import | Action::CardFile | Action::Qr) {
         let app = window.app_handle().clone();
         Some(
             tauri::async_runtime::spawn_blocking(move || {
@@ -357,6 +389,8 @@ async fn desktop(
                         "PathChord",
                         if qr_image {
                             &["png", "jpg", "jpeg"][..]
+                        } else if card_file {
+                            &["json"][..]
                         } else {
                             &["yaml", "yml", "json"][..]
                         },
@@ -368,7 +402,7 @@ async fn desktop(
                 Ok::<_, &'static str>((
                     path.file_stem()
                         .and_then(|s| s.to_str())
-                        .unwrap_or("Profile")
+                        .unwrap_or("Ingress")
                         .to_owned(),
                     if qr_image {
                         qr::read(&path)?
@@ -385,12 +419,12 @@ async fn desktop(
     };
     if let Action::SubmitInvitation { token } | Action::CheckInvitation { token } = &action {
         let submit = matches!(action, Action::SubmitInvitation { .. });
-        let exchange = state.host.lock().await.prepare_exchange(token, submit)?;
+        let exchange = shared.lock().await.prepare_exchange(token, submit)?;
         // Let quit, cancellation and local control proceed while HTTPS is pending.
         let result = exchange.send().await;
-        return state.host.lock().await.finish_exchange(token, result);
+        return shared.lock().await.finish_exchange(token, result);
     }
-    let mut host = state.host.lock().await;
+    let mut host = shared.lock().await;
     if host.guarded()
         && !matches!(
             &action,
@@ -430,9 +464,7 @@ async fn desktop(
                 return Err("denied");
             }
             host.remote = match address {
-                Some(address) => {
-                    Some(mcp::remote::Remote::start(&state.host, &host, address).await?)
-                }
+                Some(address) => Some(mcp::remote::Remote::start(&shared, &host, address).await?),
                 None => None,
             };
         }
@@ -465,7 +497,7 @@ async fn desktop(
         }
         Action::SetMcp { enabled } => {
             let server = if enabled && host.mcp.is_none() {
-                Some(mcp::start(&state.host, &host)?)
+                Some(mcp::start(&shared, &host)?)
             } else {
                 None
             };
@@ -480,10 +512,13 @@ async fn desktop(
                 host.mcp = server;
             }
         }
+        Action::DirectoryStats => return host.counts(),
+        Action::PickDirectory { .. } | Action::SwitchDirectory { .. } => unreachable!(),
         Action::Status => {
             let mut value = host.state().await?;
             value["management"] = host.management.view();
-            value["mcpDirectory"] = json!(host.root);
+            value["customDirectory"] = json!(app_default(window.app_handle())? != host.root);
+            value["directory"] = json!(host.root);
             value["remoteMcp"] = json!(host.remote.as_ref().map(|r| r.view()));
             if host.mcp.is_some() {
                 value["mcpConfig"] = mcp::config(&host).unwrap_or(Value::Null);
@@ -532,10 +567,10 @@ async fn desktop(
         }
         Action::PublicRequest => return host.public_request().map(Value::String),
         Action::Identity => return host.identity(),
-        Action::Setup => return host.preview("Direct".into(), profiles::DEFAULT.into()),
-        Action::Import | Action::Qr => {
+        Action::Import | Action::CardFile | Action::Qr => {
             let (name, source) = imported.ok_or("file")?;
             if qr_image
+                || matches!(action, Action::CardFile)
                 || serde_json::from_str::<Value>(&source)
                     .is_ok_and(|v| matches!(v["kind"].as_str(), Some("invitation" | "connection")))
             {
@@ -551,17 +586,6 @@ async fn desktop(
         }
         Action::SubmitInvitation { .. } | Action::CheckInvitation { .. } => unreachable!(),
         Action::Save { token } => host.save(token).await?,
-        Action::Select { id } => {
-            if host.owned.is_some() || host.attached.is_some() {
-                return Err("stopFirst");
-            }
-            if !host.prefs.profiles.contains_key(&id) {
-                return Err("profile");
-            }
-            let mut prefs = host.prefs.clone();
-            prefs.selected = id;
-            host.store(prefs)?;
-        }
         Action::DownloadGeo { .. } | Action::PickGeo { .. } | Action::PickProcess => unreachable!(),
         Action::Payload => return host.payload().await,
         Action::Probe { generation } => host
@@ -611,6 +635,9 @@ async fn desktop(
             }
             let previous = host.prefs.clone();
             if login != previous.login {
+                if host.root != app_default(window.app_handle())? {
+                    return Err("login");
+                }
                 startup::set(login)?
             }
             if let Err(e) = host.store(Preferences {
@@ -627,6 +654,14 @@ async fn desktop(
         }
     }
     Ok(Value::Null)
+}
+
+fn app_default(app: &AppHandle) -> Result<PathBuf> {
+    Ok(app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "storage")?
+        .join("client"))
 }
 
 fn open(app: &AppHandle) {
@@ -664,6 +699,23 @@ fn hide_on_close(tray_installed: bool, tray_available: bool) -> bool {
     tray_installed && tray_available
 }
 
+fn desktop_directory(args: &[std::ffi::OsString]) -> Result<Option<PathBuf>> {
+    let path = match args {
+        [] => return Ok(None),
+        [flag, value] if flag == "--config-dir" || flag == "-C" => PathBuf::from(value),
+        [arg] => PathBuf::from(
+            arg.to_str()
+                .and_then(|s| s.strip_prefix("--config-dir="))
+                .ok_or("invalid")?,
+        ),
+        _ => return Err("invalid"),
+    };
+    if path.as_os_str().is_empty() {
+        return Err("invalid");
+    }
+    std::path::absolute(path).map(Some).map_err(|_| "storage")
+}
+
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp-service")) {
         if mcp::daemon::start().is_err() {
@@ -671,15 +723,36 @@ fn main() {
         }
         return;
     }
+    let directory = desktop_directory(&std::env::args_os().skip(1).collect::<Vec<_>>())
+        .unwrap_or_else(|_| {
+            eprintln!("Usage: pathchord-desktop [--config-dir DIRECTORY]");
+            std::process::exit(2);
+        });
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| open(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            open(app);
+            if args.len() > 1 {
+                let _ = app.emit("directory-in-use", ());
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            let host = Host::open(app.path().app_local_data_dir()?.join("client"))
-                .map_err(std::io::Error::other)?;
+        .setup(move |app| {
+            let data = app.path().app_local_data_dir()?;
+            std::fs::create_dir_all(&data)?;
+            let selection_file = data.join("current-directory.json");
+            let root = match directory {
+                Some(path) => {
+                    directory::prepare_root(&path).map_err(std::io::Error::other)?;
+                    path
+                }
+                None => directory::remembered(&selection_file, data.join("client"))
+                    .map_err(std::io::Error::other)?,
+            };
+            let host = Host::open(root).map_err(std::io::Error::other)?;
             let host = std::sync::Arc::new(tokio::sync::Mutex::new(host));
             tauri::async_runtime::block_on(async {
                 let mut h = host.lock().await;
+                h.initialize().await.map_err(std::io::Error::other)?;
                 h.resume_recovery().await.map_err(std::io::Error::other)?;
                 mcp::recovery::supervise(&host);
                 if h.prefs.mcp {
@@ -689,7 +762,8 @@ fn main() {
             })?;
             app.manage(Desktop {
                 geo_download: tokio::sync::Mutex::new(()),
-                host,
+                host: tokio::sync::RwLock::new(host),
+                selection_file,
                 tray: AtomicBool::new(false),
                 exiting: AtomicBool::new(false),
             });
@@ -737,6 +811,25 @@ fn random_id() -> std::result::Result<u128, getrandom::Error> {
 #[cfg(test)]
 mod integration {
     use super::*;
+    #[test]
+    fn directory_selection_is_explicit() {
+        assert_eq!(desktop_directory(&[]), Ok(None));
+        for flag in ["--config-dir", "-C"] {
+            assert_eq!(
+                desktop_directory(&[flag.into(), "test folder".into()])
+                    .unwrap()
+                    .unwrap(),
+                std::path::absolute("test folder").unwrap()
+            );
+            assert!(desktop_directory(&[flag.into()]).is_err());
+        }
+        assert!(desktop_directory(&["--config-dir=".into()]).is_err());
+        assert!(
+            desktop_directory(&["--config-dir".into(), "a".into(), "-C".into(), "b".into()])
+                .is_err()
+        );
+    }
+
     #[test]
     #[ignore = "requires packaged sidecars and an isolated account"]
     fn profile_conflicts_and_owned_shutdown() {
@@ -839,10 +932,10 @@ mod integration {
             assert_eq!(host.state().await.unwrap()["listeners"]["items"][0]["bind"], target);
             let generation=host.state().await.unwrap()["generation"].as_u64().unwrap();
             host.mutate("probe","",0,generation).await.unwrap();
-            let selected = host.prefs.selected.clone();
+            let selected = host.edit_source().unwrap();
             let invalid = format!("{}\n---\napiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {{name: conflict}}\nspec: {{controlSocket: /tmp/other}}",profiles::DEFAULT);
             assert_eq!(host.preview("foreign".into(),invalid),Err("external"));
-            assert_eq!(host.prefs.selected,selected);
+            assert_eq!(host.edit_source().unwrap(),selected);
             assert_eq!(host.state().await.unwrap()["owner"],"desktop");
             assert!(host.preview("subscriptions".into(),include_str!("../../../examples/ingress-subscriptions.yaml").to_string()).unwrap()["subscriptions"]==1);
             let request=host.identity().unwrap();

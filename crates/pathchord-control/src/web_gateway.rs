@@ -403,6 +403,10 @@ where
         && state.config.rule_store.is_some()
     {
         api = api
+            .route(
+                "/api/v1/egresses",
+                get(rules::egresses::<D>).post(rules::add_egress::<D>),
+            )
             .route("/api/v1/rules", get(rules::get::<D>).put(rules::put::<D>))
             .route("/api/v1/rules/preview", post(rules::preview::<D>));
     }
@@ -675,6 +679,10 @@ async fn console_capabilities<D>(State(state): State<WebState<D>>, headers: Head
         }
         if has("rules:read") && config.bearer_token.is_some() && config.rule_store.is_some() {
             reads.push("rules");
+            if has("resources:write") {
+                reads.push("egresses");
+                writes.push("egresses");
+            }
             if has("rules:write") {
                 writes.push("rules");
             }
@@ -1935,6 +1943,17 @@ mod tests {
                     .get(&url)
                     .bearer_auth(token)
                     .header(ORIGIN, "https://bad.example")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                client
+                    .post(gateway.url("/api/v1/egresses"))
+                    .bearer_auth(token)
+                    .json(&json!({}))
                     .send()
                     .await
                     .unwrap()

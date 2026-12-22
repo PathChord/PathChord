@@ -1,4 +1,11 @@
 const zh = {
+  "Device enrollment":"设备登记","Connection card JSON":"连接卡 JSON","Review card":"核对连接卡",
+  "Saved servers. Check Sessions for connectivity.":"已保存的服务器。请在会话页检查连接状态。",
+  "Share the public request with the Egress administrator for approval.":"将公开登记请求交给 Egress 管理员审批。",
+  "Set up an Ingress identity and restart first.":"请先设置 Ingress 身份并重启。",
+  "Invalid connection card":"连接卡无效",
+  "Verify the ID, fingerprint and addresses independently. Existing selectors may match this Egress. Add it?":"请独立核验 ID、指纹和地址。已有选择器可能匹配此 Egress。确认添加？",
+  "Saved. Check the reload result and restart Ingress if required.":"已保存，请检查重载结果，按需重启 Ingress。",
   "Search rules":"搜索规则","No matching rules":"没有匹配的规则","Advanced settings":"高级设置","Drag to reorder":"拖动排序",
   "Destination networks":"目标网段","Exact match":"精确匹配","In network":"属于网段","In set":"属于集合"," or ":" 或 "," and ":" 且 ",
   "+ Add condition":"＋ 添加条件","Match every condition. Within a condition, match any value. Press Enter or paste multiple lines.":"同时满足以下全部条件，每个条件内匹配任一值。按回车添加，支持多行粘贴。",

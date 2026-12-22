@@ -329,7 +329,7 @@ impl Host {
     }
     pub async fn state(&mut self) -> Result<Value> {
         self.reap()?;
-        let mut view = json!({"profiles":self.profiles()?,"preferences":self.prefs,"owner":"none"});
+        let mut view = json!({"preferences":self.prefs,"owner":"none"});
         let socket = if let Some(owned) = &self.owned {
             view["owner"] = json!("desktop");
             view["capture"] = json!(owned.capture);

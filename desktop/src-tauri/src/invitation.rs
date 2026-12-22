@@ -200,7 +200,7 @@ impl Host {
     }
 
     pub fn pairing_preview(&mut self, text: &str) -> Result<Value> {
-        if self.attached.is_some() || self.owned.is_some() {
+        if self.attached.is_some() {
             return Err("stopFirst");
         }
         self.pending = None;
@@ -238,7 +238,7 @@ impl Host {
     }
 
     pub fn prepare_exchange(&mut self, handle: &str, submit: bool) -> Result<Exchange> {
-        if self.owned.is_some() || self.attached.is_some() {
+        if self.attached.is_some() {
             return Err("stopFirst");
         }
         let pending = self
@@ -384,13 +384,16 @@ mod tests {
         let invite=json!({"v":1,"kind":"invitation","exchangeUrl":"https://pair.example","token":key(1),
             "connection":{"v":1,"kind":"connection","egressId":"exit","publicKey":key(2),"endpoints":[{"host":"example.org","port":7443}]}
         }).to_string();
-        let review = h.pairing_preview(&invite).unwrap();
-        assert!(!review.to_string().contains(&key(1)));
-        let handle = review["token"].as_str().unwrap().to_owned();
+
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        rt.block_on(h.initialize()).unwrap();
+        let original = h.edit_source().unwrap();
+        let review = h.pairing_preview(&invite).unwrap();
+        assert!(!review.to_string().contains(&key(1)));
+        let handle = review["token"].as_str().unwrap().to_owned();
         assert_eq!(rt.block_on(h.save(handle.clone())), Err("pending"));
         h.prepare_exchange(&handle, true).unwrap();
         let replacement = h
@@ -402,7 +405,7 @@ mod tests {
         );
         assert_eq!(rt.block_on(h.save(handle)), Err("conflict"));
         assert_eq!(h.pending.as_ref().unwrap().token, replacement["token"]);
-        assert!(h.prefs.selected.is_empty());
+        assert_eq!(h.edit_source().unwrap(), original);
         fs::remove_dir_all(root).unwrap();
     }
 }
@@ -424,6 +427,11 @@ fn loopback_invitation() {
     let payload = Zeroizing::new(crate::qr::decode(&png).unwrap());
     let root = std::env::temp_dir().join(format!("pc-pair-{:032x}", crate::random_id().unwrap()));
     let mut host = Host::open(root.clone()).unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(host.initialize())
+        .unwrap();
+    let original = host.edit_source().unwrap();
     let review = host.pairing_preview(&payload).unwrap();
     let invitation = &review["invitation"];
     let handle = review["token"].as_str().unwrap();
@@ -448,16 +456,16 @@ fn loopback_invitation() {
             let next = host.finish_exchange(handle, reply).unwrap();
             assert_eq!(next["invitation"]["state"], expected);
             if !submit && expected == "pending" {
-                assert!(host.prefs.selected.is_empty());
+                assert_eq!(host.edit_source().unwrap(), original);
                 writeln!(std::io::stdout(), "REVIEW {}", invitation).unwrap();
                 let mut command = String::new();
                 std::io::stdin().read_line(&mut command).unwrap();
                 assert_eq!(command.trim(), "approved");
             }
         }
-        assert!(host.prefs.selected.is_empty());
+        assert_eq!(host.edit_source().unwrap(), original);
         host.save(handle.to_owned()).await.unwrap();
-        assert_eq!(host.prefs.selected, handle);
+        assert!(host.edit_source().unwrap().0.starts_with(&original.0));
         assert!(host.owned.is_none());
         assert_eq!(host.rules().unwrap()["peers"], review["peers"]);
         host.start().await.unwrap();

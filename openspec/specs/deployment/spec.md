@@ -1051,6 +1051,30 @@ The desktop SHALL offer explicit local and public HTTPS imports for GeoSite and 
 - **WHEN** a destination or redirect is unsafe, the download exceeds 64 MiB or 90 seconds, the selected decoder fails, or the profile revision changes
 - **THEN** the operation fails without replacing the previous database reference or exposing the URL in errors
 
+### Requirement: Single desktop graph
+
+The desktop SHALL manage one local graph initialized with direct fallback and loopback listening. It SHALL omit profile selection, separate whole-graph replacement from enrollment and preserve identity.
+
+#### Scenario: Save an Egress
+
+- **WHEN** a verified connection card or approved invitation is saved
+- **THEN** existing providers, routing rules and listeners remain unchanged and no catch-all is added
+
+#### Scenario: Independent desktop directories
+
+- **WHEN** the operator opens the desktop with --config-dir or -C
+- **THEN** the given private root owns its own device ID, key, providers and runtime state and an omitted option uses the last successful UI selection or the application default
+
+#### Scenario: Switch directories
+
+- **WHEN** a user confirms another directory on the Configuration page showing the active root and saved resource counts
+- **THEN** the client validates the directory, restarts only a running owned service and attempts to restore the previous service if startup fails
+
+#### Scenario: Target changes during confirmation
+
+- **WHEN** the destination's saved settings, preferences or device key change after directory review
+- **THEN** the desktop rejects the stale selection before stopping the current service
+
 ## Detailed contract
 
 ### MCP process boundaries
@@ -1097,7 +1121,7 @@ replace a stored pin or assign labels, privileges or routing policy.
 A guided device persists its platform prefix and 128 random bits encoded
 as lowercase hexadecimal. Reopening a request or renaming a profile MUST
 preserve that identity. Camera failure leaves file and manual entry available.
-Saving a reviewed candidate MUST NOT activate it. Offline cards can precede
+Saving alone MUST NOT activate a reviewed candidate. An explicit save and restart can apply it to running desktop-owned Ingress. Offline cards can precede
 approval. An invitation requires approval before saving.
 
 Encode the exact file bytes in QR Model 2 byte mode with correction M and

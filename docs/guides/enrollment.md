@@ -153,8 +153,8 @@ expire ten minutes after issuance. Issue a new one after cancellation or expiry.
 
 ## Submit an invitation from the desktop
 
-1. Stop the desktop-owned service or detach from the independent service.
-   Open **Profiles** and choose **Paste card or invitation**. If you have
+1. Detach from any independent service.
+   Open **Egress** and choose **Paste card or invitation**. If you have
    a private QR image, use **QR code options** → **Open QR image**.
    Avoid saving or sharing screenshots of invitations. Treat the invitation
    as private and clear clipboard history after pasting. Keep the client
@@ -167,10 +167,10 @@ expire ten minutes after issuance. Issue a new one after cancellation or expiry.
    approval**. Retry a failed status check in the same dialog. If submission
    itself was interrupted, check the outcome with the administrator before
    requesting another invitation.
-4. After approval choose **Save and select**, then start the profile explicitly.
+4. After approval choose **Add Egress** or **Save and restart**. Review **Routes** and start Ingress if stopped.
    Closing the review discards the local receipt. The administrator can
    still see and cancel an outstanding request on Egress. A rejected,
-   cancelled or expired invitation cannot save a profile.
+   cancelled or expired invitation cannot add an Egress.
 
 ## TLS 1.3 v2 enrollment
 

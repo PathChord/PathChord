@@ -47,7 +47,6 @@ struct Draft {
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
     client: String,
-    profile: String,
     source: String,
 }
 
@@ -67,7 +66,7 @@ fn scope(row: &Value) -> Result<&'static str> {
         Some("ProxyRule" | "EgressRule" | "FallbackPolicy" | "TransitRule" | "TrafficPolicy") => {
             Ok("routing:write")
         }
-        Some("Listener") => Ok("profiles:write"),
+        Some("Listener") => Ok("listeners:write"),
         _ => Err("invalid"),
     }
 }
@@ -218,7 +217,7 @@ impl Host {
         let path = self.root.join(format!("snapshot-{id}.json"));
         let s: Snapshot = serde_json::from_slice(&fs::read(path).map_err(|_| "storage")?)
             .map_err(|_| "invalid")?;
-        if s.client != client || s.profile != self.prefs.selected {
+        if s.client != client {
             return Err("denied");
         }
         Ok(s)
@@ -311,7 +310,7 @@ impl Host {
         }
         let draft = args["draft"].as_str().unwrap_or("");
         let mut candidate = None;
-        let mut description = json!({"id":args["id"].as_str(),"profile":args["profile"].as_str(),"node":args["node_id"].as_str(),"name":args["name"].as_str(),"generation":args["generation"].as_u64()});
+        let mut description = json!({"id":args["id"].as_str(),"node":args["node_id"].as_str(),"name":args["name"].as_str(),"generation":args["generation"].as_u64()});
         if name == "commit_transaction" {
             let d = self.management.draft(draft, client)?;
             if d.changes.is_empty() {
@@ -354,7 +353,7 @@ impl Host {
                 if self.management.service {
                     return Err("denied");
                 }
-                let target = self.prefs.selected.clone();
+                let target = self.prefs.device.clone();
                 let state = self.state().await?;
                 let revision = self.edit_source().ok().map(|(_, r)| r);
                 let binding = signature(json!([
@@ -470,7 +469,6 @@ impl Host {
                     &self.root.join(format!("snapshot-{id}.json")),
                     &Snapshot {
                         client: client.into(),
-                        profile: self.prefs.selected.clone(),
                         source,
                     },
                 )?;
@@ -500,41 +498,6 @@ impl Host {
                 )
                 .await?;
                 json!({"accepted":true})
-            }
-            "select_profile" | "delete_profile" => {
-                let id = args["profile"].as_str().ok_or("invalid")?;
-                let mut prefs = self.prefs.clone();
-                if !prefs.profiles.contains_key(id) {
-                    return Err("profile");
-                }
-                if name == "select_profile" {
-                    prefs.selected = id.into()
-                } else {
-                    if prefs.selected == id {
-                        return Err("denied");
-                    }
-                    prefs.profiles.remove(id);
-                }
-                self.store(prefs)?;
-                json!({"accepted":true})
-            }
-            "create_profile" | "clone_profile" => {
-                if self.pending.is_some() {
-                    return Err("conflict");
-                }
-                let title = args["name"].as_str().ok_or("invalid")?;
-                let source = if name == "clone_profile" {
-                    let (before, _) = self.edit_source()?;
-                    let mut rows = profiles::objects(&before)?;
-                    rows.retain(|r| r["kind"] != "IngressService");
-                    profiles::documents(&rows)?
-                } else {
-                    profiles::DEFAULT.into()
-                };
-                let preview = self.preview(title.into(), source)?;
-                let token = preview["token"].as_str().ok_or("invalid")?.to_owned();
-                self.save(token.clone()).await?;
-                json!({"profile":token})
             }
             "download_geodata" => {
                 let revision = self.edit_source()?.1;
@@ -581,7 +544,7 @@ impl Host {
                 let advice = if state["unavailable"] == true {
                     "check_control_endpoint"
                 } else if state["owner"] == "none" {
-                    "select_or_start_profile"
+                    "start_service"
                 } else if state["ready"] != true {
                     "inspect_listeners"
                 } else if state["connected"] != true {
@@ -596,14 +559,6 @@ impl Host {
                 json!({"up":state["payload"]["up"].as_u64(),"down":state["payload"]["down"].as_u64(),"streams":state["streams"].as_u64(),"targets":state["targets"].as_u64()})
             }
             "get_recent_events" => events(self)?,
-            "list_profiles" => {
-                let profiles = self
-                    .profiles()?
-                    .iter()
-                    .map(|row| json!({"id":row["id"],"name":safe_name(&row["name"])}))
-                    .collect::<Vec<_>>();
-                json!({"profiles":profiles,"selected":self.prefs.selected})
-            }
             "list_nodes" | "list_subscriptions" | "list_paths" | "list_connections"
             | "list_sessions" => {
                 let mut view = self.inventory(&name[5..]).await?;

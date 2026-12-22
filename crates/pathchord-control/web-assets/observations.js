@@ -31,6 +31,7 @@ function clearContext() {
   samples.length = 0;
   showGatewayRole(null);
   resetDevices();
+  resetEgresses();
   for (const dialog of document.querySelectorAll("dialog")) {
     dialog.close();
     dialog.querySelector("form")?.reset();
@@ -80,6 +81,7 @@ function markStale(key, reason) {
     for (const name of ["control","runtime","path"]) setStatus(name,last ? "stale" : "unknown");
     $("readiness").textContent = t("Current state unavailable");
   }
+  if (key === "egresses") resetEgresses();
   if (key === "metrics") samples.length = 0;
   if (key === "proxy") $("proxy-form").hidden = true;
   if (key === "devices") {
@@ -158,6 +160,7 @@ function loadSnapshots() {
     if (canRead("listeners")) observe("listeners", () => readTable("listeners"), renderListeners);
     observe("proxy", () => api("/api/v1/system-proxy"), renderProxy);
   }
+  if (view === "egresses" && canWrite("egresses")) observe("egresses", () => api("/api/v1/egresses"), renderEgresses);
   if (view === "devices" && status) {
     const sequence = ++state.sequence;
     observe("devices", async () => {

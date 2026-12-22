@@ -29,15 +29,15 @@ and [deferred work](#deferred-work) for limits on those capabilities.
 ## Desktop MCP
 
 The desktop exposes an opt-in stdio bridge and a separately enabled HTTPS
-Streamable HTTP resource. Its registry contains 42 tools. Per-client scopes,
+Streamable HTTP resource. Its registry omits profile management. Per-client scopes,
 approval, snapshot references, private replay receipts and journaled
 120-second confirmed commits cover desktop-owned management. A dedicated
 service host has a separate private directory. Route explanations simulate
-the static policy. Profile removal retains private files. Elevated capture
+the static policy. Elevated capture
 and operations needing interactive review in a headless service are denied.
 
-- Rust workspace gates passed with 1,498 tests passed and 126 ignored.
-  Desktop tests passed separately. Chromium exercised 21 cases with a
+- Rust workspace gates passed with 1,499 tests passed and 126 ignored.
+  Desktop tests passed separately. Chromium exercised 23 cases with a
   simulated Tauri bridge including permission editing and one-time tokens.
 - Linux x86-64 QEMU/KVM ran eight native Rust desktop and sidecar tests
   as an unprivileged user. An isolated agent network namespace accessed
@@ -92,7 +92,22 @@ arm64-v8a and x86_64. The editor uses a separate encrypted copy for recovery.
 
 ## Desktop profile editing
 
-The desktop edits a selected private profile through linked resource forms and
+The desktop uses one private graph per directory. The Configuration page shows
+the active root and saved resource counts. Switching roots replaces the device
+identity and restarts owned Ingress if running. Linux sidecar tests covered
+separate identities, preserving subscriptions on enrollment, stale reviews,
+restart, port-conflict recovery and switching while stopped. Chromium tested the
+directory dialog with a simulated bridge. Standalone Web card additions require
+`spec.web.editResources`, bearer access and an identity. Store tests cover
+revision and capability checks. A loopback Ingress exposed its public request
+and saved a card with rule writes disabled. An isolated Linux X11 desktop
+switched a running Ingress to a new directory, reopened it after relaunch,
+returned to the original identity and rejected a stale destination review.
+A loopback Egress approved a QR invitation over HTTPS and the desktop Rust
+bridge established a Session. The Windows x64 desktop passed a cross-target
+Cargo check. No native Windows directory switch was exercised.
+
+The desktop edits the current graph through linked resource forms and
 multi-document YAML. It hides managed service paths, existing subscription URLs,
 annotations and sensitive transit options. Formatting discards comments. Syntax
 errors include locations when the parser provides them. Some graph errors give

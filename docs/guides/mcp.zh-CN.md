@@ -67,7 +67,7 @@
 需要重新审批。Agent 不能自行授权。不要把令牌粘贴到提示词中。使用 **审计记录**
 查看近期结果。参见[权限矩阵](../../openspec/specs/ingress-control-plane/spec.zh-CN.md#requirement-mcp-scope-mapping)。
 
-1. 切换配置或启动 Ingress 后调用 `get_capabilities`。使用 `explain_route`
+1. 切换目录或启动 Ingress 后调用 `get_capabilities`。使用 `explain_route`
    模拟路由时，按静态配置中的候选均已就绪进行计算。实际连通性请查看 Session 和 Path 观测。
 2. 调用 `begin_transaction` 并保存草稿 ID。使用 `stage_resource`，传入从零开始的
    索引和 `insert`、`replace` 或 `delete`。提供单个完整资源，删除时提供 `null`。
@@ -85,8 +85,7 @@
 
 结果不确定时不要更换请求键重试。先检查实际状态和审计记录。如果其他编辑器修改了
 配置，请保留相关工作，在本地处理冲突后重试恢复。私有恢复日志和回执应一同保管。
-需要提权接管或无法获得交互审批的操作会被拒绝。删除配置仅移除目录条目，
-私有文件保留供本地清理。
+需要提权接管或无法获得交互审批的操作会被拒绝。仅桌面界面可以切换目录。监听器编辑还需要 `listeners:write`。
 
 ## 安装独立 MCP 服务
 
@@ -110,14 +109,14 @@
 
 使用 `Stop-Service PathChordMcp` 和 `sc.exe delete PathChordMcp` 移除 Windows
 服务。启用桌面 MCP 不会自动安装系统服务。服务目录中存在可选的 `start-ingress`
-标记文件时，启动服务会同时启动已选择的配置。
+标记文件时，启动服务会同时启动当前目录的 Ingress。
 
 为服务客户端授权时，以服务账户或能访问私有目录的管理员身份运行以下示例。
 Windows 上请替换为状态目录绝对路径并使用随附的 CLI。标准输出含有 Bearer 凭据，
 请妥善保护。
 
 ```sh
-pathchordctl mcp-grant "$HOME/.local/share/pathchord-mcp" --scope profiles:read --scope diagnostics:run
+pathchordctl mcp-grant "$HOME/.local/share/pathchord-mcp" --scope config:read --scope diagnostics:run
 ```
 
 授权文件保存令牌验证值。删除私有目录中的 `mcp-grant-<id>.json` 即可立即撤销。

@@ -138,7 +138,7 @@ impl Host {
             return Err("independent");
         }
         let before = read(&self.directory()?.join(MANAGED))?;
-        let key = format!("{}-{}", self.prefs.selected, revision(&before));
+        let key = revision(&before);
         Ok((before, key))
     }
     pub fn check_geo_revision(&self, revision: &str) -> Result<()> {
@@ -223,7 +223,11 @@ impl Host {
             _ => Err("invalid"),
         }
     }
-    pub(crate) fn candidate(&self, expected: &str, rows: Vec<Value>) -> Result<(String, String, Value)> {
+    pub(crate) fn candidate(
+        &self,
+        expected: &str,
+        rows: Vec<Value>,
+    ) -> Result<(String, String, Value)> {
         let (before, key) = self.edit_source()?;
         if expected != key {
             return Err("conflict");
@@ -256,6 +260,15 @@ impl Host {
             return Err("invalid");
         }
         let (before, after, _) = self.candidate(expected, objects(&yaml)?)?;
+        self.apply_source(before, after, running).await
+    }
+
+    pub(super) async fn apply_source(
+        &mut self,
+        before: String,
+        after: String,
+        running: bool,
+    ) -> Result<()> {
         let dir = self.directory()?;
         let capture = self.owned.as_ref().and_then(|o| o.capture.clone());
         if running {
@@ -343,7 +356,6 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("pc-edit-{:032x}", crate::random_id().unwrap()));
         let mut host = Host::open(root.clone()).unwrap();
-        host.prefs.selected = "1".repeat(32);
         let dir = host.directory().unwrap();
         private_dir(&dir).unwrap();
         fs::write(dir.join(MANAGED), DEFAULT).unwrap();

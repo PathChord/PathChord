@@ -30,6 +30,7 @@ async fn call(h: &mut Host, client: &str, a: &Access, name: &str, args: Value) -
 fn grants_cannot_reveal_or_call_other_scopes() {
     let mut h = host();
     let mut names = BTreeSet::new();
+    assert!(!TOOLS.iter().any(|tool| tool.name.contains("profile")));
     for t in TOOLS {
         assert!(names.insert(t.name));
         assert!(SCOPES.contains(&t.scope));
@@ -83,40 +84,10 @@ async fn exercise() {
     h.save(preview["token"].as_str().unwrap().into())
         .await
         .unwrap();
-    let active = h.prefs.selected.clone();
-    let copy = call(
-        &mut h,
-        CLIENT,
-        &a,
-        "clone_profile",
-        json!({"name":"Copy","request_key":"clone"}),
-    )
-    .await
-    .unwrap();
-    call(
-        &mut h,
-        CLIENT,
-        &a,
-        "select_profile",
-        json!({"profile":active,"request_key":"select"}),
-    )
-    .await
-    .unwrap();
-    call(
-        &mut h,
-        CLIENT,
-        &a,
-        "delete_profile",
-        json!({"profile":copy["profile"],"request_key":"delete"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(h.prefs.profiles.len(), 1);
     let original = h.edit_source().unwrap();
     for read in [
         "get_status",
         "diagnose",
-        "list_profiles",
         "list_routes",
         "get_dns",
         "list_geodata",
@@ -224,8 +195,8 @@ async fn exercise() {
         &mut h,
         CLIENT,
         &a,
-        "create_profile",
-        json!({"name":"blocked","request_key":"blocked"}),
+        "create_snapshot",
+        json!({"request_key":"blocked"}),
     )
     .await;
     assert_eq!(blocked, Err("conflict"));
@@ -401,7 +372,7 @@ fn typed_resource_scopes_and_private_draft_projection() {
         ("Subscription", "subscriptions:write"),
         ("TransitProxy", "nodes:write"),
         ("GeoSiteDatabase", "geodata:write"),
-        ("Listener", "profiles:write"),
+        ("Listener", "listeners:write"),
         ("ProxyRule", "routing:write"),
     ] {
         let row = json!({"kind":kind,"metadata":{"name":"entry","annotations":{"secret":"private-value"}},"spec":{"source":{"url":"https://example.org/private-value"},"options":{"token":"private-value"}}});

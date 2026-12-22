@@ -37,6 +37,7 @@ const ALIAS: Failure = (
 
 pub(super) struct RuleStore {
     source: Arc<ConfigurationSource>,
+    pub(super) request: Option<pathchord_policy::pairing::Document>,
     serial: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -45,6 +46,7 @@ impl RuleStore {
         Self {
             source: Arc::new(source),
             serial: Arc::default(),
+            request: None,
         }
     }
 }
@@ -55,14 +57,26 @@ impl WebRuleStore for RuleStore {
         let guard = Arc::clone(&self.serial)
             .try_lock_owned()
             .map_err(|_| (ErrorCode::ResourceLimit, "rule editor busy"))?;
-        let write = matches!(request, WebRuleRequest::Replace(_));
+        let resources = matches!(
+            request,
+            WebRuleRequest::Egresses | WebRuleRequest::AddEgress(_)
+        );
+        let public = self.request.clone();
+        let write = matches!(
+            request,
+            WebRuleRequest::Replace(_) | WebRuleRequest::AddEgress(_)
+        );
         let source = Arc::clone(&self.source);
         let mut files = source.load().await.map_err(|_| IO)?;
         // Parsing and compiling the graph may include local geodata reads.
         let (_guard, revision, changes, result) = tokio::task::spawn_blocking(move || {
             let revision = revision_of(&files)?;
             let changes = match request {
-                WebRuleRequest::View => Vec::new(),
+                WebRuleRequest::View | WebRuleRequest::Egresses => Vec::new(),
+                WebRuleRequest::AddEgress(body) => {
+                    append_card(&source, &mut files, &revision, &body)?
+                }
+
                 WebRuleRequest::Preview(body) | WebRuleRequest::Replace(body) => {
                     let rules = parse_request(body, &revision, write)?;
                     rewrite(&source, &mut files, rules)?
@@ -73,7 +87,11 @@ impl WebRuleStore for RuleStore {
             } else {
                 revision.clone()
             };
-            let result = view(&source, &files, token)?;
+            let result = if resources {
+                egress_view(&source, &files, token, public)?
+            } else {
+                view(&source, &files, token)?
+            };
             Ok::<_, Failure>((guard, revision, changes, result))
         })
         .await
@@ -98,6 +116,95 @@ impl WebRuleStore for RuleStore {
         }
         Ok(result)
     }
+}
+
+fn egress_view(
+    source: &ConfigurationSource,
+    files: &ConfigurationDocuments,
+    revision: String,
+    request: Option<pathchord_policy::pairing::Document>,
+) -> Result<Value> {
+    let snapshot = KubeConfig::from_documents(files.documents.iter().map(String::as_str))
+        .and_then(|g| g.into_validated_snapshot(Generation::new(1)))
+        .map_err(|_| INVALID)?;
+    CompiledPolicy::compile_with_source(&snapshot, Some(source.base_directory()))
+        .map_err(|_| INVALID)?;
+    let cfg = snapshot.config();
+    if !cfg
+        .ingress_service
+        .as_ref()
+        .and_then(|s| s.web.as_ref())
+        .is_some_and(|w| w.edit_resources)
+    {
+        return Err((ErrorCode::CapabilityDenied, "resource editing disabled"));
+    }
+    let items=cfg.egresses.iter().map(|e|json!({"name":e.id.as_str(),"publicKey":e.public_key,
+        "endpoints":e.endpoints.iter().map(|a|json!({"host":a.host,"port":a.port})).collect::<Vec<_>>() })).collect::<Vec<_>>();
+    let result =
+        json!({"revision":revision,"editable":request.is_some(),"request":request,"items":items});
+    if result.to_string().len() > 1024 * 1024 - 1024 {
+        return Err((ErrorCode::ResourceLimit, "too many Egress entries"));
+    }
+    Ok(result)
+}
+
+fn append_card(
+    source: &ConfigurationSource,
+    files: &mut ConfigurationDocuments,
+    revision: &str,
+    body: &Value,
+) -> Result<Vec<ResourceChange>> {
+    use pathchord_policy::pairing::{Document as Card, connection_resources};
+    if body["revision"] != revision {
+        return Err(STALE);
+    }
+    if body["verified"] != true || body.as_object().is_none_or(|o| o.len() != 3) {
+        return Err(INVALID);
+    }
+    let card =
+        Card::decode(body["card"].as_str().ok_or(INVALID)?.as_bytes()).map_err(|_| INVALID)?;
+    let mut rows = Vec::new();
+    for text in &files.documents {
+        for doc in documents(text)? {
+            rows.extend_from_slice(doc.objects());
+        }
+    }
+    let additions = connection_resources(&card, &rows).map_err(|_| {
+        (
+            ErrorCode::ValidationFailed,
+            "invalid card or conflicting Egress identity",
+        )
+    })?;
+    if additions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (path, text) = files
+        .files
+        .iter()
+        .zip(&mut files.documents)
+        .find(|(path, _)| {
+            path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
+            })
+        })
+        .ok_or((ErrorCode::ValidationFailed, "a YAML source is required"))?;
+    let before = text.clone();
+    for row in &additions {
+        text.push_str("\n---\n");
+        text.push_str(&serde_yaml::to_string(row).map_err(|_| INVALID)?);
+    }
+    let change = ResourceChange {
+        path: path
+            .strip_prefix(source.base_directory())
+            .map_err(|_| IO)?
+            .to_owned(),
+        before: Some(before),
+        after: text.clone(),
+    };
+    if files.documents.iter().map(|s| s.len() as u64).sum::<u64>() > MAX_CONFIGURATION_BYTES {
+        return Err(INVALID);
+    }
+    Ok(vec![change])
 }
 
 fn revision_of(files: &ConfigurationDocuments) -> Result<String> {
@@ -575,6 +682,53 @@ spec:
         assert_eq!(persisted["items"][0], service);
         assert_eq!(persisted["metadata"], list["metadata"]);
         assert_eq!(store.handle(WebRuleRequest::View).await.unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn card_addition_is_explicit_and_preserves_rules() {
+        let (dir, mut store) = setup().await;
+        let path = dir.path().join("policy.yaml");
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(store.handle(WebRuleRequest::Egresses).await.is_err());
+        fs::write(
+            dir.path().join("web.yaml"),
+            WEB.replace("editRules", "editResources"),
+        )
+        .unwrap();
+        let pin = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+        store.request = Some(pathchord_policy::pairing::Document::Request {
+            v: 1,
+            ingress_id: "local".into(),
+            public_key: pin.into(),
+        });
+        let view = store.handle(WebRuleRequest::Egresses).await.unwrap();
+        assert!(!view.to_string().contains("private-value"));
+        let card = json!({"v":1,"kind":"connection","egressId":"exit","publicKey":pin,"endpoints":[{"host":"example.org","port":443}]});
+        let mut body =
+            json!({"revision":view["revision"],"verified":false,"card":card.to_string()});
+        assert!(
+            store
+                .handle(WebRuleRequest::AddEgress(body.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        body["verified"] = json!(true);
+        let saved = store
+            .handle(WebRuleRequest::AddEgress(body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(saved["items"][0]["name"], "exit");
+        assert_eq!(
+            store
+                .handle(WebRuleRequest::AddEgress(body))
+                .await
+                .unwrap_err(),
+            STALE
+        );
+        let after = fs::read_to_string(path).unwrap();
+        assert!(after.starts_with(&before));
+        assert!(!after.contains("EgressRule"));
     }
 
     #[test]

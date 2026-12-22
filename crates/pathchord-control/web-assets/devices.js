@@ -337,3 +337,56 @@ function bindDevices() {
     dialog.querySelector(".close").onclick = () => dialog.close();
   }
 }
+
+// Standalone Ingress only. Enrollment on Egress remains a separate decision.
+function resetEgresses() {
+  $("saved-egresses").replaceChildren();
+  $("public-request").value = $("connection-json").value = "";
+  $("add-server").querySelector("button").disabled = true;
+  $("add-server").onsubmit = null;
+}
+
+function cardAddresses(endpoints) {
+  return endpoints.map(({host, port}) => (host.includes(":") ? "[" + host + "]" : host) + ":" + port).join(", ");
+}
+
+function renderEgresses(snapshot) {
+  const list = $("saved-egresses");
+  list.replaceChildren();
+  for (const entry of snapshot.items) {
+    const row = document.createElement("div");
+    row.className = "device-item";
+    row.append(deviceElement("strong", entry.name), deviceElement("p", cardAddresses(entry.endpoints)), deviceElement("code", entry.publicKey));
+    list.append(row);
+  }
+  $("public-request").value = snapshot.request ? JSON.stringify(snapshot.request) : t("Set up an Ingress identity and restart first.");
+  const submit = $("add-server").querySelector("button");
+  submit.disabled = !snapshot.editable;
+  $("add-server").onsubmit = async event => {
+    event.preventDefault();
+    if (submit.disabled || !canWrite("egresses")) return;
+    const card = $("connection-json").value;
+    try {
+      const value = JSON.parse(card);
+      if (value.kind !== "connection" || !value.egressId || !value.publicKey) throw new Error();
+      if (!confirm([value.egressId, value.publicKey, cardAddresses(value.endpoints),
+        t("Verify the ID, fingerprint and addresses independently. Existing selectors may match this Egress. Add it?")].join("\n"))) return;
+    } catch {
+      return showNotice("Invalid connection card", "error");
+    }
+    submit.disabled = true;
+    const scope = context;
+    try {
+      const updated = await api("/api/v1/egresses", {method:"POST",body:JSON.stringify({revision:snapshot.revision,card,verified:true})});
+      $("connection-json").value = "";
+      renderEgresses(updated);
+      if (!routing.dirty && !editing) routing.revision = null;
+      showNotice("Saved. Check the reload result and restart Ingress if required.", "success");
+    } catch (error) {
+      if (context === scope) {
+        showNotice(error.message, "error");
+        refreshAll();
+      }
+    }
+  };
+}

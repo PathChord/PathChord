@@ -8,6 +8,7 @@ const read = name => fs.readFileSync(__dirname + "/../" + name,"utf8");
 const script = ["locale","observations","devices","app"].map(name => read(name+".js")).join("\n");
 let suggest = true, denial = false, role = "ingress", failure = 503, delayed, eof, sessions = 3;
 const requests = [];
+let savedCard;
 const server = http.createServer((req,res) => {
   const path = req.url.split("?")[0];
   if (path === "/") return res.end(read("index.html"));
@@ -20,7 +21,7 @@ const server = http.createServer((req,res) => {
     if (denial) return fail(401);
     if (role === "old") return fail(404);
     const common = ["status","sessions","metrics","events","paths"];
-    return ok({role,context:"1",reads:common.concat(role === "egress" ? ["devices"] : ["nodes","subscriptions","proxy","listeners","rules"]),writes:[]});
+    return ok({role,context:"1",reads:common.concat(role === "egress" ? ["devices"] : ["nodes","subscriptions","proxy","listeners","rules","egresses"]),writes:role === "ingress" ? ["egresses"] : []});
   }
   if (path === "/api/v1/status") {
     if (role === "egress") return ok({egress_id:"exit",authorization_generation:4,runtime:{running:true,active_paths:1,active_sessions:1,freshness:"fresh"}});
@@ -42,6 +43,13 @@ const server = http.createServer((req,res) => {
     return;
   }
   if (path === "/api/v1/subscriptions") return ok({items:[{id:"secret-old-subscription"}]});
+  if (path === "/api/v1/egresses") {
+    const respond = () => ok({revision:"v1",request:{ingressId:"device"},editable:true,items:savedCard ? [{name:"test-exit",publicKey:"server-key",endpoints:[]}] : []});
+    if (req.method === "GET") return respond();
+    let body = "";
+    req.on("data", chunk => body += chunk);
+    return req.on("end", () => {savedCard = JSON.parse(body); respond();});
+  }
   if (path === "/api/v1/rules") return ok({editable:true,revision:"v1",rules:[],yaml:"# draft",egresses:[]});
   if (path === "/api/v1/system-proxy") return ok({enabled:false,platform_effect:"unsupported",owner_scope:"unsupported"});
   if (path === "/api/v1/sessions") return ok({items:[{session_id:"s".repeat(120),state:"active",ingress_id:"phone",ready_path_count:1}]});
@@ -105,6 +113,17 @@ const server = http.createServer((req,res) => {
     await wait("#stream-health","interrupted");
     await wait("#stream-health","Live events");
     await wait("#capacity","12");
+    await view("egresses");
+    await page.waitForFunction(() => document.querySelector("#public-request").value.includes("device"));
+    const card = JSON.stringify({kind:"connection",egressId:"test-exit",publicKey:"server-key",endpoints:[{host:"server.example",port:443}]});
+    await page.fill("#connection-json",card);
+    page.once("dialog",dialog => dialog.dismiss());
+    await page.click("#add-server button");
+    assert(!savedCard);
+    page.once("dialog",dialog => dialog.accept());
+    await page.click("#add-server button");
+    await wait("#saved-egresses","test-exit");
+    assert.deepEqual(savedCard,{revision:"v1",card,verified:true});
     await view("rules");
     await wait("#rules-state","Saved");
     await click("add-proxy-rule");

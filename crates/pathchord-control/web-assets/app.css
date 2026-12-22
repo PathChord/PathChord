@@ -384,3 +384,11 @@ td code { user-select:all; }
   #rule-workspace:has(dialog[open]) :is(.rule-target, .row-actions) { grid-column: 2; justify-content: start; }
   #rule-workspace:has(dialog[open]) .rule-search { margin: 0; }
 }
+
+#view-egresses textarea {
+  width: 100%;
+  display: block;
+  margin: 10px 0 16px;
+  overflow-wrap: anywhere;
+}
+#saved-egresses { margin-bottom: 24px; overflow-wrap: anywhere; }

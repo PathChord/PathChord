@@ -607,6 +607,15 @@ Ingress SHALL interpret a bare IPv4 or IPv6 literal in `allowedSources`, `source
 - **WHEN** a rule lists a domain and a bare IPv6 address in `targetHosts`
 - **THEN** either matches independently and a neighboring IPv6 address does not.
 
+### Requirement: Web resource permission
+
+IngressService.spec.web.editResources SHALL default to false and require bind and tokenFile when enabled.
+
+#### Scenario: Web resource permission review
+
+- **WHEN** only editRules is enabled
+- **THEN** the operator cannot add an Egress
+
 ## Detailed contract
 
 This document is the normative versioned schema for the human-authored YAML
@@ -760,7 +769,7 @@ defaulting to 30 seconds for the independent listener and data-plane observation
 An Ingress bundle accepts one optional `IngressService`. Its `spec` accepts
 `ingressId`, `identity`, `dataDir`, `credentialsDir`, `controlSocket`, and
 `web`. The default Ingress ID is `local-ingress`. The `web` mapping uses
-`bind`, `tokenFile`, `allowedOrigins`, `protectedTransport` and `editRules`. Resolve
+`bind`, `tokenFile`, `allowedOrigins`, `protectedTransport`, `editRules` and `editResources`. Resolve
 relative paths against the selected configuration source and keep private
 files and state outside a scanned resource directory. These settings require
 restart.

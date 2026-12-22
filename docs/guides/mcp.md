@@ -78,8 +78,8 @@ An agent cannot grant itself access. Never paste a token into a prompt.
 Use **Audit history** for recent outcomes. See the
 [scope matrix](../../openspec/specs/ingress-control-plane/spec.md#requirement-mcp-scope-mapping).
 
-1. Call `get_capabilities` after changing profiles or starting Ingress. For
-   route simulation, `explain_route` uses the static profile with configured
+1. Call `get_capabilities` after switching directories or starting Ingress. For
+   route simulation, `explain_route` uses the static policy with configured
    candidates considered ready. Use Session and Path observations to check
    actual reachability.
 2. Use `begin_transaction` and save the draft ID. Use `stage_resource` with
@@ -91,7 +91,7 @@ Use **Audit history** for recent outcomes. See the
 3. Run `validate_config` and `preview_changes`. A draft expires after 15
    minutes. Use `discard_transaction` to abandon it. For a private backup,
    call `create_snapshot` and retain the opaque ID for `restore_snapshot`.
-   Use the same client and profile for restoration.
+   Use the same client and directory for restoration.
 4. Call `commit_transaction` with a unique `request_key`. Changes returning
    `pending` require `confirm_transaction` with the exact `transaction` and
    `generation` after checking connectivity. This also applies to service
@@ -101,11 +101,11 @@ Use **Audit history** for recent outcomes. See the
    previous state automatically. Quit rolls back before stopping owned Ingress.
 
 Do not retry an uncertain outcome with a new key. Check current state and
-audit history. If a separate editor changed the profile, preserve that work
+audit history. If a separate editor changed the settings, preserve that work
 and resolve the conflict locally before retrying recovery. Keep the private
 journal and receipts together. Actions requiring elevated capture or unavailable
-interactive approval are denied. Profile deletion removes the catalog entry
-and leaves private files for local cleanup.
+interactive approval are denied. Only the desktop UI can switch directories.
+Editing listeners also requires `listeners:write`.
 
 ## Install an independent MCP service
 
@@ -132,7 +132,7 @@ port from the desktop. The service cannot display approval prompts.
 Use `Stop-Service PathChordMcp` and `sc.exe delete PathChordMcp` to remove
 the Windows service. Neither service is installed by enabling desktop MCP.
 The optional `start-ingress` marker in the service directory starts the
-selected profile at service startup.
+local Ingress at service startup.
 
 To authorize a service client, run the following example under the service
 account or an administrator with access to the private directory. On Windows,
@@ -140,7 +140,7 @@ substitute the absolute state directory and use the packaged CLI. Protect
 stdout because it contains the bearer credential.
 
 ```sh
-pathchordctl mcp-grant "$HOME/.local/share/pathchord-mcp" --scope profiles:read --scope diagnostics:run
+pathchordctl mcp-grant "$HOME/.local/share/pathchord-mcp" --scope config:read --scope diagnostics:run
 ```
 
 The grant file contains a verifier. To revoke immediately, remove

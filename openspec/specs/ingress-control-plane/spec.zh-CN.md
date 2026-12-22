@@ -518,7 +518,7 @@ MCP 必须执行下表的权限矩阵。每个后缀分别与权限族名称通�
 | --- | --- | --- |
 | status, metrics, logs | read  | 健康状态、能力、Session、Path、连接、流量和有界事件 |
 | diagnostics | run  | 健康检查和修复建议 |
-| profiles | read, write  | 列出、创建、编辑、克隆、选择和删除私有配置 |
+| listeners | write | 编辑当前桌面目录中的监听器 |
 | nodes | read, write  | 查询、导入、编辑、删除节点，探测已配置目标和设置偏好 |
 | subscriptions | read, write  | 查看、添加、编辑、刷新和移除订阅源 |
 | routing | read, write  | 解释决策和管理有序规则 |
@@ -699,6 +699,24 @@ Proxy 规则 pin MUST 只影响匹配该规则的新流，优先于普通 Proxy 
 
 - **WHEN** 请求将规则固定到 Direct、Egress、Transit Proxy、已禁用的节点或编译后规则候选范围外的节点，或使用相同请求键提交不同载荷
 - **THEN** 服务返回类型化资格或冲突错误且不改变状态。以相同请求键重放相同载荷时，服务返回已记录的结果且不重复执行副作用
+
+### Requirement: Reviewed Web Egress additions
+
+GET /api/v1/egresses 返回公开设备请求、已保存的服务器和版本。POST /api/v1/egresses 接受原始连接卡字符串、版本和显式核验确认。独立 Ingress SHALL 要求 bearer 认证和显式资源权限才能添加 Egress，检查配置来源版本并校验结果图，且不得泄露订阅私有数据。
+
+#### Scenario: Reviewed Web Egress additions review
+
+- **WHEN** 操作员添加已独立核验的 Egress
+- **THEN** 原有规则和身份保持不变，应用配置后才会生效
+
+### Requirement: Single desktop management target
+
+桌面 MCP SHALL 移除方案的创建、克隆、列出、删除和选择操作。编辑监听器时，除事务权限外 SHALL 另行要求 listeners:write。
+
+#### Scenario: Discover desktop tools
+
+- **WHEN** 拥有全部权限的操作员请求发现桌面工具
+- **THEN** 所有配置操作均指向同一本地资源图，且不返回任何方案管理工具
 
 ## Detailed contract
 

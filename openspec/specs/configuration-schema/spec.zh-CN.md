@@ -571,6 +571,15 @@ Ingress 必须将 `allowedSources`、`sourceNetworks`、`targetNetworks` 和 `ta
 - **WHEN** 规则在 `targetHosts` 中列出域名和裸 IPv6 地址
 - **THEN** 两者可独立命中，相邻 IPv6 地址不匹配。
 
+### Requirement: Web resource permission
+
+IngressService.spec.web.editResources SHALL 默认为 false，启用时必须同时配置 bind 和 tokenFile。
+
+#### Scenario: Web resource permission review
+
+- **WHEN** 仅启用了 editRules
+- **THEN** 操作员无法添加 Egress
+
 ## Detailed contract
 
 本文档是人工编写 YAML 配置的规范性版本化 schema。[配置规范](../configuration/spec.zh-CN.md)
@@ -687,7 +696,7 @@ mutation 写入。导入的 source、observed、quota 和 billing 值均由运�
 每个 Ingress 资源包最多可声明一个 `IngressService`，其 `spec` 接受
 `ingressId`、`identity`、`dataDir`、`credentialsDir`、`controlSocket` 和 `web`。
 默认 Ingress ID 为 `local-ingress`。`web` 接受 `bind`、`tokenFile`、
-`allowedOrigins`、`protectedTransport` 和 `editRules`。相对路径以所选配置来源为基准解析。
+`allowedOrigins`、`protectedTransport`、`editRules` 和 `editResources`。相对路径以所选配置来源为基准解析。
 私有文件和状态保存在扫描目录之外。这些设置变更后需重启。
 
 ### EgressService 和 NodeProbePolicy

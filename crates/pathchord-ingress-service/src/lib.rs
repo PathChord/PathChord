@@ -8,7 +8,6 @@ use std::time::Duration;
 
 #[cfg(test)]
 use async_trait::async_trait;
-#[cfg(test)]
 use base64::Engine as _;
 use pathchord_config::{ConfigurationSource, RoleLayout};
 use pathchord_control::wait_for_shutdown;
@@ -392,6 +391,19 @@ async fn run(
     let ingress_id = settings
         .and_then(|spec| spec.ingress_id.clone())
         .unwrap_or_else(|| "local-ingress".to_owned());
+    let public_request = identity
+        .as_ref()
+        .map(|key| {
+            let pin = key
+                .fingerprint()
+                .map_err(|_| ServiceError::InvalidIdentity)?;
+            Ok::<_, ServiceError>(pathchord_policy::pairing::Document::Request {
+                v: 1,
+                ingress_id: ingress_id.clone(),
+                public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(pin),
+            })
+        })
+        .transpose()?;
     let platform = SystemProxyPlatform::current();
     let mut data_plane = IngressDataPlane::new_with_compiled(
         IngressDataPlaneConfig::new(ingress_id.clone(), identity, policy),
@@ -684,7 +696,14 @@ async fn run(
                     .actor_capabilities
                     .insert("rules:write".into());
             }
-            gateway_config.rule_store = Some(Arc::new(web_rules::RuleStore::new(source)));
+            let mut store = web_rules::RuleStore::new(source);
+            if web.is_some_and(|settings| settings.edit_resources) {
+                gateway_config
+                    .actor_capabilities
+                    .insert("resources:write".into());
+                store.request = public_request;
+            }
+            gateway_config.rule_store = Some(Arc::new(store));
         }
         let gateway = WebGateway::bind(
             WebGatewayConfig {

@@ -11,7 +11,6 @@ type Prefs = {
   theme: string;
   language: string;
   login: boolean;
-  selected: string;
   device: string;
 };
 type Access = {scopes: string[]; review: string[]};
@@ -25,7 +24,8 @@ type Management = {
 type Model = {
   management?: Management;
   mcpConfig?: object;
-  mcpDirectory?: string;
+  directory?: string;
+  customDirectory?: boolean;
   remoteMcp?: {
     certificateUntil?: number;
     lastSeen?: Record<string,number>;
@@ -44,7 +44,6 @@ type Model = {
   uptime?: number;
   owner: "none" | "desktop" | "external";
   preferences: Prefs;
-  profiles: { id: string; name: string }[];
   endpoint: string | null;
   source?: string;
   tray: boolean;
@@ -80,6 +79,8 @@ type Invitation = {
   expiresAtMs?: number;
 };
 type Preview = {
+  card?: boolean;
+  running?: boolean;
   invitation?: Invitation;
   token: string;
   name: string;
@@ -161,9 +162,16 @@ function errorText(reason: unknown) {
       "需要在 systemd 主机上安装 Ingress 软件包并获得网络授权。",
     ),
     probePolicy: t(
-      "Set a probe target in Profiles → Edit profile → Node probes first.",
-      "请先在配置 → 编辑配置 → 节点探测中设置探测目标。",
+      "Set a probe target in Configuration → Advanced settings → Node probes first.",
+      "请先在配置 → 高级设置 → 节点探测中设置探测目标。",
     ),
+    directoryChanged: t(
+      "The directory or service state changed. Choose the directory again and review it.",
+      "目录内容或服务状态已改变。请重新选择目录并核对。",
+    ),
+    sameDirectory: t("This directory is already open.", "当前已使用此目录。"),
+    nestedDirectory: t("Select a separate directory outside the current one.", "请选择与当前目录互不嵌套的独立目录。"),
+    notEmpty: t("Choose an empty folder or a PathChord desktop directory.", "请选择空目录或已有的 PathChord 桌面端目录。"),
     privateField: t(
       "Replace protected fields before renaming or redirecting this resource.",
       "重命名或更改目标前，请替换该资源的受保护字段。",
@@ -173,7 +181,7 @@ function errorText(reason: unknown) {
       "应用失败，已恢复原配置。请检查监听端口。",
     ),
     recovery: t(
-      "Recovery incomplete. Check the profile and service status.",
+      "Recovery incomplete. Check settings and service status.",
       "恢复未完成，请核对配置和服务状态。",
     ),
     exchange: t(
@@ -239,15 +247,15 @@ function errorText(reason: unknown) {
       "请将匹配版本的 Ingress 和 CLI 与桌面应用一同安装。",
     ),
     pin: t(
-      "Conflicting Egress fingerprint. Check the existing profile.",
+      "Conflicting Egress fingerprint. Check the existing Egress.",
       "Egress 指纹冲突，请核对现有配置。",
     ),
     external: t(
-      "Use a self-contained profile with loopback listeners and no service settings.",
+      "Use a self-contained YAML file with loopback listeners and no service settings.",
       "请使用独立配置，仅绑定回环地址且不含服务设置。",
     ),
     startup: t(
-      "Startup failed. Check listener conflicts and profile validity.",
+      "Startup failed. Check listener conflicts and settings.",
       "启动失败，请检查监听端口冲突和配置。",
     ),
     mcpTls: t("Check mcp-cert.pem and the PKCS#8 mcp-key.pem in the desktop directory.", "请检查桌面端目录中的 mcp-cert.pem 和 PKCS#8 格式的 mcp-key.pem。"),
@@ -260,10 +268,10 @@ function errorText(reason: unknown) {
       "校验失败，已保存配置保持不变。",
     ),
     stopFirst: t(
-      "Stop the local service before changing profiles.",
-      "切换配置前请停止本地服务。",
+      "Stop the local service before continuing.",
+      "请先停止本地服务。",
     ),
-    profile: t("Create or select a profile first.", "请先创建或选择配置。"),
+    duplicate: t("This Egress already exists. Edit its addresses instead.", "Egress 已存在，请编辑其地址。"),
     login: t("Cannot update launch at login.", "无法更改登录启动项。"),
   };
   return (
@@ -307,6 +315,11 @@ async function perform(operation: string, args: object = {}, message = "") {
   epoch++;
   try {
     await run(operation, args);
+    if (operation === "switchDirectory") {
+      rates = [];
+      previous = undefined;
+      draft = undefined;
+    }
     if (operation !== "quit") {
       await refresh();
       $("notice").textContent = message;
@@ -315,28 +328,31 @@ async function perform(operation: string, args: object = {}, message = "") {
     if (
       operation === "start" ||
       operation === "startCapture" ||
+      operation === "switchDirectory" ||
       operation === "stop"
     )
       await refresh();
-    error(e);
+    error(operation === "switchDirectory" && e === "conflict" ? "directoryChanged" : e);
   } finally {
     busy = false;
   }
 }
 const icons = [
   "M3 11 12 3l9 8v10h-6v-7H9v7H3z",
-  "M5 3h10l4 4v14H5zM9 11h6M9 15h6",
+  "M3 4h18v6H3zM3 14h18v6H3zM6 7h2M6 17h2",
   "M8 5h9a3 3 0 0 1 0 6H7a4 4 0 0 0 0 8h9M4 5h.1M20 19h.1",
   "M4 5h6v6H4zM14 14h6v6h-6zM10 8h7v6M4 19l4-4",
   "M4 20V9m6 11V4m6 16v-7m5 7V7",
   "M3 7h7m4 0h7M3 17h13m4 0h1M10 4h4v6h-4zM16 14h4v6h-4z",
+  "M4 4h16v16H4zM8 9h8M8 13h8M8 17h4",
+  "M3 5h7l2 3h9v12H3zM3 10h18",
 ];
 function navigate(next: number) {
   if (
     (editing || draft) &&
     !confirm(
       editing
-        ? t("Discard profile edits?", "放弃配置修改？")
+        ? t("Discard edits?", "放弃配置修改？")
         : t("Discard your unsaved rule changes?", "放弃未保存的规则修改？"),
     )
   )
@@ -363,10 +379,11 @@ function style() {
         : "light"
       : prefs?.theme;
   const names = zh
-    ? ["概览", "配置", "节点", "路由", "流量", "设置"]
-    : ["Overview", "Profiles", "Nodes", "Routes", "Traffic", "Settings"];
+    ? ["概览", "Egress", "节点", "路由", "流量", "设置", "订阅", "配置"]
+    : ["Overview", "Egress", "Nodes", "Routes", "Traffic", "Settings", "Subscriptions", "Configuration"];
   document.querySelector("nav")!.replaceChildren(
-    ...names.map((name, i) => {
+    ...[0, 7, 1, 6, 2, 3, 4, 5].map((i) => {
+      const name = names[i];
       const b = button(name, () => navigate(i));
       const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
       svg.setAttribute("viewBox", "0 0 24 24");
@@ -451,14 +468,14 @@ function managementSettings(m: Management) {
       const data = await run<{events:unknown[]}>("mcpEvents");
       review(t("Recent events","最近事件"),node("pre",JSON.stringify(data.events,null,2)),t("Done","完成"),()=>{});
     })));
-  if (m.conflict) panel.append(p(t("Recovery needs attention. Check the profile before retrying.","恢复遇到冲突，请先检查配置再重试。")));
+  if (m.conflict) panel.append(p(t("Recovery needs attention. Check settings before retrying.","恢复遇到冲突，请先检查配置再重试。")));
   if (m.pending) panel.append(p(t("Awaiting confirmation until ","等待确认，截止时间 ")+new Date(m.pending.deadline*1000).toLocaleString()),
     node("code",m.pending.id),button(t("Roll back now","立即回滚"),()=>perform("recoverMcp")));
   for (const {id,request} of m.reviews) {
     const respond=(accept:boolean)=>perform("reviewMcp",{id,accept});
     panel.append(node("h3",request.operation),node("code",request.client),
       node("pre",JSON.stringify(request.description,null,2)),
-      p(t("Profile ","配置 ")+request.target+" · "+new Date(request.expires*1000).toLocaleString()),
+      p(t("Device ","设备 ")+request.target+" · "+new Date(request.expires*1000).toLocaleString()),
       actions(button(t("Approve once","仅批准一次"),()=>respond(true)),button(t("Reject","拒绝"),()=>respond(false))));
   }
   return panel;
@@ -475,7 +492,7 @@ function remoteSettings(m: Model) {
     panel.append(
       p(t("Place mcp-cert.pem and mcp-key.pem (PKCS#8) in this directory. HTTPS and bearer authentication are required.",
         "将 mcp-cert.pem 和 PKCS#8 格式的 mcp-key.pem 放入此目录。强制使用 HTTPS 和 Bearer 鉴权。")),
-      node("code", m.mcpDirectory), label,
+      node("code", m.directory), label,
       button(t("Start HTTPS listener", "启动 HTTPS 监听"), () =>
         perform("remoteMcp", { address: address.value.trim() })),
     );
@@ -546,7 +563,6 @@ function toggle() {
     );
   else if (model.owner === "external") void perform("detach");
   else if (model.endpoint) void perform("attach");
-  else if (!model.preferences.selected) void preview("setup").catch(error);
   else if (model.hasTun) {
     const m = model;
     const use = node("input");
@@ -606,7 +622,7 @@ function toggle() {
       t("Start network capture?", "启动网络接管？"),
       p(
         t(
-          "This profile needs network privileges. Linux may request authorization. Windows requires a provisioned Wintun driver and device permissions. Host routing remains administrator-managed.",
+          "Network capture needs network privileges. Linux may request authorization. Windows requires a provisioned Wintun driver and device permissions. Host routing remains administrator-managed.",
           "此配置需要网络权限。Linux 可能请求授权，Windows 需要 Wintun 驱动和设备权限。主机路由仍由管理员配置。",
         ),
       ),
@@ -634,7 +650,7 @@ let previous: Sample | undefined;
 let rates: { time: number; up: number; down: number }[] = [];
 function chart(m: Model) {
   const time = performance.now();
-  const owner = [m.owner, m.endpoint, m.preferences.selected].join("/");
+  const owner = [m.owner, m.endpoint].join("/");
   const last = previous;
   previous = m.payload
     ? { ...m.payload, time, owner, uptime: m.uptime ?? 0 }
@@ -862,9 +878,7 @@ function overview(m: Model) {
       ? t("Attach read-only", "只读连接")
       : m.owner === "external"
         ? t("Detach", "断开管理连接")
-        : m.preferences.selected
-          ? t("Start local service", "启动本地服务")
-          : t("Set up direct profile", "创建直连配置");
+        : t("Start local service", "启动本地服务");
   const description =
     m.owner === "external"
       ? t(
@@ -890,8 +904,7 @@ function overview(m: Model) {
       "small",
       m.owner === "external" || found
         ? t("Independent Ingress", "独立 Ingress")
-        : (m.profiles.find((x) => x.id === m.preferences.selected)?.name ??
-            "Ingress"),
+        : t("Local Ingress", "本地 Ingress"),
     ),
     node("h2", text),
     p(description),
@@ -1123,8 +1136,8 @@ function showInvitation(v: Preview, body: HTMLElement) {
         "等待管理员审批。关闭后本机会丢弃查询回执，Egress 端的申请仍然有效。",
       ),
       approved: t(
-        "Approved. Save the profile, then start it separately to check connectivity.",
-        "已批准。保存配置后，请另行启动并检查连接。",
+        "Approved. Add this Egress and review your routes.",
+        "已批准。添加 Egress 后请检查路由。",
       ),
       rejected: t(
         "The administrator rejected this request. Contact the administrator before trying again.",
@@ -1162,7 +1175,7 @@ function showInvitation(v: Preview, body: HTMLElement) {
         ? t("Submit request", "提交申请")
         : state === "pending"
           ? t("Check approval", "查询审批结果")
-          : t("Save and select", "保存并选用");
+          : saveLabel(v);
     cancel.textContent =
       state === "issued" ? t("Cancel", "取消") : t("Close", "关闭");
   }
@@ -1251,7 +1264,15 @@ async function preview(type: string | Blob, args: object = {}) {
   showPreview(v, type === "card" || type === "qr" || type instanceof Blob);
 }
 
+function saveLabel(v: Preview) {
+  if (v.running) return t("Save and restart", "保存并重启");
+  return v.card || v.invitation
+    ? t("Add Egress", "添加 Egress")
+    : t("Replace settings", "替换本地设置");
+}
+
 function showPreview(v: Preview, card: boolean) {
+  card = card || !!v.card || !!v.invitation;
   const body = group(
     "stack",
     p(v.name),
@@ -1269,15 +1290,17 @@ function showPreview(v: Preview, card: boolean) {
     );
     if (peer.next) body.append(node("code", peer.next));
   }
-  if (card || v.invitation)
+  if (card)
     body.append(
       p(
         t(
-          "This creates a separate profile routing traffic through the selected Egress. DNS stays local.",
-          "将创建独立配置并通过所选 Egress 转发，DNS 保持本地解析。",
+          "Keeps current routes. Existing selectors may use this Egress. A card alone does not grant access.",
+          "保留现有路由。已有选择器可能匹配此 Egress。导入连接卡不代表已获授权。",
         ),
       ),
     );
+  else body.append(p(t("Replaces all local listeners, routes, providers and Egress entries. Your device identity stays unchanged.", "将替换所有本地监听、路由、订阅和 Egress，保留本机身份。")));
+  if (v.running) body.append(p(t("Restarting closes active connections.", "重启将断开现有连接。")));
   if (v.invitation) return showInvitation(v, body);
   const label = node(
     "label",
@@ -1295,7 +1318,7 @@ function showPreview(v: Preview, card: boolean) {
   const ok = review(
     t("Review before saving", "保存前核对"),
     body,
-    t("Save and select", "保存并选用"),
+    saveLabel(v),
     () => perform("save", { token: v.token }),
   );
   ok.disabled = true;
@@ -1351,10 +1374,10 @@ async function scanImage(image: Blob) {
   );
 }
 
-// Only consume a user-initiated image paste in Profiles or its paste field.
+// Only consume a user-initiated image paste on Egress or its paste field.
 // Text stays in the private entry field until the user presses Review.
 document.addEventListener("paste", (event) => {
-  if (editing || page !== 1 || busy || model?.owner !== "none") return;
+  if (editing || page !== 1 || busy || model?.owner === "external") return;
   if (dialog.open && event.target !== document.getElementById("pairing-input"))
     return;
   const files = event.clipboardData?.files;
@@ -1485,7 +1508,13 @@ async function camera() {
   }
 }
 
-async function openEditor(m: Model, name: string, startOnRoutes: boolean) {
+async function openEditor(
+  m: Model,
+  name: string,
+  startOnRoutes: boolean,
+  focus?: string | number,
+  selectKind?: string,
+) {
   if (
     draft &&
     !confirm(t("Discard your unsaved rule changes?", "放弃未保存的规则修改？"))
@@ -1502,15 +1531,17 @@ async function openEditor(m: Model, name: string, startOnRoutes: boolean) {
       $("notice").textContent =
         m.owner === "desktop"
           ? t(
-              "Profile applied. Local Ingress restarted.",
+              "Settings applied. Local Ingress restarted.",
               "配置已应用，本地 Ingress 已重启。",
             )
           : t(
-              "Saved. Start Ingress to use the profile.",
+              "Saved. Start Ingress to apply changes.",
               "已保存，启动 Ingress 后生效。",
             );
     },
     startOnRoutes,
+    focus,
+    selectKind,
   );
   if (seq !== epoch) return;
   draft = undefined;
@@ -1518,49 +1549,79 @@ async function openEditor(m: Model, name: string, startOnRoutes: boolean) {
   $("notice").textContent = "";
   screen.replaceChildren(panel);
 }
-function profiles(m: Model) {
-  const locked = m.owner !== "none";
-  const rows = m.profiles.map((x) => {
-    const current = x.id === m.preferences.selected;
-    const select = button(
-      current ? t("Selected", "已选用") : t("Select", "选用"),
-      () => perform("select", { id: x.id }),
-    );
-    select.disabled = locked || current;
-    const row = group("line", node("strong", x.name), select);
-    if (current && m.owner !== "external")
-      row.append(
-        button(
-          t("Edit profile", "编辑配置"),
-          async () => {
-            await openEditor(m, x.name, false);
-          },
-          true,
-        ),
-      );
-    return row;
-  });
-  screen.append(
-    section(
-      t("Private profiles", "本机配置"),
-      ...rows,
-      locked
-        ? p(
-            t(
-              "Stop or detach before switching profiles.",
-              "切换前请停止服务或断开管理连接。",
-            ),
+async function localResources(m: Model, seq: number, kind: string) {
+  const label =
+    kind === "Subscription"
+      ? t("Subscriptions", "订阅")
+      : kind === "Egress"
+        ? "Egress"
+        : t("Manual nodes", "手动节点");
+  const add =
+    kind === "Subscription"
+      ? t("Add subscription", "添加订阅")
+      : kind === "Egress"
+        ? t("Enter manually", "手动填写")
+        : t("Add node", "添加节点");
+  const panel = section(label);
+  screen.append(panel);
+  const view = await run<{
+    rows: {
+      kind: string;
+      metadata: { name: string; namespace?: string };
+      spec: {
+        endpoints?: { host: string; port: number }[];
+        publicKey?: string;
+        host?: string;
+        port?: number;
+        protocol?: string;
+        source?: { type?: string };
+      };
+    }[];
+  }>("openProfile");
+  if (seq !== epoch) return;
+  let count = 0;
+  view.rows.forEach((r, i) => {
+    if (r.kind !== kind) return;
+    count++;
+    const spec = r.spec;
+    const id =
+      (r.metadata.namespace ? r.metadata.namespace + "/" : "") +
+      r.metadata.name;
+    const endpoints =
+      spec.endpoints ||
+      (spec.host ? [{ host: spec.host, port: spec.port }] : []);
+    const info = group(
+      "stack",
+      node("strong", id),
+      p(
+        endpoints
+          .map(
+            (e) =>
+              (e.host.includes(":") ? "[" + e.host + "]" : e.host) +
+              ":" +
+              e.port,
           )
-        : actions(
-            button(t("Set up direct", "创建直连配置"), () => preview("setup")),
-            button(
-              t("Import YAML or JSON", "导入 YAML 或 JSON"),
-              () => preview("import"),
-              true,
-            ),
-          ),
-    ),
+          .join(" · ") ||
+          spec.protocol ||
+          spec.source?.type ||
+          "",
+      ),
+    );
+    if (spec.publicKey) info.append(node("code", spec.publicKey));
+    panel.append(
+      group(
+        "line",
+        info,
+        button(t("Edit", "编辑"), () => openEditor(m, label, false, i)),
+      ),
+    );
+  });
+  if (!count) panel.append(p(t("No entries yet", "暂无记录")));
+  panel.append(
+    actions(button(add, () => openEditor(m, label, false, kind), true)),
   );
+}
+function enrollment(m: Model) {
   if (m.owner === "external") return;
   const card = button(t("Paste card or invitation", "粘贴连接卡或邀请"), () => {
     const field = node("input");
@@ -1601,16 +1662,14 @@ function profiles(m: Model) {
     };
     field.focus();
   });
-  card.disabled = locked;
   const image = button(t("Open QR image", "打开二维码图片"), () =>
     preview("qr"),
   );
-  image.disabled = locked;
   const extra = [
     image,
     button(t("Show request QR", "显示登记二维码"), identity),
   ];
-  if (!locked && typeof navigator.mediaDevices?.getUserMedia === "function")
+  if (typeof navigator.mediaDevices?.getUserMedia === "function")
     extra.push(button(t("Scan with camera", "使用相机扫码"), camera));
   const more = node("details");
   more.append(
@@ -1638,17 +1697,16 @@ function profiles(m: Model) {
           copy(await run<string>("publicRequest")),
         ),
         card,
+        button(t("Open card or invitation", "打开连接卡或邀请文件"), () =>
+          preview("cardFile"),
+        ),
       ),
-      ...(locked
-        ? []
-        : [
-            p(
-              t(
-                "You can also paste a QR screenshot here with Ctrl+V.",
-                "也可以在此按 Ctrl+V 粘贴二维码截图。",
-              ),
-            ),
-          ]),
+      p(
+        t(
+          "You can also paste a QR screenshot here with Ctrl+V.",
+          "也可以在此按 Ctrl+V 粘贴二维码截图。",
+        ),
+      ),
       more,
     ),
   );
@@ -1797,7 +1855,7 @@ async function rules(m: Model, seq: number) {
   };
   screen.append(
     section(
-      t("Profile rules", "配置路由"),
+      t("Routing rules", "路由规则"),
       button(
         t("Visual routing editor", "可视化分流编辑"),
         () => openEditor(m, t("Routing", "分流"), true),
@@ -1819,6 +1877,159 @@ async function rules(m: Model, seq: number) {
   );
   if (revision !== data.revision) error("conflict");
 }
+async function chooseDirectory(useDefault = false) {
+  const next = await run<{
+    path: string;
+    running: boolean;
+    token: string;
+    new: boolean;
+    device?: string;
+    counts?: Record<string, number>;
+  }>("pickDirectory", { default: useDefault });
+  const body = group(
+    "stack",
+    node("code", next.path),
+    ...(next.device && next.counts
+      ? [
+          node("code", t("Device ID", "设备 ID") + " · " + next.device),
+          p([
+            "Egress " + next.counts.egresses,
+            t("Subscriptions ", "订阅 ") + next.counts.subscriptions,
+            t("Manual nodes ", "手动节点 ") + next.counts.nodes,
+            t("Routing rules ", "路由规则 ") + next.counts.rules,
+          ].join(" · ")),
+        ]
+      : []),
+    p(
+      next.new
+        ? t(
+            "Initialize a private folder with a new device identity and direct routing.",
+            "将初始化私有目录，生成新设备身份，默认直连。",
+          )
+        : t(
+            "Use the identity, subscriptions and routes in this folder.",
+            "使用此目录的设备身份、订阅和路由。",
+          ),
+    ),
+    p(
+      t(
+        "Only open directories you trust. Remote management sessions will close.",
+        "仅打开可信目录。远程管理连接将关闭。",
+      ),
+    ),
+    p(
+      next.running
+        ? t(
+            "Ingress will restart and close active connections. TUN capture needs fresh consent.",
+            "Ingress 将自动重启并断开现有连接。TUN 接管需要重新授权。",
+          )
+        : t("The local service will stay stopped.", "本地服务将保持停止。"),
+    ),
+  );
+  review(
+    t("Switch directory?", "切换配置目录？"),
+    body,
+    next.running
+      ? t("Switch and restart", "切换并重启")
+      : t("Switch directory", "切换目录"),
+    () =>
+      perform(
+        "switchDirectory",
+        { token: next.token },
+        t("Directory switched.", "已切换配置目录。"),
+      ),
+  );
+}
+
+async function configuration(m: Model, seq: number) {
+  if (m.owner === "external") {
+    screen.append(
+      section(
+        t("Independent Ingress", "独立 Ingress"),
+        p(
+          t(
+            "Read-only connection. Detach before switching the local directory.",
+            "当前为只读连接，断开管理连接后可切换本地目录。",
+          ),
+        ),
+      ),
+    );
+    return;
+  }
+  const change = actions(
+    button(t("Choose directory", "选择目录"), () => chooseDirectory(), true),
+  );
+  if (m.customDirectory)
+    change.append(
+      button(t("Use default directory", "使用默认目录"), () =>
+        chooseDirectory(true),
+      ),
+    );
+  const current = section(
+    t("Configuration directory", "配置目录"),
+    node("code", m.directory || "—", "directory-path"),
+    p(
+      t(
+        "Each directory has its own device identity, subscriptions, routes and runtime data. A new device needs separate Egress approval.",
+        "每个目录独立保存设备身份、订阅、路由和运行数据。新设备需要在 Egress 单独登记。",
+      ),
+    ),
+    group(
+      "line",
+      node("span", t("Device ID", "设备 ID")),
+      node("code", m.preferences.device),
+    ),
+    change,
+  );
+  const grid = group("resource-counts");
+  const stats = section(
+    t("Saved resources", "资源统计"),
+    grid,
+    p(
+      t(
+        "Counts include disabled rules and manually defined nodes. Subscription nodes appear under Nodes.",
+        "规则含已停用项。节点仅统计手动定义的资源，订阅下发的节点可在「节点」查看。",
+      ),
+    ),
+  );
+  const label = t("Advanced settings", "高级设置");
+  screen.append(
+    current,
+    stats,
+    section(
+      t("Local settings", "本地设置"),
+      p(
+        t(
+          "Listeners, DNS, TUN and Path scheduling",
+          "监听器、DNS、TUN 和路径调度",
+        ),
+      ),
+      actions(
+        button(label, () => openEditor(m, label, false)),
+        button(t("Import YAML", "导入 YAML"), () => preview("import")),
+      ),
+    ),
+  );
+  const counts = await run<Record<string, number>>("directoryStats");
+  if (seq !== epoch) return;
+  for (const [key, name, target] of [
+    ["egresses", "Egress", 1],
+    ["subscriptions", t("Subscriptions", "订阅"), 6],
+    ["nodes", t("Manual nodes", "手动节点"), 2],
+    ["rules", t("Routing rules", "路由规则"), 3],
+    ["listeners", t("Listeners", "监听器"), "Listener"],
+    ["dns", t("DNS policies", "DNS 策略"), "DNSPolicy"],
+  ] as const) {
+    const tile = button("", () =>
+      typeof target === "number"
+        ? navigate(target)
+        : openEditor(m, label, false, undefined, target),
+    );
+    tile.append(node("span", name), node("strong", String(counts[key] ?? "—")));
+    grid.append(tile);
+  }
+}
+
 function settings(m: Model) {
   function choice(
     name: string,
@@ -1856,6 +2067,7 @@ function settings(m: Model) {
     t("Open desktop client at sign-in", "登录时打开桌面客户端"),
   );
   auto.prepend(login);
+  auto.hidden = !!m.customDirectory;
   screen.append(
     section(
       t("Preferences", "偏好设置"),
@@ -1898,7 +2110,7 @@ function settings(m: Model) {
     button(t("Local permissions","本地权限"),()=>chooseGrant(m.management!,true,access=>perform("localGrant",{access}))));
   screen.append(mcp);
   if (m.management) screen.append(managementSettings(m.management));
-  if (m.mcpDirectory) screen.append(remoteSettings(m));
+  if (m.directory) screen.append(remoteSettings(m));
   if (m.interfaces && m.owner !== "external") {
     const links = prefs.links;
     const modes = ["system", "cold", "hot", "aggregate"];
@@ -1998,7 +2210,30 @@ async function refresh(background = false) {
     if (page === 0) {
       overview(next);
       chart(next);
-    } else if (page === 1) profiles(next);
+    } else if (page === 1 || page === 6 || page === 2) {
+      if (next.owner !== "external") {
+        if (page === 1) enrollment(next);
+        await localResources(
+          next,
+          seq,
+          page === 1 ? "Egress" : page === 6 ? "Subscription" : "TransitProxy",
+        );
+      }
+      if (seq !== epoch) return;
+      if (next.owner !== "none" && !next.unavailable) {
+        if (page === 1)
+          await resources(next, seq, "sessions", t("Sessions", "会话"));
+        else if (page === 6)
+          await resources(
+            next,
+            seq,
+            "subscriptions",
+            t("Provider status", "订阅状态"),
+          );
+        else
+          await resources(next, seq, "nodes", t("Transit nodes", "中转节点"));
+      } else if (next.owner === "external") screen.append(p(unknown()));
+    } else if (page === 7) await configuration(next, seq);
     else if (page === 5) settings(next);
     else if (page === 3) await rules(next, seq);
     else if (next.owner === "none" || next.unavailable)
@@ -2008,11 +2243,7 @@ async function refresh(background = false) {
           button(t("Open overview", "打开概览"), () => navigate(0)),
         ),
       );
-    else if (page === 2) {
-      await resources(next, seq, "nodes", t("Transit nodes", "中转节点"));
-      if (seq === epoch)
-        await resources(next, seq, "subscriptions", t("Subscriptions", "订阅"));
-    } else {
+    else {
       screen.append(
         section(
           t("Active traffic", "当前流量"),
@@ -2075,6 +2306,9 @@ function quit() {
 $("quit").onclick = quit;
 $("refresh").onclick = () => (editing ? navigate(page) : void refresh());
 style();
+void window.__TAURI__.event.listen("directory-in-use", () => {
+  $("notice").textContent = t("Quit PathChord before opening another directory.", "请先退出 PathChord，再打开另一个目录。");
+});
 void window.__TAURI__.event.listen("tray", ({ payload }) => {
   if (dialog.open) return;
   if (payload === "quit") quit();

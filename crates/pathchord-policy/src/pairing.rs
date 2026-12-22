@@ -101,6 +101,68 @@ impl Document {
     }
 }
 
+/// Expand a reviewed connection card without changing any routing decision.
+/// Reuse the local scheduler and transit inventory when present.
+pub fn connection_resources(
+    card: &Document,
+    existing: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>, &'static str> {
+    use serde_json::json;
+    card.validate()?;
+    let Document::Connection {
+        egress_id,
+        public_key,
+        endpoints,
+        ..
+    } = card
+    else {
+        return Err("invalid");
+    };
+    let local = |row: &&serde_json::Value| {
+        row["metadata"]["namespace"].as_str().unwrap_or("default") == "default"
+    };
+    let mut additions = Vec::new();
+    let mut policy = None;
+    let mut transport = false;
+    for row in existing.iter().filter(local) {
+        match row["kind"].as_str() {
+            Some("Egress") if row["metadata"]["name"] == *egress_id => {
+                if row["spec"]["publicKey"] != *public_key {
+                    return Err("pin");
+                }
+                if row["spec"]["endpoints"] == json!(endpoints) {
+                    return Ok(vec![]);
+                }
+                return Err("duplicate");
+            }
+            Some("TrafficPolicy") if policy.is_none() => policy = row["metadata"]["name"].as_str(),
+            Some("TransitProxy" | "Subscription") => transport = true,
+            _ => {}
+        }
+    }
+    let resource = |kind: &str, name: &str, spec: serde_json::Value| json!({"apiVersion":"pathchord.io/v1","kind":kind,"metadata":{"name":name},"spec":spec});
+    if policy.is_none() {
+        additions.push(resource(
+            "TrafficPolicy",
+            "default",
+            json!({"scheduler":"effectiveCapacityWeighted"}),
+        ));
+    }
+    if !transport {
+        additions.push(resource(
+            "TransitProxy",
+            "direct-path",
+            json!({"protocol":"direct"}),
+        ));
+    }
+    additions.push(resource("Egress",egress_id,json!({
+        "publicKey":public_key,"endpoints":endpoints,"capabilities":{"tcp":true,"udp":true},
+        "pathPool":{"minUsablePaths":1,"targetUsablePaths":2},
+        "transit":{"require":{"capabilities":["tcp"]}},"trafficPolicyRef":policy.unwrap_or("default")
+    })));
+    Ok(additions)
+}
+
 /// Use the same canonical origin on both sides. Reject URL components
 /// that could change the exchange destination or carry credentials.
 pub(crate) fn valid_exchange_origin(origin: &str) -> bool {

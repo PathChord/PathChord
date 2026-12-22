@@ -22,6 +22,7 @@ async fn run(
     }
     let mut host = Host::open(root)?;
     host.management.service = true;
+    host.initialize().await?;
     host.resume_recovery().await?;
     let owner: Shared = Arc::new(Mutex::new(host));
     recovery::supervise(&owner);
@@ -29,10 +30,7 @@ async fn run(
         let mut h = owner.lock().await;
         let listener = Remote::start(&owner, &h, address).await?;
         h.remote = Some(listener);
-        if h.owned.is_none()
-            && !h.prefs.selected.is_empty()
-            && h.root.join("start-ingress").is_file()
-        {
+        if h.owned.is_none() && h.root.join("start-ingress").is_file() {
             if crate::profiles::capture_settings(&h.directory()?)?.0 {
                 return Err("denied");
             }

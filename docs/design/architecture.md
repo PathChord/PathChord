@@ -358,6 +358,12 @@ The renderer can invoke only named operations and cannot choose arbitrary
 file paths or commands. Windows binds proxy recovery to the original account
 and verifies the interactive owner, session and effective settings.
 
+The desktop manages one graph in the active private directory. The native
+folder picker binds confirmation to the destination settings, preferences
+and identity. Each directory owns its credentials and runtime state. Switching
+restarts a running owned service and preserves the stopped state otherwise.
+Only a successful switch updates the remembered directory.
+
 Android freezes profile, scope and rule revision before activation and
 rechecks them after system consent. Clients distinguish capture scope,
 listener readiness and Egress availability. Console reads are scoped to
@@ -381,8 +387,9 @@ to a local device fingerprint and a verified HTTPS origin. Only its native
 bridge holds the receipt. A delayed reply belongs to the originating review.
 An offline card may be saved before approval. An invitation requires
 approval and a second check of local identity and stored Egress pins before
-saving. Starting either profile remains a separate action. The device ID
-survives retries, profile changes and camera failures. A stored fingerprint
+saving. Adding a server preserves existing rules. A running desktop service
+can apply the addition with explicit restart consent. The device ID survives
+retries and camera failures within its directory. A stored fingerprint
 conflict requires independent resolution outside the import flow.
 
 The desktop client prioritizes public request JSON, file import and pasted

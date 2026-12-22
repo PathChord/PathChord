@@ -8,7 +8,7 @@ Choose **Ingress** for the Windows or Linux desktop, or **Egress** for the
 remote host. Windows Setup installs PathChord for the current user. Leave
 system service registration unchecked for normal desktop use. Only the
 optional machine component requires UAC approval. It uses manual startup.
-Launch **PathChord**, create a direct profile and start the local service.
+Launch **PathChord**, start the local service.
 
 On Linux the Ingress package includes the application menu entry. Install
 GTK 3 and WebKitGTK 4.1 for the GUI and an AppIndicator implementation for
@@ -48,30 +48,60 @@ certificates before fetching HTTPS subscriptions. If a start fails, check
 the listener address and service ownership before retrying. Use **Refresh**
 after addressing the cause to query current status.
 
-## Connect and manage profiles
+## Configuration directory
+
+**Configuration** shows the current private directory, device ID and saved
+resource counts. Rules include disabled entries. Manual nodes exclude nodes
+fetched from subscriptions. Open **Subscriptions** to add or refresh a provider.
+
+Choose **Choose directory** and select an empty folder or a trusted PathChord
+desktop directory. Check the destination device ID and resource counts before
+confirming. If the settings, preferences or device key change during review,
+select the directory again. A new folder starts with direct fallback
+and its own device key. Enroll each device separately. On Unix the client makes
+an empty folder private (0700). Each directory owns its own subscriptions,
+credentials, state and `config/managed.yaml`. Do not share the directory or
+point the desktop at an independent daemon's YAML tree.
+
+Switching restarts a running local Ingress and closes active connections.
+Stopped services stay stopped. Enable TUN capture separately. On startup failure
+the desktop attempts to restart the previous service. Detach an independent
+service before switching. Use **Use default directory** to return to the
+application directory. The last successful UI selection is remembered.
+
+For a one-time override, quit the client and launch it with `--config-dir`
+or `-C`. Use an absolute path to a new or private desktop directory.
+If a remembered directory is unavailable, specify a valid directory explicitly.
+
+```sh
+pathchord-desktop --config-dir "$HOME/.local/share/pathchord-work"
+```
+
+## Connect and manage resources
 
 - If an independent Ingress is detected, review the endpoint and selected
   configuration source, then choose **Attach read-only**. Closing the client
   leaves that service running. Check account and endpoint permissions on denial.
-- Choose **Set up direct profile**, review and save it, then start the local
+- Choose **Start local service** on **Overview** to start the local
   service. Configure individual applications with the displayed address.
   Listeners can be ready with no Session. Launch at login opens only the client.
-- Under **Profiles**, import self-contained YAML or a public connection card.
+- Use **Configuration → Import YAML** to replace the local graph with self-contained YAML.
   Independently verify Egress fingerprints and addresses. Use explicit
   loopback listeners. The client manages service paths and identity, so omit
   IngressService, external credential references and geodata files. Refresh
-  configured subscriptions under **Nodes**.
-- In **Profiles**, use **Copy request JSON** to send the public device request
+  configured subscriptions under **Subscriptions**.
+- In **Egress**, use **Copy request JSON** to send the public device request
   to the administrator. Use **Paste card or invitation** for the returned
-  JSON, or **Import YAML or JSON** for a connection file. Verify the full
-  fingerprint separately before saving. Start the selected profile explicitly.
+  JSON, or **Open card or invitation** for a connection file. Verify the full
+  fingerprint separately before saving. Adding a server preserves routes and subscriptions.
+  Existing selectors may match it. Review **Routes** and start Ingress if stopped.
 - For a public card received as an image, paste a screenshot with Ctrl+V
-  on **Profiles** or choose **QR code options** → **Open QR image**.
+  on **Egress** or choose **QR code options** → **Open QR image**.
   Use a PNG or JPEG up to 8 MiB, at most 4096 pixels per side and
   4096 × 2160 pixels in total. Crop around one complete code with its
   margin. Decoding runs locally. Only **Scan with camera** requires
   WebView camera support. No camera is required for file or paste input.
-- Under **Profiles**, select a local profile and choose **Edit profile**. Use
+- Choose **Configuration → Advanced settings**. Use
   **Resources** to add an Egress or a subscription. Adding an Egress creates a
   default scheduling policy if the default namespace has none. Use **Other resources**
   for listeners, DNS, Transit Proxies and geodata. Choose **Next · Routing rules**
@@ -84,9 +114,9 @@ after addressing the cause to query current status.
   resources or changing transit destinations. New URLs are visible in YAML.
 - Choose **Validate** and **Review changes**. Verify Egress addresses and
   fingerprints independently. **Save and restart** interrupts connections.
-  On startup failure the client attempts to restore the old profile and restart.
-  If recovery is incomplete, check the profile, port conflicts and service status.
-  While stopped, **Save profile** takes effect on next start. Independent services
+  On startup failure the client attempts to restore the old settings and restart.
+  If recovery is incomplete, check the settings, port conflicts and service status.
+  While stopped, **Save settings** takes effect on next start. Independent services
   remain read-only.
 
 ## Inspect traffic and edit routes
@@ -96,7 +126,7 @@ after addressing the cause to query current status.
   decisions followed by failed connections.
 - Under **Nodes**, filter by health, search by name, protocol or source and
   sort by latency. **Prefer** affects future eligible ordinary proxy flows in
-  this process. To probe, add **Node probes** in the profile editor, supply
+  this process. To probe, add **Node probes** in the editor, supply
   a trusted target, save and choose **Probe nodes**.
 - In **Routes → Visual routing editor**, drag rules of the same kind or move
   them up and down. Copies start disabled. Disabled rules use reserved comments
@@ -118,7 +148,7 @@ after addressing the cause to query current status.
   primary address, hot standby maintains a reserve Path and aggregation requires
   multiple usable Paths. Both links may incur charges. Source binding depends on
   host routing and name resolution uses system DNS. Choose **System** to reset.
-- In **Profiles → Edit profile**, add a TUN with the default PathChord name,
+- In **Configuration → Advanced settings**, add a TUN with the default PathChord name,
   198.18.0.1/30 address, MTU 1500, TCP and UDP. Keep a DNS policy and leave
   TUN source restrictions empty. Starting creates only the adapter by default.
   For system capture check **Route system traffic through TUN for this session**
@@ -134,7 +164,7 @@ after addressing the cause to query current status.
   allowing normal routing to resume. On denial or driver verification failure,
   check the account and the bundled wintun.dll. Linux TPROXY and REDIRECT still
   need administrator interception rules and protected endpoint exclusions.
-- **Routes** edits rules for local profiles only. Copy drafts before reloading
+- **Routes** edits rules for local Ingress only. Copy drafts before reloading
   after a conflict. Check reload status after saving. **Quit** asks to stop
   an owned service. Closing hides the window when a tray is available.
 - Windows offers system proxy activation only for a matching interactive

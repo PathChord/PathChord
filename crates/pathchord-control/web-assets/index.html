@@ -27,6 +27,7 @@
     <nav class="tabs" id="tabs" aria-label="Console sections">
       <button class="tab active" data-view="overview" type="button">Overview</button>
       <button class="tab" hidden data-view="devices" type="button">Devices</button>
+      <button class="tab" hidden data-view="egresses" type="button">Egress</button>
       <button class="tab" hidden data-view="rules" type="button">Rules</button>
       <button class="tab" hidden data-view="nodes" type="button">Nodes</button>
       <button class="tab" hidden data-view="sessions" type="button">Sessions</button>
@@ -220,6 +221,18 @@
       <section id="view-listeners" class="view" aria-labelledby="listeners-title">
         <div class="section-head"><div><h1 id="listeners-title">Listeners</h1><p>Configured ingress endpoints</p></div></div>
         <div class="table-wrap"><table><thead><tr><th>Listener</th><th>Kind</th><th>Bind</th><th>State</th><th>Sources</th></tr></thead><tbody id="listeners-body"></tbody></table></div>
+      </section>
+
+      <section id="view-egresses" class="view" aria-labelledby="egresses-title">
+        <div class="section-head"><div><h1 id="egresses-title">Egress</h1><p>Saved servers. Check Sessions for connectivity.</p></div></div>
+        <div class="device-list" id="saved-egresses"></div>
+        <h2>Device enrollment</h2>
+        <p>Share the public request with the Egress administrator for approval.</p>
+        <textarea id="public-request" readonly rows="4" aria-label="Public device request"></textarea>
+        <form id="add-server">
+          <label>Connection card JSON<textarea id="connection-json" required rows="5" maxlength="16384" autocomplete="off"></textarea></label>
+          <button class="button primary" type="submit" disabled>Review card</button>
+        </form>
       </section>
 
       <section id="view-subscriptions" class="view" aria-labelledby="subscriptions-title">

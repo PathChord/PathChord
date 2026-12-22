@@ -26,7 +26,6 @@ pub struct Pending {
     pub scopes: Vec<String>,
     pub deadline: u64,
     pub generation: u64,
-    pub profile: String,
     pub before: String,
     pub after: String,
     pub running: bool,
@@ -98,7 +97,7 @@ impl Host {
         Ok(())
     }
     async fn verify_pending(&mut self, p: &Pending) -> Result<u64> {
-        if self.prefs.selected != p.profile || self.edit_source()?.1 != p.after {
+        if self.edit_source()?.1 != p.after {
             return Err("conflict");
         }
         if p.expected_running {
@@ -150,7 +149,7 @@ impl Host {
     }
     pub async fn recover(&mut self) -> Result<Value> {
         let p = self.management.pending.clone().ok_or("conflict")?;
-        if self.prefs.selected != p.profile || self.attached.is_some() {
+        if self.attached.is_some() {
             return Err("conflict");
         }
         let (current, rev) = self.edit_source()?;
@@ -262,7 +261,7 @@ impl Host {
                 }
                 let review = profiles::inspect_at(source, Some(&dir))?;
                 self.check_pins(&review)?;
-                format!("{}-{}", self.prefs.selected, profiles::revision(source))
+                profiles::revision(source)
             }
             None => revision,
         };
@@ -278,7 +277,6 @@ impl Host {
             scopes,
             deadline: now().checked_add(WINDOW).ok_or("control")?,
             generation: 0,
-            profile: self.prefs.selected.clone(),
             before,
             after,
             running,

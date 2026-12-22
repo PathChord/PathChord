@@ -109,6 +109,13 @@ Resources refer to one another by `metadata.name` within their namespace. Names 
 
 Set `spec.web.bind` on the standalone IngressService (for example `127.0.0.1:8090`) and set `spec.web.tokenFile` to a private bearer token file outside the configuration directory. Restart Ingress and authenticate in PathChord Console. Open **Rules** to inspect the persisted configuration in **Visual** or **YAML**. Editing is off by default. To allow saves, set `spec.web.editRules: true`, allow the service to write the configuration and transaction files, and restart. Anyone with that token can then change routing.
 
+To add a server under **Egress**, configure a private Ingress identity file,
+enable `spec.web.editResources: true`, restart and sign in with the bearer token.
+Send the public request to the administrator for enrollment. Paste the connection
+card JSON and independently verify the ID, addresses and full fingerprint.
+Saving requires a writable YAML source. Existing routes stay intact but selectors
+may match the server. Check reload status, restart if necessary and verify Sessions and Paths.
+
 Add or edit an EgressRule or ProxyRule in the visual form and apply it to the draft. Within each stage, use the arrows or explicit order. Egress rules run before ordinary proxy rules. Keep one FallbackPolicy. YAML shows the same rules as separate documents, with identity and spec only. Labels and annotations stay on disk for unchanged identities. A rewritten document can lose comments and formatting. Avoid aliases in rule documents.
 
 Use **Validate** to check the full graph without saving. **Save rules** persists the draft. Check reload diagnostics to confirm activation. Each request is limited to 64 KiB and a save may touch at most two files. On conflict, copy the draft before reloading and reapply your changes to the latest rules.

@@ -656,7 +656,7 @@ function yamlInput(input: HTMLTextAreaElement) {
   input.spellcheck = false;
   input.wrap = "off";
   input.autocomplete = "off";
-  input.setAttribute("aria-label", t("Profile YAML", "配置 YAML"));
+  input.setAttribute("aria-label", t("Settings YAML", "配置 YAML"));
   const sync = () => {
     paint.scrollTop = input.scrollTop;
     paint.scrollLeft = input.scrollLeft;
@@ -720,6 +720,8 @@ export async function editProfile(
   close: () => void,
   saved: () => Promise<void>,
   startOnRoutes = false,
+  focus?: string | number,
+  selectKind?: string,
 ) {
   const original = await run<View>("openProfile");
   const revision = original.revision;
@@ -732,7 +734,7 @@ export async function editProfile(
     : undefined;
   let rows = structuredClone(original.rows),
     advanced = false,
-    index = 0;
+    index = typeof focus === "number" ? focus : Math.max(0, rows.findIndex(r=>r.kind===selectKind));
   const routeKinds = new Set(["EgressRule", "ProxyRule", "FallbackPolicy"]);
   let routing = startOnRoutes;
   const selected = new Map<boolean, Resource>();
@@ -804,7 +806,7 @@ export async function editProfile(
       next,
     ),
   );
-  if (startOnRoutes) yaml.textContent = t("Full profile YAML", "完整配置 YAML");
+  if (startOnRoutes) yaml.textContent = t("Full settings YAML", "完整配置 YAML");
   panel.className = "profile-editor";
   panel.oninput = () => (notice.textContent = "");
   function draw() {
@@ -984,6 +986,12 @@ export async function editProfile(
           spec,
         }) - 1;
       draw();
+    }
+    if (typeof focus === "string") {
+      const kind = focus;
+      focus = undefined;
+      create(kind);
+      return;
     }
     const row = rows[index];
     const detail = group("edit-detail");
@@ -1192,7 +1200,7 @@ export async function editProfile(
         throw view.error;
       }
       if (mode === "check") {
-        notice.textContent = t("Profile validated.", "配置校验通过。");
+        notice.textContent = t("Settings validated.", "配置校验通过。");
         return;
       }
       if (mode === "review") {
@@ -1238,7 +1246,7 @@ export async function editProfile(
           body,
           running
             ? t("Save and restart", "保存并重启")
-            : t("Save profile", "保存配置"),
+            : t("Save settings", "保存配置"),
           async () => {
             panel.inert = true;
             try {

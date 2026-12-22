@@ -75,10 +75,8 @@ async function desktop(t, camera = "absent", clock = false) {
       preferences: {
         language: "en",
         theme: "auto",
-        selected: "",
         device: "desktop-demo",
       },
-      profiles: [],
     };
     window.calls = [];
     window.__TAURI__ = {
@@ -97,10 +95,12 @@ async function desktop(t, camera = "absent", clock = false) {
           const a = args.action;
           window.calls.push(a.type);
           if (a.type === "publicRequest") return JSON.stringify({ kind: "request", ingressId: "desktop-demo" });
+          if (a.type === "openProfile") return {rows: [],revision:"first"};
+          if (a.type === "directoryStats") return {egresses:2,subscriptions:1,nodes:4,rules:8,listeners:1,dns:1};
           if (a.type === "status") return structuredClone(window.fake);
           if (a.type === "reviewProxy") return structuredClone(window.proxy);
           if (a.type === "proxy") window.mutation = a;
-          if (["card", "qr", "import"].includes(a.type)) {
+          if (["card", "qr", "import", "cardFile"].includes(a.type)) {
             if (window.importError) throw window.importError;
             return structuredClone(window.review);
           }
@@ -116,19 +116,6 @@ async function desktop(t, camera = "absent", clock = false) {
             if (state === "exchange") throw "exchange";
             window.review.invitation.state = state;
             return structuredClone(window.review);
-          }
-          if (a.type === "setup")
-            return {
-              token: "demo",
-              listeners: 1,
-              subscriptions: 0,
-              nodes: 0,
-              name: "Direct",
-              peers: [],
-            };
-          if (a.type === "save") {
-            window.fake.profiles = [{ id: "demo", name: "Direct" }];
-            window.fake.preferences.selected = a.token;
           }
           if (a.type === "attach") window.fake.owner = "external";
           if (a.type === "remoteMcp") {
@@ -176,10 +163,7 @@ async function desktop(t, camera = "absent", clock = false) {
 }
 test("desktop review, independent ownership, dark Chinese and stale status", async (t) => {
   const { btn, page } = await desktop(t);
-  await btn("Set up direct profile").click();
-  assert.equal(await btn("Save and select").isDisabled(), true);
-  await page.getByRole("checkbox").check();
-  await btn("Save and select").click();
+  assert.equal(await btn("Profiles").count(), 0);
   await btn("Start local service").waitFor();
   await page.evaluate(() =>
     Object.assign(window.fake, {
@@ -239,7 +223,7 @@ test("desktop review, independent ownership, dark Chinese and stale status", asy
 
 test("invitation review works without camera and never submits or saves implicitly", async (t) => {
   const { btn, page } = await desktop(t);
-  await btn("Profiles").click();
+  await btn("Egress").click();
   await page.getByText("QR code options").click();
   assert.equal(await btn("Scan with camera").count(), 0);
   await btn("Open QR image").click();
@@ -270,7 +254,7 @@ test("invitation review works without camera and never submits or saves implicit
   assert.equal(await input.count(), 0);
   await btn("Submit request").click();
   await btn("Check approval").waitFor();
-  assert.equal(await btn("Save and select").count(), 0);
+  assert.equal(await btn("Add Egress").count(), 0);
   assert.equal(await dialog.getByRole("checkbox").count(), 0);
   assert.equal(
     await page.evaluate(() => window.calls.includes("checkInvitation")),
@@ -287,9 +271,9 @@ test("invitation review works without camera and never submits or saves implicit
   await btn("Check approval").click();
   await dialog.getByText(/Waiting for administrator/).waitFor();
   await btn("Check approval").click();
-  await btn("Save and select").waitFor();
+  await btn("Add Egress").waitFor();
   assert.equal(await page.evaluate(() => window.calls.includes("save")), false);
-  await btn("Save and select").click();
+  await btn("Add Egress").click();
   await page.waitForFunction(() => window.calls.includes("save"));
   assert.deepEqual(
     await page.evaluate(() =>
@@ -318,7 +302,7 @@ test("invitation review works without camera and never submits or saves implicit
 
 test("denied camera falls back to native picker and rejected invitations never save", async (t) => {
   const { btn, page } = await desktop(t, "denied");
-  await btn("Profiles").click();
+  await btn("Egress").click();
   assert.equal(await page.evaluate(() => window.mediaRequests), 0);
   await page.getByText("QR code options").click();
   await btn("Scan with camera").click();
@@ -332,12 +316,12 @@ test("denied camera falls back to native picker and rejected invitations never s
       window.review.invitation.state = "issued";
       window.receipt = [s];
     }, state);
-    await btn("Import YAML or JSON").click();
+    await btn("Open card or invitation").click();
     await page.getByRole("checkbox").check();
     await btn("Submit request").click();
     await btn("Check approval").click();
     await page.getByText(new RegExp(hint)).waitFor();
-    assert.equal(await btn("Save and select").count(), 0);
+    assert.equal(await btn("Add Egress").count(), 0);
     await btn("Close").click();
   }
   assert.equal(await page.evaluate(() => window.calls.includes("save")), false);
@@ -351,7 +335,7 @@ test("denied camera falls back to native picker and rejected invitations never s
 
 test("camera closes before review and uncertain submit is never retried automatically", async (t) => {
   const { btn, page } = await desktop(t, "read");
-  await btn("Profiles").click();
+  await btn("Egress").click();
   await page.getByText("QR code options").click();
   await btn("Scan with camera").click();
   await btn("Submit request").waitFor();
@@ -380,7 +364,7 @@ test("camera closes before review and uncertain submit is never retried automati
 
 test("camera cancellation releases capture and leaves import available", async (t) => {
   const { btn, page } = await desktop(t, "idle");
-  await btn("Profiles").click();
+  await btn("Egress").click();
   await page.getByText("QR code options").click();
   await btn("Scan with camera").click();
   await page.getByText(/Looking for a QR code/).waitFor();
@@ -458,8 +442,6 @@ test("Windows checks ownership on demand and gates the proxy mutation", async (t
 test("automatic status polling preserves startup errors until explicit refresh", async (t) => {
   const { btn, page } = await desktop(t, "absent", true);
   await page.evaluate(() => {
-    window.fake.preferences.selected = "demo";
-    window.fake.profiles = [{ id: "demo", name: "Direct" }];
     const core = window.__TAURI__.core;
     const invoke = core.invoke;
     core.invoke = async (command, args) => {
@@ -490,11 +472,11 @@ async function pasteScreenshot(page, size = 100) {
   }, size);
 }
 
-test("pasted screenshots use native review only in Profiles and never request a camera", async (t) => {
+test("pasted screenshots use native review only on Egress and never request a camera", async (t) => {
   const { btn, page } = await desktop(t);
-  await btn("Profiles").waitFor();
+  await btn("Egress").waitFor();
   await pasteScreenshot(page);
-  await btn("Profiles").click();
+  await btn("Egress").click();
   await btn("Paste card or invitation").waitFor();
   assert.equal(await btn("Open QR image").count(), 0);
   await pasteScreenshot(page);
@@ -513,7 +495,7 @@ test("pasted screenshots use native review only in Profiles and never request a 
 
 test("large and ambiguous screenshots never enter review", async (t) => {
   const { btn, page } = await desktop(t);
-  await btn("Profiles").click();
+  await btn("Egress").click();
   await btn("Paste card or invitation").waitFor();
   await pasteScreenshot(page, 8388609);
   await page.getByText(/8 MiB/).waitFor();
@@ -526,7 +508,7 @@ test("large and ambiguous screenshots never enter review", async (t) => {
 
 test("cancel discards a late native camera review", async (t) => {
   const { btn, page } = await desktop(t, "late");
-  await btn("Profiles").click();
+  await btn("Egress").click();
   await page.getByText("QR code options").click();
   await btn("Scan with camera").click();
   await page.waitForFunction(() => window.finishScan !== undefined);
@@ -542,7 +524,7 @@ test("request JSON can be copied without opening QR options", async (t) => {
   await page.evaluate(() => {
     navigator.clipboard.writeText = async (text) => { window.copied = text; };
   });
-  await btn("Profiles").click();
+  await btn("Egress").click();
   await btn("Copy request JSON").click();
   await page.getByText("Copied", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => JSON.parse(window.copied).ingressId), "desktop-demo");
@@ -553,8 +535,6 @@ test("request JSON can be copied without opening QR options", async (t) => {
 test("profile forms and YAML share one draft and require reviewed save", async (t) => {
   const { page, btn } = await desktop(t);
   await page.evaluate(() => {
-    window.fake.profiles = [{ id: "local", name: "Direct" }];
-    window.fake.preferences.selected = "local";
     window.fake.owner = "desktop";
     const original = window.__TAURI__.core.invoke;
     const rows = [
@@ -601,8 +581,8 @@ test("profile forms and YAML share one draft and require reviewed save", async (
       return original(cmd, args);
     };
   });
-  await btn("Profiles").click();
-  await btn("Edit profile").click();
+  await btn("Configuration").click();
+  await btn("Advanced settings").click();
   await page.getByLabel("bind", { exact: true }).fill("127.0.0.1:8877");
   await page.getByLabel("Executable path").check();
   await page.getByLabel("Executable path").uncheck();
@@ -611,7 +591,7 @@ test("profile forms and YAML share one draft and require reviewed save", async (
     .getByLabel("url", { exact: true })
     .fill("https://provider.example/private");
   await btn("Advanced YAML").click();
-  const editor = page.getByLabel("Profile YAML");
+  const editor = page.getByLabel("Settings YAML");
   const draft = await editor.inputValue();
   assert.match(draft, /8877/);
   assert.doesNotMatch(draft, /processMetadata/);
@@ -628,7 +608,7 @@ test("profile forms and YAML share one draft and require reviewed save", async (
     "127.0.0.1:9090",
   );
   await btn("Validate").click();
-  await page.getByText("Profile validated.").waitFor();
+  await page.getByText("Settings validated.").waitFor();
   for (const retry of [false, true]) {
     await btn("Review changes").click();
     await page.getByRole("dialog").waitFor();
@@ -642,7 +622,7 @@ test("profile forms and YAML share one draft and require reviewed save", async (
     if (!retry)
       await page.getByText(/Previous configuration restored/).waitFor();
   }
-  await btn("Edit profile").waitFor();
+  await btn("Advanced settings").waitFor();
   const saved = await page.evaluate(() => window.applied);
   assert.equal(saved.revision, "key");
   assert.equal(saved.running, true);
@@ -654,8 +634,8 @@ test("profile forms and YAML share one draft and require reviewed save", async (
     window.fake.preferences.language = "zh";
   });
   await btn("Refresh").click();
-  await btn("配置").waitFor();
-  assert.equal(await btn("编辑配置").count(), 0);
+  await btn("设置").waitFor();
+  assert.equal(await btn("高级设置").count(), 0);
 });
 
 test("Chinese profile editor supports routing conditions and highlights YAML", async (t) => {
@@ -663,8 +643,6 @@ test("Chinese profile editor supports routing conditions and highlights YAML", a
   await page.evaluate(
     (yaml) => {
       window.fake.preferences.language = "zh";
-      window.fake.profiles = [{ id: "local", name: "Direct" }];
-      window.fake.preferences.selected = "local";
       const invoke = window.__TAURI__.core.invoke;
       window.__TAURI__.core.invoke = async (cmd, args) => {
         const a = args.action;
@@ -707,8 +685,8 @@ test("Chinese profile editor supports routing conditions and highlights YAML", a
       "utf8",
     ),
   );
-  await btn("Profiles").click();
-  await btn("编辑配置").click();
+  await btn("Configuration").click();
+  await btn("高级设置").click();
   await page.getByLabel("监听地址与端口").waitFor();
   if (process.env.EDITOR_SCREENSHOT)
     await page.screenshot({
@@ -872,7 +850,6 @@ test("traffic, preference and link controls respect live ownership", async (t) =
 test("visual routing maintains rule order, disabled copies and picked conditions", async (t) => {
   const { page, btn } = await desktop(t);
   await page.evaluate(() => {
-    window.fake.preferences.selected = "local";
     window.fake.platform = "linux";
     const invoke = window.__TAURI__.core.invoke;
     window.__TAURI__.core.invoke = async (cmd, args) => {
@@ -918,8 +895,8 @@ test("visual routing maintains rule order, disabled copies and picked conditions
   await btn("1 · Resources").click();
   await page.getByLabel("Resource type").selectOption("GeoIpDatabase");
   await btn("Choose local file…").click();
-  await btn("Full profile YAML").click();
-  await page.getByLabel("Profile YAML").waitFor();
+  await btn("Full settings YAML").click();
+  await page.getByLabel("Settings YAML").waitFor();
   const rows = await page.evaluate(() => window.edited);
   assert.equal(rows[0].kind, "Listener");
   assert.equal(rows[1].desktopDisabled, true);
@@ -939,8 +916,6 @@ test("TUN capture needs fresh session consent and a physical interface", async (
       hasTun: true,
       captureRevision: "original",
     });
-    window.fake.preferences.selected = "tun";
-    window.fake.profiles = [{ name: "TUN", id: "tun" }];
     const invoke = window.__TAURI__.core.invoke;
     window.__TAURI__.core.invoke = async (cmd, args) => {
       if (args.action.type === "startCapture") {
@@ -976,7 +951,6 @@ test("TUN capture needs fresh session consent and a physical interface", async (
 test("geodata downloads offer V2Fly mirrors, retry and keep URLs out of drafts", async (t) => {
   const { page, btn } = await desktop(t);
   await page.evaluate(() => {
-    window.fake.preferences.selected = "local";
     window.downloads = [];
     const invoke = window.__TAURI__.core.invoke;
     window.__TAURI__.core.invoke = async (cmd, args) => {
@@ -1018,8 +992,8 @@ test("geodata downloads offer V2Fly mirrors, retry and keep URLs out of drafts",
   await page.getByText(/public HTTPS/).waitFor();
   await url.fill("https://cdn.example.org/geoip.dat");
   await btn("Download").click();
-  await btn("Full profile YAML").click();
-  await page.getByLabel("Profile YAML").waitFor();
+  await btn("Full settings YAML").click();
+  await page.getByLabel("Settings YAML").waitFor();
   const [requests, rows] = await page.evaluate(() => [window.downloads, window.edited]);
   assert.equal(requests.length, 3);
   assert.equal(requests[0].url, "https://fastly.jsdelivr.net/gh/v2fly/domain-list-community@release/dlc.dat");
@@ -1030,8 +1004,6 @@ test("geodata downloads offer V2Fly mirrors, retry and keep URLs out of drafts",
 test("prepare resources before choosing an Egress in the same routing draft", async (t) => {
   const { page, btn } = await desktop(t);
   await page.evaluate(() => {
-    window.fake.profiles = [{ id: "local", name: "Local" }];
-    window.fake.preferences.selected = "local";
     const invoke = window.__TAURI__.core.invoke;
     window.__TAURI__.core.invoke = async (cmd, args) => {
       const a = args.action;
@@ -1040,8 +1012,8 @@ test("prepare resources before choosing an Egress in the same routing draft", as
       return invoke(cmd, args);
     };
   });
-  await btn("Profiles").click();
-  await btn("Edit profile").click();
+  await btn("Configuration").click();
+  await btn("Advanced settings").click();
   const name = page.getByLabel("name", { exact: true });
   const resource = page.getByLabel("Resource type");
   assert.equal(await resource.locator('option[value="ProxyRule"]').count(), 0);
@@ -1062,7 +1034,7 @@ test("prepare resources before choosing an Egress in the same routing draft", as
   await btn("2 · Routing rules").click();
   assert.equal(await exit.inputValue(), "west");
   await btn("Advanced YAML").click();
-  const rows = JSON.parse(await page.getByLabel("Profile YAML").inputValue());
+  const rows = JSON.parse(await page.getByLabel("Settings YAML").inputValue());
   assert.equal(rows.filter(row => row.kind === "TrafficPolicy").length, 1);
   assert.equal(rows.at(-1).spec.egressRef, "west");
   assert.equal(rows.at(-2).kind, "Subscription");
@@ -1082,7 +1054,7 @@ test("local MCP requires opt-in and hides configuration on disable", async (t) =
 
 test("remote MCP is separate and the token disappears after review", async (t) => {
   const { btn, page } = await desktop(t);
-  await page.evaluate(() => { window.fake.mcpDirectory = "/private"; });
+  await page.evaluate(() => { window.fake.directory = "/private"; });
   await btn("Refresh").click();
   await btn("Settings").click();
   await page.getByLabel("Listen address and port").fill("127.0.0.1:9843");
@@ -1120,4 +1092,71 @@ test("custom local permissions and one-shot review stay in trusted settings", as
   assert.equal(await page.locator('img[src="invalid"]').count(),0);
   await btn("Approve once").click();
   await btn("Approve once").waitFor({state:"detached"});
+});
+
+test("configuration shows the current directory and confirms a service restart", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    Object.assign(window.fake, {
+      owner: "desktop",
+      directory: "/private/alpha",
+    });
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = (cmd, args) => {
+      const a = args.action;
+      if (a.type === "pickDirectory")
+        return {
+          token: "review",
+          path: "/private/beta",
+          running: true,
+          new: false,
+          device: "desktop-beta",
+          counts: { egresses: 3, subscriptions: 2, nodes: 5, rules: 7 },
+        };
+      if (a.type === "switchDirectory") {
+        if (!window.reviewedOnce) { window.reviewedOnce = true; throw "conflict"; }
+        window.switched = a;
+        window.fake.directory = "/private/beta";
+        return;
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Configuration").click();
+  await page.getByText("/private/alpha").waitFor();
+  assert.equal(
+    await page
+      .locator(".resource-counts strong")
+      .allTextContents()
+      .then((a) => a.join(",")),
+    "2,1,4,8,1,1",
+  );
+  await btn("Choose directory").click();
+  await page.getByRole("dialog").getByText(/desktop-beta/).waitFor();
+  await page.getByRole("dialog").getByText(/Egress 3 .*Subscriptions 2 .*Manual nodes 5 .*Routing rules 7/).waitFor();
+  await btn("Cancel").click();
+  assert.equal(await page.evaluate(() => window.switched), undefined);
+  await btn("Choose directory").click();
+  await btn("Switch and restart").click();
+  await page.getByText(/Choose the directory again/).waitFor();
+  await page.locator(".directory-path").getByText("/private/alpha").waitFor();
+  await btn("Choose directory").click();
+  await btn("Switch and restart").click();
+  await page.locator(".directory-path").getByText("/private/beta").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.switched), {
+    type: "switchDirectory",
+    token: "review",
+  });
+});
+
+test("stopped users can add a subscription directly and inspect resources", async (t) => {
+  const { page, btn } = await desktop(t);
+  await btn("Subscriptions").click();
+  await btn("Add subscription").click();
+  await page.getByLabel("url", { exact: true }).waitFor();
+  assert.equal(
+    await page.getByLabel("name", { exact: true }).inputValue(),
+    "subscription",
+  );
+  assert.equal(await page.evaluate(() => window.calls.includes("save")), false);
 });

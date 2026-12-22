@@ -1154,7 +1154,7 @@ async function connectEvents() {
   backoff = Math.min(backoff * 2,30000);
 }
 
-for (const name of ["sessions","nodes","connections","paths","listeners","subscriptions","devices","proxy"]) {
+for (const name of ["sessions","nodes","connections","paths","listeners","subscriptions","devices","egresses","proxy"]) {
   const el = document.createElement("div");
   el.className = "freshness";
   el.id = name + "-health";

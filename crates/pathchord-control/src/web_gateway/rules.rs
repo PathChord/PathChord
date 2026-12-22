@@ -2,6 +2,8 @@ use super::*;
 
 pub enum WebRuleRequest {
     View,
+    Egresses,
+    AddEgress(Value),
     Preview(Value),
     Replace(Value),
 }
@@ -40,11 +42,36 @@ pub(super) async fn put<D: ManagementDispatcher>(
     }
 }
 
+pub(super) async fn egresses<D: ManagementDispatcher>(
+    State(state): State<WebState<D>>,
+    headers: HeaderMap,
+) -> Response {
+    dispatch(state, headers, WebRuleRequest::Egresses).await
+}
+pub(super) async fn add_egress<D: ManagementDispatcher>(
+    State(state): State<WebState<D>>,
+    headers: HeaderMap,
+    payload: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    match json_body(&state, &headers, payload) {
+        Ok(value) => dispatch(state, headers, WebRuleRequest::AddEgress(value)).await,
+        Err(response) => *response,
+    }
+}
 async fn dispatch<D>(state: WebState<D>, headers: HeaderMap, request: WebRuleRequest) -> Response {
     let config = &state.config;
-    let write = config.actor_capabilities.contains("rules:write");
+    let resources = matches!(
+        request,
+        WebRuleRequest::Egresses | WebRuleRequest::AddEgress(_)
+    );
+    let write = config.actor_capabilities.contains(if resources {
+        "resources:write"
+    } else {
+        "rules:write"
+    });
     let Some(store) = config.rule_store.as_ref().filter(|_| {
         config.actor_capabilities.contains("rules:read")
+            && (!resources || write)
             && (write || !matches!(request, WebRuleRequest::Replace(_)))
     }) else {
         return state.failure(&headers, ErrorCode::CapabilityDenied, "rule access denied");
