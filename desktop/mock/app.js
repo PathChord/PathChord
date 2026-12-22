@@ -1,0 +1,1503 @@
+import { editProfile } from "./editor.js";
+export { node, group, actions, button, section, t, run, review, showDialog, errorText };
+export function platform() {
+    return model?.platform;
+}
+const $ = (id) => document.getElementById(id);
+const run = (type, args = {}) => window.__TAURI__.core.invoke("desktop", { action: { type, ...args } });
+const screen = $("screen"), dialog = $("dialog"), title = document.querySelector("h1");
+let model, page = 0, zh = navigator.language.startsWith("zh"), epoch = 0, busy = false;
+let editing = false;
+let draft;
+const t = (en, cn) => (zh ? cn : en);
+const unknown = () => t("Unknown", "未知");
+function node(tag, text = "", cls = "") {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    el.className = cls;
+    return el;
+}
+const p = (text) => node("p", text);
+function group(cls, ...children) {
+    const el = node("div", "", cls);
+    el.append(...children);
+    return el;
+}
+function section(name, ...children) {
+    const el = node("section");
+    el.append(node("h2", name), ...children);
+    return el;
+}
+const actions = (...children) => group("actions", ...children);
+function button(text, fn, primary = false) {
+    const b = node("button", text, primary ? "primary" : "");
+    b.onclick = () => void Promise.resolve().then(fn).catch(error);
+    return b;
+}
+function error(reason) {
+    if (reason === "cancel")
+        return;
+    $("notice").textContent = errorText(reason);
+}
+function errorText(reason) {
+    const messages = {
+        captureLink: t("Choose a physical interface with an active address.", "请选择有可用地址的物理网卡。"),
+        networkAdmin: t("Use the installed Ingress package on a systemd host with network authorization.", "需要在 systemd 主机上安装 Ingress 软件包并获得网络授权。"),
+        probePolicy: t("Set a probe target in Configuration → Advanced settings → Node probes first.", "请先在配置 → 高级设置 → 节点探测中设置探测目标。"),
+        directoryChanged: t("The directory or service state changed. Choose the directory again and review it.", "目录内容或服务状态已改变。请重新选择目录并核对。"),
+        sameDirectory: t("This directory is already open.", "当前已使用此目录。"),
+        nestedDirectory: t("Select a separate directory outside the current one.", "请选择与当前目录互不嵌套的独立目录。"),
+        notEmpty: t("Choose an empty folder or a PathChord desktop directory.", "请选择空目录或已有的 PathChord 桌面端目录。"),
+        privateField: t("Replace protected fields before renaming or redirecting this resource.", "重命名或更改目标前，请替换该资源的受保护字段。"),
+        restored: t("Apply failed. Previous configuration restored. Check listener ports.", "应用失败，已恢复原配置。请检查监听端口。"),
+        recovery: t("Recovery incomplete. Check settings and service status.", "恢复未完成，请核对配置和服务状态。"),
+        exchange: t("Submission could not be confirmed. Check with the administrator before requesting a new invitation.", "无法确认提交结果。请先向管理员核实，再索取新邀请。"),
+        expired: t("The invitation expired. Ask for a new one.", "邀请已过期，请向管理员索取新邀请。"),
+        pending: t("The request is pending. Check approval before saving.", "申请待审批，请先查询审批结果再保存。"),
+        identity: t("Cannot verify the local identity. Restore the original key and import again.", "无法核验本机身份。请恢复原密钥后重新导入。"),
+        noQr: t("No readable QR code. Crop the screenshot around one complete code.", "未识别到二维码。请截取一个完整的二维码后重试。"),
+        multipleQr: t("Show only one QR code.", "请只保留一个二维码。"),
+        qrImage: t("Use a PNG or JPEG up to 8 MiB. Crop large screenshots before pasting.", "请使用不超过 8 MiB 的 PNG 或 JPEG 图片。大幅截图请先裁剪。"),
+        camera: t("Cannot scan with this camera. Paste a screenshot or open a QR image.", "相机不可用。请粘贴截图或打开二维码图片。"),
+        storage: t("Cannot read or save private settings.", "无法访问私有设置。"),
+        private: t("The client directory must be private to your account.", "请限制客户端目录为仅当前账户可访问。"),
+        existing: t("A service already exists. Refresh and attach.", "已有服务，请刷新并连接。"),
+        denied: t("Access denied. Check local control permissions.", "访问被拒绝，请检查本地控制权限。"),
+        incompatible: t("Incompatible service or endpoint. Check your local configuration.", "服务或端点不兼容，请检查本地配置。"),
+        configuration: t("Cannot validate the selected configuration source.", "无法验证所选配置来源。"),
+        timeout: t("Service timeout. Check the service before retrying.", "服务响应超时，重试前请检查服务状态。"),
+        conflict: t("The configuration changed. Copy your draft before reloading.", "配置已改变，重新加载前请复制草稿。"),
+        binary: t("Install the matching Ingress daemon and CLI alongside this application.", "请将匹配版本的 Ingress 和 CLI 与桌面应用一同安装。"),
+        pin: t("Conflicting Egress fingerprint. Check the existing Egress.", "Egress 指纹冲突，请核对现有配置。"),
+        external: t("Use a self-contained YAML file with loopback listeners and no service settings.", "请使用独立配置，仅绑定回环地址且不含服务设置。"),
+        startup: t("Startup failed. Check listener conflicts and settings.", "启动失败，请检查监听端口冲突和配置。"),
+        mcpTls: t("Check mcp-cert.pem and the PKCS#8 mcp-key.pem in the desktop directory.", "请检查桌面端目录中的 mcp-cert.pem 和 PKCS#8 格式的 mcp-key.pem。"),
+        geoUrl: t("Use a public HTTPS link without login details or fragments.", "请使用公开的 HTTPS 直链，不要包含登录信息或片段标识。"),
+        geoDownload: t("Download failed. Try another source or a local file.", "下载失败，请切换下载源或选择本地文件。"),
+        geoSize: t("The database exceeds 64 MiB.", "数据库超过 64 MiB。"),
+        geoInvalid: t("Invalid database. Check the GeoSite or GeoIP file type and use an uncompressed .dat file.", "数据库无效，请确认 GeoSite 或 GeoIP 类型，并使用未压缩的 .dat 文件。"),
+        invalid: t("The document failed validation. Your saved configuration is unchanged.", "校验失败，已保存配置保持不变。"),
+        stopFirst: t("Stop the local service before continuing.", "请先停止本地服务。"),
+        duplicate: t("This Egress already exists. Edit its addresses instead.", "Egress 已存在，请编辑其地址。"),
+        login: t("Cannot update launch at login.", "无法更改登录启动项。"),
+    };
+    return (messages[String(reason)] ??
+        t("Action failed. Refresh and check service status.", "操作失败，请刷新并检查服务状态。"));
+}
+function review(label, body, confirm, fn) {
+    const ok = showDialog(label, body, confirm);
+    ok.onclick = () => {
+        dialog.oncancel = null;
+        dialog.close();
+        void Promise.resolve().then(fn).catch(error);
+    };
+    return ok;
+}
+function showDialog(label, body, confirm) {
+    dialog.oncancel = null;
+    $("title").textContent = label;
+    $("body").replaceChildren(body);
+    const ok = $("confirm");
+    ok.textContent = confirm;
+    ok.disabled = false;
+    ok.onclick = null;
+    $("cancel").textContent = t("Cancel", "取消");
+    $("cancel").onclick = () => dialog.close();
+    dialog.showModal();
+    return ok;
+}
+async function perform(operation, args = {}, message = "") {
+    if (busy)
+        return;
+    busy = true;
+    epoch++;
+    try {
+        await run(operation, args);
+        if (operation === "switchDirectory") {
+            rates = [];
+            previous = undefined;
+            draft = undefined;
+        }
+        if (operation !== "quit") {
+            await refresh();
+            $("notice").textContent = message;
+        }
+    }
+    catch (e) {
+        if (operation === "start" ||
+            operation === "startCapture" ||
+            operation === "switchDirectory" ||
+            operation === "stop")
+            await refresh();
+        error(operation === "switchDirectory" && e === "conflict" ? "directoryChanged" : e);
+    }
+    finally {
+        busy = false;
+    }
+}
+const icons = [
+    "M3 11 12 3l9 8v10h-6v-7H9v7H3z",
+    "M3 4h18v6H3zM3 14h18v6H3zM6 7h2M6 17h2",
+    "M8 5h9a3 3 0 0 1 0 6H7a4 4 0 0 0 0 8h9M4 5h.1M20 19h.1",
+    "M4 5h6v6H4zM14 14h6v6h-6zM10 8h7v6M4 19l4-4",
+    "M4 20V9m6 11V4m6 16v-7m5 7V7",
+    "M3 7h7m4 0h7M3 17h13m4 0h1M10 4h4v6h-4zM16 14h4v6h-4z",
+    "M4 4h16v16H4zM8 9h8M8 13h8M8 17h4",
+    "M3 5h7l2 3h9v12H3zM3 10h18",
+];
+function navigate(next) {
+    if ((editing || draft) &&
+        !confirm(editing
+            ? t("Discard edits?", "放弃配置修改？")
+            : t("Discard your unsaved rule changes?", "放弃未保存的规则修改？")))
+        return;
+    if (![0, 4].includes(next)) {
+        previous = undefined;
+        rates = [];
+    }
+    editing = false;
+    draft = undefined;
+    page = next;
+    void refresh().then(() => title.focus());
+}
+function style() {
+    const prefs = model?.preferences;
+    zh =
+        prefs?.language === "zh" ||
+            (prefs?.language !== "en" && navigator.language.startsWith("zh"));
+    document.documentElement.lang = zh ? "zh-CN" : "en";
+    document.documentElement.dataset.mode =
+        prefs?.theme === "auto"
+            ? matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light"
+            : prefs?.theme;
+    const names = zh
+        ? ["概览", "Egress", "节点", "路由", "流量", "设置", "订阅", "配置"]
+        : ["Overview", "Egress", "Nodes", "Routes", "Traffic", "Settings", "Subscriptions", "Configuration"];
+    document.querySelector("nav").replaceChildren(...[0, 7, 1, 6, 2, 3, 4, 5].map((i) => {
+        const name = names[i];
+        const b = button(name, () => navigate(i));
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("aria-hidden", "true");
+        const path = document.createElementNS(svg.namespaceURI, "path");
+        path.setAttribute("d", icons[i]);
+        svg.append(path);
+        b.prepend(svg);
+        if (i === page)
+            b.setAttribute("aria-current", "page");
+        return b;
+    }));
+    title.textContent = names[page];
+    $("quit").textContent = t("Quit", "退出");
+    $("refresh").textContent = t("Refresh", "刷新");
+    $("owner").textContent =
+        model?.owner === "desktop"
+            ? t("Local Ingress", "本地 Ingress")
+            : model?.owner === "external"
+                ? t("Independent service", "独立服务")
+                : t("Desktop", "桌面客户端");
+}
+const active = () => model?.owner === "desktop";
+function listener() {
+    return model?.listeners?.items.find((l) => l.state === "available" &&
+        l.freshness === "fresh" &&
+        l.bind &&
+        ["http", "mixed", "socks5", "socks"].includes(String(l.kind)));
+}
+async function copy(value) {
+    try {
+        await navigator.clipboard.writeText(value);
+        $("notice").textContent = t("Copied", "已复制");
+    }
+    catch {
+        review(t("Select and copy", "请选择并复制"), node("code", value), t("Done", "完成"), () => { });
+    }
+}
+function chooseGrant(m, local, submit) {
+    const current = local ? m.local : undefined;
+    const form = group("stack", p(local
+        ? t("Applies to every process under this OS account until disabled or restarted.", "本次授权适用于此系统账户的所有进程，禁用或重启后重置。")
+        : t("This token expires in one hour.", "令牌有效期一小时。")));
+    const fields = m.scopes.map(scope => {
+        const field = node("select");
+        const write = /:(write|control|apply|rollback)$/.test(scope);
+        const options = [
+            ["off", t("Deny", "拒绝")],
+            ["allow", t("Allow", "允许")],
+        ];
+        if (write)
+            options.push(["review", t("Ask before applying", "执行前确认")]);
+        for (const [key, label] of options) {
+            const option = node("option", label);
+            option.value = key;
+            field.append(option);
+        }
+        field.value = scope === "status:read" ? "allow" : current?.review.includes(scope)
+            ? "review" : current?.scopes.includes(scope) ? "allow" : "off";
+        field.disabled = scope === "status:read";
+        const row = node("label", scope);
+        row.append(field);
+        form.append(row);
+        return { scope, field };
+    });
+    review(t("Client permissions", "客户端权限"), form, t("Apply", "应用"), () => submit({
+        scopes: fields.filter(f => f.field.value !== "off").map(f => f.scope),
+        review: fields.filter(f => f.field.value === "review").map(f => f.scope),
+    }));
+}
+function managementSettings(m) {
+    const panel = section(t("MCP approvals and recovery", "MCP 审批与恢复"), actions(button(t("Refresh requests", "刷新请求"), () => refresh()), button(t("Audit history", "审计记录"), async () => {
+        const data = await run("mcpEvents");
+        review(t("Recent events", "最近事件"), node("pre", JSON.stringify(data.events, null, 2)), t("Done", "完成"), () => { });
+    })));
+    if (m.conflict)
+        panel.append(p(t("Recovery needs attention. Check settings before retrying.", "恢复遇到冲突，请先检查配置再重试。")));
+    if (m.pending)
+        panel.append(p(t("Awaiting confirmation until ", "等待确认，截止时间 ") + new Date(m.pending.deadline * 1000).toLocaleString()), node("code", m.pending.id), button(t("Roll back now", "立即回滚"), () => perform("recoverMcp")));
+    for (const { id, request } of m.reviews) {
+        const respond = (accept) => perform("reviewMcp", { id, accept });
+        panel.append(node("h3", request.operation), node("code", request.client), node("pre", JSON.stringify(request.description, null, 2)), p(t("Device ", "设备 ") + request.target + " · " + new Date(request.expires * 1000).toLocaleString()), actions(button(t("Approve once", "仅批准一次"), () => respond(true)), button(t("Reject", "拒绝"), () => respond(false))));
+    }
+    return panel;
+}
+function remoteSettings(m) {
+    const panel = section(t("Remote MCP", "远程 MCP"));
+    const remote = m.remoteMcp;
+    if (!remote) {
+        const address = node("input");
+        address.placeholder = "192.168.1.100:9843";
+        const label = node("label", t("Listen address and port", "监听地址和端口"));
+        label.append(address);
+        panel.append(p(t("Place mcp-cert.pem and mcp-key.pem (PKCS#8) in this directory. HTTPS and bearer authentication are required.", "将 mcp-cert.pem 和 PKCS#8 格式的 mcp-key.pem 放入此目录。强制使用 HTTPS 和 Bearer 鉴权。")), node("code", m.directory), label, button(t("Start HTTPS listener", "启动 HTTPS 监听"), () => perform("remoteMcp", { address: address.value.trim() })));
+        return panel;
+    }
+    const issue = (write, rotate, access) => {
+        const description = access ? access.scopes.join(", ") : write
+            ? t("This client can read status, run configured probes and change proxy preferences without further prompts.", "此客户端可以读取状态、执行已配置的测速和更改节点偏好，无需再次确认。")
+            : t("This client can read Ingress health.", "此客户端可以读取 Ingress 健康状态。");
+        review(t("Authorize for one hour", "授权一小时"), p(description), t("Authorize", "授权"), async () => {
+            const { token } = await run("issueMcp", { write, rotate, access });
+            const secret = node("code", token);
+            review(t("Save this bearer token now", "请立即保存此 Bearer 令牌"), secret, t("Done", "完成"), () => { });
+            const clearSecret = () => {
+                if (dialog.open)
+                    return;
+                secret.remove();
+                dialog.removeEventListener("close", clearSecret);
+            };
+            dialog.addEventListener("close", clearSecret);
+            await refresh();
+        });
+    };
+    panel.append(node("code", remote.url), button(t("Copy HTTPS configuration", "复制 HTTPS 配置"), () => copy(JSON.stringify({ mcpServers: { pathchord: { url: remote.url } } }, null, 2))), p(remote.certificateUntil ? t("Certificate expires ", "证书到期时间 ") + new Date(remote.certificateUntil * 1000).toLocaleString() : ""), p(t("Recent clients", "最近访问的客户端")), p(t("Stopping or quitting revokes desktop-issued tokens. Rotation invalidates the old token immediately.", "停止监听或退出会撤销桌面端签发的令牌。轮换后旧令牌立即失效。")), button(t("Stop remote MCP", "停止远程 MCP"), () => perform("remoteMcp", { address: null })));
+    if (!remote.running) {
+        panel.append(p(t("Listener unavailable", "监听不可用")));
+        return panel;
+    }
+    panel.append(actions(button(t("New read-only token", "新建只读令牌"), () => issue(false)), button(t("New node management token", "新建节点管理令牌"), () => issue(true))));
+    if (m.management)
+        panel.append(button(t("Custom token", "自定义令牌"), () => chooseGrant(m.management, false, a => issue(a.scopes.includes("nodes:write"), undefined, a))));
+    for (const [client, seen] of Object.entries(remote.lastSeen ?? {})) {
+        panel.append(node("code", client), p(t("Last request ", "最近请求 ") + new Date(seen * 1000).toLocaleString()));
+    }
+    for (const { id, expires, write, access } of remote.clients) {
+        panel.append(node("code", id), p((access?.scopes.join(", ") ?? (write ? "status:read + nodes:write" : "status:read")) + " · " +
+            t("Expires ", "到期时间 ") + new Date(expires * 1000).toLocaleString()), actions(button(t("Rotate", "轮换"), () => issue(write, id, access)), button(t("Revoke", "撤销"), () => perform("revokeMcp", { id }))));
+    }
+    return panel;
+}
+function toggle() {
+    if (!model)
+        return;
+    if (active())
+        review(t("Stop local Ingress?", "停止本地 Ingress？"), p(t("Current connections will close.", "现有连接将断开。")), t("Stop", "停止"), () => perform("stop"));
+    else if (model.owner === "external")
+        void perform("detach");
+    else if (model.endpoint)
+        void perform("attach");
+    else if (model.hasTun) {
+        const m = model;
+        const use = node("input");
+        use.type = "checkbox";
+        const label = node("label", t("Route system traffic through TUN for this session", "本次运行通过 TUN 接管系统流量"));
+        label.prepend(use);
+        const field = node("select");
+        field.setAttribute("aria-label", t("Physical uplink", "物理出口网卡"));
+        const primary = m.preferences.links?.primary;
+        field.add(new Option(t("Choose physical uplink", "选择物理出口网卡"), ""));
+        for (const name of m.interfaces ?? [])
+            if (name.toLowerCase() !== "pathchord" && (!primary || primary === name))
+                field.add(new Option(name, name, false, primary === name));
+        const body = group("stack", p(t("Windows requests UAC for the adapter helper. Linux may request network authorization. Leave unchecked to create only the adapter.", "Windows 将请求 UAC 授权启动网卡辅助进程，Linux 可能请求网络权限。保持未勾选则只创建网卡。")), label, field, p(t("Capture adds temporary IPv4 and IPv6 routes. More specific routes take priority. Stopping releases the adapter and its routes. Connections may be interrupted.", "接管会添加临时 IPv4 和 IPv6 路由，更具体的路由优先。停止时释放网卡和对应路由，可能中断连接。")));
+        const ok = review(t("Start TUN", "启动 TUN"), body, t("Start", "启动"), () => use.checked
+            ? perform("startCapture", {
+                interface: field.value,
+                revision: m.captureRevision,
+            })
+            : perform("start"));
+        const sync = () => {
+            field.disabled = !use.checked || !!primary;
+            ok.disabled = use.checked && !field.value;
+        };
+        use.onchange = field.onchange = sync;
+        sync();
+    }
+    else if (model.networkAdmin)
+        review(t("Start network capture?", "启动网络接管？"), p(t("Network capture needs network privileges. Linux may request authorization. Windows requires a provisioned Wintun driver and device permissions. Host routing remains administrator-managed.", "此配置需要网络权限。Linux 可能请求授权，Windows 需要 Wintun 驱动和设备权限。主机路由仍由管理员配置。")), t("Start", "启动"), () => perform("start"));
+    else
+        void perform("start");
+}
+function volume(bytes) {
+    const i = Math.min(4, Math.floor(Math.log2(Math.max(1, bytes)) / 10));
+    return ((bytes / 1024 ** i).toFixed(i ? 1 : 0) +
+        " " +
+        ["B", "KiB", "MiB", "GiB", "TiB"][i]);
+}
+let previous;
+let rates = [];
+function chart(m) {
+    const time = performance.now();
+    const owner = [m.owner, m.endpoint].join("/");
+    const last = previous;
+    previous = m.payload
+        ? { ...m.payload, time, owner, uptime: m.uptime ?? 0 }
+        : undefined;
+    if (!previous ||
+        !last ||
+        owner !== last.owner ||
+        previous.uptime < last.uptime ||
+        time - last.time > 11000 ||
+        previous.up < last.up ||
+        previous.down < last.down)
+        rates = [];
+    else if (time > last.time) {
+        const elapsed = (time - last.time) / 1000;
+        rates = rates.filter((r) => time - r.time <= 30000);
+        rates.push({
+            time,
+            up: (previous.up - last.up) / elapsed,
+            down: (previous.down - last.down) / elapsed,
+        });
+    }
+    if (!previous)
+        return;
+    const current = rates.at(-1);
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 600 80");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("rates");
+    const peak = Math.max(1, ...rates.flatMap((r) => [r.up, r.down]));
+    const legend = group("actions");
+    for (const k of ["up", "down"]) {
+        const line = document.createElementNS(svg.namespaceURI, "polyline");
+        line.setAttribute("points", rates
+            .map((r) => [600 - (time - r.time) / 50, 76 - (r[k] / peak) * 72].join(","))
+            .join(" "));
+        line.setAttribute("class", k);
+        svg.append(line);
+        legend.append(node("strong", (k === "up" ? "↑ " : "↓ ") +
+            (current ? volume(current[k]) + "/s" : "—") +
+            " · " +
+            volume(previous[k]), k));
+    }
+    screen.append(section(t("Payload · last 30 seconds", "应用流量 · 最近 30 秒"), legend, svg));
+}
+let search = "", health = "", sort = "name";
+function nodeList(panel, list, m) {
+    const input = node("input");
+    input.type = "search";
+    input.placeholder = t("Search nodes or providers", "搜索节点或订阅");
+    input.value = search;
+    input.setAttribute("aria-label", input.placeholder);
+    const filter = node("select"), order = node("select");
+    filter.setAttribute("aria-label", t("Health", "健康状态"));
+    order.setAttribute("aria-label", t("Sort", "排序"));
+    for (const [v, label] of [
+        ["", t("All", "全部")],
+        ["up", t("Up", "正常")],
+        ["down", t("Down", "离线")],
+        ["degraded", t("Degraded", "降级")],
+        ["unknown", unknown()],
+        ["eligible", t("Eligible", "可用")],
+    ])
+        filter.add(new Option(label, v));
+    for (const [v, label] of [
+        ["name", t("Name", "名称")],
+        ["latency", t("Latency", "延迟")],
+        ["protocol", t("Protocol", "协议")],
+    ])
+        order.add(new Option(label, v));
+    filter.value = health;
+    order.value = sort;
+    const tools = actions(input, filter, order), body = group("stack");
+    if (m.owner === "desktop")
+        tools.append(button(t("Probe nodes", "探测节点"), () => perform("probe", { generation: m.generation }, t("Probe queued. Refresh to see results.", "已请求探测，请刷新查看结果。"))));
+    panel.append(tools, body);
+    const latency = (r) => Number(r["observed.rtt_ms"] ?? Infinity);
+    function draw() {
+        search = input.value;
+        health = filter.value;
+        sort = order.value;
+        const visible = list.items
+            .filter((r) => (!health ||
+            (health === "eligible"
+                ? r.eligible
+                : r["observed.state"] === health)) &&
+            [r.id, r.name, r.protocol, r["source.subscription"]]
+                .join(" ")
+                .toLowerCase()
+                .includes(search.toLowerCase()))
+            .sort((a, b) => (sort === "latency"
+            ? latency(a) - latency(b)
+            : String(a[sort]).localeCompare(String(b[sort]))) ||
+            String(a.id).localeCompare(String(b.id)));
+        body.replaceChildren(p(visible.length + " / " + list.items.length));
+        for (const r of visible) {
+            const row = group("line", node("strong", String(r.id)), p([
+                r.protocol,
+                r["source.subscription"],
+                r["observed.state"],
+                Number.isFinite(latency(r)) ? latency(r) + " ms" : "—",
+                r["observed.diagnostic.code"],
+            ]
+                .filter(Boolean)
+                .join(" · ")));
+            if (m.owner === "desktop") {
+                const b = button(r.preferred
+                    ? t("Clear preference", "取消偏好")
+                    : t("Prefer", "设为偏好"), () => perform("prefer", {
+                    id: r.preferred ? "" : r.id,
+                    generation: r.generation,
+                }), !!r.preferred);
+                b.disabled = !r.preferred && !r.eligible;
+                row.append(b);
+            }
+            body.append(row);
+        }
+        if (list.more)
+            body.append(p(t("Showing a partial inventory.", "列表未全部加载。")));
+    }
+    input.oninput = filter.onchange = order.onchange = draw;
+    draw();
+}
+async function liveFlows(seq) {
+    try {
+        const data = await run("payload");
+        if (seq !== epoch || !data)
+            return;
+        const panel = section(t("Live routes", "实时路由"));
+        for (const item of data.items)
+            panel.append(group("line", node("code", "#" + item.id + " · " + item.listener + " · " + item.protocol), node("strong", String(item.route)), p("↑ " + volume(Number(item.up)) + " ↓ " + volume(Number(item.down)))));
+        if (!data.items.length)
+            panel.append(p(t("No active flows", "暂无活动流量")));
+        if (data.more)
+            panel.append(p(t("Partial list", "仅显示部分连接")));
+        screen.append(panel);
+        if (data.hits)
+            screen.append(section(t("Rule matches since start", "启动后规则命中"), ...Object.entries(data.hits).map(([id, n]) => group("line", node("code", id), node("strong", String(n))))));
+    }
+    catch {
+        if (seq === epoch)
+            screen.append(p(t("Live routes unavailable", "实时路由不可用")));
+    }
+}
+function overview(m) {
+    const found = m.owner === "none" && m.endpoint;
+    const hero = node("section", "", "hero");
+    const text = m.unavailable
+        ? unknown()
+        : found
+            ? t("Service detected", "发现独立服务")
+            : m.owner === "none"
+                ? t("Local service stopped", "本地服务未启动")
+                : m.ready === true
+                    ? t("Local listeners ready", "本地监听已就绪")
+                    : m.ready === false
+                        ? t("Listeners not ready", "监听尚未就绪")
+                        : unknown();
+    const label = active()
+        ? t("Stop local service", "停止本地服务")
+        : found
+            ? t("Attach read-only", "只读连接")
+            : m.owner === "external"
+                ? t("Detach", "断开管理连接")
+                : t("Start local service", "启动本地服务");
+    const description = m.owner === "external"
+        ? t("Closing this window leaves the independent service running.", "关闭窗口后，独立服务会继续运行。")
+        : found
+            ? t("Review the endpoint and selected configuration below before attaching.", "连接前请核对下方端点和所选配置来源。")
+            : m.enabled
+                ? t("System proxy requested. Check its effect under System proxy.", "已请求系统代理，请在系统代理卡片中核验实际状态。")
+                : t("Explicit proxy · configure individual apps with a listener address.", "显式代理 · 在应用中填写监听地址。");
+    hero.append(node("small", m.owner === "external" || found
+        ? t("Independent Ingress", "独立 Ingress")
+        : t("Local Ingress", "本地 Ingress")), node("h2", text), p(description), actions(button(label, toggle, true)));
+    const art = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    art.setAttribute("viewBox", "0 0 420 220");
+    art.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < 15; i++) {
+        const wave = document.createElementNS(art.namespaceURI, "path");
+        wave.setAttribute("d", `M-5 ${160 + i * 3} C150 ${210 - i * 3} 205 ${-100 + i * 11} 430 ${78 + i * 9}`);
+        wave.setAttribute("stroke", "#80e5cf");
+        wave.setAttribute("opacity", ".34");
+        wave.setAttribute("fill", "none");
+        art.append(wave);
+    }
+    hero.prepend(art);
+    if (m.capture)
+        hero.append(p(t("System TUN active", "系统 TUN 接管中") + " · " + m.capture));
+    screen.append(hero);
+    if (found)
+        screen.append(section(t("Independent Ingress", "独立 Ingress"), node("code", m.endpoint), p(t("Selected configuration", "所选配置") + " · " + m.source)));
+    if (m.owner === "none")
+        return;
+    const l = listener();
+    const metric = (label, value, info) => {
+        const card = node("section");
+        card.append(node("small", label), node("strong", String(value ?? "—")), p(info));
+        return card;
+    };
+    const address = metric(t("Local listener", "本地监听"), l?.bind, String(l?.kind ?? unknown()));
+    if (l)
+        address.append(button(t("Copy address", "复制地址"), () => copy(String(l.bind))));
+    const manual = m.owner_scope === "unsupported" || m.owner === "external";
+    const proxy = metric(t("System proxy", "系统代理"), manual
+        ? t("Manual", "手动配置")
+        : m.enabled
+            ? t("Unverified", "待核验")
+            : m.enabled === false
+                ? t("Off", "未启用")
+                : unknown(), manual
+        ? t("Copy a listener address", "复制监听地址使用")
+        : t("Windows user settings", "Windows 用户设置"));
+    if (active() && m.owner_scope === "unchecked" && !m.unavailable) {
+        proxy.append(button(t("Check settings", "核验设置"), async () => {
+            if (busy)
+                return;
+            const started = epoch;
+            busy = true;
+            try {
+                const info = await run("reviewProxy");
+                if (started !== epoch || dialog.open)
+                    return;
+                if (info.owner_scope !== "interactive_user" ||
+                    !info.activation_available ||
+                    typeof info.enabled !== "boolean") {
+                    throw "denied";
+                }
+                const current = info.enabled
+                    ? m.listeners?.items.find((item) => item.id === info.listener_id)
+                    : l;
+                if (!current && !info.enabled)
+                    throw "missing";
+                const state = info.enabled
+                    ? info.effect_verified
+                        ? t("Verified", "已核验")
+                        : t("Settings changed or unavailable", "设置已变化或无法核验")
+                    : t("Disabled", "已停用");
+                review(t("Change system proxy", "更改系统代理"), group("stack", p(t("Current Windows user", "当前 Windows 用户") + " · " + state), node("code", String(current?.bind ?? info.listener_id ?? "—"))), info.enabled ? t("Restore", "恢复设置") : t("Enable", "启用"), () => perform("proxy", {
+                    id: current?.id ?? "",
+                    generation: m.generation,
+                    enabled: !info.enabled,
+                }));
+            }
+            finally {
+                busy = false;
+            }
+        }));
+    }
+    const path = metric(t("Ready Paths", "就绪路径"), m.paths, m.connected === true
+        ? t("Egress available", "Egress 可用")
+        : m.connected === false
+            ? t("No live Egress Path", "暂无可用 Egress 路径")
+            : unknown());
+    screen.append(group("grid", address, proxy, path));
+    if (m.freshness !== "fresh")
+        screen.append(p(t("Current observations unavailable. Retry refresh.", "暂无最新观测数据，请刷新。")));
+    if (m.restoration_state === "failed")
+        screen.append(node("div", t("Proxy restoration failed. Check the original account.", "代理恢复失败，请检查原账户。"), "warning"));
+    screen.append(section(t("Connection evidence", "连接依据"), p(t("A ready Path does not identify the route taken by any particular app.", "路径就绪不能说明具体应用实际采用的路由。")), p("Session · " +
+        (m.sessions ?? "—") +
+        "   /   Stream · " +
+        (m.streams ?? "—")), node("code", m.endpoint ?? "")));
+}
+function showInvitation(v, body) {
+    const invitation = v.invitation;
+    const origin = node("code", invitation.origin);
+    origin.className = "origin";
+    body.prepend(group("stack", node("strong", t("Pairing service", "登记服务")), origin));
+    body.append(group("stack", node("strong", t("This device", "本机身份")), node("code", invitation.device), node("code", invitation.fingerprint)));
+    const verify = node("label", t("I independently verified the HTTPS origin, Egress ID, endpoints and full fingerprint.", "我已通过可信渠道核对 HTTPS 来源、Egress ID、端点和完整指纹。"));
+    const check = node("input");
+    check.type = "checkbox";
+    verify.prepend(check);
+    const status = node("div");
+    status.setAttribute("role", "status");
+    const feedback = node("div");
+    feedback.setAttribute("role", "alert");
+    body.append(status, verify, feedback);
+    const token = v.token;
+    const ok = $("confirm");
+    const cancel = $("cancel");
+    let current = invitation, closed = false;
+    const close = () => {
+        if (closed)
+            return;
+        closed = true;
+        dialog.close();
+        dialog.oncancel = null;
+        cancel.onclick = ok.onclick = null;
+        ok.hidden = false;
+        $("body").replaceChildren();
+    };
+    function discard() {
+        if (closed)
+            return;
+        close();
+        void run("discard", { token }).catch(error);
+    }
+    function render() {
+        const { state, expiresAtMs } = current;
+        const descriptions = {
+            issued: t("Send only your device ID and public fingerprint to request approval. No request has been sent.", "核对后将向登记服务发送本机 ID 和公开指纹，等待管理员审批。尚未发送请求。"),
+            pending: t("Waiting for administrator approval. Closing discards the private receipt on this device. It does not cancel your request on Egress.", "等待管理员审批。关闭后本机会丢弃查询回执，Egress 端的申请仍然有效。"),
+            approved: t("Approved. Add this Egress and review your routes.", "已批准。添加 Egress 后请检查路由。"),
+            rejected: t("The administrator rejected this request. Contact the administrator before trying again.", "管理员已拒绝申请。请联系管理员核实。"),
+            expired: t("The invitation expired. Ask for a new one.", "邀请已过期。请向管理员索取新邀请。"),
+            cancelled: t("The administrator cancelled the invitation. Ask for a new one.", "管理员已取消邀请。请向管理员索取新邀请。"),
+        };
+        status.className =
+            state === "approved"
+                ? "ok"
+                : state === "pending" || state === "issued"
+                    ? ""
+                    : "warning";
+        status.textContent = descriptions[state];
+        if (state === "pending" && expiresAtMs) {
+            status.append(p(t("Expires ", "有效期至 ") +
+                new Date(expiresAtMs).toLocaleString(zh ? "zh-CN" : "en")));
+        }
+        verify.hidden = state !== "issued";
+        ok.hidden = !["issued", "pending", "approved"].includes(state);
+        ok.disabled = state === "issued" && !check.checked;
+        ok.textContent =
+            state === "issued"
+                ? t("Submit request", "提交申请")
+                : state === "pending"
+                    ? t("Check approval", "查询审批结果")
+                    : saveLabel(v);
+        cancel.textContent =
+            state === "issued" ? t("Cancel", "取消") : t("Close", "关闭");
+    }
+    $("title").textContent = t("Review invitation", "核对邀请");
+    $("body").replaceChildren(body);
+    cancel.onclick = discard;
+    dialog.oncancel = (event) => {
+        event.preventDefault();
+        discard();
+    };
+    check.onchange = () => {
+        ok.disabled = !check.checked;
+    };
+    ok.onclick = async () => {
+        if (closed || ok.disabled || ok.hidden)
+            return;
+        if (current.state === "approved") {
+            close();
+            await perform("save", { token });
+            return;
+        }
+        const submit = current.state === "issued";
+        if (submit && !check.checked)
+            return;
+        ok.disabled = check.disabled = true;
+        feedback.textContent = "";
+        status.textContent = submit
+            ? t("Submitting…", "正在提交…")
+            : t("Checking…", "正在查询…");
+        try {
+            const updated = await run(submit ? "submitInvitation" : "checkInvitation", { token });
+            if (closed)
+                return;
+            const next = updated.invitation;
+            if (!next ||
+                updated.token !== token ||
+                next.origin !== invitation.origin ||
+                next.device !== invitation.device ||
+                next.fingerprint !== invitation.fingerprint ||
+                next.state === "issued")
+                throw "conflict";
+            current = next;
+            render();
+        }
+        catch (reason) {
+            if (closed)
+                return;
+            render();
+            feedback.className = "warning";
+            if (reason === "exchange" && !submit) {
+                feedback.textContent = t("Could not check approval. Check your network and try again. Your receipt is still available.", "查询失败，请检查网络后重试。本机仍保留查询回执。");
+            }
+            else {
+                feedback.textContent = errorText(reason);
+                ok.hidden = verify.hidden = true;
+                status.textContent = "";
+                cancel.textContent = t("Close", "关闭");
+            }
+        }
+        (ok.hidden ? cancel : ok).focus();
+    };
+    render();
+    dialog.showModal();
+}
+async function preview(type, args = {}) {
+    if (busy || dialog.open)
+        return;
+    busy = true;
+    $("notice").textContent = "";
+    const started = epoch;
+    let v;
+    try {
+        v =
+            typeof type === "string"
+                ? await run(type, args)
+                : await scanImage(type);
+    }
+    finally {
+        busy = false;
+    }
+    if (started !== epoch || dialog.open) {
+        await run("discard", { token: v.token });
+        return;
+    }
+    showPreview(v, type === "card" || type === "qr" || type instanceof Blob);
+}
+function saveLabel(v) {
+    if (v.running)
+        return t("Save and restart", "保存并重启");
+    return v.card || v.invitation
+        ? t("Add Egress", "添加 Egress")
+        : t("Replace settings", "替换本地设置");
+}
+function showPreview(v, card) {
+    card = card || !!v.card || !!v.invitation;
+    const body = group("stack", p(v.name), p(t("Listeners / providers / nodes", "监听 / 订阅 / 节点") +
+        " · " +
+        [v.listeners, v.subscriptions, v.nodes].join(" / ")));
+    for (const peer of v.peers) {
+        body.append(node("strong", peer.name), p(peer.endpoints.join(" · ")), node("code", peer.pin));
+        if (peer.next)
+            body.append(node("code", peer.next));
+    }
+    if (card)
+        body.append(p(t("Keeps current routes. Existing selectors may use this Egress. A card alone does not grant access.", "保留现有路由。已有选择器可能匹配此 Egress。导入连接卡不代表已获授权。")));
+    else
+        body.append(p(t("Replaces all local listeners, routes, providers and Egress entries. Your device identity stays unchanged.", "将替换所有本地监听、路由、订阅和 Egress，保留本机身份。")));
+    if (v.running)
+        body.append(p(t("Restarting closes active connections.", "重启将断开现有连接。")));
+    if (v.invitation)
+        return showInvitation(v, body);
+    const label = node("label", v.peers.length
+        ? t("I independently verified the server IDs and full fingerprints.", "我已通过可信渠道核对服务器 ID 和完整指纹。")
+        : t("I trust this configuration source.", "我信任此配置来源。"));
+    const check = node("input");
+    check.type = "checkbox";
+    label.prepend(check);
+    body.append(label);
+    const ok = review(t("Review before saving", "保存前核对"), body, saveLabel(v), () => perform("save", { token: v.token }));
+    ok.disabled = true;
+    check.onchange = () => {
+        ok.disabled = !check.checked;
+    };
+    const discard = () => {
+        dialog.close();
+        void run("discard", { token: v.token }).catch(error);
+    };
+    $("cancel").onclick = discard;
+    dialog.oncancel = (event) => {
+        event.preventDefault();
+        discard();
+    };
+}
+async function identity() {
+    const data = await run("identity");
+    const canvas = node("canvas"), side = data.matrix.length;
+    canvas.width = canvas.height = (side + 8) * 6;
+    const c = canvas.getContext("2d");
+    c.fillStyle = "white";
+    c.fillRect(0, 0, canvas.width, canvas.height);
+    c.fillStyle = "black";
+    data.matrix.forEach((row, y) => row.forEach((dark, x) => {
+        if (dark)
+            c.fillRect((x + 4) * 6, (y + 4) * 6, 6, 6);
+    }));
+    review(t("Public device request", "公开设备登记请求"), group("stack", p(t("Show this to your Egress administrator and verify the fingerprint independently.", "请出示给 Egress 管理员，并独立核对完整指纹。")), canvas, node("code", data.request)), t("Copy request", "复制请求"), () => copy(data.request));
+}
+async function scanImage(image) {
+    if (!image.size || image.size > 8 * 1024 * 1024)
+        throw "qrImage";
+    return window.__TAURI__.core.invoke("scan_qr", await image.arrayBuffer());
+}
+// Only consume a user-initiated image paste on Egress or its paste field.
+// Text stays in the private entry field until the user presses Review.
+document.addEventListener("paste", (event) => {
+    if (editing || page !== 1 || busy || model?.owner === "external")
+        return;
+    if (dialog.open && event.target !== document.getElementById("pairing-input"))
+        return;
+    const files = event.clipboardData?.files;
+    if (!files?.length || !files[0].type.startsWith("image/"))
+        return;
+    event.preventDefault();
+    if (dialog.open)
+        $("cancel").click();
+    if (files.length !== 1)
+        return error("multipleQr");
+    void preview(files[0]).catch(error);
+});
+// Camera access starts only from this explicit action. Never retain a frame
+// or leave a recording track alive while the review or QR fallback is open.
+async function camera() {
+    if (busy || dialog.open)
+        return;
+    if (!navigator.mediaDevices?.getUserMedia)
+        throw "camera";
+    const video = node("video");
+    video.muted = true;
+    video.playsInline = true;
+    const note = p(t("Point the camera at one QR code. You will review it before any request is sent.", "请对准一个二维码，识别后先核对信息再提交。"));
+    note.setAttribute("role", "status");
+    let closed = false, stream, timer;
+    const cancel = $("cancel"), ok = $("confirm");
+    const onHidden = () => {
+        if (document.hidden)
+            close();
+    };
+    function close() {
+        if (closed)
+            return;
+        closed = true;
+        window.clearTimeout(timer);
+        stream?.getTracks().forEach((track) => track.stop());
+        video.srcObject = null;
+        window.removeEventListener("pagehide", close);
+        document.removeEventListener("visibilitychange", onHidden);
+        ok.hidden = false;
+        cancel.onclick = dialog.oncancel = null;
+        dialog.close();
+        $("body").replaceChildren();
+    }
+    function failed() {
+        if (closed)
+            return;
+        close();
+        error("camera");
+    }
+    $("title").textContent = t("Scan QR code", "扫码登记");
+    $("body").replaceChildren(note, video);
+    ok.hidden = true;
+    cancel.textContent = t("Cancel", "取消");
+    cancel.onclick = close;
+    dialog.oncancel = (event) => {
+        event.preventDefault();
+        close();
+    };
+    window.addEventListener("pagehide", close);
+    document.addEventListener("visibilitychange", onHidden);
+    dialog.showModal();
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: "environment" },
+            audio: false,
+        });
+        if (closed) {
+            stream.getTracks().forEach((track) => track.stop());
+            return;
+        }
+        stream
+            .getVideoTracks()
+            .forEach((track) => track.addEventListener("ended", failed, { once: true }));
+        video.srcObject = stream;
+        await video.play();
+        const read = async () => {
+            if (closed)
+                return;
+            // Bound each frame and wait for native decoding before asking for another.
+            const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+            const canvas = node("canvas");
+            canvas.width = Math.round(video.videoWidth * scale);
+            canvas.height = Math.round(video.videoHeight * scale);
+            canvas
+                .getContext("2d")
+                .drawImage(video, 0, 0, canvas.width, canvas.height);
+            const frame = await new Promise((resolve) => canvas.toBlob(resolve));
+            canvas.width = canvas.height = 0;
+            if (closed)
+                return;
+            if (!frame)
+                throw "camera";
+            busy = true;
+            try {
+                const v = await scanImage(frame);
+                if (closed) {
+                    await run("discard", { token: v.token });
+                    return;
+                }
+                close();
+                showPreview(v, true);
+                return;
+            }
+            catch (reason) {
+                if (closed)
+                    return;
+                if (reason !== "noQr" && reason !== "multipleQr") {
+                    close();
+                    error(reason);
+                    return;
+                }
+                note.textContent =
+                    reason === "multipleQr"
+                        ? errorText(reason)
+                        : t("Looking for a QR code…", "正在识别二维码…");
+            }
+            finally {
+                busy = false;
+            }
+            timer = window.setTimeout(() => void read().catch(failed), 350);
+        };
+        await read();
+    }
+    catch {
+        failed();
+    }
+}
+async function openEditor(m, name, startOnRoutes, focus, selectKind) {
+    if (draft &&
+        !confirm(t("Discard your unsaved rule changes?", "放弃未保存的规则修改？")))
+        return;
+    const seq = ++epoch;
+    const panel = await editProfile(name, m.owner === "desktop", () => navigate(page), async () => {
+        editing = false;
+        await refresh();
+        $("notice").textContent =
+            m.owner === "desktop"
+                ? t("Settings applied. Local Ingress restarted.", "配置已应用，本地 Ingress 已重启。")
+                : t("Saved. Start Ingress to apply changes.", "已保存，启动 Ingress 后生效。");
+    }, startOnRoutes, focus, selectKind);
+    if (seq !== epoch)
+        return;
+    draft = undefined;
+    editing = true;
+    $("notice").textContent = "";
+    screen.replaceChildren(panel);
+}
+async function localResources(m, seq, kind) {
+    const label = kind === "Subscription"
+        ? t("Subscriptions", "订阅")
+        : kind === "Egress"
+            ? "Egress"
+            : t("Manual nodes", "手动节点");
+    const add = kind === "Subscription"
+        ? t("Add subscription", "添加订阅")
+        : kind === "Egress"
+            ? t("Enter manually", "手动填写")
+            : t("Add node", "添加节点");
+    const panel = section(label);
+    screen.append(panel);
+    const view = await run("openProfile");
+    if (seq !== epoch)
+        return;
+    let count = 0;
+    view.rows.forEach((r, i) => {
+        if (r.kind !== kind)
+            return;
+        count++;
+        const spec = r.spec;
+        const id = (r.metadata.namespace ? r.metadata.namespace + "/" : "") +
+            r.metadata.name;
+        const endpoints = spec.endpoints ||
+            (spec.host ? [{ host: spec.host, port: spec.port }] : []);
+        const info = group("stack", node("strong", id), p(endpoints
+            .map((e) => (e.host.includes(":") ? "[" + e.host + "]" : e.host) +
+            ":" +
+            e.port)
+            .join(" · ") ||
+            spec.protocol ||
+            spec.source?.type ||
+            ""));
+        if (spec.publicKey)
+            info.append(node("code", spec.publicKey));
+        panel.append(group("line", info, button(t("Edit", "编辑"), () => resourceEditor(m, kind, i))));
+    });
+    if (!count)
+        panel.append(p(t("No entries yet", "暂无记录")));
+    panel.append(actions(button(add, () => resourceEditor(m, kind), true)));
+}
+async function resourceEditor(m, kind, selected) {
+    if (m.owner === "external")
+        return;
+    const original = await run("openProfile");
+    const rows = structuredClone(original.rows);
+    const resource = selected === undefined ? {
+        apiVersion: "pathchord.io/v1", kind,
+        metadata: { name: kind === "Subscription" ? "subscription" : kind.toLowerCase() },
+        spec: kind === "Subscription"
+            ? { source: { type: "auto", url: "" }, refresh: { intervalSeconds: 3600, timeoutSeconds: 30, maxAttempts: 3, backoffSeconds: 5 } }
+            : kind === "Egress"
+                ? { endpoints: [{ host: "", port: 443 }], publicKey: "", capabilities: { tcp: true, udp: true }, pathPool: { minUsablePaths: 1, targetUsablePaths: 2 }, transit: { require: { capabilities: ["tcp"] } }, trafficPolicyRef: "default" }
+                : { protocol: "socks5", host: "", port: 1080, weight: 1 },
+    } : rows[selected];
+    const verb = selected === undefined ? t("Add", "添加") : t("Edit", "编辑");
+    const title = kind === "Subscription" ? `${verb} ${t("subscription", "订阅")}` : kind === "Egress" ? `${verb} Egress` : `${verb} ${t("manual node", "手动节点")}`;
+    const panel = section(title), form = document.createElement("form");
+    form.className = "resource-form";
+    const input = (label, value, type = "text") => {
+        const wrap = node("label", label), field = document.createElement("input");
+        field.type = type;
+        field.value = value;
+        field.required = true;
+        field.autocomplete = "off";
+        wrap.append(field);
+        form.append(wrap);
+        return field;
+    };
+    const name = input(t("Name", "名称"), String(resource.metadata.name || ""));
+    let url, interval, timeout, attempts, backoff, host, port, key;
+    if (kind === "Subscription") {
+        url = input(t("Subscription URL", "订阅地址"), String(resource.spec.source?.url || ""), "url");
+        const refresh = resource.spec.refresh || {};
+        interval = input(t("Refresh interval (seconds)", "刷新间隔（秒）"), String(refresh.intervalSeconds || 3600), "number");
+        timeout = input(t("Timeout (seconds)", "超时（秒）"), String(refresh.timeoutSeconds || 30), "number");
+        attempts = input(t("Maximum attempts", "最大尝试次数"), String(refresh.maxAttempts || 3), "number");
+        backoff = input(t("Backoff (seconds)", "退避（秒）"), String(refresh.backoffSeconds || 5), "number");
+    }
+    if (kind === "Egress") {
+        host = input(t("Server host", "服务器主机"), String(resource.spec.endpoints?.[0]?.host || ""));
+        port = input(t("Port", "端口"), String(resource.spec.endpoints?.[0]?.port || 443), "number");
+        key = input(t("Public key fingerprint", "公钥指纹"), String(resource.spec.publicKey || ""));
+    }
+    if (kind === "TransitProxy") {
+        host = input(t("Host", "主机"), String(resource.spec.host || ""));
+        port = input(t("Port", "端口"), String(resource.spec.port || 1080), "number");
+    }
+    form.append(p(t("This form edits only the current resource. Routes and other resources stay unchanged.", "此表单只编辑当前资源，路由和其他资源保持不变。")));
+    form.append(actions(button(t("Cancel", "取消"), () => { screen.replaceChildren(); void refresh(); }), button(t("Save", "保存"), () => form.requestSubmit(), true)));
+    form.onsubmit = async (event) => {
+        event.preventDefault();
+        resource.metadata.name = name.value.trim();
+        if (kind === "Subscription") {
+            resource.spec.source.url = url.value.trim();
+            resource.spec.refresh = { intervalSeconds: Number(interval.value), timeoutSeconds: Number(timeout.value), maxAttempts: Number(attempts.value), backoffSeconds: Number(backoff.value) };
+        }
+        if (kind === "Egress") {
+            resource.spec.endpoints = [{ host: host.value.trim(), port: Number(port.value) }];
+            resource.spec.publicKey = key.value.trim();
+        }
+        if (kind === "TransitProxy") {
+            resource.spec.host = host.value.trim();
+            resource.spec.port = Number(port.value);
+        }
+        if (selected === undefined) {
+            if (kind === "Egress" && !rows.some(r => r.kind === "TrafficPolicy")) {
+                rows.push({ apiVersion: "pathchord.io/v1", kind: "TrafficPolicy", metadata: { name: "default" }, spec: { scheduler: "effectiveCapacityWeighted" } });
+            }
+            if (kind === "Egress" && !rows.some(r => r.kind === "TransitProxy" && r.spec?.protocol === "direct")) {
+                rows.push({ apiVersion: "pathchord.io/v1", kind: "TransitProxy", metadata: { name: "direct-path" }, spec: { protocol: "direct" } });
+            }
+            rows.push(resource);
+        }
+        try {
+            const checked = await run("checkProfile", { revision: original.revision, draft: rows });
+            if (checked.error)
+                throw checked.error;
+            await run("applyProfile", { revision: original.revision, yaml: checked.yaml, running: m.owner === "desktop" });
+            await refresh();
+            $("notice").textContent = t("Saved.", "已保存。");
+        }
+        catch (e) {
+            error(e);
+        }
+    };
+    panel.append(form);
+    screen.replaceChildren(panel);
+}
+function enrollment(m) {
+    if (m.owner === "external")
+        return;
+    const card = button(t("Paste card or invitation", "粘贴连接卡或邀请"), () => {
+        const field = node("input");
+        field.type = "password";
+        field.id = "pairing-input";
+        field.autocomplete = "off";
+        field.spellcheck = false;
+        field.className = "private-input";
+        field.setAttribute("aria-label", "JSON");
+        field.placeholder = t("Paste JSON or a screenshot", "粘贴 JSON 或截图");
+        review(t("Egress card or invitation", "Egress 连接卡或邀请"), group("stack", p(t("Keep invitations private. Clear your clipboard after pasting.", "请妥善保管邀请，粘贴后清空剪贴板。")), field), t("Review", "核对"), () => {
+            const text = field.value;
+            field.value = "";
+            return preview("card", { text });
+        });
+        const clear = () => {
+            field.value = "";
+            dialog.close();
+        };
+        $("cancel").onclick = clear;
+        dialog.oncancel = (event) => {
+            event.preventDefault();
+            clear();
+        };
+        field.focus();
+    });
+    const image = button(t("Open QR image", "打开二维码图片"), () => preview("qr"));
+    const extra = [
+        image,
+        button(t("Show request QR", "显示登记二维码"), identity),
+    ];
+    if (typeof navigator.mediaDevices?.getUserMedia === "function")
+        extra.push(button(t("Scan with camera", "使用相机扫码"), camera));
+    const more = node("details");
+    more.append(node("summary", t("QR code options", "二维码选项")), p(t("Open a PNG or JPEG with one QR code.", "打开只含一个二维码的 PNG 或 JPEG 图片。")), actions(...extra));
+    screen.append(section(t("Device enrollment", "设备登记"), node("code", m.preferences.device), p(t("Your key stays on this device. Registration requires approval on Egress.", "私钥仅保留在本机，登记需要在 Egress 上批准。")), actions(button(t("Copy request JSON", "复制登记请求 JSON"), async () => copy(await run("publicRequest"))), card, button(t("Open card or invitation", "打开连接卡或邀请文件"), () => preview("cardFile"))), p(t("You can also paste a QR screenshot here with Ctrl+V.", "也可以在此按 Ctrl+V 粘贴二维码截图。")), more));
+}
+async function resources(m, seq, kind, name) {
+    const panel = section(name, p(t("Loading…", "加载中…")));
+    screen.append(panel);
+    try {
+        const list = await run("inventory", { kind });
+        if (seq !== epoch)
+            return;
+        panel.lastChild?.remove();
+        if (kind === "nodes")
+            return nodeList(panel, list, m);
+        if (!list.items.length)
+            panel.append(p(t("No records", "暂无记录")));
+        for (const item of list.items) {
+            const row = group("line", node("code", String(item.name ?? item.egress_id ?? item.id ?? item.connection_id ?? "—")));
+            if (kind === "sessions" || kind === "connections") {
+                const bytes = (v) => typeof v === "number"
+                    ? new Intl.NumberFormat().format(v) + " B"
+                    : "—";
+                row.append(p("↑ " +
+                    bytes(item.bytes_sent) +
+                    " · ↓ " +
+                    bytes(item.bytes_received)));
+            }
+            if (kind === "connections")
+                row.append(p([
+                    item.listener_id,
+                    item.target_kind,
+                    item.opened_at,
+                    item.closed_at,
+                    item.close_reason,
+                    item.stream_id,
+                ]
+                    .filter((v) => v != null)
+                    .join(" · ")));
+            if (kind === "connections")
+                row.append(p(item.session_id
+                    ? "Session " + item.session_id
+                    : t("Route unknown", "实际路由未知")));
+            if (kind === "sessions")
+                row.append(p(t("Ready Paths", "就绪路径") +
+                    " · " +
+                    (item.freshness === "fresh" ? item.ready_paths : "—")));
+            row.append(p([
+                item.protocol,
+                item.state ?? item["observed.state"],
+                item["observed.diagnostic.code"],
+                item.freshness,
+            ]
+                .filter(Boolean)
+                .join(" · ") || unknown()));
+            if (kind === "subscriptions" && m.owner === "desktop")
+                row.append(button(t("Refresh provider", "刷新订阅"), () => perform("refresh", {
+                    id: item.id,
+                    revision: item.revision,
+                    generation: m.generation,
+                })));
+            panel.append(row);
+        }
+        if (list.more)
+            panel.append(p(t("First page only. Inspect full inventory in Console.", "仅显示第一页。完整列表可在控制台查看。")));
+    }
+    catch {
+        panel.lastChild.textContent = t("Unavailable · retry refresh", "不可用 · 请刷新重试");
+    }
+}
+async function rules(m, seq) {
+    if (m.owner === "external") {
+        screen.append(p(t("This service is managed independently. Edit rules in its Console.", "独立服务的规则请在对应控制台中编辑。")));
+        return;
+    }
+    const data = await run("rules");
+    if (seq !== epoch)
+        return;
+    const editor = node("textarea");
+    editor.spellcheck = false;
+    editor.rows = 14;
+    editor.setAttribute("aria-label", t("Routing rules YAML", "路由规则 YAML"));
+    editor.value = draft?.yaml ?? data.yaml;
+    const revision = draft?.revision ?? data.revision;
+    const save = button(t("Validate and save", "校验并保存"), async () => {
+        await run("saveRules", { revision, yaml: editor.value });
+        draft = undefined;
+        await refresh();
+        $("notice").textContent = t("Saved. Check the reload result before relying on the new route.", "已保存，请查看重载结果以确认路由生效。");
+    }, true);
+    save.disabled = !draft;
+    editor.oninput = () => {
+        draft = { yaml: editor.value, revision };
+        save.disabled = false;
+    };
+    screen.append(section(t("Routing rules", "路由规则"), button(t("Visual routing editor", "可视化分流编辑"), () => openEditor(m, t("Routing", "分流"), true), true), p(t("Only EgressRule, ProxyRule and FallbackPolicy documents.", "仅编辑 EgressRule、ProxyRule 和 FallbackPolicy。")), editor, actions(save, button(t("Discard and reload", "放弃并重载"), () => navigate(page))), p(t("Reload", "重载状态") + " · " + (m.reload ?? "—"))));
+    if (revision !== data.revision)
+        error("conflict");
+}
+async function chooseDirectory(useDefault = false) {
+    const next = await run("pickDirectory", { default: useDefault });
+    const body = group("stack", node("code", next.path), ...(next.device && next.counts
+        ? [
+            node("code", t("Device ID", "设备 ID") + " · " + next.device),
+            p([
+                "Egress " + next.counts.egresses,
+                t("Subscriptions ", "订阅 ") + next.counts.subscriptions,
+                t("Manual nodes ", "手动节点 ") + next.counts.nodes,
+                t("Routing rules ", "路由规则 ") + next.counts.rules,
+            ].join(" · ")),
+        ]
+        : []), p(next.new
+        ? t("Initialize a private folder with a new device identity and direct routing.", "将初始化私有目录，生成新设备身份，默认直连。")
+        : t("Use the identity, subscriptions and routes in this folder.", "使用此目录的设备身份、订阅和路由。")), p(t("Only open directories you trust. Remote management sessions will close.", "仅打开可信目录。远程管理连接将关闭。")), p(next.running
+        ? t("Ingress will restart and close active connections. TUN capture needs fresh consent.", "Ingress 将自动重启并断开现有连接。TUN 接管需要重新授权。")
+        : t("The local service will stay stopped.", "本地服务将保持停止。")));
+    review(t("Switch directory?", "切换配置目录？"), body, next.running
+        ? t("Switch and restart", "切换并重启")
+        : t("Switch directory", "切换目录"), () => perform("switchDirectory", { token: next.token }, t("Directory switched.", "已切换配置目录。")));
+}
+async function configuration(m, seq) {
+    if (m.owner === "external") {
+        screen.append(section(t("Independent Ingress", "独立 Ingress"), p(t("Read-only connection. Detach before switching the local directory.", "当前为只读连接，断开管理连接后可切换本地目录。"))));
+        return;
+    }
+    const change = actions(button(t("Choose directory", "选择目录"), () => chooseDirectory(), true));
+    if (m.customDirectory)
+        change.append(button(t("Use default directory", "使用默认目录"), () => chooseDirectory(true)));
+    const current = section(t("Configuration directory", "配置目录"), node("code", m.directory || "—", "directory-path"), p(t("Each directory has its own device identity, subscriptions, routes and runtime data. A new device needs separate Egress approval.", "每个目录独立保存设备身份、订阅、路由和运行数据。新设备需要在 Egress 单独登记。")), group("line", node("span", t("Device ID", "设备 ID")), node("code", m.preferences.device)), change);
+    const grid = group("resource-counts");
+    const stats = section(t("Saved resources", "资源统计"), grid, p(t("Counts include disabled rules and manually defined nodes. Subscription nodes appear under Nodes.", "规则含已停用项。节点仅统计手动定义的资源，订阅下发的节点可在「节点」查看。")));
+    const label = t("Advanced settings", "高级设置");
+    screen.append(current, stats, section(t("Local settings", "本地设置"), p(t("Listeners, DNS, TUN and Path scheduling", "监听器、DNS、TUN 和路径调度")), actions(button(label, () => openEditor(m, label, false)), button(t("Import YAML", "导入 YAML"), () => preview("import")))));
+    const counts = await run("directoryStats");
+    if (seq !== epoch)
+        return;
+    for (const [key, name, target] of [
+        ["egresses", "Egress", 1],
+        ["subscriptions", t("Subscriptions", "订阅"), 6],
+        ["nodes", t("Manual nodes", "手动节点"), 2],
+        ["rules", t("Routing rules", "路由规则"), 3],
+        ["listeners", t("Listeners", "监听器"), "Listener"],
+        ["dns", t("DNS policies", "DNS 策略"), "DNSPolicy"],
+    ]) {
+        const tile = button("", () => typeof target === "number"
+            ? navigate(target)
+            : openEditor(m, label, false, undefined, target));
+        tile.append(node("span", name), node("strong", String(counts[key] ?? "—")));
+        grid.append(tile);
+    }
+}
+function settings(m) {
+    function choice(name, values, labels, current) {
+        const label = node("label", name), field = node("select");
+        field.setAttribute("aria-label", name);
+        values.forEach((v, i) => field.add(new Option(labels[i], v, false, current === v)));
+        label.append(field);
+        return { label, field };
+    }
+    const prefs = m.preferences, language = choice(t("Language", "语言"), ["auto", "en", "zh"], [t("System", "跟随系统"), "English", "简体中文"], prefs.language);
+    const theme = choice(t("Appearance", "外观"), ["auto", "light", "dark"], zh ? ["跟随系统", "浅色", "深色"] : ["System", "Light", "Dark"], prefs.theme);
+    const login = node("input");
+    login.type = "checkbox";
+    login.checked = prefs.login;
+    const auto = node("label", t("Open desktop client at sign-in", "登录时打开桌面客户端"));
+    auto.prepend(login);
+    auto.hidden = !!m.customDirectory;
+    screen.append(section(t("Preferences", "偏好设置"), language.label, theme.label, auto, actions(button(t("Save", "保存"), () => perform("preferences", {
+        language: language.field.value,
+        theme: theme.field.value,
+        login: login.checked,
+    }), true))));
+    const mcp = section(t("Local MCP", "本地 MCP"), node("p", t("Allow local agents running under your account to read Ingress health. Quitting the desktop ends access.", "允许以当前账户运行的本地 Agent 读取 Ingress 健康状态。退出桌面客户端后访问终止。")), button(prefs.mcp ? t("Disable MCP", "禁用 MCP") : t("Enable read-only MCP", "启用只读 MCP"), () => perform("setMcp", { enabled: !prefs.mcp })));
+    if (prefs.mcp && m.mcpConfig) {
+        mcp.append(button(t("Copy MCP configuration", "复制 MCP 配置"), () => copy(JSON.stringify(m.mcpConfig, null, 2))));
+    }
+    else if (prefs.mcp) {
+        mcp.append(node("p", t("MCP unavailable. Check the desktop installation.", "MCP 不可用，请检查桌面客户端安装。")));
+    }
+    if (prefs.mcp && m.management)
+        mcp.append(p(m.management.local?.scopes.join(", ") ?? "status:read"), button(t("Local permissions", "本地权限"), () => chooseGrant(m.management, true, access => perform("localGrant", { access }))));
+    screen.append(mcp);
+    if (m.management)
+        screen.append(managementSettings(m.management));
+    if (m.directory)
+        screen.append(remoteSettings(m));
+    if (m.interfaces && m.owner !== "external") {
+        const links = prefs.links;
+        const modes = ["system", "cold", "hot", "aggregate"];
+        const labels = zh
+            ? ["系统默认", "冷备用", "热备用", "聚合"]
+            : ["System", "Cold standby", "Hot standby", "Aggregate"];
+        const mode = choice(t("Network mode", "网络模式"), modes, labels, links?.mode ?? "system");
+        const names = [
+            ...new Set([
+                "",
+                ...m.interfaces,
+                links?.primary ?? "",
+                links?.secondary ?? "",
+            ]),
+        ];
+        const selectLink = (label, current) => choice(label, names, names.map((n) => n || "—"), current);
+        const first = selectLink(t("Primary", "主网卡"), links?.primary ?? ""), second = selectLink(t("Secondary", "备用网卡"), links?.secondary ?? "");
+        const apply = button(t("Save network mode", "保存网络模式"), () => {
+            const next = mode.field.value === "system"
+                ? null
+                : {
+                    mode: mode.field.value,
+                    primary: first.field.value,
+                    secondary: second.field.value,
+                };
+            if (next)
+                review(t("Allow both interfaces?", "允许使用两张网卡？"), p(t("Both interfaces may incur data charges. DNS uses the system resolver.", "两张网卡都可能产生流量费用。域名解析使用系统解析器。")), t("Confirm", "确认"), () => perform("setLinks", { links: next }));
+            else
+                void perform("setLinks", { links: null });
+        });
+        const update = () => {
+            mode.field.disabled = m.owner !== "none";
+            first.field.disabled = second.field.disabled =
+                mode.field.disabled || mode.field.value === "system";
+            apply.disabled =
+                mode.field.disabled ||
+                    (!first.field.disabled &&
+                        (!first.field.value ||
+                            !second.field.value ||
+                            first.field.value === second.field.value));
+        };
+        mode.field.onchange = first.field.onchange = second.field.onchange = update;
+        update();
+        screen.append(section(t("Egress network selection", "Egress 网卡选择"), p(t("Stop Ingress before changing source addresses. Aggregation requires multiple usable Paths.", "修改源地址前请停止 Ingress。聚合需要多条可用路径。")), mode.label, first.label, second.label, p(t("Runtime", "运行状态") + " · " + (m.linkMode ?? "—")), apply));
+    }
+    if (m.tray)
+        screen.append(button(t("Hide in tray", "隐藏到托盘"), () => run("hide")));
+}
+async function refresh(background = false) {
+    const seq = ++epoch;
+    try {
+        const next = await run("status");
+        if (epoch !== seq)
+            return;
+        // Polling must not erase the reason a start or stop action failed.
+        if (!background || model?.owner !== next.owner)
+            $("notice").textContent = "";
+        model = next;
+        style();
+        screen.replaceChildren();
+        if (page === 0) {
+            overview(next);
+            chart(next);
+        }
+        else if (page === 1 || page === 6 || page === 2) {
+            if (next.owner !== "external") {
+                if (page === 1)
+                    enrollment(next);
+                await localResources(next, seq, page === 1 ? "Egress" : page === 6 ? "Subscription" : "TransitProxy");
+            }
+            if (seq !== epoch)
+                return;
+            if (next.owner !== "none" && !next.unavailable) {
+                if (page === 1)
+                    await resources(next, seq, "sessions", t("Sessions", "会话"));
+                else if (page === 6)
+                    await resources(next, seq, "subscriptions", t("Provider status", "订阅状态"));
+                else
+                    await resources(next, seq, "nodes", t("Transit nodes", "中转节点"));
+            }
+            else if (next.owner === "external")
+                screen.append(p(unknown()));
+        }
+        else if (page === 7)
+            await configuration(next, seq);
+        else if (page === 5)
+            settings(next);
+        else if (page === 3)
+            await rules(next, seq);
+        else if (next.owner === "none" || next.unavailable)
+            screen.append(section(t("Service unavailable", "服务不可用"), button(t("Open overview", "打开概览"), () => navigate(0))));
+        else {
+            screen.append(section(t("Active traffic", "当前流量"), p("Stream · " +
+                (next.streams ?? "—") +
+                " / " +
+                t("Targets", "目标连接") +
+                " · " +
+                (next.targets ?? "—"))));
+            chart(next);
+            await liveFlows(seq);
+            if (seq !== epoch)
+                return;
+            await resources(next, seq, "sessions", t("Egress Sessions", "Egress 会话"));
+            if (seq === epoch)
+                await resources(next, seq, "connections", t("Connections", "连接"));
+        }
+    }
+    catch (e) {
+        if (seq === epoch) {
+            if (page === 0) {
+                screen.replaceChildren();
+                model = undefined;
+            }
+            error(e);
+        }
+    }
+}
+function quit() {
+    const warning = active()
+        ? t("Stop the local Ingress and close its connections?", "停止本地 Ingress 并关闭连接？")
+        : model?.owner === "external"
+            ? t("The independent service will continue running.", "独立服务将继续运行。")
+            : t("Quit PathChord?", "退出 PathChord？");
+    review(t("Quit", "退出"), p(warning +
+        (editing || draft
+            ? t(" Unsaved changes will be lost.", " 未保存的更改会丢失。")
+            : "")), t("Quit", "退出"), () => perform("quit"));
+}
+$("quit").onclick = quit;
+$("refresh").onclick = () => (editing ? navigate(page) : void refresh());
+style();
+void window.__TAURI__.event.listen("directory-in-use", () => {
+    $("notice").textContent = t("Quit PathChord before opening another directory.", "请先退出 PathChord，再打开另一个目录。");
+});
+void window.__TAURI__.event.listen("tray", ({ payload }) => {
+    if (dialog.open)
+        return;
+    if (payload === "quit")
+        quit();
+    if (!editing && payload === "toggle")
+        toggle();
+    if (payload === "copy") {
+        const item = listener();
+        if (item)
+            void copy(String(item.bind));
+        else
+            error("missing");
+    }
+});
+void refresh();
+setInterval(() => {
+    if (!busy &&
+        !dialog.open &&
+        !document.hidden &&
+        (page === 0 || page === 4) &&
+        !screen.contains(document.activeElement))
+        void refresh(true);
+}, 5000);
