@@ -32,7 +32,7 @@ pathchord-config = { path = "../../crates/pathchord-config" }
 pathchord-control = { path = "../../crates/pathchord-control" }
 tokio = { version = "1", features = ["net", "time", "rt", "macros", "signal"] }
 serde_yaml = { package = "noyalib-serde-yaml", version = "=0.0.65" }
-orion = { version="0.18", default-features=false, features= ["zeroize"] }
+orion = { version="0.18.2", default-features=false, features= ["zeroize"] }
 pathchord-policy = { path = "../../crates/pathchord-policy" }
 atomic-write-file = "0.3"
 qrcodegen = "1.8"
