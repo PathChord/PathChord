@@ -94,7 +94,7 @@ async function desktop(t, camera = "absent", clock = false) {
           }
           const a = args.action;
           window.calls.push(a.type);
-          if (a.type === "publicRequest") return JSON.stringify({ kind: "request", ingressId: "desktop-demo" });
+          if (a.type === "publicRequest") return JSON.stringify({v:1,kind:"request",ingressId:"desktop-demo",publicKey:"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"});
           if (a.type === "openProfile") return {rows: [],revision:"first"};
           if (a.type === "directoryStats") return {egresses:2,subscriptions:1,nodes:4,rules:8,listeners:1,dns:1};
           if (a.type === "status") return structuredClone(window.fake);
@@ -531,7 +531,7 @@ test("request JSON can be copied without opening QR options", async (t) => {
   await page.getByText("Copied", { exact: true }).waitFor();
   assert.equal(await page.evaluate(() => JSON.parse(window.copied).ingressId), "desktop-demo");
   assert.equal(await page.evaluate(() => window.calls.includes("identity")), false);
-  assert.equal(await btn("Show request QR").count(), 0);
+  assert.equal(await btn("Show request QR").count(), 1);
 });
 
 test("profile forms and YAML share one draft and require reviewed save", async (t) => {
@@ -1534,4 +1534,125 @@ test("listener and policy aliases resolve within their namespace and keep stored
   assert.equal(rows.at(-1).desktopDisplayName, undefined);
   assert.equal(rows.at(-1).metadata.annotations, undefined);
   assert.equal(rows.at(-2).metadata.annotations, "<keep-private>");
+});
+
+test("enrollment guide copies only the active device and distinguishes connection evidence", async (t) => {
+  const { btn, page } = await desktop(t);
+  page.setDefaultTimeout(4000);
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async (text) => (window.copied = text);
+    window.fake.owner = "desktop";
+    window.sessions = [
+      {
+        session_id: "a",
+        egress_id: "east",
+        state: "active",
+        freshness: "fresh",
+        ready_paths: 1,
+      },
+      {
+        session_id: "b",
+        egress_id: "west",
+        state: "active",
+        freshness: "stale",
+        ready_paths: 2,
+      },
+      {
+        session_id: "c",
+        egress_id: "south",
+        state: "connecting",
+        freshness: "fresh",
+        ready_paths: 0,
+        connect_timeout: true,
+      },
+    ];
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile")
+        return {
+          rows: ["east", "west", "south", "north"].map((name) => ({
+            kind: "Egress",
+            metadata: { name },
+            desktopDisplayName: "alias " + name,
+            spec: { publicKey: "server" },
+          })),
+        };
+      if (a.type === "inventory")
+        return {
+          items:
+            a.kind === "sessions"
+              ? window.sessions
+              : [
+                  {
+                    session_id: "a",
+                    egress_id: "east",
+                    freshness: "fresh",
+                    state: "active",
+                    path_id: "p1",
+                    rtt_ms: 42,
+                  },
+                  {
+                    session_id: "b",
+                    egress_id: "west",
+                    freshness: "fresh",
+                    state: "active",
+                    path_id: "p2",
+                    rtt_ms: 2,
+                  },
+                ],
+        };
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Egress").click();
+  await btn("Copy ID").click();
+  assert.equal(await page.evaluate(() => window.copied), "desktop-demo");
+  await btn("Copy fingerprint").click();
+  const pin = await page.evaluate(() => window.copied);
+  assert.equal(pin.length, 43);
+  await btn("Copy authorization command").click();
+  assert.equal(
+    await page.evaluate(() => window.copied),
+    "pathchordctl enroll add --ingress-id desktop-demo --public-key " + pin,
+  );
+  const card = (id) =>
+    page.locator(".enrolled-server").filter({ hasText: "alias " + id });
+  await card("east")
+    .getByText(/Connected.*42 ms/)
+    .waitFor();
+  await card("east").getByText("Authorization guide").click();
+  await card("east")
+    .getByRole("button", { name: "Copy authorization command" })
+    .click();
+  assert.equal(
+    await page.evaluate(() => window.copied),
+    "pathchordctl enroll add --egress-id east --ingress-id desktop-demo --public-key " +
+      pin,
+  );
+  await card("west")
+    .getByText(/status unavailable/)
+    .waitFor();
+  await card("south").getByText("Connection diagnostics").click();
+  await card("south")
+    .getByText(/timed out/)
+    .waitFor();
+  await card("north")
+    .getByText(/authorization unknown/)
+    .waitFor();
+  assert.equal(
+    await page.evaluate(() => window.calls.includes("submitInvitation")),
+    false,
+  );
+  await page.evaluate(() => {
+    window.sessions[2].connect_timeout=false;
+    window.sessions[2].admission_rejected=true;
+  });
+  await btn("Refresh").click();
+  await card("south").getByText("Connection diagnostics").click();
+  await card("south").getByText(/Path admission rejected/).waitFor();
+  await page.evaluate(() => (window.fake.preferences.device = "changed"));
+  await btn("Refresh").click();
+  await page.getByText(/Cannot verify the local identity/).waitFor();
+  assert.equal(await btn("Copy authorization command").count(), 0);
 });

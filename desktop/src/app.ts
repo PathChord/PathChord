@@ -22,6 +22,7 @@ type Management = {
   conflict:boolean;
 };
 type Model = {
+  demo?:boolean;
   displayNames?: Record<string,string>;
   management?: Management;
   mcpConfig?: object;
@@ -1479,8 +1480,8 @@ function showInvitation(v: Preview, body: HTMLElement) {
         "核对后将向登记服务发送本机 ID 和公开指纹，等待管理员审批。尚未发送请求。",
       ),
       pending: t(
-        "Waiting for administrator approval. Closing discards the private receipt on this device. It does not cancel your request on Egress.",
-        "等待管理员审批。关闭后本机会丢弃查询回执，Egress 端的申请仍然有效。",
+        "Waiting for administrator approval under Devices → Pairing invitations. Choose Check approval after the administrator approves. Closing discards the private receipt on this device. It does not cancel your request on Egress.",
+        "等待管理员在「设备 → 配对邀请」中核验并批准，然后点击「查询审批结果」。关闭后本机会丢弃查询回执，Egress 端的申请仍然有效。",
       ),
       approved: t(
         "Approved. Add this Egress and review your routes.",
@@ -1682,8 +1683,16 @@ function showPreview(v: Preview, card: boolean) {
     discard();
   };
 }
-async function identity() {
+async function identity(device: DeviceRequest) {
+  const seq = epoch;
   const data = await run<{ request: string; matrix: boolean[][] }>("identity");
+  if (seq !== epoch || dialog.open) return;
+  const current = JSON.parse(data.request);
+  if (
+    current.ingressId !== device.ingressId ||
+    current.publicKey !== device.publicKey
+  )
+    throw "identity";
   const canvas = node("canvas"),
     side = data.matrix.length;
   canvas.width = canvas.height = (side + 8) * 6;
@@ -1903,13 +1912,264 @@ function resourceId({
     : name;
 }
 
-async function localResources(m: Model, seq: number, kind: string) {
+type DeviceRequest = { ingressId: string; publicKey: string; json: string };
+async function deviceRequest(m: Model): Promise<DeviceRequest> {
+  const json = await run<string>("publicRequest");
+  const request = JSON.parse(json);
+  if (
+    request.v !== 1 ||
+    request.kind !== "request" ||
+    request.ingressId !== m.preferences.device ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.ingressId) ||
+    typeof request.publicKey !== "string" ||
+    !/^[\w-]{42}[AEIMQUYcgkosw048]$/.test(request.publicKey) ||
+    /^A+$/.test(request.publicKey)
+  )
+    throw "identity";
+  const { ingressId, publicKey } = request;
+  return {
+    ingressId,
+    publicKey,
+    json: JSON.stringify({ v: 1, kind: "request", ingressId, publicKey }),
+  };
+}
+
+function enrollmentCommand(request: DeviceRequest, target?: string) {
+  // Never interpolate the human-readable alias or arbitrary namespace text into a shell.
+  if (target && !validResourceId(target)) return "";
+  const bound = target ? " --egress-id " + target : "";
+  return (
+    "pathchordctl enroll add" +
+    bound +
+    " --ingress-id " +
+    request.ingressId +
+    " --public-key " +
+    request.publicKey
+  );
+}
+
+function authorizationGuide(request: DeviceRequest, target?: string) {
+  const guide = node("details");
+  guide.className = "enroll-guide";
+  const command = enrollmentCommand(request, target);
+  const steps = node("ol");
+  for (const step of [
+    t(
+      "Open the Egress Web console and choose Devices → Add device.",
+      "登录 Egress Web 控制台，进入「设备 → 添加设备」。",
+    ),
+    t(
+      "Import the request JSON file or QR image, or enter the device ID and fingerprint.",
+      "导入登记请求 JSON 文件或二维码图片，也可以手动填写设备 ID 和指纹。",
+    ),
+    t(
+      "Verify both values independently with the device owner, then choose Enroll.",
+      "通过独立可信渠道与设备持有人核对 ID 和完整指纹，再点「登记」。",
+    ),
+    t(
+      "Choose Connection card, enter a reachable host and port and send the JSON or QR to Ingress.",
+      "点击「连接卡」，填写客户端可达的地址和端口，将生成的 JSON 或二维码交给 Ingress。",
+    ),
+  ])
+    steps.append(node("li", step));
+  guide.append(
+    node(
+      "summary",
+      target
+        ? t("Authorization guide", "授权指引")
+        : t("How do I authorize this device?", "如何在 Egress 上授权本设备？"),
+    ),
+    node("h3", t("Web console", "Web 控制台")),
+    steps,
+    node("h3", t("Command line", "命令行")),
+    p(
+      t(
+        "On the Egress host, verify the service, device ID and complete fingerprint before running this command. It grants access immediately.",
+        "在 Egress 主机上核对目标服务、设备 ID 和完整指纹。以下命令会直接授权，请核验后再执行。",
+      ),
+    ),
+    command
+      ? node("code", command, "enroll-command")
+      : p(
+          t(
+            "Use the public request file for this ID.",
+            "请使用公开登记请求文件办理登记。",
+          ),
+        ),
+    ...(target && command
+      ? [
+          button(t("Copy authorization command", "复制授权命令"), () =>
+            copy(command),
+          ),
+        ]
+      : []),
+    p(
+      t(
+        "For a custom control endpoint, add --socket PATH after pathchordctl. Check the record with",
+        "使用自定义控制端点时，在 pathchordctl 后加 --socket 路径。查看登记记录可执行",
+      ),
+    ),
+    node(
+      "code",
+      "pathchordctl describe enrollment " + request.ingressId,
+      "enroll-command",
+    ),
+    p(
+      t(
+        "To export a card, replace the example address with a reachable Egress endpoint.",
+        "导出连接卡时，将示例地址替换为客户端可达的 Egress 端点。",
+      ),
+    ),
+    node(
+      "code",
+      "pathchordctl enroll export --endpoint exit.example.org:7443 --file connection.json",
+      "enroll-command",
+    ),
+    p(
+      t(
+        "Back on Ingress, import the card, independently verify the server fingerprint and check Routes. A saved card alone does not prove access.",
+        "回到 Ingress 导入连接卡，独立核对服务器指纹并检查路由。保存连接卡不代表已经获准接入。",
+      ),
+    ),
+  );
+  return guide;
+}
+
+function connectionEvidence(
+  m: Model,
+  id: string,
+  sessions?: Rows,
+  paths?: Rows,
+) {
+  const info = group("connection-evidence");
+  const all = sessions?.items.filter((s) => s.egress_id === id) ?? [];
+  const fresh = all.filter((s) => s.freshness === "fresh");
+  const live = fresh.filter(
+    (s) =>
+      ["active", "degraded"].includes(String(s.state)) &&
+      Number(s.ready_paths) > 0,
+  );
+  const observed =
+    paths?.items.filter(
+      (path) =>
+        path.freshness === "fresh" &&
+        path.egress_id === id &&
+        live.some((s) => s.session_id && s.session_id === path.session_id) &&
+        ["active", "degraded"].includes(String(path.state)),
+    ) ?? [];
+  const details = node("details");
+  details.append(node("summary", t("Connection diagnostics", "连接诊断")));
+  let message: string;
+  if (m.owner === "none")
+    message = t(
+      "Ingress stopped. Start it from Overview to check connectivity.",
+      "Ingress 已停止，请从概览启动后检查连接。",
+    );
+  else if (!sessions || (!fresh.length && (all.length || sessions.more)))
+    message = t(
+      "Current session status unavailable. Refresh to retry.",
+      "会话观测不完整或已过期，请刷新后重试。",
+    );
+  else if (live.length) {
+    const ready = live.reduce((n, s) => n + Number(s.ready_paths), 0);
+    const samples = observed.flatMap((path) =>
+      typeof path.rtt_ms === "number" ? [path.rtt_ms] : [],
+    );
+    const parts = [
+      t("Connected", "已连接"),
+      live.length + t(" Sessions", " 个会话"),
+      ready + t(" ready Paths", " 条就绪路径"),
+    ];
+    if (samples.length)
+      parts.push(
+        t("Lowest observed RTT ", "已观测最低 RTT ") +
+          Math.min(...samples) +
+          " ms",
+      );
+    message = parts.join(" · ");
+    info.classList.add("ok");
+    for (const session of live)
+      details.append(node("code", "Session · " + session.session_id));
+    for (const path of observed)
+      details.append(
+        p(
+          "Path · " +
+            path.path_id +
+            " · " +
+            (typeof path.rtt_ms === "number" ? path.rtt_ms + " ms" : unknown()),
+        ),
+      );
+    if (!paths || paths.more || sessions.more || observed.length < ready)
+      details.append(
+        p(t("Some observations are unavailable.", "部分观测暂不可用。")),
+      );
+  } else {
+    message = t(
+      "Not connected · authorization unknown",
+      "未连接 · 授权状态未知",
+    );
+    if (fresh.some((s) => s.admission_rejected))
+      details.append(
+        p(
+          t(
+            "Path admission rejected. Verify the device record and server policy on Egress.",
+            "路径准入被拒绝，请核对 Egress 设备登记记录和服务端策略。",
+          ),
+        ),
+      );
+    if (fresh.some((s) => s.admission_error || s.admission_timeout))
+      details.append(
+        p(
+          t(
+            "Path handshake failed or timed out. Verify server identity, endpoint and TLS configuration.",
+            "路径握手失败或超时，请核对服务器身份、端点和 TLS 设置。",
+          ),
+        ),
+      );
+    if (fresh.some((s) => s.connect_error || s.connect_timeout))
+      details.append(
+        p(
+          t(
+            "Connection failed or timed out. Check the endpoint, firewall and Transit Proxy.",
+            "连接失败或超时，请检查端点、防火墙和中转节点。",
+          ),
+        ),
+      );
+    if (fresh.some((s) => s.eligible_transit_count === 0))
+      details.append(
+        p(
+          t(
+            "No eligible Transit Proxy. Check node health and filters.",
+            "没有符合条件的中转节点，请检查节点状态和筛选条件。",
+          ),
+        ),
+      );
+    details.append(
+      p(
+        t(
+          "Check that routing selects this Egress, verify its address and ask the administrator to compare the device ID and fingerprint.",
+          "请检查路由是否选中该 Egress、地址是否可达，并请管理员核对设备 ID 和指纹。",
+        ),
+      ),
+    );
+  }
+  info.append(node("strong", message));
+  if (details.childElementCount > 1) info.append(details);
+  return info;
+}
+
+async function localResources(
+  m: Model,
+  seq: number,
+  kind: string,
+  request?: DeviceRequest,
+) {
   const aliases = new Map<string, string>();
   const label =
     kind === "Subscription"
       ? t("Subscriptions", "订阅")
       : kind === "Egress"
-        ? "Egress"
+        ? t("Saved Egress servers", "已添加的 Egress")
         : t("Manual nodes", "手动节点");
   const add =
     kind === "Subscription"
@@ -1941,6 +2201,14 @@ async function localResources(m: Model, seq: number, kind: string) {
     kind === "Subscription" && m.owner === "desktop" && !m.unavailable
       ? await Promise.all(
           ["nodes", "subscriptions"].map((kind) =>
+            run<Rows>("inventory", { kind }).catch(() => undefined),
+          ),
+        )
+      : [];
+  const [sessions, paths] =
+    kind === "Egress" && m.owner === "desktop" && !m.unavailable
+      ? await Promise.all(
+          ["sessions", "paths"].map((kind) =>
             run<Rows>("inventory", { kind }).catch(() => undefined),
           ),
         )
@@ -2077,9 +2345,14 @@ async function localResources(m: Model, seq: number, kind: string) {
     }
     if (spec.publicKey)
       info.append(
-        node("code", "Egress ID · " + id),
+        node("code", "Egress ID · " + r.metadata.name),
         node("code", spec.publicKey),
       );
+    if (kind === "Egress") {
+      info.classList.add("enrolled-server");
+      info.append(connectionEvidence(m, source, sessions, paths));
+      if (request) info.append(authorizationGuide(request, r.metadata.name));
+    }
     panel.append(
       group(
         "line",
@@ -2088,8 +2361,19 @@ async function localResources(m: Model, seq: number, kind: string) {
       ),
     );
   });
-  if (!count) panel.append(p(t("No entries yet", "暂无记录")));
-  panel.append(actions(button(add, () => resourceEditor(m, kind), true)));
+  if (!count)
+    panel.append(
+      p(
+        kind === "Egress"
+          ? t(
+              "No saved servers. Import a card or invitation, or enter verified server details.",
+              "暂未添加服务器。可导入连接卡或邀请，也可手动填写已核验的服务器信息。",
+            )
+          : t("No entries yet", "暂无记录"),
+      ),
+    );
+  if (kind !== "Egress")
+    panel.append(actions(button(add, () => resourceEditor(m, kind), true)));
   return aliases;
 }
 
@@ -2487,8 +2771,68 @@ async function resourceEditor(m: Model, kind: string, id?: string) {
   panel.append(form);
   screen.replaceChildren(panel);
 }
-function enrollment(m: Model) {
+async function enrollment(m: Model, seq: number) {
   if (m.owner === "external") return;
+  const panel = section(
+    t("My device", "我的设备"),
+    p(t("Reading public identity…", "正在读取公开身份…")),
+  );
+  screen.append(panel);
+  let request: DeviceRequest | undefined;
+  try {
+    request = await deviceRequest(m);
+  } catch {
+    /* Keep import actions available for recovery. */
+  }
+  if (seq !== epoch) return;
+  panel.lastChild?.remove();
+  if (request) {
+    const device = request;
+    if (m.demo)
+      panel.append(
+        p(
+          t(
+            "Demo identity only. Do not authorize it on a real server.",
+            "这是模拟设备，请勿在真实服务器上授权。",
+          ),
+        ),
+      );
+    const field = (label: string, value: string, action: string) =>
+      group(
+        "identity-field",
+        group("identity-value", node("small", label), node("code", value)),
+        button(action, () => copy(value)),
+      );
+    panel.append(
+      field(
+        t("Device ID", "设备 ID"),
+        device.ingressId,
+        t("Copy ID", "复制 ID"),
+      ),
+      field(
+        t("Public key fingerprint", "公钥指纹"),
+        device.publicKey,
+        t("Copy fingerprint", "复制指纹"),
+      ),
+      actions(
+        button(t("Copy request JSON", "复制登记请求 JSON"), () =>
+          copy(device.json),
+        ),
+        button(t("Show request QR", "显示登记二维码"), () => identity(device)),
+        button(t("Copy authorization command", "复制授权命令"), () =>
+          copy(enrollmentCommand(device)),
+        ),
+      ),
+      p(
+        t(
+          "Share only this public request. Verify the full fingerprint independently before granting access on Egress.",
+          "仅分享公开登记请求。请管理员独立核验完整指纹后再在 Egress 上授权。",
+        ),
+      ),
+      authorizationGuide(device),
+    );
+  } else panel.append(p(errorText("identity")));
+
   const card = button(t("Paste card or invitation", "粘贴连接卡或邀请"), () => {
     const field = node("input");
     field.type = "password";
@@ -2531,10 +2875,7 @@ function enrollment(m: Model) {
   const image = button(t("Open QR image", "打开二维码图片"), () =>
     preview("qr"),
   );
-  const extra = [
-    image,
-    button(t("Show request QR", "显示登记二维码"), identity),
-  ];
+  const extra = [image];
   if (typeof navigator.mediaDevices?.getUserMedia === "function")
     extra.push(button(t("Scan with camera", "使用相机扫码"), camera));
   const more = node("details");
@@ -2550,19 +2891,12 @@ function enrollment(m: Model) {
   );
   screen.append(
     section(
-      t("Device enrollment", "设备登记"),
-      node("code", m.preferences.device),
-      p(
-        t(
-          "Your key stays on this device. Registration requires approval on Egress.",
-          "私钥仅保留在本机，登记需要在 Egress 上批准。",
-        ),
-      ),
+      t("Add Egress", "添加 Egress"),
       actions(
-        button(t("Copy request JSON", "复制登记请求 JSON"), async () =>
-          copy(await run<string>("publicRequest")),
-        ),
         card,
+        button(t("Enter manually", "手动填写"), () =>
+          resourceEditor(m, "Egress"),
+        ),
         button(t("Open card or invitation", "打开连接卡或邀请文件"), () =>
           preview("cardFile"),
         ),
@@ -2576,6 +2910,7 @@ function enrollment(m: Model) {
       more,
     ),
   );
+  return request;
 }
 async function resources(
   m: Model,
@@ -3044,16 +3379,18 @@ async function refresh(background = false) {
     } else if (page === 1 || page === 6 || page === 2) {
       let aliases: Map<string, string> | undefined;
       if (next.owner !== "external") {
-        if (page === 1) enrollment(next);
+        const request = page === 1 ? await enrollment(next, seq) : undefined;
+        if (seq !== epoch) return;
         aliases = await localResources(
           next,
           seq,
           page === 1 ? "Egress" : page === 6 ? "Subscription" : "TransitProxy",
+          request,
         );
       }
       if (seq !== epoch) return;
       if (next.owner !== "none" && !next.unavailable) {
-        if (page === 1)
+        if (page === 1 && next.owner === "external")
           await resources(
             next,
             seq,
@@ -3069,7 +3406,7 @@ async function refresh(background = false) {
             t("Provider status", "订阅状态"),
             aliases,
           );
-        else
+        else if (page === 2)
           await resources(
             next,
             seq,

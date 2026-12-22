@@ -430,6 +430,7 @@ impl Host {
                 &[
                     "session_id",
                     "path_id",
+                    "egress_id",
                     "state",
                     "rtt_ms",
                     "freshness",
@@ -444,6 +445,7 @@ impl Host {
                     "session_id",
                     "state",
                     "ready_paths",
+                    "eligible_transit_count",
                     "usable_path_count",
                     "freshness",
                     "bytes_sent",
@@ -483,7 +485,7 @@ impl Host {
             _ => return Err("invalid"),
         };
         let mut list = read(self.endpoint()?, operation).await?;
-        if matches!(kind, "nodes" | "subscriptions") {
+        if matches!(kind, "nodes" | "subscriptions" | "sessions" | "paths") {
             for _ in 0..40 {
                 let Some(token) = list["next_page_token"].as_str().filter(|t| !t.is_empty()) else {
                     break;
@@ -498,7 +500,26 @@ impl Host {
                 list["next_page_token"] = next["next_page_token"].take();
             }
         }
-        Ok(project(&list, fields))
+        let mut result = project(&list, fields);
+        if kind == "sessions" {
+            for (session, raw) in result["items"]
+                .as_array_mut()
+                .ok_or("control")?
+                .iter_mut()
+                .zip(list["items"].as_array().ok_or("control")?)
+            {
+                for endpoint in raw["endpoint_states"].as_array().into_iter().flatten() {
+                    if let Some(
+                        code @ ("connect_error" | "connect_timeout" | "admission_error"
+                        | "admission_timeout" | "admission_rejected"),
+                    ) = endpoint["failure_reason"].as_str()
+                    {
+                        session[code] = json!(true);
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
     pub async fn payload(&self) -> Result<Value> {
         let value = read(self.endpoint()?, "payload.get").await?;

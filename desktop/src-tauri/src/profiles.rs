@@ -281,18 +281,22 @@ impl Host {
 
     pub fn public_request(&self) -> Result<String> {
         let key = self.root.join("identity.key");
-        let mut ctl = sidecar("pathchordctl")?;
         let file = self.root.join(format!(
             "request-{:032x}.json",
             crate::random_id().map_err(|_| "storage")?
         ));
         if !key.try_exists().map_err(|_| "storage")?
-            && !ctl
-                .args(["keygen", "--identity-file"])
-                .arg(&key)
-                .status()
-                .map_err(|_| "binary")?
-                .success()
+            && (self
+                .directory()?
+                .join(MANAGED)
+                .try_exists()
+                .map_err(|_| "storage")?
+                || !sidecar("pathchordctl")?
+                    .args(["keygen", "--identity-file"])
+                    .arg(&key)
+                    .status()
+                    .map_err(|_| "binary")?
+                    .success())
         {
             return Err("identity");
         }
@@ -588,6 +592,10 @@ mod tests {
             host.pairing_preview(&card.replace("AQEB", "BQEB")),
             Err("pin")
         );
+        let identity = root.join("identity.key");
+        fs::rename(&identity, root.join("original.key")).unwrap();
+        assert_eq!(host.public_request(), Err("identity"));
+        assert!(!identity.exists());
         drop(host);
         let reopened = Host::open(other_root.clone()).unwrap();
         assert_eq!(reopened.edit_source().unwrap(), other_source);

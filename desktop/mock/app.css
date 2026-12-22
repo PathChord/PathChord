@@ -828,3 +828,26 @@ dialog .grant-toggle input:checked { background: var(--accent); }
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
+
+.identity-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+}
+.identity-value { display: grid; min-width: 0; gap: 4px; }
+.identity-field button { flex-shrink: 0; }
+.identity-field code, .enroll-command { overflow-wrap: anywhere; }
+.enroll-guide { margin-top: 10px; border-top: 1px solid var(--edge); padding-top: 6px; }
+.enroll-guide summary, .connection-evidence summary { color: var(--accent); }
+.enroll-guide h3 { margin: 12px 0 6px; }
+.enroll-guide ol { padding-inline-start: 22px; margin: 6px 0; }
+.enroll-guide li { margin-block: 6px; }
+.enroll-command { background: var(--bg); display: block; padding: 12px; border-radius: 8px; margin-block: 10px; }
+.enrolled-server { flex: 1 1 300px; min-width: 0; gap: 6px; }
+.connection-evidence details { color: var(--ink); }
+.connection-evidence code { display: block; }
+@media (max-width: 500px) {
+  .identity-field { align-items: flex-start; flex-direction: column; }
+}

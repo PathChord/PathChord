@@ -481,8 +481,29 @@ fn loopback_invitation() {
             }
         })
         .await;
+        let sessions = host.inventory("sessions").await.unwrap();
+        let paths = host.inventory("paths").await.unwrap();
         host.stop().await.unwrap();
         connected.expect("approved profile did not establish a Session and Path");
+        let session = sessions["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| {
+                s["freshness"] == "fresh"
+                    && s["egress_id"] == review["peers"][0]["name"]
+                    && s["ready_paths"].as_u64().unwrap_or(0) > 0
+            })
+            .expect("fresh session for the reviewed Egress");
+        assert!(
+            paths["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path["session_id"] == session["session_id"]
+                    && path["egress_id"] == session["egress_id"]
+                    && path["freshness"] == "fresh")
+        );
     });
     std::fs::remove_dir_all(root).unwrap();
 }

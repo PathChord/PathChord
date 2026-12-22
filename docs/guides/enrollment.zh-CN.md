@@ -72,6 +72,27 @@ Shadowsocks Transit 时，只改变传输，端到端 TLS 和显式登记契约�
 经由 Egress 的 UDP flow 要求 Egress 具有 UDP 能力，并具有 TCP Transit Path；普通第三方 UDP
 路由还要求所选节点自身支持原生 UDP。
 
+## 桌面端登记指引
+
+在桌面端打开 **Egress**。在 **我的设备** 中复制设备 ID、公开指纹或登记请求 JSON。
+展开 **如何在 Egress 上授权本设备？** 可查看以下两种方式。
+
+- 在 Egress Web 控制台打开 **设备 → 添加设备**，导入登记请求 JSON 或二维码图片，
+  独立核验 ID 和完整指纹，再点击 **登记**。随后选择 **连接卡**，填写客户端可达的端点，
+  将生成的 JSON 或二维码发回 Ingress。
+- 在 Egress 主机上核对服务和设备字段后，执行界面复制的命令。该命令会立即授权设备。
+
+```sh
+pathchordctl enroll add --egress-id exit \
+  --ingress-id local-ingress --public-key INGRESS_FINGERPRINT
+pathchordctl enroll export --endpoint exit.example.org:7443 \
+  --file connection.json
+```
+
+桌面端会为每个已保存的 Egress 显示 **连接诊断**。新鲜 Session 且存在就绪 Path
+才是正向连通证据。观测过期或缺失时，授权状态保持未知。路径准入拒绝、握手失败、
+端点超时和没有可用 Transit Proxy 会分别提示。界面不会根据缺少 Session 推断授权状态。
+
 ## 用文件或终端二维码登记
 
 在 Ingress 上用已有私有身份和实际的 Ingress ID 生成公开登记请求。

@@ -103,6 +103,11 @@ Chromium tests covered Egress aliases, listener and traffic policy references,
 manual node renames and rule copies. Web store tests checked private metadata
 preservation and rejection of unapproved annotations.
 
+The desktop Egress page now copies public device fields, shows Web and CLI
+authorization instructions, and reports fresh Session and Path evidence without
+inferring authorization from missing data. A loopback Egress test completed
+CLI enrollment, authorization inspection and connection-card export.
+
 The desktop subscription form separates Unicode display names from resource IDs
 and masks new URLs. Chromium covered duplicate names, URL validation and renames.
 An isolated Linux desktop bridge reopened a renamed subscription, refreshed a

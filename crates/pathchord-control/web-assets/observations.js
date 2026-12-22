@@ -85,6 +85,7 @@ function markStale(key, reason) {
   if (key === "metrics") samples.length = 0;
   if (key === "proxy") $("proxy-form").hidden = true;
   if (key === "devices") {
+    $("enrollment-next").hidden = true;
     $("device-add").disabled = $("card-open").disabled = true;
     $("device-list").inert = $("invite-list").inert = true;
   }

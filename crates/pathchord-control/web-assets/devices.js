@@ -8,6 +8,7 @@ function resetDevices() {
   devices = review = card = null;
   $("device-dialog").close();
   $("card-dialog").close();
+  $("enrollment-next").hidden = true;
   $("device-list").replaceChildren();
   $("invite-panel").hidden = true;
   $("invite-list").replaceChildren();
@@ -33,6 +34,8 @@ async function refreshDevices(status, sequence) {
   devices = {id: status.egress_id, permissions: status.device_permissions || {}, generation, items};
   $("device-add").disabled = !devices.permissions.write;
   $("card-open").disabled = !status.egress_public_key;
+  $("enrollment-card").disabled = $("card-open").disabled;
+  if ($("enrollment-next").dataset.server !== devices.id) $("enrollment-next").hidden = true;
   $("device-summary").textContent = devices.id + " · " + items.length + (chinese ? " 台已登记设备" : " registered");
   renderDevices();
   const enabled = canRead("invitations") && Boolean(status.pairing_exchange_url);
@@ -220,6 +223,8 @@ async function changeDevice(op) {
     });
     if (current !== review) return;
     $("device-dialog").close();
+    $("enrollment-next").hidden = op !== "enroll" || $("card-open").disabled;
+    $("enrollment-next").dataset.server = id;
     const cleanup = result.cleanup;
     $("device-result").textContent = ingress + " · " + op + (result.cleanup_complete === false ? " · " + t("Cleanup pending") : " · " + t("Completed")) +
       (cleanup ? " · Closed " + Object.entries(cleanup).map(([k,v]) => v + " " + k.replaceAll("_", " ")).join(", ") : "");
@@ -305,6 +310,14 @@ async function makeCard(event) {
   }
 }
 
+function downloadPublicJson(filename, documentText) {
+  const link = document.createElement("a");
+  link.download = filename;
+  link.href = URL.createObjectURL(new Blob([documentText], {type: "application/json"}));
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
 function bindDevices() {
   $("device-search").oninput = $("device-filter").onchange = renderDevices;
   $("device-add").onclick = () => openDevice();
@@ -323,16 +336,22 @@ function bindDevices() {
     $("card-error").textContent = "";
     $("card-dialog").showModal();
   };
+  $("enrollment-card").onclick = () => $("card-open").click();
   $("card-form").onsubmit = makeCard;
   $("card-addresses").oninput = () => { card = null; $("card-output").hidden = true; };
   $("card-dialog").onclose = () => { card = null; };
-  $("card-save").onclick = () => {
-    const link = document.createElement("a");
-    link.download = "connection.json";
-    link.href = URL.createObjectURL(new Blob([card.document], {type: "application/json"}));
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  $("card-copy").onclick = async () => {
+    const current = card;
+    if (!current?.document) return;
+    try {
+      await navigator.clipboard.writeText(current.document);
+      if (card === current) $("card-error").textContent = t("Copied");
+    } catch {
+      if (card === current) $("card-error").textContent = t("Clipboard unavailable. Save the JSON file instead.");
+    }
   };
+  $("card-save").onclick = () => downloadPublicJson("connection.json",card.document);
+  $("save-request").onclick = () => downloadPublicJson("request.json",$("public-request").value);
   for (const dialog of [$("device-dialog"), $("card-dialog")]) {
     dialog.querySelector(".close").onclick = () => dialog.close();
   }
@@ -341,6 +360,11 @@ function bindDevices() {
 // Standalone Ingress only. Enrollment on Egress remains a separate decision.
 function resetEgresses() {
   $("saved-egresses").replaceChildren();
+  $("request-fields").replaceChildren();
+  $("enroll-cli").replaceChildren();
+  $("save-request").disabled = true;
+  $("authorization-help").open = false;
+  $("authorization-help").hidden = true;
   $("public-request").value = $("egress-alias").value = $("connection-json").value = "";
   $("add-server").querySelector("button").disabled = true;
   $("add-server").onsubmit = null;
@@ -348,6 +372,29 @@ function resetEgresses() {
 
 function cardAddresses(endpoints) {
   return endpoints.map(({host, port}) => (host.includes(":") ? "[" + host + "]" : host) + ":" + port).join(", ");
+}
+
+function publicField(label, value) {
+  const row = document.createElement("div");
+  row.className = "public-field";
+  const code = deviceElement("code", value);
+  const copy = deviceElement("button", label);
+  copy.type = "button";
+  copy.className = "button small secondary";
+  copy.onclick = async () => {
+    const scope = context;
+    try {
+      await navigator.clipboard.writeText(value);
+      if (scope === context) showNotice("Copied", "success");
+    } catch {
+      if (scope !== context || !code.isConnected) return;
+      const selection = window.getSelection();
+      selection.selectAllChildren(code);
+      showNotice("Copy the selected text manually.");
+    }
+  };
+  row.append(code, copy);
+  return row;
 }
 
 function renderEgresses(snapshot) {
@@ -359,9 +406,21 @@ function renderEgresses(snapshot) {
     row.append(deviceElement("strong", entry.displayName ? entry.displayName + " · " + entry.name : entry.name), deviceElement("p", cardAddresses(entry.endpoints)), deviceElement("code", entry.publicKey));
     list.append(row);
   }
-  $("public-request").value = snapshot.request ? JSON.stringify(snapshot.request) : t("Set up an Ingress identity and restart first.");
+  const {v, kind, ingressId, publicKey} = snapshot.request || {};
+  const valid = v === 1 && kind === "request" && typeof ingressId === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(ingressId) && typeof publicKey === "string" &&
+    /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(publicKey) && !/^A+$/.test(publicKey);
+  $("save-request").disabled = !valid;
+  $("authorization-help").hidden = !valid;
+  $("request-fields").replaceChildren();
+  $("enroll-cli").replaceChildren();
+  $("public-request").value = valid ? JSON.stringify({v,kind,ingressId,publicKey}) : t("Set up an Ingress identity and restart first.");
+  if (valid) {
+    $("request-fields").append(publicField("Copy device ID", ingressId), publicField("Copy fingerprint", publicKey));
+    $("enroll-cli").append(publicField("Copy authorization command", "pathchordctl enroll add --ingress-id " + ingressId + " --public-key " + publicKey));
+  }
   const submit = $("add-server").querySelector("button");
-  submit.disabled = !snapshot.editable;
+  submit.disabled = !snapshot.editable || !valid;
   $("add-server").onsubmit = async event => {
     event.preventDefault();
     if (submit.disabled || !canWrite("egresses")) return;

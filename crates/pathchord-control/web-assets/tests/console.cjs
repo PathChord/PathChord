@@ -24,7 +24,7 @@ const server = http.createServer((req,res) => {
     return ok({role,context:"1",reads:common.concat(role === "egress" ? ["devices"] : ["nodes","subscriptions","proxy","listeners","rules","egresses"]),writes:role === "ingress" ? ["egresses"] : []});
   }
   if (path === "/api/v1/status") {
-    if (role === "egress") return ok({egress_id:"exit",authorization_generation:4,runtime:{running:true,active_paths:1,active_sessions:1,freshness:"fresh"}});
+    if (role === "egress") return ok({egress_id:"exit",egress_public_key:"server-key",device_permissions:{write:true},authorization_generation:4,runtime:{running:true,active_paths:1,active_sessions:1,freshness:"fresh"}});
     return ok({sessions,configuration_generation:7,ready_paths:2,control_plane:{state:"running"},runtime_snapshot:{state:"fresh",data_plane:"fresh",listeners_ready:true}});
   }
   if (path === "/api/v1/metrics/snapshot") {
@@ -37,6 +37,8 @@ const server = http.createServer((req,res) => {
     eof = () => res.end();
     return;
   }
+  if (path === "/api/v1/enrollment/connection-card") return ok({document:JSON.stringify({kind:"connection",egressId:"exit",publicKey:"server-key",endpoints:[{host:"exit.example",port:443}]})});
+  if (path === "/api/v1/authorizations") return ok(req.method==="POST" ? {} : {items:[]});
   if (path === "/api/v1/nodes") {
     if (suggest) return ok({items:[{id:"Tokyo",admin:{tags:["jp"]}}]});
     delayed = () => ok({items:[{id:"secret-old-node"}]});
@@ -44,7 +46,7 @@ const server = http.createServer((req,res) => {
   }
   if (path === "/api/v1/subscriptions") return ok({items:[{id:"secret-old-subscription"}]});
   if (path === "/api/v1/egresses") {
-    const respond = () => ok({revision:"v1",request:{ingressId:"device"},editable:true,items:savedCard ? [{name:"test-exit",publicKey:"server-key",endpoints:[]}] : []});
+    const respond = () => ok({revision:"v1",request:{kind:"request",v:1,ingressId:"device",publicKey:"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"},editable:true,items:savedCard ? [{name:"test-exit",publicKey:"server-key",endpoints:[]}] : []});
     if (req.method === "GET") return respond();
     let body = "";
     req.on("data", chunk => body += chunk);
@@ -115,6 +117,14 @@ const server = http.createServer((req,res) => {
     await wait("#capacity","12");
     await view("egresses");
     await page.waitForFunction(() => document.querySelector("#public-request").value.includes("device"));
+    const requestDownload = page.waitForEvent("download");
+    await click("save-request");
+    const requestFile = await requestDownload;
+    assert.equal(requestFile.suggestedFilename(), "request.json");
+    assert.equal(JSON.parse(fs.readFileSync(await requestFile.path(),"utf8")).ingressId,"device");
+    await page.click("#authorization-help summary");
+    await wait("#enroll-cli","pathchordctl enroll add --ingress-id device --public-key AQEB");
+    await page.click("#authorization-help summary");
     const card = JSON.stringify({kind:"connection",egressId:"test-exit",publicKey:"server-key",endpoints:[{host:"server.example",port:443}]});
     await page.fill("#connection-json",card);
     page.once("dialog",dialog => dialog.dismiss());
@@ -188,6 +198,21 @@ const server = http.createServer((req,res) => {
     delayed();
     await view("devices");
     await wait("#device-summary","exit");
+    assert.equal(await page.textContent("#enroll-cli"),"");
+    await click("device-add");
+    await page.fill("#device-id","phone");
+    await page.fill("#device-key","AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE");
+    await page.check("#device-verify input");
+    await page.click("#device-actions button[type=submit]");
+    await click("enrollment-card");
+    assert(await page.isVisible("#card-dialog"));
+    await page.fill("#card-addresses","exit.example:443");
+    await page.click("#card-form button[type=submit]");
+    await wait("#card-identity","server-key");
+    await page.evaluate(()=>navigator.clipboard.writeText=async value=>{window.copiedCard=value;});
+    await click("card-copy");
+    assert.equal(await page.evaluate(()=>JSON.parse(window.copiedCard).egressId),"exit");
+    await page.keyboard.press("Escape");
     assert(!requests.some(path => /subscriptions|nodes|listeners|system-proxy|connections/.test(path)));
     assert(!(await page.locator("body").textContent()).includes("secret-old"));
     await page.setViewportSize({width:390,height:844});

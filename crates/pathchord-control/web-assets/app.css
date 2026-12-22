@@ -392,3 +392,10 @@ td code { user-select:all; }
   overflow-wrap: anywhere;
 }
 #saved-egresses { margin-bottom: 24px; overflow-wrap: anywhere; }
+
+.enrollment-help { margin-block: 14px; overflow-wrap: anywhere; }
+.enrollment-help summary { cursor: pointer; font-weight: 650; }
+.enrollment-help li { margin-block: 6px; }
+.enrollment-help code { user-select: all; white-space: pre-wrap; overflow-wrap: anywhere; }
+.public-field { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-block: 8px; }
+.public-field code { flex: 1 1 260px; min-width: 0; }

@@ -86,6 +86,15 @@
             <button id="device-add" type="button" class="button primary">Add device</button>
           </div>
         </div>
+        <details class="enrollment-help">
+          <summary>How to connect an Ingress device</summary>
+          <ol>
+            <li>Ask the owner for the public request from Ingress → Egress. Never request a private key.</li>
+            <li>Choose Add device. Import a request file or QR image, or enter the ID and fingerprint. Verify both independently before choosing Enroll.</li>
+            <li>Choose Connection card and enter an endpoint reachable from Ingress. Share the card and confirm the server fingerprint separately.</li>
+            <li>For a pending invitation, verify the device under Pairing invitations and approve or reject it there.</li>
+          </ol>
+        </details>
         <div class="device-filters">
           <input type="search" id="device-search" placeholder="Find a device or label" aria-label="Search devices">
           <select id="device-filter" aria-label="Authorization state">
@@ -94,6 +103,10 @@
           </select>
         </div>
         <p id="device-result" role="status"></p>
+        <div id="enrollment-next" class="enrollment-help" hidden>
+          <p>Device enrolled. Give the owner a connection card to import on Ingress.</p>
+          <button type="button" id="enrollment-card" class="button primary">Create connection card</button>
+        </div>
         <div id="device-list"></div>
         <section id="invite-panel" class="section-block" hidden aria-labelledby="invite-title">
           <h2 id="invite-title">Pairing invitations</h2>
@@ -230,7 +243,19 @@
         <div class="device-list" id="saved-egresses"></div>
         <h2>Device enrollment</h2>
         <p>Share the public request with the Egress administrator for approval.</p>
+        <div id="request-fields" class="enrollment-help"></div>
         <textarea id="public-request" readonly rows="4" aria-label="Public device request"></textarea>
+        <button type="button" id="save-request" class="button secondary" disabled>Save request JSON</button>
+        <details class="enrollment-help" id="authorization-help">
+          <summary>How do I authorize this device?</summary>
+          <h3>Web console</h3>
+          <p>On Egress, open Devices → Add device. Verify the ID and fingerprint independently, enroll the device and return a connection card.</p>
+          <h3>Command line</h3>
+          <p>Run on the Egress host only after verifying the service and device. This grants access immediately. For a custom endpoint add --socket PATH after pathchordctl.</p>
+          <div id="enroll-cli"></div>
+          <p>Replace the example endpoint with an address reachable from Ingress.</p>
+          <code>pathchordctl enroll export --endpoint exit.example.org:7443 --file connection.json</code>
+        </details>
         <form id="add-server">
           <label>Local alias (optional)<input id="egress-alias" autocomplete="off"></label>
           <label>Connection card JSON<textarea id="connection-json" required rows="5" maxlength="16384" autocomplete="off"></textarea></label>
@@ -295,6 +320,8 @@
       <div id="card-output" hidden>
         <canvas id="card-qr" aria-label="Egress connection QR code"></canvas>
         <p id="card-identity" class="mono"></p>
+        <p>On desktop Ingress, open Egress → Open card or invitation. Verify the ID, endpoints and full fingerprint. Review Routes and check Sessions and Paths.</p>
+        <button class="button secondary" type="button" id="card-copy">Copy connection card</button>
         <button class="button secondary" type="button" id="card-save">Save JSON file</button>
       </div>
     </form>
