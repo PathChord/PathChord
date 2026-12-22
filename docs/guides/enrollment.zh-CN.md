@@ -74,20 +74,24 @@ Shadowsocks Transit 时，只改变传输，端到端 TLS 和显式登记契约�
 
 ## 桌面端登记指引
 
-在桌面端打开 **Egress**。在 **我的设备** 中复制设备 ID、公开指纹或登记请求 JSON。
-展开 **如何在 Egress 上授权本设备？** 可查看以下两种方式。
-
-- 在 Egress Web 控制台打开 **设备 → 添加设备**，导入登记请求 JSON 或二维码图片，
-  独立核验 ID 和完整指纹，再点击 **登记**。随后选择 **连接卡**，填写客户端可达的端点，
-  将生成的 JSON 或二维码发回 Ingress。
-- 在 Egress 主机上核对服务和设备字段后，执行界面复制的命令。该命令会立即授权设备。
+打开 **Egress → 我的设备 → 如何在 Egress 上授权本设备？**，首先会看到命令行步骤。
+在 Egress 主机上使用 `pathchordctl` 即可完成登记，无需开启 Web 控制台。
+替换示例中的 ID、指纹和端点，通过独立可信渠道核对目标服务、设备 ID 和完整指纹。
+`enroll add` 会立即授权。使用自定义控制端点时，在 `pathchordctl` 后加 `--socket PATH`。
 
 ```sh
 pathchordctl enroll add --egress-id exit \
   --ingress-id local-ingress --public-key INGRESS_FINGERPRINT
+pathchordctl describe enrollment local-ingress
 pathchordctl enroll export --endpoint exit.example.org:7443 \
   --file connection.json
 ```
+
+展开 **Web 控制台（可选）** 可查看另一种登记方式。
+
+Egress 默认不开启 Web 控制台。如果管理员已启用，请打开 **设备 → 添加设备**，
+导入登记请求 JSON 或二维码图片，独立核验 ID 和完整指纹后点击 **登记**。
+选择 **连接卡**，填写客户端可达的端点，将生成的 JSON 或二维码发回 Ingress。
 
 桌面端会为每个已保存的 Egress 显示 **连接诊断**。新鲜 Session 且存在就绪 Path
 才是正向连通证据。观测过期或缺失时，授权状态保持未知。路径准入拒绝、握手失败、

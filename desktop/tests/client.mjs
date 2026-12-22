@@ -1622,6 +1622,12 @@ test("enrollment guide copies only the active device and distinguishes connectio
     .getByText(/Connected.*42 ms/)
     .waitFor();
   await card("east").getByText("Authorization guide").click();
+  const guide = card("east").locator(".enroll-guide");
+  assert.equal(await guide.locator(":scope > h3").innerText(), "Command line");
+  assert(await guide.locator("code").first().isVisible());
+  assert(await guide.locator("details ol").isHidden());
+  await guide.getByText("Web console (optional)").click();
+  assert(await guide.locator("details ol").isVisible());
   await card("east")
     .getByRole("button", { name: "Copy authorization command" })
     .click();

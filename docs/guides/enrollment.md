@@ -81,6 +81,34 @@ contracts. UDP flows through an Egress require its UDP capability and a TCP
 Transit Path; ordinary third-party UDP routing additionally requires native
 UDP support from the selected node.
 
+## Desktop enrollment guidance
+
+Open **Egress → My device → How do I authorize this device?** for command-line steps.
+Run `pathchordctl` on the Egress host. No Web console is required.
+Replace the example IDs, fingerprint and endpoint. Independently verify the service,
+device ID and full fingerprint before running `enroll add`, which grants access immediately.
+For a custom control endpoint, add `--socket PATH` after `pathchordctl`.
+
+```sh
+pathchordctl enroll add --egress-id exit \
+  --ingress-id local-ingress --public-key INGRESS_FINGERPRINT
+pathchordctl describe enrollment local-ingress
+pathchordctl enroll export --endpoint exit.example.org:7443 \
+  --file connection.json
+```
+
+Expand **Web console (optional)** to see the alternative steps.
+
+The Egress Web console is disabled by default. If the administrator has enabled it,
+open **Devices → Add device**, import the request JSON or QR image, independently
+verify the ID and full fingerprint and choose **Enroll**. Choose **Connection card**,
+enter a reachable endpoint and return the JSON or QR code to Ingress.
+
+The desktop shows **Connection diagnostics** for each saved Egress. A fresh Session
+with a ready Path confirms connectivity. Missing or stale observations leave authorization
+unknown. Diagnostics distinguish Path admission rejection, handshake failure, endpoint
+timeout and the absence of an available Transit Proxy.
+
 ## Pair by file or terminal QR
 
 On Ingress, use the existing private identity and effective Ingress ID to

@@ -1972,6 +1972,13 @@ function authorizationGuide(request: DeviceRequest, target?: string) {
     ),
   ])
     steps.append(node("li", step));
+  const web = node("details");
+  web.append(
+    node("summary", t("Web console (optional)", "Web 控制台（可选）")),
+    p(t("The Egress Web console is disabled by default. Use these steps only if the administrator has enabled it.",
+      "Egress 默认不开启 Web 控制台。仅在管理员已启用时使用以下步骤。")),
+    steps,
+  );
   guide.append(
     node(
       "summary",
@@ -1979,8 +1986,6 @@ function authorizationGuide(request: DeviceRequest, target?: string) {
         ? t("Authorization guide", "授权指引")
         : t("How do I authorize this device?", "如何在 Egress 上授权本设备？"),
     ),
-    node("h3", t("Web console", "Web 控制台")),
-    steps,
     node("h3", t("Command line", "命令行")),
     p(
       t(
@@ -2031,6 +2036,7 @@ function authorizationGuide(request: DeviceRequest, target?: string) {
         "回到 Ingress 导入连接卡，独立核对服务器指纹并检查路由。保存连接卡不代表已经获准接入。",
       ),
     ),
+    web,
   );
   return guide;
 }

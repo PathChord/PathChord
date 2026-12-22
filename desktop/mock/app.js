@@ -1215,15 +1215,17 @@ function authorizationGuide(request, target) {
         t("Choose Connection card, enter a reachable host and port and send the JSON or QR to Ingress.", "点击「连接卡」，填写客户端可达的地址和端口，将生成的 JSON 或二维码交给 Ingress。"),
     ])
         steps.append(node("li", step));
+    const web = node("details");
+    web.append(node("summary", t("Web console (optional)", "Web 控制台（可选）")), p(t("The Egress Web console is disabled by default. Use these steps only if the administrator has enabled it.", "Egress 默认不开启 Web 控制台。仅在管理员已启用时使用以下步骤。")), steps);
     guide.append(node("summary", target
         ? t("Authorization guide", "授权指引")
-        : t("How do I authorize this device?", "如何在 Egress 上授权本设备？")), node("h3", t("Web console", "Web 控制台")), steps, node("h3", t("Command line", "命令行")), p(t("On the Egress host, verify the service, device ID and complete fingerprint before running this command. It grants access immediately.", "在 Egress 主机上核对目标服务、设备 ID 和完整指纹。以下命令会直接授权，请核验后再执行。")), command
+        : t("How do I authorize this device?", "如何在 Egress 上授权本设备？")), node("h3", t("Command line", "命令行")), p(t("On the Egress host, verify the service, device ID and complete fingerprint before running this command. It grants access immediately.", "在 Egress 主机上核对目标服务、设备 ID 和完整指纹。以下命令会直接授权，请核验后再执行。")), command
         ? node("code", command, "enroll-command")
         : p(t("Use the public request file for this ID.", "请使用公开登记请求文件办理登记。")), ...(target && command
         ? [
             button(t("Copy authorization command", "复制授权命令"), () => copy(command)),
         ]
-        : []), p(t("For a custom control endpoint, add --socket PATH after pathchordctl. Check the record with", "使用自定义控制端点时，在 pathchordctl 后加 --socket 路径。查看登记记录可执行")), node("code", "pathchordctl describe enrollment " + request.ingressId, "enroll-command"), p(t("To export a card, replace the example address with a reachable Egress endpoint.", "导出连接卡时，将示例地址替换为客户端可达的 Egress 端点。")), node("code", "pathchordctl enroll export --endpoint exit.example.org:7443 --file connection.json", "enroll-command"), p(t("Back on Ingress, import the card, independently verify the server fingerprint and check Routes. A saved card alone does not prove access.", "回到 Ingress 导入连接卡，独立核对服务器指纹并检查路由。保存连接卡不代表已经获准接入。")));
+        : []), p(t("For a custom control endpoint, add --socket PATH after pathchordctl. Check the record with", "使用自定义控制端点时，在 pathchordctl 后加 --socket 路径。查看登记记录可执行")), node("code", "pathchordctl describe enrollment " + request.ingressId, "enroll-command"), p(t("To export a card, replace the example address with a reachable Egress endpoint.", "导出连接卡时，将示例地址替换为客户端可达的 Egress 端点。")), node("code", "pathchordctl enroll export --endpoint exit.example.org:7443 --file connection.json", "enroll-command"), p(t("Back on Ingress, import the card, independently verify the server fingerprint and check Routes. A saved card alone does not prove access.", "回到 Ingress 导入连接卡，独立核对服务器指纹并检查路由。保存连接卡不代表已经获准接入。")), web);
     return guide;
 }
 function connectionEvidence(m, id, sessions, paths) {

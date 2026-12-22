@@ -6,6 +6,7 @@ let card = null;
 
 function resetDevices() {
   devices = review = card = null;
+  for (const panel of $("view-devices").querySelectorAll("details.enrollment-help, .enrollment-help details")) panel.open = false;
   $("device-dialog").close();
   $("card-dialog").close();
   $("enrollment-next").hidden = true;
@@ -363,7 +364,7 @@ function resetEgresses() {
   $("request-fields").replaceChildren();
   $("enroll-cli").replaceChildren();
   $("save-request").disabled = true;
-  $("authorization-help").open = false;
+  for (const panel of document.querySelectorAll("#authorization-help, #authorization-help details")) panel.open = false;
   $("authorization-help").hidden = true;
   $("public-request").value = $("egress-alias").value = $("connection-json").value = "";
   $("add-server").querySelector("button").disabled = true;

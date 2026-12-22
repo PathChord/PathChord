@@ -122,9 +122,17 @@ const server = http.createServer((req,res) => {
     const requestFile = await requestDownload;
     assert.equal(requestFile.suggestedFilename(), "request.json");
     assert.equal(JSON.parse(fs.readFileSync(await requestFile.path(),"utf8")).ingressId,"device");
-    await page.click("#authorization-help summary");
+    async function checkGuide(selector) {
+      const guide = page.locator(selector);
+      assert(await guide.locator("code").first().isVisible());
+      assert(await guide.locator("details > :nth-child(2)").isHidden());
+      await guide.locator("details > summary").click();
+      assert(await guide.locator("details > :nth-child(2)").isVisible());
+    }
+    await page.click("#authorization-help > summary");
+    await checkGuide("#authorization-help");
     await wait("#enroll-cli","pathchordctl enroll add --ingress-id device --public-key AQEB");
-    await page.click("#authorization-help summary");
+    await page.click("#authorization-help > summary");
     const card = JSON.stringify({kind:"connection",egressId:"test-exit",publicKey:"server-key",endpoints:[{host:"server.example",port:443}]});
     await page.fill("#connection-json",card);
     page.once("dialog",dialog => dialog.dismiss());
@@ -198,6 +206,8 @@ const server = http.createServer((req,res) => {
     delayed();
     await view("devices");
     await wait("#device-summary","exit");
+    await page.click("#view-devices .enrollment-help > summary");
+    await checkGuide("#view-devices details.enrollment-help");
     assert.equal(await page.textContent("#enroll-cli"),"");
     await click("device-add");
     await page.fill("#device-id","phone");

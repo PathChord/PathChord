@@ -88,12 +88,20 @@
         </div>
         <details class="enrollment-help">
           <summary>How to connect an Ingress device</summary>
-          <ol>
-            <li>Ask the owner for the public request from Ingress → Egress. Never request a private key.</li>
-            <li>Choose Add device. Import a request file or QR image, or enter the ID and fingerprint. Verify both independently before choosing Enroll.</li>
-            <li>Choose Connection card and enter an endpoint reachable from Ingress. Share the card and confirm the server fingerprint separately.</li>
-            <li>For a pending invitation, verify the device under Pairing invitations and approve or reject it there.</li>
-          </ol>
+          <p>Ask the owner for the public request from Ingress → Egress. Never request a private key.</p>
+          <h3>Command line</h3>
+          <p>On the Egress host, replace the example IDs and fingerprint. Verify the service, device ID and full fingerprint independently before running the command. It grants access immediately.</p>
+          <code>pathchordctl enroll add --egress-id exit --ingress-id local-ingress --public-key INGRESS_FINGERPRINT</code>
+          <p>Replace the example endpoint with an address reachable from Ingress.</p>
+          <code>pathchordctl enroll export --endpoint exit.example.org:7443 --file connection.json</code>
+          <details>
+            <summary>Web console (optional)</summary>
+            <ol>
+              <li>Choose Add device. Import a request file or QR image, or enter the ID and fingerprint. Verify both independently before choosing Enroll.</li>
+              <li>Choose Connection card and enter an endpoint reachable from Ingress. Share the card and confirm the server fingerprint separately.</li>
+              <li>For a pending invitation, verify the device under Pairing invitations and approve or reject it there.</li>
+            </ol>
+          </details>
         </details>
         <div class="device-filters">
           <input type="search" id="device-search" placeholder="Find a device or label" aria-label="Search devices">
@@ -248,13 +256,16 @@
         <button type="button" id="save-request" class="button secondary" disabled>Save request JSON</button>
         <details class="enrollment-help" id="authorization-help">
           <summary>How do I authorize this device?</summary>
-          <h3>Web console</h3>
-          <p>On Egress, open Devices → Add device. Verify the ID and fingerprint independently, enroll the device and return a connection card.</p>
           <h3>Command line</h3>
           <p>Run on the Egress host only after verifying the service and device. This grants access immediately. For a custom endpoint add --socket PATH after pathchordctl.</p>
           <div id="enroll-cli"></div>
           <p>Replace the example endpoint with an address reachable from Ingress.</p>
           <code>pathchordctl enroll export --endpoint exit.example.org:7443 --file connection.json</code>
+          <details>
+            <summary>Web console (optional)</summary>
+            <p>The Egress Web console is disabled by default. Use these steps only if the administrator has enabled it.</p>
+            <p>On Egress, open Devices → Add device. Verify the ID and fingerprint independently, enroll the device and return a connection card.</p>
+          </details>
         </details>
         <form id="add-server">
           <label>Local alias (optional)<input id="egress-alias" autocomplete="off"></label>
