@@ -1754,3 +1754,59 @@ test("advanced settings keep resource identity across YAML changes and review", 
   assert.match(summary, /Listener\/office\/loop\.spec\.bind/);
   assert.doesNotMatch(summary, /DNSPolicy|NodeProbePolicy|Resource order changed/);
 });
+
+test("stopped subscriptions fetch on add, retain nodes after failure and isolate namespaces", async (t) => {
+  const { page, btn } = await desktop(t);
+  await page.evaluate(() => {
+    const invoke = window.__TAURI__.core.invoke;
+    window.downloads = [];
+    let rows = [{
+      kind: "Subscription", metadata: { namespace: "office", name: "demo" },
+      spec: { source: { type: "auto" }, cache: { path: "office.snapshot" } },
+    }];
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile") return { revision: "current", rows };
+      if (a.type === "checkProfile") return { yaml: JSON.stringify(a.draft) };
+      if (a.type === "applyProfile") {
+        rows = JSON.parse(a.yaml);
+        rows[1].spec.cache = { path: "demo.snapshot" };
+        rows[1].spec.source.url = "<keep-private>";
+        return "current";
+      }
+      if (a.type === "subscriptionCache") {
+        if (a.refresh) {
+          window.downloads.push(a);
+          if (window.downloads.length > 1) throw "subscriptionCache";
+          return {};
+        }
+        return {
+          statuses: { "@6:office/demo": "expired", demo: "loaded" },
+          items: [{ id: "node-1", name: "Tokyo", protocol: "socks5",
+            "observed.state": "unknown", "source.subscription": "demo" }],
+          more: false,
+        };
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Subscriptions").click();
+  await page.getByText("Cache expired. Refresh to view nodes.").waitFor();
+  await btn("Add subscription").click();
+  await page.getByLabel("Name", { exact: true }).fill("demo");
+  await page.getByLabel("Subscription URL", { exact: true }).fill("https://example.org/private");
+  await btn("Save").click();
+  await page.getByText("Subscription refreshed.").waitFor();
+  assert.equal(await page.getByText("Cached nodes · 1").count(), 1);
+  await page.getByText("socks5 · Unknown").waitFor();
+  await btn("Refresh provider").last().click();
+  await page.getByText(/Refresh failed/).waitFor();
+  await page.getByText("Cached nodes · 1").waitFor();
+  await btn("Nodes").click();
+  await page.getByText("Tokyo", { exact: true }).waitFor();
+  assert.equal(await btn("Prefer").count(), 0);
+  assert.equal(await btn("Probe nodes").count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.downloads),
+    Array(2).fill({ type: "subscriptionCache", revision: "current", refresh: "demo" }));
+  assert.equal(await page.evaluate(() => window.calls.includes("start")), false);
+});

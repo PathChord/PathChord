@@ -50,8 +50,10 @@ mod android_profile;
 #[cfg(any(windows, target_os = "linux"))]
 mod desktop_capture;
 mod desktop_network;
+mod desktop_subscriptions;
 #[cfg(windows)]
 pub use desktop_capture::windows::helper as desktop_tun_helper;
+pub use desktop_subscriptions::desktop_subscription_cache;
 mod web_rules;
 pub use android_profile::AndroidProfile;
 mod management;
@@ -414,6 +416,14 @@ async fn run(
     }
     let data_plane = Arc::new(data_plane);
     std::fs::create_dir_all(&data_dir)?;
+    let _desktop_cache_owner = if settings.and_then(|s| s.data_dir.as_deref())
+        == Some(std::path::Path::new("../state"))
+        && base.ends_with("config")
+    {
+        Some(desktop_subscriptions::lock(&data_dir)?)
+    } else {
+        None
+    };
     let credentials = Arc::new(FileTransitCredentialProvider::new(&credentials_dir)?);
     let source_dir = base.to_owned();
     let adapter_registry = AdapterRegistry::native(

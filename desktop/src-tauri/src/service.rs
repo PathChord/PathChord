@@ -50,6 +50,14 @@ pub fn sidecar(name: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+pub fn read_subscription_cache(command: &mut Command) -> Result<Value> {
+    let output = command.output().map_err(|_| "binary")?;
+    if !output.status.success() {
+        return Err("subscriptionCache");
+    }
+    serde_json::from_slice(&output.stdout).map_err(|_| "subscriptionCache")
+}
+
 async fn exchange(path: &Path, operation: &str, body: Value) -> Result<Option<Value>> {
     let id = crate::random_id().map_err(|_| "control")?;
     let request_id = format!("{id:032x}");
@@ -408,6 +416,33 @@ impl Host {
             .or(self.attached.as_deref())
             .ok_or("missing")
     }
+    pub fn subscription_cache_command(
+        &self,
+        revision: &str,
+        refresh: Option<&str>,
+    ) -> Result<Command> {
+        if self.owned.is_some() || self.attached.is_some() || self.guarded() {
+            return Err("conflict");
+        }
+        let (text, current) = self.edit_source()?;
+        if revision != current {
+            return Err("conflict");
+        }
+        let directory = self.directory()?;
+        profiles::inspect_at(&text, Some(&directory))?;
+        let mut command = sidecar("pathchord-ingressd")?;
+        command
+            .arg("-C")
+            .arg(directory)
+            .arg("--desktop-subscription-cache")
+            .arg(current)
+            .stdout(Stdio::piped());
+        if let Some(id) = refresh {
+            command.arg("--desktop-refresh").arg(id);
+        }
+        Ok(command)
+    }
+
     pub async fn inventory(&self, kind: &str) -> Result<Value> {
         let (operation, fields): (&str, &[&str]) = match kind {
             "nodes" => (

@@ -242,7 +242,19 @@ async function invoke(_cmd, { action: a } = {}) {
             maxAgeSeconds: 86400,
           };
       revision++;
-      return;
+      return String(revision);
+    case "subscriptionCache": {
+      if (running || a.revision !== String(revision)) throw "conflict";
+      if (a.refresh) return {};
+      const items = inventory("nodes").items.map(node => ({
+        id: node.id, name: node.name, protocol: node.protocol,
+        "source.subscription": node["source.subscription"],
+        "observed.state": "unknown",
+      }));
+      return { items, more: false, statuses: Object.fromEntries(
+        items.map(node => [node["source.subscription"], "loaded"]),
+      ) };
+    }
     case "directoryStats":
       return {
         egresses: count("Egress"),

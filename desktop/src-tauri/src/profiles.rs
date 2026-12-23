@@ -619,7 +619,7 @@ mod tests {
             std::env::temp_dir().join(format!("pc-cache-{:032x}", crate::random_id().unwrap()));
         let mut host = Host::open(root.clone()).unwrap();
         let input = format!(
-            "{}\n---\napiVersion: pathchord.io/v1\nkind: Subscription\nmetadata: {{name: provider}}\nspec:\n  source: {{type: clash, url: 'http://{address}/nodes'}}",
+            "{}\n---\napiVersion: pathchord.io/v1\nkind: Subscription\nmetadata: {{name: provider}}\nspec:\n  source: {{type: clash, url: 'http://{address}/nodes'}}\n  refresh: {{maxAttempts: 1}}",
             DEFAULT.replace(":7890", &format!(":{port}"))
         );
         let preview = host.preview("local".into(), input).unwrap();
@@ -661,23 +661,67 @@ mod tests {
         assert_eq!(provider["metadata"]["name"], "provider");
         assert_eq!(provider["spec"]["source"]["url"], "<keep-private>");
         assert_eq!(provider["spec"]["cache"]["path"], *cache);
-        std::thread::spawn(move || {
-            let (mut stream, _) = server.accept().unwrap();
-            use std::io::{BufRead, BufReader};
-            let mut request = BufReader::new(&stream);
-            let mut line = String::new();
-            while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
-                line.clear();
+        let path = host.directory().unwrap().join(MANAGED);
+        let edited = path.clone();
+        let fixture = std::thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = server.accept().unwrap();
+                use std::io::{BufRead, BufReader};
+                let mut request = BufReader::new(&stream);
+                let mut line = String::new();
+                while request.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                if attempt == 1 {
+                    // Simulate an external edit while the fetch is waiting for a response.
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&edited)
+                        .unwrap()
+                        .write_all(b"\n# changed during fetch\n")
+                        .unwrap();
+                }
+                let name = if attempt == 0 { "test" } else { "stale" };
+                let body = format!(
+                    "proxies: [{{name: {name}, type: socks5, server: 127.0.0.1, port: 1080}}]\n"
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
             }
-            let body = "proxies: [{name: test, type: socks5, server: 127.0.0.1, port: 1080}]\n";
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
         });
+        let current = reopened["revision"].as_str().unwrap();
+        let offline = |host: &Host, id: Option<&str>| {
+            crate::service::read_subscription_cache(
+                &mut host.subscription_cache_command(current, id)?,
+            )
+        };
+        assert!(host.subscription_cache_command("stale", None).is_err());
+        assert_eq!(offline(&host, None).unwrap()["items"], json!([]));
+        offline(&host, Some("provider")).unwrap();
+        assert!(host.owned.is_none());
+        drop(host);
+        let mut host = Host::open(root.clone()).unwrap();
+        host.initialize().await.unwrap();
+        let stored = offline(&host, None).unwrap();
+        assert_eq!(stored["items"][0]["source.subscription"], "provider");
+        assert_eq!(stored["items"][0]["name"], "test");
+        assert_eq!(stored["items"][0]["protocol"], "socks5");
+        assert_eq!(stored["items"][0]["observed.state"], "unknown");
+        assert!(!stored.to_string().contains("127.0.0.1"));
+        let original = read(&path).unwrap();
+        assert!(offline(&host, Some("provider")).is_err());
+        fixture.join().unwrap();
+        assert_ne!(read(&path).unwrap(), original);
+        fs::write(&path, original).unwrap();
+        // The provider is now offline. Neither failure can replace the committed cache.
+        assert!(offline(&host, Some("provider")).is_err());
+        assert_eq!(offline(&host, None).unwrap(), stored);
         host.start().await.unwrap();
+        assert!(host.subscription_cache_command(current, None).is_err());
         let snapshot = root.join("state/subscriptions").join(cache);
         for _ in 0..100 {
             if snapshot.exists()

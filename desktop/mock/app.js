@@ -586,8 +586,12 @@ function nodeList(panel, list, m, aliases) {
         ["protocol", t("Protocol", "协议")],
     ])
         order.add(new Option(label, v));
-    filter.value = health;
-    order.value = sort;
+    if (m.owner === "none") {
+        filter.hidden = true;
+        order.querySelector('option[value="latency"]')?.remove();
+    }
+    filter.value = m.owner === "none" ? "" : health;
+    order.value = m.owner === "none" && sort === "latency" ? "name" : sort;
     const tools = actions(input, filter, order), body = group("stack");
     if (m.owner === "desktop")
         tools.append(button(t("Probe nodes", "探测节点"), () => perform("probe", { generation: m.generation }, t("Probe queued. Refresh to see results.", "已请求探测，请刷新查看结果。"))));
@@ -595,13 +599,14 @@ function nodeList(panel, list, m, aliases) {
     const latency = (r) => Number(r["observed.rtt_ms"] ?? Infinity);
     function draw() {
         search = input.value;
-        health = filter.value;
+        if (m.owner !== "none")
+            health = filter.value;
         sort = order.value;
         const visible = list.items
-            .filter((r) => (!health ||
-            (health === "eligible"
+            .filter((r) => (!filter.value ||
+            (filter.value === "eligible"
                 ? r.eligible
-                : r["observed.state"] === health)) &&
+                : r["observed.state"] === filter.value)) &&
             [
                 r.id,
                 r.name,
@@ -619,12 +624,12 @@ function nodeList(panel, list, m, aliases) {
             String(a.id).localeCompare(String(b.id)));
         body.replaceChildren(p(visible.length + " / " + list.items.length));
         for (const r of visible) {
-            const row = group("line", node("strong", aliases?.get(String(r.id)) ?? String(r.id)), p([
+            const row = group("line", node("strong", aliases?.get(String(r.id)) ?? String(r.name || r.id)), p([
                 r.protocol,
                 m.displayNames?.["Subscription/" + r["source.subscription"]] ??
                     r["source.subscription"],
-                r["observed.state"],
-                Number.isFinite(latency(r)) ? latency(r) + " ms" : "—",
+                m.owner === "none" ? unknown() : r["observed.state"],
+                m.owner === "none" ? "" : Number.isFinite(latency(r)) ? latency(r) + " ms" : "—",
                 r["observed.diagnostic.code"],
             ]
                 .filter(Boolean)
@@ -1286,6 +1291,30 @@ function connectionEvidence(m, id, sessions, paths) {
         info.append(details);
     return info;
 }
+async function refreshStoppedProvider(revision, id, saved = false) {
+    const seq = epoch;
+    $("notice").textContent = saved
+        ? t("Saved. Fetching nodes…", "已保存，正在获取节点…")
+        : t("Fetching nodes…", "正在获取节点…");
+    let message = t("Subscription refreshed.", "订阅已刷新。");
+    try {
+        await run("subscriptionCache", { revision, refresh: id });
+    }
+    catch {
+        message = saved
+            ? t("Saved, but the download failed. Check the URL and retry.", "订阅已保存，获取节点失败。请检查地址后重试。")
+            : t("Refresh failed. Any valid cached nodes are still available.", "刷新失败，仍可查看有效缓存中的节点。");
+    }
+    if (epoch !== seq)
+        return;
+    await refresh();
+    if (epoch !== seq + 1)
+        return;
+    $("notice").textContent = message;
+    for (const details of screen.querySelectorAll("details[data-provider]"))
+        if (details.dataset.provider === id)
+            details.open = true;
+}
 async function localResources(m, seq, kind, request) {
     const aliases = new Map();
     const label = kind === "Subscription"
@@ -1303,9 +1332,14 @@ async function localResources(m, seq, kind, request) {
     const view = await run("openProfile");
     if (seq !== epoch)
         return;
-    const [nodeInventory, providers] = kind === "Subscription" && m.owner === "desktop" && !m.unavailable
+    const hasSubscriptions = view.rows.some(r => r.kind === "Subscription");
+    const cached = m.owner === "none" && kind !== "Egress" && hasSubscriptions
+        ? await run("subscriptionCache", { revision: view.revision }).catch(() => undefined)
+        : undefined;
+    const [liveNodes, providers] = kind === "Subscription" && m.owner === "desktop" && !m.unavailable
         ? await Promise.all(["nodes", "subscriptions"].map((kind) => run("inventory", { kind }).catch(() => undefined)))
         : [];
+    const nodeInventory = liveNodes ?? cached;
     const [sessions, paths] = kind === "Egress" && m.owner === "desktop" && !m.unavailable
         ? await Promise.all(["sessions", "paths"].map((kind) => run("inventory", { kind }).catch(() => undefined)))
         : [];
@@ -1363,23 +1397,52 @@ async function localResources(m, seq, kind, request) {
                 info.append(node("small", t("Last refresh", "最近刷新") +
                     " · " +
                     new Date(Number(runtime.last_refresh_at)).toLocaleString()));
-            if (nodeInventory) {
+            const offline = m.owner === "none";
+            const status = cached?.statuses?.[source];
+            const refreshable = offline && spec.enabled !== false && spec.source?.type !== "static" && cache?.path;
+            if (refreshable) {
+                const retry = button(t("Refresh provider", "刷新订阅"), async () => {
+                    panel.inert = true;
+                    try {
+                        await refreshStoppedProvider(view.revision, source);
+                    }
+                    finally {
+                        panel.inert = false;
+                    }
+                });
+                info.append(actions(retry));
+            }
+            if (offline && status !== "loaded") {
+                const reason = spec.enabled === false
+                    ? t("Subscription disabled", "订阅已停用")
+                    : status === "expired"
+                        ? t("Cache expired. Refresh to view nodes.", "缓存已过期，请刷新订阅。")
+                        : status === "rejected" || status === "unavailable"
+                            ? t("Cache not accepted. Check the subscription and refresh.", "缓存不可用，请检查并刷新订阅。")
+                            : !cached
+                                ? t("Could not read cached nodes.", "无法读取节点缓存。")
+                                : t("Refresh to download nodes.", "刷新订阅即可获取节点。");
+                if (refreshable || spec.enabled === false)
+                    info.append(node("small", reason));
+            }
+            else if (nodeInventory) {
                 const items = nodeInventory.items.filter((item) => item["source.subscription"] === source);
                 const details = node("details");
-                details.append(node("summary", t("Provided nodes", "订阅节点") +
+                if (offline)
+                    details.dataset.provider = source;
+                details.append(node("summary", (offline ? t("Cached nodes", "缓存节点") : t("Provided nodes", "订阅节点")) +
                     " · " +
                     items.length +
                     (nodeInventory.more ? t(" (partial)", "（部分）") : "")));
                 if (!items.length)
                     details.append(p(t("No nodes reported. Refresh this provider to retry.", "暂未获取到节点，请刷新订阅。")));
                 for (const item of items)
-                    details.append(group("line", node("span", String(item.name || item.id)), node("small", [item.protocol, item["observed.state"] ?? unknown()].join(" · "))));
+                    details.append(group("line", node("span", String(item.name || item.id)), node("small", [item.protocol, offline ? unknown() : item["observed.state"] ?? unknown(),
+                        item["observed.diagnostic.code"]].filter(Boolean).join(" · "))));
                 info.append(details);
             }
             else
-                info.append(node("small", m.owner === "none"
-                    ? t("Start Ingress to see nodes.", "启动 Ingress 后查看订阅节点。")
-                    : t("Node inventory unavailable", "节点列表暂不可用")));
+                info.append(node("small", t("Node inventory unavailable", "节点列表暂不可用")));
         }
         if (spec.publicKey)
             info.append(node("code", "Egress ID · " + r.metadata.name), node("code", spec.publicKey));
@@ -1397,6 +1460,15 @@ async function localResources(m, seq, kind, request) {
             : t("No entries yet", "暂无记录")));
     if (kind !== "Egress")
         panel.append(actions(button(add, () => resourceEditor(m, kind), true)));
+    if (kind === "TransitProxy" && m.owner === "none" && hasSubscriptions) {
+        const nodes = section(t("Cached subscription nodes", "订阅节点缓存"), p(t("Health is unknown while stopped. Refresh providers in Subscriptions.", "服务停止时健康状态未知。可在「订阅」页刷新节点。")));
+        screen.append(nodes);
+        if (cached?.items.length)
+            nodeList(nodes, cached, m);
+        else
+            nodes.append(p(t("No verified cached nodes.", "暂无可用的节点缓存。")));
+        nodes.append(button(t("Manage subscriptions", "管理订阅"), () => navigate(6)));
+    }
     return aliases;
 }
 async function resourceEditor(m, kind, id) {
@@ -1508,7 +1580,7 @@ async function resourceEditor(m, kind, id) {
             url.required = false;
             url.placeholder = t("Leave blank to keep the saved URL", "留空保留原订阅地址");
         }
-        form.append(node("small", t("A successful refresh saves a private node cache in this directory.", "刷新成功后将在当前目录保存私有节点缓存。")));
+        form.append(node("small", t("Saving a new URL fetches nodes and stores a private cache in this directory.", "保存新地址后会自动获取节点，并在此目录保存私有缓存。")));
         const refresh = resource.spec.refresh || {};
         interval = input(t("Refresh interval (seconds)", "刷新间隔（秒）"), String(refresh.intervalSeconds || 3600), "number");
         timeout = input(t("Timeout (seconds)", "超时（秒）"), String(refresh.timeoutSeconds || 30), "number");
@@ -1657,12 +1729,17 @@ async function resourceEditor(m, kind, id) {
             if (m.owner === "desktop" &&
                 !confirm(t("Restart Ingress and close active connections?", "重启 Ingress 并断开当前连接？")))
                 return;
-            await run("applyProfile", {
+            const revision = await run("applyProfile", {
                 revision: original.revision,
                 yaml: checked.yaml,
                 running: m.owner === "desktop",
             });
             editing = false;
+            if (isProvider && m.owner === "none" && revision && resource.spec.enabled !== false &&
+                (selected === undefined || url.value.trim())) {
+                await refreshStoppedProvider(revision, resourceId(resource.metadata), true);
+                return;
+            }
             await refresh();
             $("notice").textContent = t("Saved.", "已保存。");
         }
@@ -1849,7 +1926,18 @@ async function configuration(m, seq) {
     const grid = group("resource-counts");
     const stats = section(t("Saved resources", "资源统计"), grid, p(t("Counts include disabled rules and manually defined nodes. Subscription nodes appear under Nodes.", "规则含已停用项。节点仅统计手动定义的资源，订阅下发的节点可在「节点」查看。")));
     const label = t("Advanced settings", "高级设置");
-    screen.append(current, stats, section(t("Local settings", "本地设置"), p(t("Listeners, DNS, TUN and Path scheduling", "监听器、DNS、TUN 和路径调度")), actions(button(label, () => openEditor(m, label, false)), button(t("Import YAML", "导入 YAML"), () => preview("import")))));
+    const local = {
+        Listener: t("Listeners", "监听器"),
+        DNSPolicy: t("DNS settings", "DNS 设置"),
+        Tun: t("TUN adapter", "TUN 虚拟网卡"),
+        TrafficPolicy: t("Path scheduling", "路径调度"),
+    };
+    function openLocal(kind) {
+        return openEditor(m, local[kind], false, undefined, kind);
+    }
+    screen.append(current, stats, section(t("Local settings", "本地设置"), group("resource-counts local-settings", ...Object.entries(local)
+        .filter(([kind]) => kind !== "Tun" || m.platform === "linux" || m.platform === "windows")
+        .map(([kind, title]) => button(title, () => openLocal(kind))))), section(t("Full configuration", "完整配置"), p(t("Edit resources and routing rules in one draft, or switch to YAML. Import a file to preview it before saving.", "在同一份草稿中编辑资源和路由规则，也可切换到 YAML。导入文件后可先预览再保存。")), actions(button(label, () => openEditor(m, label, false)), button(t("Import YAML", "导入 YAML"), () => preview("import")))));
     const counts = await run("directoryStats");
     if (seq !== epoch)
         return;
@@ -1863,7 +1951,7 @@ async function configuration(m, seq) {
     ]) {
         const tile = button("", () => typeof target === "number"
             ? navigate(target)
-            : openEditor(m, label, false, undefined, target));
+            : openLocal(target));
         tile.append(node("span", name), node("strong", String(counts[key] ?? "—")));
         grid.append(tile);
     }
@@ -1948,6 +2036,9 @@ function settings(m) {
         update();
         screen.append(section(t("Egress network selection", "Egress 网卡选择"), p(t("Stop Ingress before changing source addresses. Aggregation requires multiple usable Paths.", "修改源地址前请停止 Ingress。聚合需要多条可用路径。")), mode.label, first.label, second.label, p(t("Runtime", "运行状态") + " · " + (m.linkMode ?? "—")), apply));
     }
+    const version = document.documentElement.dataset.version;
+    if (version)
+        screen.append(section(t("About PathChord", "关于 PathChord"), p(version)));
     if (m.tray)
         screen.append(button(t("Hide in tray", "隐藏到托盘"), () => run("hide")));
 }

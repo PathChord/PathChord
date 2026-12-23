@@ -222,6 +222,10 @@ enum Action {
         revision: String,
         yaml: String,
     },
+    SubscriptionCache {
+        revision: String,
+        refresh: Option<String>,
+    },
     Inventory {
         kind: String,
     },
@@ -640,9 +644,31 @@ async fn desktop(
             revision,
             yaml,
             running,
-        } => host.apply_profile(&revision, yaml, running).await?,
+        } => {
+            host.apply_profile(&revision, yaml, running).await?;
+            return Ok(json!(host.edit_source()?.1));
+        }
         Action::Rules => return host.rules(),
         Action::SaveRules { revision, yaml } => host.save_rules(revision, yaml).await?,
+        Action::SubscriptionCache { revision, refresh } => {
+            let directory = host.directory()?;
+            let mut command = host.subscription_cache_command(&revision, refresh.as_deref())?;
+            drop(host);
+            let result =
+                tokio::task::spawn_blocking(move || service::read_subscription_cache(&mut command))
+                    .await
+                    .map_err(|_| "subscriptionCache")??;
+            let host = shared.lock().await;
+            if host.directory()? != directory
+                || host.owned.is_some()
+                || host.attached.is_some()
+                || host.guarded()
+                || host.edit_source()?.1 != revision
+            {
+                return Err("conflict");
+            }
+            return Ok(result);
+        }
         Action::Inventory { kind } => return host.inventory(&kind).await,
         Action::Refresh {
             id,

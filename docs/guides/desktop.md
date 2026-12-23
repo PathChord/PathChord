@@ -75,11 +75,17 @@ The desktop generates a resource ID when the name cannot serve as one.
 Leave the masked URL blank when editing to keep it.
 Use **Show subscription URL** only in private.
 
-With local Ingress running, expand **Provided nodes** to see names, protocols
-and observed health. New subscriptions default to a private, 24-hour cache
-in `state/subscriptions/`. A successful refresh writes the snapshot. Save an
-existing uncached subscription to enable caching. File time indicates a write.
-Check runtime diagnostics for rejected snapshots and verify live node health.
+With local Ingress stopped, saving a new subscription URL in **Subscriptions**
+fetches nodes once. For an existing subscription, choose **Refresh provider**.
+Expand **Cached nodes** to see names and protocols, or search across providers
+in **Nodes**. Opening either page reads local data without contacting providers.
+Health stays unknown until Ingress is running. Expand **Provided nodes** while
+running to see live observations.
+
+New subscriptions default to a private, 24-hour cache in `state/subscriptions/`.
+Save an existing uncached subscription to enable caching. A failed refresh
+leaves the last verified snapshot available until expiry. If the cache is
+missing, expired or rejected, check the URL and refresh again.
 
 Choose **Choose directory** and select an empty folder or a trusted PathChord
 desktop directory. Check the destination device ID and resource counts before

@@ -15,6 +15,10 @@ struct Cli {
     /// Local Unix socket or platform control endpoint.
     #[arg(long)]
     socket: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "config_dir")]
+    desktop_subscription_cache: Option<String>,
+    #[arg(long, hide = true, requires = "desktop_subscription_cache")]
+    desktop_refresh: Option<String>,
     #[command(flatten)]
     args: IngressArgs,
 }
@@ -38,7 +42,30 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         };
     }
-    let Cli { socket, args } = Cli::parse();
+    let Cli {
+        socket,
+        args,
+        desktop_subscription_cache,
+        desktop_refresh,
+    } = Cli::parse();
+    if let Some(revision) = desktop_subscription_cache {
+        let Some(directory) = args.config_dir else {
+            return ExitCode::FAILURE;
+        };
+        return match pathchord_ingress_service::desktop_subscription_cache(
+            directory,
+            &revision,
+            desktop_refresh.as_deref(),
+        )
+        .await
+        {
+            Ok(view) => {
+                println!("{view}");
+                ExitCode::SUCCESS
+            }
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let result = run_ingress_service(socket, args).await;
     match result {
         Ok(()) => {

@@ -115,9 +115,13 @@ local fixture and retained the node association and cache path. Windows x64
 passed a cross-target check without native WebView validation.
 
 Routes opens visually. Subscriptions lists live nodes by source and reports
-cache timestamps. An isolated Linux Ingress fetched a local Clash fixture,
-published a private snapshot and reported the imported SOCKS5 node.
-Chromium covered namespaced lists and editing a redacted subscription URL.
+cache timestamps. The [stopped subscription change](changes/show-stopped-subscription-nodes/proposal.md)
+adds one-shot refresh and verified cached lists in Subscriptions and Nodes.
+An isolated Linux desktop test fetched a local Clash fixture while stopped,
+reopened the private snapshot, rejected an in-flight configuration change,
+retained the previous result after download failure and started Ingress with
+the cached SOCKS5 node. Chromium covered namespaced lists, expired cache
+indicators, retry and editing a redacted subscription URL.
 
 The desktop uses one private graph per directory. The Configuration page shows
 the active root and saved resource counts. Switching roots replaces the device
