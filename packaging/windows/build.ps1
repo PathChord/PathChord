@@ -35,10 +35,21 @@ foreach ($variable in @('DaemonBinary', 'CtlBinary')) {
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Join-Path $repoRoot 'dist' }
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $arch = $Target.Split('-')[0]
-$outputFile = Join-Path $OutputDirectory "$name-$Version-windows-$arch-setup.exe"
+$outputFile = Join-Path $OutputDirectory "pathchord-$Version-windows-$arch-$Role-setup.exe"
 $prefix = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { '/D' } else { '-D' }
 $defines = @("${prefix}APP_ROLE=$Role", "${prefix}APP_VERSION=$Version",
     "${prefix}DAEMON_BINARY_PATH=$DaemonBinary", "${prefix}CTL_BINARY_PATH=$CtlBinary")
+# PE fields are 16-bit. Keep the complete nightly sequence in DisplayVersion.
+if ($Version -match '^(\d+)\.(\d+)\.(\d+)(?:-nightly\.(\d{8})\.\d+)?$') {
+    $revision = 65535
+    if ($Matches[4]) {
+        $date = [datetime]::ParseExact($Matches[4], 'yyyyMMdd', $null)
+        $revision = ($date - [datetime]'2000-01-01').Days
+        if ($revision -lt 0 -or $revision -ge 65535) { throw 'Nightly date outside PE range.' }
+    }
+    $numeric = @([uint16]$Matches[1], [uint16]$Matches[2], [uint16]$Matches[3], $revision) -join '.'
+    $defines += "${prefix}NUMERIC_VERSION=$numeric"
+}
 $recipe = Join-Path $PSScriptRoot 'pathchord.nsi'
 if ($Role -eq 'egress' -or $ServiceFixture) {
     & $MakeNSIS @defines "${prefix}OUTPUT_PATH=$outputFile" $recipe

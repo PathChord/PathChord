@@ -301,6 +301,6 @@ fn offline_commands_honor_structured_output() {
     success(&version);
     assert_eq!(
         serde_yaml::from_slice::<Value>(&version.stdout).unwrap()["version"],
-        env!("CARGO_PKG_VERSION")
+        option_env!("PATHCHORD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
     );
 }

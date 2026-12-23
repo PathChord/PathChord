@@ -10,6 +10,9 @@ name: Container distribution
         type: string
   workflow_call:
     inputs:
+      version:
+        required: true
+        type: string
       channel:
         description: Stable release tag or edge from the release workflow
         required: true
@@ -32,6 +35,7 @@ jobs:
     outputs:
       run: ${{ steps.check.outputs.run }}
       revision: ${{ steps.check.outputs.revision }}
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,6 +47,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_RUN: ${{ inputs.source_run }}
+          VERSION: ${{ inputs.version }}
         run: |
           if [[ -n "$SOURCE_RUN" ]]; then
             [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
@@ -51,12 +56,18 @@ jobs:
               .path == ".github/workflows/release.yml" and
               .head_repository.full_name == $repo and .head_branch == "main" and
               .event == "workflow_dispatch" and .conclusion == "success"' <<< "$run"
-            echo "revision=$(jq -r .head_sha <<< "$run")" >> "$GITHUB_OUTPUT"
+            gh run download "$SOURCE_RUN" -n internal-build-identity -D identity
+            revision=$(sed -n 's/^commit=//p' identity/identity.txt)
+            VERSION=$(sed -n 's/^version=//p' identity/identity.txt)
+            [[ "$revision" == "$(jq -r .head_sha <<< "$run")" ]]
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-nightly\.[0-9]{8}\.[0-9]+)?$ ]]
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
             echo "run=$SOURCE_RUN" >> "$GITHUB_OUTPUT"
           else
             echo "revision=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
             echo "run=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
           fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   stage:
     needs: source
@@ -83,13 +94,13 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ needs.source.outputs.run }}
-          name: pathchord-${{ matrix.target }}
+          name: internal-pathchord-${{ matrix.target }}
           path: dist
       - name: Verify role payloads before registry login
         env:
           TARGET: ${{ matrix.target }}
           PATHCHORD_IMAGE_REVISION: ${{ needs.source.outputs.revision }}
-          PATHCHORD_IMAGE_VERSION: ${{ inputs.channel || 'candidate' }}
+          PATHCHORD_IMAGE_VERSION: ${{ needs.source.outputs.version }}
         run: |
           (cd dist && sha256sum -c "SHA256SUMS-$TARGET")
           for role in ingress egress; do
@@ -153,7 +164,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       ARCH: ${{ matrix.arch }}
       REVISION: ${{ needs.source.outputs.revision }}
-      CHANNEL: ${{ inputs.channel || 'candidate' }}
+      CHANNEL: ${{ needs.source.outputs.version }}
       INGRESS: ${{ needs.index.outputs.ingress }}
       EGRESS: ${{ needs.index.outputs.egress }}
     steps:
@@ -164,7 +175,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ needs.source.outputs.run }}
-          name: pathchord-${{ matrix.target }}
+          name: internal-pathchord-${{ matrix.target }}
           path: dist
       - name: Authenticate to GHCR
         env:
@@ -195,6 +206,7 @@ jobs:
       packages: write
     runs-on: ubuntu-24.04
     env:
+      IMAGE_VERSION: ${{ inputs.version }}
       CHANNEL: ${{ inputs.channel }}
       INGRESS: ${{ needs.index.outputs.ingress }}
       EGRESS: ${{ needs.index.outputs.egress }}

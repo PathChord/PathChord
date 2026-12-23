@@ -77,7 +77,7 @@ artifacts. The native tools are `dpkg-deb`, `abuild`, `makepkg`, FreeBSD
 ### Package version
 
 Builds from a checkout read `[workspace.package].version` in the root
-`Cargo.toml`. To give a CI package a different version, set `PATHCHORD_VERSION`
+`Cargo.toml`. To give a local package a different version, set `PATHCHORD_VERSION`
 in the build environment. An explicit Make `VERSION` or PowerShell `-Version`
 takes precedence for that invocation. Use a version accepted by the target
 package manager. After building the role binaries, these commands print the
@@ -111,20 +111,26 @@ uninstall so retained private files do not become owned by a reused UID.
 ## Manual Nightly builds
 
 Choose **Actions → Nightly packages → Run workflow** and select the branch
-or tag to test. For the current main branch, the equivalent command is
+with the next planned stable version. For the current main branch, the equivalent command is
 `gh workflow run nightly.yml --ref main`. The workflow has no schedule or
 push trigger. It runs the packaging and container checks with read-only
 repository permissions.
 
-Use the run summary to download a portable archive for your platform and
-architecture, or download `SHA256SUMS` separately. Under **Artifacts**, choose
-a `pathchord-native-*` installer by package format and role. Debian and RPM
-packages have separate downloads.
+Use **Setup** for a Windows role installer, **Portable** for both roles
+in one archive, or **Native packages** for Unix packages. The direct files
+match the separately downloadable `SHA256SUMS`. Ignore `internal-*` inputs.
+The `pathchord-<version>-all-packages` ZIP contains the same downloads and
+checksums. Workflow artifacts are retained for 14 days.
 
-For all installers, portable archives and checksums in one ZIP, select
-`packages-<commit SHA>`. Artifacts are retained for 14 days. Package versions follow
-the selected source and repository version settings. Identify the tested
-build by its commit SHA.
+Nightly uses `<target>-nightly.<UTC YYYYMMDD>.<run ID>`. Retries keep the
+original run date and ID. Advance the workspace and desktop manifests and
+lockfiles after tagging a stable release. The next target must exceed every
+stable tag. A release tag must match the selected workspace version, with
+an optional leading `v`. Clear conflicting repository `PATHCHORD_VERSION`
+overrides. The CLI and desktop About section include the short commit ID.
+Debian and RPM use `~nightly`, Arch uses `alpha`, Alpine uses `_alpha` and
+FreeBSD uses `.a` to sort nightlies before the target release. Windows
+DisplayVersion retains the full sequence even for builds on the same day.
 
 This action leaves releases, tags and container channels unchanged.
 **Release packages** uses the same build jobs and handles publication.
@@ -143,7 +149,8 @@ comes from the source run. The packaging code comes from the dispatch commit.
 A published stable release promotes `X.Y.Z` and eligible aliases after both
 roles pass on both architectures. A successful **Release packages** dispatch on
 main with an empty release tag and verification mode off publishes a nightly
-prerelease and may advance `edge`. Prereleases skip promotion. After an interruption,
+prerelease and may promote its exact nightly version and `edge`.
+Tagged prereleases skip promotion. After an interruption,
 rerun the failed promotion job with the original index outputs. A rebuilt
 index with a different digest cannot replace an existing exact version
 through this workflow. Restrict other registry writers separately.

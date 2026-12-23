@@ -196,6 +196,10 @@ test("desktop review, independent ownership, dark Chinese and stale status", asy
   await btn("Detach").waitFor();
   assert.equal(await btn("Enable").count(), 0);
   await btn("Settings").click();
+  await page.getByText("About PathChord").waitFor();
+  const version = await page.locator("html").getAttribute("data-version");
+  assert.match(version, /^\d+\.\d+\.\d+/);
+  await page.getByText(version, { exact: true }).waitFor();
   await page.getByRole("combobox").first().selectOption("zh");
   await page.getByRole("combobox").last().selectOption("dark");
   await btn("Save").click();

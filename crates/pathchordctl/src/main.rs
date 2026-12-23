@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 #[derive(Debug, Parser)]
 #[command(
     name = "pathchordctl",
-    version,
+    version = build_version(),
     about = "PathChord local management client"
 )]
 struct Cli {
@@ -337,6 +337,10 @@ enum CliError {
     MissingGeneration,
 }
 
+fn build_version() -> &'static str {
+    option_env!("PATHCHORD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let (cli, legacy) = reads::parse(std::env::args_os());
@@ -515,7 +519,7 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                 .or_else(output_error);
         }
         Command::Version => {
-            let version = env!("CARGO_PKG_VERSION");
+            let version = build_version();
             if !matches!(output, Output::Human) {
                 return reads::document(&serde_json::json!({"version":version}), output);
             }

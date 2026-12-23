@@ -90,12 +90,21 @@ def version(tag):
     return tuple(map(int, match.groups()))
 
 
-def plan(channel, digests, tags):
+def plan(channel, digests, tags, image_version=None):
     """Preflight both repositories before writing. Retry only missing updates."""
     if set(digests) != set(ROLES) or not all(DIGEST.fullmatch(d) for d in digests.values()):
         raise ValueError("incomplete candidate set")
     if channel == "edge":
-        return [(role, "edge") for role in ROLES if tags[role].get("edge") != digests[role]]
+        selected = ["edge"]
+        if image_version:
+            from package_version import NIGHTLY
+            if not NIGHTLY.fullmatch(image_version):
+                raise ValueError("invalid edge version")
+            for role in ROLES:
+                if tags[role].get(image_version) not in (None, digests[role]):
+                    raise ValueError(f"immutable tag conflict for {role}:{image_version}")
+            selected.insert(0, image_version)
+        return [(role, tag) for tag in selected for role in ROLES if tags[role].get(tag) != digests[role]]
     current = version(channel)
     exact = channel.removeprefix("v")
     minor = exact.rsplit(".", 1)[0]
@@ -115,6 +124,7 @@ def plan(channel, digests, tags):
 
 def promote():
     channel = os.environ["CHANNEL"]
+    image_version = os.environ["IMAGE_VERSION"]
     digests = {role: candidate(role) for role in ROLES}
     tags = {}
     for role, digest in digests.items():
@@ -123,11 +133,11 @@ def promote():
         platforms(index)
         # Listing failures must never be mistaken for an absent exact version.
         names = run("crane", "ls", base).splitlines()
-        tracked = {"edge"} if channel == "edge" else {
+        tracked = {"edge", image_version} if channel == "edge" else {
             channel.removeprefix("v"), channel.removeprefix("v").rsplit(".", 1)[0], "latest"}
         tags[role] = {tag: run("crane", "digest", f"{base}:{tag}") if tag in tracked else None
                       for tag in names}
-    updates = plan(channel, digests, tags)
+    updates = plan(channel, digests, tags, image_version)
     for role, tag in updates:
         base = repository(role)
         print(f"{base}:{tag} {tags[role].get(tag)} -> {digests[role]}", flush=True)

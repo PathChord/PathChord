@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-21 (UTC).
+Status snapshot: 2026-12-23 (UTC).
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -527,6 +527,18 @@ with Docker host networking, including route rollback and recovery after
 forced termination. This evidence applies to the guest kernel. A clean offline
 amd64 QEMU guest loaded local images, checked all six Compose profiles and
 exercised initialization, switching explicit proxy profiles and enrollment.
+
+### Nightly and release package identities
+
+Local checks covered both CLI version commands, 31 desktop browser tests,
+eight portable targets in both channels, synthetic Windows installer payloads,
+download grouping, checksum verification and stale nightly rejection. The Rust
+workspace passed formatting, locked Clippy, binary builds and all-target tests.
+Local Docker builds with fixture payloads exposed the expected version and
+revision labels. Version comparisons passed with Arch vercmp, containerized
+dpkg and apk, and the FreeBSD pkg comparison routine compiled on Linux.
+These checks did not exercise native Windows upgrades, a FreeBSD host or
+GitHub-hosted publication of the revised workflows.
 
 ### Container upgrade and release evidence
 

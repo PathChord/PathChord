@@ -31,6 +31,14 @@ class RegistryTests(unittest.TestCase):
         self.tags["ingress"]["1.9.11"] = "newer"
         self.assertEqual([tag for _, tag in self.updates("1.9.10")], ["1.9.10"] * 2)
 
+    def test_nightly_precedes_edge_and_cannot_be_replaced(self):
+        nightly = "0.4.2-nightly.20260615.123"
+        self.assertEqual(plan("edge", self.digests, self.tags, nightly),
+                         [(role, tag) for tag in (nightly, "edge") for role in ROLES])
+        self.tags["ingress"][nightly] = "different"
+        with self.assertRaisesRegex(ValueError, "immutable"):
+            plan("edge", self.digests, self.tags, nightly)
+
     def test_edge_and_non_release_channels(self):
         self.assertEqual(self.updates("edge"), [(role, "edge") for role in ROLES])
         for name in ("candidate", "v1.0.0-rc.1", "latest", "01.0.0", "nightly", ""):

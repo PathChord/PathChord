@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-android"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -2172,7 +2172,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-config"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "atomic-write-file",
  "nix 0.32.0",
@@ -2186,7 +2186,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-control"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2212,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "proptest",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-e2e"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-egress"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-egressd"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "clap",
@@ -2278,7 +2278,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-ingress"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2324,7 +2324,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-ingress-service"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-ingressd"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "clap",
  "pathchord-config",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-path"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "getrandom 0.4.4",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-policy"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aho-corasick",
  "base64",
@@ -2399,7 +2399,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-transit"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "pathchordctl"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
  "clap",

@@ -13,9 +13,18 @@ Linux Ingress 包包含应用菜单入口。使用 GUI 时安装 GTK 3 和 WebKi
 使用托盘时安装 AppIndicator 实现。守护进程和 CLI 无需这些库或桌面会话。
 若包管理器提示冲突，先移除旧版独立桌面包，再安装合并后的 Ingress 包。
 
+在构建摘要的 **Setup** 中选择 Windows 安装程序，例如
+`pathchord-<version>-windows-x86_64-ingress-setup.exe`。Linux 安装包在
+**Native packages** 中。使用 `SHA256SUMS` 核对下载文件的哈希值，忽略
+`internal-` 开头的构建中间产物。
+
+正式版使用 `0.4.2` 这样的版本号。测试版如 `0.4.2-nightly.20260615.123`，
+末尾两段是 UTC 日期和构建运行 ID。反馈问题时，从 **设置 → 关于 PathChord**
+或 `pathchordctl --version` 复制带提交短哈希的完整版本号。
+
 便携版按操作系统和 CPU 架构选择一个压缩包，例如
-`pathchord-<version>-windows-x86_64.zip` 或
-`pathchord-<version>-linux-aarch64.tar.gz`。解压整个目录后，按需启动其中一个角色。
+`pathchord-<version>-windows-x86_64-portable.zip` 或
+`pathchord-<version>-linux-aarch64-portable.tar.gz`。解压整个目录后，按需启动其中一个角色。
 两个守护进程共用一个 `pathchordctl`。Windows 和 Linux 的 x86_64、aarch64 版本还包含
 GUI，请将它与上述程序保留在同一目录。Linux 便携版 GUI 需要 glibc，Alpine 请使用原生 APK。
 解压不会注册服务或创建快捷方式。

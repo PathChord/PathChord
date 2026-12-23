@@ -22,7 +22,7 @@ def assemble(inputs, output, version, platform, target):
     windows = platform == "windows"
     ext = ".exe" if windows else ""
     suffix = ".zip" if windows else ".tar.gz"
-    name = f"pathchord-{version}-{platform}-{arch}"
+    name = f"pathchord-{version}-{platform}-{arch}-portable"
     packages = [f"pathchord-{role}-{target}" for role in ("ingress", "egress")]
     if platform == "macos" and not all((inputs / (p + suffix)).is_file() for p in packages):
         print(f"Skipping incomplete best-effort target {target}")

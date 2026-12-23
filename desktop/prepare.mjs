@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 const triple =
   process.env.TAURI_ENV_TARGET_TRIPLE ||
@@ -18,6 +18,11 @@ for (const [bin, role] of [
     "src-tauri/binaries/pathchord-desktop-" + role + "-" + triple + suffix,
   );
 }
-for (const file of ["index.html", "app.css"])
-  copyFileSync("src/" + file, "dist/" + file);
+const version = process.env.PATHCHORD_BUILD_VERSION ||
+  readFileSync("../Cargo.toml", "utf8").match(/^version = "([^"]+)"$/m)?.[1];
+if (!version || !/^[0-9][0-9A-Za-z.+-]*$/.test(version))
+  throw new Error("Missing or invalid build version");
+writeFileSync("dist/index.html", readFileSync("src/index.html", "utf8")
+  .replace("<html ", `<html data-version="${version}" `));
+copyFileSync("src/app.css", "dist/app.css");
 copyFileSync("../assets/pathchord-logo.svg", "dist/logo.svg");

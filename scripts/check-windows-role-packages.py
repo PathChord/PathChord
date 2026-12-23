@@ -6,10 +6,27 @@ or validate production binaries. Native Windows acceptance remains separate.
 """
 import argparse
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def check_versions(output, fixture):
+    command = ['pwsh', '-NoProfile', '-File', ROOT / 'packaging/windows/build.ps1',
+               '-SkipBuild', '-ServiceFixture', '-DaemonBinary', fixture,
+               '-CtlBinary', fixture, '-OutputDirectory', output]
+    for version in ('0.4.2', '0.4.2-nightly.20260615.10000000000', '65535.65535.65535'):
+        for role in ('ingress', 'egress'):
+            result = subprocess.run(command + ['-Role', role, '-Version', version],
+                                    capture_output=True, text=True)
+            if result.returncode:
+                raise AssertionError(result.stdout + result.stderr)
+            assert (output / f'pathchord-{version}-windows-x86_64-{role}-setup.exe').is_file()
+    for invalid in ('65536.0.0', '0.4.2-nightly.99991231.123'):
+        result = subprocess.run(command + ['-Role', 'egress', '-Version', invalid], capture_output=True)
+        assert result.returncode, invalid
 
 
 def main():
@@ -26,7 +43,7 @@ def main():
         for role in ('ingress', 'egress'):
             other = 'egress' if role == 'ingress' else 'ingress'
             installer = output / (role + '-syntax-fixture.exe')
-            command = ['makensis', '-WX', '-V2', '-DAPP_ROLE=' + role, '-DAPP_VERSION=0.1.0',
+            command = ['makensis', '-WX', '-V2', '-DAPP_ROLE=' + role, '-DAPP_VERSION=0.1.0-nightly.20260615.123', '-DNUMERIC_VERSION=0.1.0.9662',
                        '-DDAEMON_BINARY_PATH=' + str(fixture), '-DCTL_BINARY_PATH=' + str(fixture),
                        '-DOUTPUT_PATH=' + str(installer), str(ROOT / 'packaging/windows/pathchord.nsi')]
             if role == 'ingress':
@@ -47,8 +64,8 @@ def main():
             if role == 'ingress':
                 client = output / 'unified-ingress.exe'
                 subprocess.run(command[:3] + [
-                    '-DWINTUN_DIR=' + str(output), '-DAPP_VERSION=0.1.0', '-DDAEMON_BINARY_PATH=' + str(fixture),
-                    '-DCTL_BINARY_PATH=' + str(fixture), '-DGUI_BINARY_PATH=' + str(fixture),
+                    '-DWINTUN_DIR=' + str(output), '-DAPP_VERSION=0.1.0-nightly.20260615.123', '-DNUMERIC_VERSION=0.1.0.9662', '-DDAEMON_BINARY_PATH=' + str(fixture),
+                    '-DCTL_BINARY_PATH=' + str(fixture), '-DAPP_ROLE=ingress', '-DGUI_BINARY_PATH=' + str(fixture),
                     '-DSERVICE_INSTALLER=' + str(installer), '-DOUTPUT_PATH=' + str(client),
                     str(ROOT / 'packaging/windows/ingress.nsi')], check=True)
                 inventory = subprocess.check_output(['7z', 'l', str(client)], text=True)
@@ -57,6 +74,8 @@ def main():
                     if name not in inventory:
                         raise AssertionError('missing Ingress component: ' + name)
             print(role + ': NSIS syntax and payload branch passed with synthetic PE inputs')
+        if shutil.which('pwsh'):
+            check_versions(output, fixture)
         missing = subprocess.run(['makensis', '-V2', '-DDAEMON_BINARY_PATH=' + str(fixture),
                                   '-DCTL_BINARY_PATH=' + str(fixture),
                                   str(ROOT / 'packaging/windows/pathchord.nsi')], capture_output=True, text=True)

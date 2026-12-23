@@ -16,6 +16,7 @@ name: Release packages
         type: string
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -25,7 +26,6 @@ jobs:
   packages:
     uses: ./.github/workflows/nightly.yml
     with:
-      verify_only: ${{ inputs.verify_only || false }}
       release_tag: ${{ inputs.release_tag || '' }}
     secrets:
       ALPINE_SIGNING_PRIVATE_KEY: ${{ secrets.ALPINE_SIGNING_PRIVATE_KEY }}
@@ -39,41 +39,51 @@ jobs:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.packages.outputs.version }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: ${{ needs.packages.outputs.artifact }}
           path: dist
+      - name: Verify publication inventory
+        working-directory: dist
+        run: sha256sum --strict -c SHA256SUMS
       - name: Attach packages to published release
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         env:
           RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
-        run: gh release upload --clobber -- "$RELEASE_TAG" dist/*
+        run: |
+          gh release upload --clobber -- "$RELEASE_TAG" dist/*
+          title=$(gh release view "$RELEASE_TAG" --json name --jq .name)
+          if [[ "$title" != *"$VERSION"* ]]; then
+            gh release edit "$RELEASE_TAG" --title "PathChord $VERSION ${title}"
+          fi
 
       - name: Publish Nightly prerelease
         if: github.event_name == 'workflow_dispatch' && inputs.release_tag == ''
         run: |
           notes="Built from \`$GITHUB_SHA\` ([workflow run]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID))."
-          if gh release view nightly >/dev/null 2>&1; then
+          title="PathChord Nightly $VERSION"
+          if gh release view nightly --json assets,body,isPrerelease > previous.json; then
+            python3 scripts/nightly_assets.py "$VERSION" < previous.json > obsolete.txt
             gh release upload nightly dist/* --clobber
-            # A skipped macOS package must not leave an older nightly under the same name.
-            assets=$(gh release view nightly --json assets --jq '.assets[].name')
-            for file in pathchord-${{ needs.packages.outputs.version }}-macos-{x86_64,aarch64}.tar.gz; do
-              if [[ ! -f "dist/$file" ]] && grep -Fxq "$file" <<< "$assets"; then
-                gh release delete-asset nightly "$file" --yes
-              fi
-            done
-            gh release edit nightly --prerelease --latest=false --notes "$notes"
+            gh release edit nightly --title "$title" --prerelease --latest=false --notes "$notes"
+            while IFS= read -r file; do
+              gh release delete-asset nightly "$file" --yes
+            done < obsolete.txt
           else
             gh release create nightly dist/* --target "$GITHUB_SHA" \
-              --title "PathChord Nightly" --prerelease --latest=false --notes "$notes"
+              --title "$title" --prerelease --latest=false --notes "$notes"
           fi
           gh api --method PATCH "repos/$GH_REPO/git/refs/tags/nightly" \
             -f "sha=$GITHUB_SHA" -F force=true >/dev/null
 
   containers:
-    needs: publish
+    needs: [publish, packages]
     if: >-
       github.repository == 'PathChord/PathChord' &&
       ((github.event_name == 'release' && !github.event.release.prerelease) ||
@@ -85,4 +95,5 @@ jobs:
       packages: write
     uses: ./.github/workflows/containers.yml
     with:
+      version: ${{ needs.packages.outputs.version }}
       channel: ${{ github.event.release.tag_name || 'edge' }}

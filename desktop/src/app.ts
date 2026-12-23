@@ -3365,6 +3365,9 @@ function settings(m: Model) {
       ),
     );
   }
+  const version = document.documentElement.dataset.version;
+  if (version)
+    screen.append(section(t("About PathChord", "关于 PathChord"), p(version)));
   if (m.tray)
     screen.append(button(t("Hide in tray", "隐藏到托盘"), () => run("hide")));
 }

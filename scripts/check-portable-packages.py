@@ -6,11 +6,42 @@ import subprocess
 import sys
 import tempfile
 
+from download_summary import summary
+from nightly_assets import obsolete
+
 SCRIPT = Path(__file__).with_name("portable-packages.py")
 TARGETS = runpy.run_path(str(SCRIPT))["TARGETS"]
 
 
-def check(root):
+def check_downloads(output, version):
+    for arch in ("x86_64", "aarch64"):
+        for role in ("ingress", "egress"):
+            (output / f"pathchord-{version}-windows-{arch}-{role}-setup.exe").write_bytes(b"PE")
+    (output / "pathchord-ingressd_1.2.3-1_amd64.deb").write_bytes(b"deb")
+    subprocess.run(["bash", "-ec", "sha256sum pathchord-* > SHA256SUMS; sha256sum --quiet -c SHA256SUMS"],
+                   cwd=output, check=True)
+    files = {p.name for p in output.iterdir()}
+    rows = [f"{name}\t{i}" for i, name in enumerate(sorted(files))]
+    rows.extend(["internal-other\t50", "earlier.zip\t51", "SHA256SUMS\t99"])
+    links = "\n".join(summary(files, rows, "run"))
+    assert "internal-" not in links and "earlier" not in links
+    assert "[SHA256SUMS](run/artifacts/99)" in links
+    assert links.count("](run/artifacts/") == len(files)
+    if "-nightly." in version:
+        skipped = f"pathchord-{version}-macos-x86_64-portable.tar.gz"
+        old = "pathchord-1.2.2-linux-aarch64.tar.gz"
+        release = dict(isPrerelease=True, body="https://github.com/org/repo/actions/runs/122",
+                       assets=[dict(name=name) for name in files | {old, "manual.txt"}])
+        assert set(obsolete(release, version, files - {skipped})) == {old, skipped}
+        release["body"] = "/actions/runs/124"
+        try:
+            list(obsolete(release, version, files))
+        except ValueError:
+            return
+        raise AssertionError("stale run accepted")
+
+
+def check(root, version):
     output = root / "dist"
     expected = {}
     for platform, targets in TARGETS.items():
@@ -38,10 +69,10 @@ def check(root):
                 gui.parent.mkdir()
                 gui.write_text(target)
                 files[gui.name] = target
-            stem = f"pathchord-1.2.3-{platform}-{arch}"
+            stem = f"pathchord-{version}-{platform}-{arch}-portable"
             expected[stem + (".zip" if windows else ".tar.gz")] = (stem, files)
 
-    command = [sys.executable, SCRIPT, root, output, "1.2.3"]
+    command = [sys.executable, SCRIPT, root, output, version]
     subprocess.run(command, check=True)
     assert set(expected) == {p.name for p in output.iterdir()}
     for archive, (stem, files) in expected.items():
@@ -50,6 +81,8 @@ def check(root):
         assert {p.name: p.read_text() for p in folder.iterdir()} == files
         if archive.endswith(".tar.gz"):
             assert all(p.stat().st_mode & 0o111 for p in folder.glob("pathchord*"))
+
+    check_downloads(output, version)
 
     # Neither a partial target nor a prior target's CLI can silently pass.
     name = "pathchord-egress-x86_64-pc-windows-msvc"
@@ -62,5 +95,6 @@ def check(root):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as work:
-        check(Path(work))
+    for version in ("1.2.3", "1.2.3-nightly.20260615.123"):
+        with tempfile.TemporaryDirectory() as work:
+            check(Path(work), version)

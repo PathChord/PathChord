@@ -244,6 +244,7 @@ $DeniedAccount = $null
 try {
     $DeniedAccount = New-LocalUser -Name $DeniedUser -Password (ConvertTo-SecureString $DeniedPassword -AsPlainText -Force) -AccountNeverExpires -PasswordNeverExpires
     Add-LocalGroupMember -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')) -Member $DeniedAccount
+    $versions = @('0.1.0', '0.1.1-nightly.20260615.9999999999', '0.1.1-nightly.20260615.10000000000', '0.1.1')
     $inputs = Installer-Inputs
     if ($ReuseInstallersDirectory) {
         $previous = Get-Content -LiteralPath (Join-Path $ReuseInstallersDirectory 'installer-inputs.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -253,8 +254,8 @@ try {
             Assert-True ($previous.inputs[$name] -eq $inputs[$name]) "Reused installer input changed: $name"
         }
         foreach ($currentRole in @('ingress', 'egress')) {
-            foreach ($version in @('0.1.0', '0.1.1')) {
-                $name = "pathchord-${currentRole}d-$version-windows-x86_64-setup.exe"
+            foreach ($version in $versions) {
+                $name = "pathchord-$version-windows-x86_64-$currentRole-setup.exe"
                 $source = Join-Path $ReuseInstallersDirectory $name
                 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash
                 Assert-True ($previous.installers[$name] -eq $hash) "Reused installer hash changed: $name"
@@ -264,14 +265,14 @@ try {
         Save-Event 'native-nsis-build-reused' @{source = $ReuseInstallersDirectory; inputs_verified = $true; identical_binaries = $true}
     } else {
         foreach ($currentRole in @('ingress', 'egress')) {
-            foreach ($version in @('0.1.0', '0.1.1')) {
+            foreach ($version in $versions) {
                 $build = Join-Path $RepoRoot 'packaging\windows\build.ps1'
                 $arguments = @('-NoLogo', '-NoProfile', '-File', $build, '-Role', $currentRole, '-Version', $version, '-SkipBuild', '-ServiceFixture', '-MakeNSIS', $MakeNSIS,
                     '-DaemonBinary', (Join-Path $BinDirectory "pathchord-${currentRole}d.exe"), '-CtlBinary', (Join-Path $BinDirectory 'pathchordctl.exe'), '-OutputDirectory', $Installers)
                 Invoke-Native (Join-Path $PSHOME 'pwsh.exe') $arguments "build-$currentRole-$version" -TimeoutSeconds 600 | Out-Null
             }
         }
-        Save-Event 'native-nsis-build' @{profiles = @('ingress', 'egress'); versions = @('0.1.0', '0.1.1'); identical_binaries = $true}
+        Save-Event 'native-nsis-build' @{profiles = @('ingress', 'egress'); versions = $versions; identical_binaries = $true}
     }
     $installerHashes = [ordered]@{}
     foreach ($file in Get-ChildItem -LiteralPath $Installers -Filter '*setup.exe') {
@@ -287,9 +288,9 @@ try {
         $otherRole = if ($currentRole -eq 'ingress') { 'egress' } else { 'ingress' }
         $serviceId = if ($currentRole -eq 'ingress') { 'PathChordIngressd' } else { 'PathChordEgressd' }
         $daemonName = "pathchord-${currentRole}d.exe"
-        $older = Join-Path $Installers "pathchord-${currentRole}d-0.1.0-windows-x86_64-setup.exe"
-        $newer = Join-Path $Installers "pathchord-${currentRole}d-0.1.1-windows-x86_64-setup.exe"
-        $opposite = Join-Path $Installers "pathchord-${otherRole}d-0.1.0-windows-x86_64-setup.exe"
+        $older = Join-Path $Installers "pathchord-0.1.0-windows-x86_64-$currentRole-setup.exe"
+        $newer = Join-Path $Installers "pathchord-0.1.1-windows-x86_64-$currentRole-setup.exe"
+        $opposite = Join-Path $Installers "pathchord-0.1.0-windows-x86_64-$otherRole-setup.exe"
         Invoke-Installer $older "$currentRole-install" | Out-Null
         $payload = @(Get-ChildItem -LiteralPath $InstallDirectory -Recurse -File | ForEach-Object {$_.FullName.Substring($InstallDirectory.Length + 1)})
         foreach ($relative in @($daemonName, 'pathchordctl.exe', 'pathchord.1', 'LICENSE', "services\pathchord-${currentRole}d.xml", 'services\install-service.ps1', 'services\role.txt', 'uninstall.exe')) {
@@ -355,7 +356,13 @@ try {
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $InstallDirectory "pathchord-${otherRole}d.exe"))) 'Opposite-role rejection wrote the other daemon.'
         Wait-Control $currentRole "$currentRole-conflict-status" | Out-Null
         Save-Event "$currentRole-opposite-rejection" @{exit_code = $conflictResult; unchanged_pid = $beforeConflict; state_hashes = $expectedState}
-        foreach ($operation in @(@{name = 'upgrade'; artifact = $newer; version = '0.1.1'}, @{name = 'rollback'; artifact = $older; version = '0.1.0'})) {
+        $operations = @(
+            @{name = 'first-nightly'; artifact = Join-Path $Installers "pathchord-$($versions[1])-windows-x86_64-$currentRole-setup.exe"; version = $versions[1]}
+            @{name = 'next-nightly'; artifact = Join-Path $Installers "pathchord-$($versions[2])-windows-x86_64-$currentRole-setup.exe"; version = $versions[2]}
+            @{name = 'upgrade'; artifact = $newer; version = '0.1.1'}
+            @{name = 'rollback'; artifact = $older; version = '0.1.0'}
+        )
+        foreach ($operation in $operations) {
             $before = (Get-RoleProcess $currentRole).ProcessId
             Invoke-Installer $operation.artifact "$currentRole-$($operation.name)" | Out-Null
             Wait-Control $currentRole "$currentRole-$($operation.name)-status" | Out-Null

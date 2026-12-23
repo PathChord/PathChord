@@ -16,9 +16,19 @@ the tray. The daemon and CLI work without these libraries or a graphical
 session. Remove an older standalone desktop package before installing the
 combined Ingress package if the package manager reports a conflict.
 
+In the run summary, choose **Setup** for a Windows installer, for example
+`pathchord-<version>-windows-x86_64-ingress-setup.exe`. Linux installers
+appear under **Native packages**. Verify the downloaded file against
+`SHA256SUMS`. Ignore intermediate files starting with `internal-`.
+
+A stable version looks like `0.4.2`. A test build such as
+`0.4.2-nightly.20260615.123` includes the UTC date and run ID. For issue
+reports, copy the full version with its short commit hash from **Settings →
+About PathChord** or `pathchordctl --version`.
+
 For portable use, select one archive by OS and CPU architecture, such as
-`pathchord-<version>-windows-x86_64.zip` or
-`pathchord-<version>-linux-aarch64.tar.gz`. Extract the whole directory.
+`pathchord-<version>-windows-x86_64-portable.zip` or
+`pathchord-<version>-linux-aarch64-portable.tar.gz`. Extract the whole directory.
 Both daemons share one `pathchordctl`. Start only the desired role. Keep
 the GUI alongside these binaries on Windows and Linux x86_64 or aarch64.
 The Linux portable GUI requires glibc. Use the native APK on Alpine.

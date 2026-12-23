@@ -40,6 +40,13 @@ SetCompressor /SOLID lzma
 Var PowerShell
 Name "PathChord ${APP_ROLE} ${APP_VERSION}"
 OutFile "${OUTPUT_PATH}"
+!ifdef NUMERIC_VERSION
+  VIProductVersion "${NUMERIC_VERSION}"
+  VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+  VIAddVersionKey "FileVersion" "${APP_VERSION}"
+  VIAddVersionKey "FileDescription" "PathChord ${APP_ROLE} Setup"
+  VIAddVersionKey "LegalCopyright" "PathChord contributors"
+!endif
 InstallDir "$PROGRAMFILES64\PathChord"
 InstallDirRegKey HKLM "${UNINSTALL_KEY}" "InstallLocation"
 !define MUI_ICON "pathchord.ico"
