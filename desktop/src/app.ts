@@ -3165,17 +3165,30 @@ async function configuration(m: Model, seq: number) {
     ),
   );
   const label = t("Advanced settings", "高级设置");
+  const local = {
+    Listener: t("Listeners", "监听器"),
+    DNSPolicy: t("DNS settings", "DNS 设置"),
+    Tun: t("TUN adapter", "TUN 虚拟网卡"),
+    TrafficPolicy: t("Path scheduling", "路径调度"),
+  };
+  function openLocal(kind: keyof typeof local) {
+    return openEditor(m, local[kind], false, undefined, kind);
+  }
   screen.append(
     current,
     stats,
     section(
       t("Local settings", "本地设置"),
-      p(
-        t(
-          "Listeners, DNS, TUN and Path scheduling",
-          "监听器、DNS、TUN 和路径调度",
-        ),
-      ),
+      group("resource-counts local-settings", ...Object.entries(local)
+        .filter(([kind]) => kind !== "Tun" || m.platform === "linux" || m.platform === "windows")
+        .map(([kind, title]) => button(title, () => openLocal(kind as keyof typeof local)))),
+    ),
+    section(
+      t("Full configuration", "完整配置"),
+      p(t(
+        "Edit resources and routing rules in one draft, or switch to YAML. Import a file to preview it before saving.",
+        "在同一份草稿中编辑资源和路由规则，也可切换到 YAML。导入文件后可先预览再保存。",
+      )),
       actions(
         button(label, () => openEditor(m, label, false)),
         button(t("Import YAML", "导入 YAML"), () => preview("import")),
@@ -3195,7 +3208,7 @@ async function configuration(m: Model, seq: number) {
     const tile = button("", () =>
       typeof target === "number"
         ? navigate(target)
-        : openEditor(m, label, false, undefined, target),
+        : openLocal(target),
     );
     tile.append(node("span", name), node("strong", String(counts[key] ?? "—")));
     grid.append(tile);

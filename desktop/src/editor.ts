@@ -385,6 +385,8 @@ function fieldLabels(): Record<string, string> {
     capabilities: "能力",
     trafficPolicyRef: "流量策略",
     scheduler: "调度器",
+    sessionReplicationBudgetBps: "会话复制预算（bps）",
+    retransmissionReplication: "重传复制",
     protocol: "协议",
     weight: "权重",
     url: "订阅地址",
@@ -562,6 +564,15 @@ function fields(
     !Object.keys((entries.match as Fields) || {}).length
   )
     items.push(["catchAll", false]);
+  if (!path && kind === "TrafficPolicy") {
+    for (const [key, fallback] of Object.entries({
+      scheduler: "effectiveCapacityWeighted",
+      sessionReplicationBudgetBps: 0,
+      retransmissionReplication: "disabled",
+    })) {
+      if (!(key in entries)) items.push([key, fallback]);
+    }
+  }
   if (!path && kind === "Listener") {
     const rank = (key: string) =>
       order.includes(key) ? order.indexOf(key) : order.length;
@@ -720,6 +731,10 @@ function fields(
         kind === "Listener" &&
         !["tun", "tproxy", "redirect"].includes(String(value))
           ? ["mixed", "socks5", "http"]
+          : kind === "DNSPolicy" && full === "defaultRoute"
+            ? ["local", "transit", "egress", "blocked"]
+          : kind === "TrafficPolicy" && full === "retransmissionReplication"
+            ? ["disabled", "allowed"]
           : full === "platform" && kind === "Listener"
             ? ["any", "linux", "windows", "freebsd"]
             : full === "action" && kind === "FallbackPolicy"
@@ -751,6 +766,9 @@ function fields(
           );
         }
       } else {
+        if ((kind === "TrafficPolicy" && full === "scheduler") ||
+            (kind === "Listener" && full === "type"))
+          control.readOnly = true;
         control.autocomplete = "off";
         control.spellcheck = false;
         if (typeof value === "boolean") {
@@ -759,6 +777,11 @@ function fields(
         } else if (typeof value === "number") {
           control.type = "number";
           control.step = "any";
+          if (kind === "TrafficPolicy" && full === "sessionReplicationBudgetBps") {
+            control.min = "0";
+            control.max = "1000000000000";
+            control.step = "1";
+          }
         } else if (key === "url") {
           control.type = "password";
           control.placeholder =
@@ -967,6 +990,31 @@ function differences(
     out.push(`${path}   ${show(old)} → ${show(next)}`);
   }
 }
+function resourceKey(row: Resource) {
+  return JSON.stringify([
+    row.kind,
+    row.metadata?.namespace ?? "default",
+    row.metadata?.name,
+  ]);
+}
+
+function profileChanges(before: Resource[], after: Resource[]) {
+  const original = new Map(before.map(row => [resourceKey(row), row]));
+  const updated = new Map(after.map(row => [resourceKey(row), row]));
+  const changes: string[] = [];
+  for (const key of new Set([...original.keys(), ...updated.keys()])) {
+    const row = updated.get(key) ?? original.get(key)!;
+    const ns = row.metadata.namespace ?? "default";
+    const path = ns === "default" ? row.kind : row.kind + "/" + ns;
+    differences(original.get(key), updated.get(key), path + "/" + row.metadata.name, changes);
+  }
+  const retained = [...original.keys()].filter(key => updated.has(key));
+  const reordered = [...updated.keys()].filter(key => original.has(key));
+  if (retained.some((key, i) => key !== reordered[i]))
+    changes.push(t("Resource order changed", "资源顺序已更改"));
+  return changes;
+}
+
 export async function editProfile(
   name: string,
   running: boolean,
@@ -996,12 +1044,12 @@ export async function editProfile(
           );
   const routeKinds = new Set(["EgressRule", "ProxyRule", "FallbackPolicy"]);
   let routing = startOnRoutes;
-  const selected = new Map<boolean, Resource>();
+  const selected = new Map<boolean, string>();
   function goToStep(next: boolean) {
     if (rows[index] && routeKinds.has(rows[index].kind) === routing)
-      selected.set(routing, rows[index]);
+      selected.set(routing, resourceKey(rows[index]));
     routing = next;
-    index = rows.findIndex((row) => row === selected.get(next));
+    index = rows.findIndex((row) => resourceKey(row) === selected.get(next));
     draw();
     panel.scrollIntoView({ block: "start" });
   }
@@ -1090,7 +1138,7 @@ export async function editProfile(
   );
   const panel = section(
     name,
-    actions(form, yaml, format),
+    ...(selectKind ? [] : [actions(form, yaml, format)]),
     privateHint,
     steps,
     content,
@@ -1111,14 +1159,14 @@ export async function editProfile(
     notice.textContent = "";
     form.setAttribute("aria-pressed", String(!advanced));
     yaml.setAttribute("aria-pressed", String(advanced));
-    form.hidden = !advanced;
-    yaml.hidden = advanced;
+    form.disabled = !advanced;
+    yaml.disabled = advanced;
     privateHint.hidden = !advanced;
     format.hidden = !advanced;
-    steps.hidden = advanced || startOnRoutes;
-    next.hidden = advanced || routing;
+    steps.hidden = advanced || startOnRoutes || !!selectKind;
+    next.hidden = advanced || routing || !!selectKind;
     previous.hidden = advanced || !routing || startOnRoutes;
-    save.classList.toggle("primary", routing || advanced);
+    save.classList.toggle("primary", routing || advanced || !!selectKind);
     resources.setAttribute("aria-pressed", String(!routing));
     routes.setAttribute("aria-pressed", String(routing));
     if (advanced) {
@@ -1126,6 +1174,9 @@ export async function editProfile(
       return;
     }
     const kinds = templates();
+    const singletonExists = (kind: string) =>
+      ["DNSPolicy", "NodeProbePolicy", "FallbackPolicy"].includes(kind) &&
+      rows.some(row => row.kind === kind);
     const list = group("edit-list");
     const add = node("select");
     add.setAttribute(
@@ -1140,7 +1191,16 @@ export async function editProfile(
         "",
       ),
     );
-    if (!routing) {
+    if (selectKind) {
+      const options = selectKind === "Listener"
+        ? ["Listener", "Tproxy", "Redirect"]
+        : [selectKind];
+      for (const kind of options) {
+        if (singletonExists(kind)) continue;
+        if (kinds[kind])
+          list.append(button(t("+ Add ", "＋ 添加") + kinds[kind][0], () => create(kind)));
+      }
+    } else if (!routing) {
       list.append(
         button(t("+ Add Egress", "＋ 添加 Egress"), () => create("Egress")),
         button(t("+ Add subscription", "＋ 添加订阅"), () =>
@@ -1154,11 +1214,15 @@ export async function editProfile(
         ["Subscription", "Egress"].includes(kind)
       )
         continue;
-      if (kind === "FallbackPolicy" && names(kind).length) continue;
+      if (singletonExists(kind)) continue;
       add.add(new Option(label, kind));
     }
-    list.append(add);
-    const visible = (r: Resource) => routeKinds.has(r.kind) === routing;
+    if (!selectKind) list.append(add);
+    const visible = (r: Resource) => {
+      if (!selectKind) return routeKinds.has(r.kind) === routing;
+      if (selectKind === "Tun") return r.kind === "Listener" && r.spec.type === "tun";
+      return r.kind === selectKind;
+    };
     if (!rows[index] || !visible(rows[index])) index = rows.findIndex(visible);
     const rule = (r: Resource) => ["EgressRule", "ProxyRule"].includes(r.kind);
     function move(i: number, j: number) {
@@ -1192,7 +1256,7 @@ export async function editProfile(
     const summaries = new Map<Resource, HTMLElement>();
     const captions = new Map<Resource, HTMLElement>();
     function captionFor(row: Resource) {
-      const title = Object.hasOwn(kinds, row.kind)
+      const title = selectKind === "Tun" ? name : Object.hasOwn(kinds, row.kind)
         ? kinds[row.kind][0]
         : row.kind;
       const priority = rule(row)
@@ -1335,7 +1399,7 @@ export async function editProfile(
       detail.append(
         node(
           "p",
-          routing
+          selectKind ? t("No entries yet. Use Add to get started.", "暂无配置，请点击添加。") : routing
             ? t(
                 "Add a rule to choose where traffic goes, or configure the fallback.",
                 "添加规则来选择流量去向，或设置兜底策略。",
@@ -1350,7 +1414,7 @@ export async function editProfile(
       detail.append(
         node(
           "h3",
-          Object.hasOwn(kinds, row.kind) ? kinds[row.kind][0] : row.kind,
+          selectKind ? name : Object.hasOwn(kinds, row.kind) ? kinds[row.kind][0] : row.kind,
         ),
       );
       if (routing) {
@@ -1570,8 +1634,8 @@ export async function editProfile(
           "先匹配 Egress 路由，剩余流量再匹配代理路由，最后执行兜底策略。",
         )
       : t(
-          "Add an Egress for a named exit or a subscription for proxy nodes. You can return here without losing changes.",
-          "按需添加 Egress 或订阅。两步共用一份草稿，可随时返回修改。",
+          "Edit resources here. Switch to Routing rules to use them, or review and save this draft directly.",
+          "可直接核对并保存资源修改，也可切换到「配置路由」继续编辑同一份草稿。",
         );
     const summary = routing
       ? ["EgressRule", "ProxyRule"]
@@ -1585,7 +1649,7 @@ export async function editProfile(
       : "";
     content.replaceChildren(
       ...(summary ? [node("strong", summary, "resource-summary")] : []),
-      node("p", hint),
+      ...(selectKind ? [] : [node("p", hint)]),
       group("edit-layout", list, detail),
     );
   }
@@ -1633,20 +1697,7 @@ export async function editProfile(
         return;
       }
       if (mode === "review") {
-        const changes: string[] = [];
-        for (
-          let i = 0;
-          i < Math.max(original.rows.length, view.rows.length);
-          i++
-        ) {
-          const item = view.rows[i] ?? original.rows[i];
-          differences(
-            original.rows[i],
-            view.rows[i],
-            `${item.kind}/${item.metadata.name}`,
-            changes,
-          );
-        }
+        const changes = profileChanges(original.rows, view.rows);
         if (!changes.length) {
           notice.textContent = t("No changes.", "没有修改。");
           return;
@@ -1717,7 +1768,9 @@ export async function editProfile(
         )
       )
         throw "invalid";
+      const current = rows[index] && resourceKey(rows[index]);
       rows = view.rows;
+      index = rows.findIndex(row => resourceKey(row) === current);
       advanced = mode !== "form";
       input.defaultValue = input.value = view.yaml;
       draw();

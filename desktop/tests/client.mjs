@@ -1666,3 +1666,91 @@ test("enrollment guide copies only the active device and distinguishes connectio
   await page.getByText(/Cannot verify the local identity/).waitFor();
   assert.equal(await btn("Copy authorization command").count(), 0);
 });
+
+test("local settings isolate forms and validate the complete profile", async (t) => {
+  const { btn, page } = await desktop(t);
+  await page.evaluate(() => {
+    window.fake.platform = "linux";
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile") return {
+        revision: "r",
+        rows: [
+          { kind: "Listener", metadata: { name: "loop" }, spec: { type: "mixed", bind: "127.0.0.1:7890" } },
+          { kind: "DNSPolicy", metadata: { name: "dns" }, spec: { defaultRoute: "local" } },
+          { kind: "TrafficPolicy", metadata: { name: "default" }, spec: { scheduler: "effectiveCapacityWeighted" } },
+        ],
+      };
+      if (a.type === "checkProfile") {
+        window.checkedDraft = a.draft;
+        return { rows: a.draft, yaml: "", peers: [] };
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Configuration").click();
+  await btn("Listeners").click();
+  await btn("Listeners · loop").waitFor();
+  assert.equal(await btn("Advanced YAML").count(), 0);
+  assert.equal(await btn("+ Add Egress").count(), 0);
+  await btn("Exit editor").click();
+  await btn("DNS settings").click();
+  await page.getByLabel("defaultRoute", { exact: true }).waitFor();
+  assert.equal(await btn("Listeners · loop").count(), 0);
+  await btn("Exit editor").click();
+  await btn("TUN adapter").click();
+  await btn("+ Add TUN adapter").click();
+  assert.equal(await page.getByLabel("interface", { exact: true }).inputValue(), "PathChord");
+  page.once("dialog", dialog => dialog.accept());
+  await btn("Exit editor").click();
+  await btn("Path scheduling").click();
+  await page.getByLabel("sessionReplicationBudgetBps").fill("8000");
+  await btn("Validate").click();
+  await page.waitForFunction(() => window.checkedDraft);
+  const rows = await page.evaluate(() => window.checkedDraft);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].spec.bind, "127.0.0.1:7890");
+  assert.equal(rows[2].spec.sessionReplicationBudgetBps, 8000);
+});
+
+test("advanced settings keep resource identity across YAML changes and review", async (t) => {
+  const { btn, page } = await desktop(t);
+  await page.evaluate(() => {
+    const original = window.__TAURI__.core.invoke;
+    const rows = [
+      { kind: "Listener", metadata: { name: "loop" }, spec: { bind: "127.0.0.1:7890" } },
+      { kind: "DNSPolicy", metadata: { name: "dns" }, spec: { defaultRoute: "local" } },
+      { kind: "NodeProbePolicy", metadata: { name: "probe" }, spec: { timeoutSeconds: 5 } },
+      { kind: "Listener", metadata: { namespace: "office", name: "loop" }, spec: { bind: "127.0.0.1:7891" } },
+    ];
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile") return { revision: "r", rows };
+      if (["parseProfile", "checkProfile"].includes(a.type)) {
+        const next = typeof a.draft === "string" ? JSON.parse(a.draft) : a.draft;
+        return { rows: next, yaml: JSON.stringify(next), peers: [] };
+      }
+      return original(cmd, args);
+    };
+  });
+  await btn("Configuration").click();
+  await btn("Advanced settings").click();
+  const types = page.getByLabel("Resource type");
+  await types.waitFor();
+  for (const kind of ["DNSPolicy", "NodeProbePolicy"])
+    assert.equal(await types.locator('option[value="' + kind + '"]').count(), 0);
+  await btn("Node probes · probe").click();
+  await btn("Advanced YAML").click();
+  const yaml = page.getByLabel("Settings YAML");
+  const next = JSON.parse(await yaml.inputValue()).slice(1);
+  next[2].spec.bind = "127.0.0.1:7892";
+  await yaml.fill(JSON.stringify(next));
+  await btn("Visual editor").click();
+  await page.getByLabel("timeoutSeconds").waitFor();
+  await btn("Review changes").click();
+  const summary = await page.getByRole("dialog").innerText();
+  assert.match(summary, /− Listener\/loop/);
+  assert.match(summary, /Listener\/office\/loop\.spec\.bind/);
+  assert.doesNotMatch(summary, /DNSPolicy|NodeProbePolicy|Resource order changed/);
+});

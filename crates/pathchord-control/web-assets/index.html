@@ -244,6 +244,27 @@
       <section id="view-listeners" class="view" aria-labelledby="listeners-title">
         <div class="section-head"><div><h1 id="listeners-title">Listeners</h1><p>Configured ingress endpoints</p></div></div>
         <div class="table-wrap"><table><thead><tr><th>Listener</th><th>Kind</th><th>Bind</th><th>State</th><th>Sources</th></tr></thead><tbody id="listeners-body"></tbody></table></div>
+        <h2>Local listener draft</h2>
+        <p>Downloads stay on this device. Review the YAML in your Ingress configuration and validate before restarting. The console cannot apply listener changes.</p>
+        <div class="proxy-editor">
+          <form id="listener-draft" class="dialog-form">
+            <label for="listener-source">Configuration</label>
+            <select id="listener-source"><option value="">New loopback listener</option></select>
+            <label for="listener-name">Listener ID</label>
+            <input id="listener-name" required maxlength="63" pattern="[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?" value="local-proxy">
+            <label for="listener-kind">Kind</label>
+            <select id="listener-kind"><option value="mixed">HTTP + SOCKS</option><option value="socks5">SOCKS5</option><option value="http">HTTP</option></select>
+            <label for="listener-host">Bind</label>
+            <select id="listener-host"><option>127.0.0.1</option><option>[::1]</option></select>
+            <label for="listener-port">Port</label>
+            <input id="listener-port" type="number" required min="1" max="65535" value="7890">
+            <button type="submit">Download YAML</button>
+          </form>
+          <div>
+            <p id="listener-instructions"></p>
+            <pre id="listener-yaml" class="mono"></pre>
+          </div>
+        </div>
       </section>
 
       <section id="view-egresses" class="view" aria-labelledby="egresses-title">

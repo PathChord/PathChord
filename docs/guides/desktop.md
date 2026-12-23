@@ -128,6 +128,10 @@ pathchord-desktop --config-dir "$HOME/.local/share/pathchord-work"
   4096 × 2160 pixels in total. Crop around one complete code with its
   margin. Decoding runs locally. Only **Scan with camera** requires
   WebView camera support. No camera is required for file or paste input.
+- Under **Configuration → Local settings**, open **Listeners**, **DNS settings**,
+  **TUN adapter** (Linux and Windows) or **Path scheduling**. Each page edits
+  one resource type and validates the entire directory before saving.
+  The listener and DNS counts also open their settings pages.
 - Choose **Configuration → Advanced settings**. Use
   **Resources** to add an Egress or a subscription. Adding an Egress creates a
   default scheduling policy if the default namespace has none. Use **Other resources**
@@ -175,7 +179,7 @@ pathchord-desktop --config-dir "$HOME/.local/share/pathchord-work"
   primary address, hot standby maintains a reserve Path and aggregation requires
   multiple usable Paths. Both links may incur charges. Source binding depends on
   host routing and name resolution uses system DNS. Choose **System** to reset.
-- In **Configuration → Advanced settings**, add a TUN with the default PathChord name,
+- In **Configuration → TUN adapter**, add a TUN with the default PathChord name,
   198.18.0.1/30 address, MTU 1500, TCP and UDP. Keep a DNS policy and leave
   TUN source restrictions empty. Starting creates only the adapter by default.
   For system capture check **Route system traffic through TUN for this session**

@@ -37,7 +37,7 @@ function clearContext() {
     dialog.querySelector("form")?.reset();
   }
   state.events = [];
-  state.listeners = [];
+  resetListenerDraft();
   state.generation = null;
   state.lastEventId = "";
   // These fields are constructed once. Clear their defaults as well as values,
@@ -112,7 +112,7 @@ async function observe(key, load, render) {
       if (key === "status") return accessLost();
       if (key === "devices") resetDevices();
       if (key === "listeners") {
-        state.listeners = [];
+        resetListenerDraft();
         $("proxy-listener-select").replaceChildren();
       }
       if (key === "metrics") {

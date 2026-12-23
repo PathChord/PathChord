@@ -1,4 +1,9 @@
 const zh = {
+  "Local listener draft":"本地监听器草稿","Listener ID":"监听器 ID","New loopback listener":"新建回环监听器",
+  "Configuration":"配置","Download YAML":"下载 YAML","Port":"端口","Listener ID already in use":"监听器 ID 已被占用",
+  "Downloads stay on this device. Review the YAML in your Ingress configuration and validate before restarting. The console cannot apply listener changes.":"仅下载到本机。请将 YAML 合并到 Ingress 配置，核对并校验后重启。控制台无法直接应用监听器修改。",
+  "Replace only bind under the selected listener’s spec. Keep authentication and other fields.":"仅替换所选监听器 spec 下的 bind，保留认证及其他字段。",
+  "New loopback listener without authentication. Any local user can connect.":"新建的回环监听器未启用认证，本机所有用户均可连接。",
   "Save request JSON":"保存登记请求 JSON",
   "Copy connection card":"复制连接卡","Clipboard unavailable. Save the JSON file instead.":"剪贴板不可用，请保存 JSON 文件。",
   "How to connect an Ingress device":"如何接入 Ingress 设备？",

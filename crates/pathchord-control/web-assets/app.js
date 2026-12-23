@@ -227,6 +227,61 @@ function renderConnections(result) {
   });
 }
 
+// The runtime projection omits authentication details and other private fields.
+// For existing listeners export only the changed spec.bind, never a replacement.
+const listenerDraft = $("listener-draft");
+function resetListenerDraft() {
+  state.listeners = [];
+  $("listener-source").length = 1;
+  $("listener-source").selectedIndex = 0;
+  selectListener();
+}
+
+function previewListener() {
+  const existing = $("listener-source").value !== "";
+  const name = $("listener-name");
+  const kind = $("listener-kind").value;
+  const bind = $("listener-host").value + ":" + $("listener-port").valueAsNumber;
+  name.setCustomValidity(!existing && state.listeners.some(item => item.id === name.value)
+    ? t("Listener ID already in use") : "");
+  $("listener-instructions").textContent = existing
+    ? t("Replace only bind under the selected listener’s spec. Keep authentication and other fields.")
+    : t("New loopback listener without authentication. Any local user can connect.");
+  const lines = existing ? [] : [
+    "apiVersion: pathchord.io/v1", "kind: Listener", "metadata:",
+    "  name: " + JSON.stringify(name.value), "spec:", "  type: " + kind,
+    "  platform: any", "  authentication: disabled",
+    "  protocols: " + (kind === "http" ? "[tcp]" : "[tcp, udp]")
+  ];
+  lines.push((existing ? "" : "  ") + "bind: " + JSON.stringify(bind));
+  $("listener-yaml").textContent = listenerDraft.matches(":valid") ? lines.join("\n") + "\n" : "";
+}
+
+function selectListener() {
+  const source = $("listener-source");
+  const item = state.listeners.find(item => item.id === source.value);
+  $("listener-name").disabled = $("listener-kind").disabled = !!item;
+  $("listener-name").value = item ? item.id : "local-proxy";
+  $("listener-kind").value = item ? item.kind.toLowerCase() : "mixed";
+  const bind = item ? item.bind : "127.0.0.1:7890";
+  $("listener-host").value = bind.slice(0, bind.lastIndexOf(":"));
+  $("listener-port").value = bind.slice(bind.lastIndexOf(":") + 1);
+  previewListener();
+}
+
+listenerDraft.oninput = previewListener;
+$("listener-source").onchange = selectListener;
+listenerDraft.onsubmit = event => {
+  event.preventDefault();
+  previewListener();
+  if (!listenerDraft.reportValidity()) return;
+  const link = document.createElement("a");
+  link.download = $("listener-source").value ? "bind-fragment.yaml" : "listener.yaml";
+  link.href = URL.createObjectURL(new Blob([$("listener-yaml").textContent], {type: "application/yaml"}));
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+
 function renderListeners(result) {
   const body = $("listeners-body");
   const items = result.items || [];
@@ -244,6 +299,18 @@ function renderListeners(result) {
       cell(row, tags(item.allowed_sources || []));
     });
   }
+  const source = $("listener-source");
+  const selected = source.value;
+  source.length = 1;
+  for (const item of items) {
+    if (/^(mixed|socks5|http)$/i.test(item.kind) && /^(127\.0\.0\.1|\[::1\]):\d+$/.test(item.bind))
+      source.add(new Option(resourceName(item, "Listener") + " · " + item.bind, item.id));
+  }
+  source.value = selected;
+  if (selected && !source.value) {
+    source.selectedIndex = 0;
+    selectListener();
+  } else previewListener();
   const select = $("proxy-listener-select");
   select.replaceChildren();
   items.filter((item) => ["http", "socks5", "mixed"].includes(String(item.kind).toLowerCase())).forEach((item) => {

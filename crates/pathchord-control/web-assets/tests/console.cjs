@@ -44,6 +44,7 @@ const server = http.createServer((req,res) => {
     delayed = () => ok({items:[{id:"secret-old-node"}]});
     return;
   }
+  if (path === "/api/v1/listeners") return ok({items:[{id:"office",kind:"mixed",bind:"127.0.0.1:7890"}]});
   if (path === "/api/v1/subscriptions") return ok({items:[{id:"secret-old-subscription"}]});
   if (path === "/api/v1/egresses") {
     const respond = () => ok({revision:"v1",request:{kind:"request",v:1,ingressId:"device",publicKey:"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"},editable:true,items:savedCard ? [{name:"test-exit",publicKey:"server-key",endpoints:[]}] : []});
@@ -115,6 +116,22 @@ const server = http.createServer((req,res) => {
     await wait("#stream-health","interrupted");
     await wait("#stream-health","Live events");
     await wait("#capacity","12");
+    await view("listeners");
+    await page.selectOption("#listener-source", "office");
+    await page.fill("#listener-port", "9090");
+    assert.equal(await page.textContent("#listener-yaml"), 'bind: "127.0.0.1:9090"\n');
+    await click("refresh");
+    await wait("#listener-yaml", "9090");
+    await page.selectOption("#listener-source", "");
+    await page.fill("#listener-name", "office");
+    assert.equal(await page.textContent("#listener-yaml"), "");
+    await page.fill("#listener-name", "new-http");
+    await page.selectOption("#listener-kind", "http");
+    await wait("#listener-yaml", "protocols: [tcp]");
+    const downloaded = page.waitForEvent("download");
+    await page.click("#listener-draft button");
+    const file = await downloaded;
+    assert.equal(fs.readFileSync(await file.path(), "utf8"), await page.textContent("#listener-yaml"));
     await view("egresses");
     await page.waitForFunction(() => document.querySelector("#public-request").value.includes("device"));
     const requestDownload = page.waitForEvent("download");
