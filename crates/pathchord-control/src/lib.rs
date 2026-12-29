@@ -22,7 +22,9 @@ pub use local_server::{
 #[cfg(windows)]
 pub use local_server::{LocalPipePeer, local_pipe_peer};
 pub use runtime_resource::{RUNTIME_RESOURCES, RuntimeResource};
-pub use shutdown::{service_shutdown_signal, wait_for_shutdown};
+#[cfg(feature = "service-signals")]
+pub use shutdown::service_shutdown_signal;
+pub use shutdown::wait_for_shutdown;
 #[cfg(feature = "web-gateway")]
 pub use web_gateway::{
     SharedManagementDispatcher, WebBearerToken, WebGateway, WebGatewayConfig, WebGatewayError,

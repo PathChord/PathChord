@@ -10,6 +10,7 @@ pub async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>)
 }
 
 /// Wait for Ctrl-C or, on Unix, service termination.
+#[cfg(feature = "service-signals")]
 pub async fn service_shutdown_signal() -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {

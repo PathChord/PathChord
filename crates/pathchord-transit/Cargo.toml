@@ -34,7 +34,7 @@ hmac = "0.13.0"
 crc32fast = "1.5.6"
 md-5 = "0.11.0"
 hkdf = "0.13.0"
-x25519-dalek = { workspace = true, features = ["getrandom"] }
+x25519-dalek.workspace = true
 pathchord-policy = { path = "../pathchord-policy" }
 reqwest.workspace = true
 serde.workspace = true
@@ -45,19 +45,19 @@ sha1 = "0.11.0"
 rustls = { version = "0.23.49", features = ["brotli", "zlib"] }
 rustls-native-certs = "0.8.5"
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = "0.26.6"
 tokio-util = { version = "0.7.20", features = ["compat"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 zeroize.workspace = true
 url.workspace = true
-uuid = "1.30.0"
+uuid = { version = "1.30.0", default-features = false }
 x509-parser = "0.18.1"
 yamux = "=0.14.1"
 
 [dev-dependencies]
 rcgen = "0.14.12"
-tokio = { workspace = true, features = ["macros", "net", "rt", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "test-util", "time"] }
 
 [lints]
 workspace = true

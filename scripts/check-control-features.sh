@@ -5,24 +5,33 @@ cd "$(dirname "$0")/.."
 
 # Resolve each consumer separately, just as in the release builds. A workspace
 # query would combine the daemons' features with the CLI's dependency graph.
-check_gateway() {
+check_features() {
 	package=$1
 	expected=$2
-	shift 2
+	dependency=$3
+	wanted=$4
+	shift 4
 	features=$(cargo tree --locked "$@" -p "$package" --edges normal \
-		--invert pathchord-control --depth 0 --format '{f}')
-	case ",$features," in
-		*,web-gateway,*) actual=enabled ;;
-		*) actual=disabled ;;
-	esac
-	echo "$package: web-gateway $actual"
-	if [ "$actual" != "$expected" ]; then
-		echo "expected web-gateway $expected for $package" >&2
-		exit 1
-	fi
+		--invert "$dependency" --depth 0 --format '{f}')
+	for feature in $wanted; do
+		case ",$features," in
+			*,"$feature",*) actual=enabled ;;
+			*) actual=disabled ;;
+		esac
+		echo "$package: $dependency/$feature $actual"
+		if [ "$actual" != "$expected" ]; then
+			echo "expected $dependency/$feature $expected for $package" >&2
+			exit 1
+		fi
+	done
 }
 
-check_gateway pathchord-ingressd enabled
-check_gateway pathchord-egressd enabled
-check_gateway pathchordctl disabled
-check_gateway pathchord-desktop disabled --manifest-path desktop/src-tauri/Cargo.toml
+control_features="web-gateway service-signals"
+check_features pathchord-ingressd enabled pathchord-control "$control_features"
+check_features pathchord-egressd enabled pathchord-control "$control_features"
+check_features pathchordctl disabled pathchord-control "$control_features"
+check_features pathchord-desktop disabled pathchord-control "$control_features" --manifest-path desktop/src-tauri/Cargo.toml
+
+# The desktop MCP service handles signals itself. Only the CLI must also
+# exclude Tokio's signal support from its entire normal dependency graph.
+check_features pathchordctl disabled tokio signal

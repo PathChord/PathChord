@@ -16,14 +16,14 @@ base64.workspace = true
 clap.workspace = true
 notify = "9.0.1"
 pathchord-config = { path = "../pathchord-config" }
-pathchord-control = { path = "../pathchord-control" }
+pathchord-control = { path = "../pathchord-control", features = ["service-signals"] }
 pathchord-core = { path = "../pathchord-core" }
 pathchord-egress = { path = "../pathchord-egress" }
 pathchord-path = { path = "../pathchord-path" }
 pathchord-policy = { path = "../pathchord-policy" }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "macros", "time", "signal"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "macros", "time"] }
 
 [lints]
 workspace = true

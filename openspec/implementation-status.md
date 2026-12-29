@@ -1176,7 +1176,9 @@ eviction, and reconnection. The original findings are recorded in the
 
 The default `web-gateway` feature of `pathchord-control` includes the Web
 Gateway, embedded assets and metrics exporter. CLI and desktop builds
-disable the feature while retaining local management. CI checks the four
+disable the feature while retaining local management. Both daemons opt into
+`service-signals`. CI also checks that the CLI's normal dependency graph
+excludes `tokio/signal`. It resolves the four
 consumers separately and builds and tests the CLI in its own Cargo
 invocation to avoid feature unification with either daemon.
 

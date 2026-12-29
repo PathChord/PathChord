@@ -58,7 +58,7 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Check Web Gateway isolation
+      - name: Check Web Gateway and service signal isolation
         run: scripts/check-control-features.sh
 
       - name: Test local control without the Web Gateway

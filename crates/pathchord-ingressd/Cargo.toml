@@ -17,10 +17,10 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 pathchord-config = { path = "../pathchord-config" }
-pathchord-control = { path = "../pathchord-control" }
+pathchord-control = { path = "../pathchord-control", features = ["service-signals"] }
 pathchord-ingress-service = { path = "../pathchord-ingress-service" }
 pathchord-path = { path = "../pathchord-path" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
 
 [lints]
 workspace = true

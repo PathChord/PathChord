@@ -9,6 +9,7 @@ description = "Shared PathChord local control transport and service adapters"
 
 [features]
 default = ["web-gateway"]
+service-signals = ["tokio/signal"]
 web-gateway = [
     "dep:async-stream",
     "dep:axum",
@@ -40,7 +41,7 @@ serde_json.workspace = true
 socket2.workspace = true
 subtle = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 url = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 

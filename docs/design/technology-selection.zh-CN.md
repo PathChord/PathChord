@@ -57,7 +57,8 @@ pathchord-egressd     Egress 服务入口
 
 `pathchord-control` 的默认特性 `web-gateway` 将 Web Gateway 支持编入守护进程。
 监听器默认关闭，配置后才会启用。CLI 和桌面客户端关闭该特性并使用本地控制传输。
-单独构建客户端可以避免 Cargo 合并守护进程启用的特性。
+两个守护进程显式启用 `service-signals` 处理退出信号。CLI 不启用 Tokio 信号支持。
+桌面端 MCP 服务自行处理信号。单独构建客户端可以避免 Cargo 合并守护进程启用的特性。
 
 ## Ingress 控制面和可观测性
 
