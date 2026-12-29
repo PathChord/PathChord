@@ -36,7 +36,6 @@ widestring.workspace = true
 
 [dev-dependencies]
 reqwest = { workspace = true, features = ["json"] }
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 
 [lints]
 workspace = true

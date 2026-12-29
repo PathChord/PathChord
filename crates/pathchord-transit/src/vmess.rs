@@ -22,7 +22,7 @@ use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use pathchord_policy::TransitProxyConfig;
 use sha2::Sha256;
-use sha3::digest::{ExtendableOutput, XofReader};
+use shake::digest::{ExtendableOutput, XofReader};
 use shake::{Shake128, Shake128Reader};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -530,7 +530,7 @@ impl RecordCodec {
         let shake = (kind.is_aead() && (!framing.authenticated_length || framing.global_padding))
             .then(|| {
                 let mut hash = Shake128::default();
-                sha3::digest::Update::update(&mut hash, body_iv);
+                shake::digest::Update::update(&mut hash, body_iv);
                 hash.finalize_xof()
             });
         Self {
