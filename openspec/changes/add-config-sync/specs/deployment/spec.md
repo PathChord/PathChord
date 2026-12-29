@@ -60,7 +60,7 @@ On verified migration clients SHALL retain Namespace trust history, authorizatio
 #### Scenario: Same Namespace on a different host
 
 - **WHEN** the client confirms the same Namespace and trusted history on a new server
-- **THEN** existing grants, local trust and filters remain effective but no queued or manual client publication goes to the target before destination review, independently of prior archive transfer consent.
+- **THEN** existing grants, local trust and filters remain effective but no outbound client content, including drafts and retries, reaches the target before destination review, independently of prior archive transfer consent.
 
 #### Scenario: Sensitive uploads declined after migration
 
@@ -74,7 +74,7 @@ On verified migration clients SHALL retain Namespace trust history, authorizatio
 
 ### Requirement: Complete transfer and independent device approval
 
-Migration SHALL preserve the complete retained Namespace and its highest allocated Revision. The operator SHALL confirm sensitive-data warnings before backup export and again before any transfer to the import target. Clients SHALL treat subsequent device publishing consent independently. Filtered exports SHALL NOT qualify for migration. Reconstruction of incomplete evidence SHALL be isolated from ordinary archive import.
+Normal migration SHALL preserve the complete retained Namespace, Epoch and highest allocated Revision. The operator SHALL confirm sensitive-data warnings before backup export and again before any transfer to the import target. Clients SHALL treat subsequent device publishing consent independently. Filtered exports SHALL NOT qualify for migration. Reconstruction of incomplete evidence SHALL be isolated from ordinary archive import.
 
 #### Scenario: Archive includes a former credential
 
@@ -86,11 +86,25 @@ Migration SHALL preserve the complete retained Namespace and its highest allocat
 - **WHEN** a full archive has been accepted and local delivery is still paused
 - **THEN** the server preserves the existing Revision floor and the device does not send queued changes until destination review and reconciliation complete.
 
+### Requirement: Recovery Epoch confirmation
+
+Only disaster recovery with incomplete history SHALL replace an existing Epoch. Every device SHALL explicitly confirm a change before resuming the source. Clients SHALL preserve the Namespace UUID, trust decisions, grants, permanent denials, resource mappings, unlink markers and pending work. Old-Epoch writes SHALL NOT transfer automatically.
+
+#### Scenario: Complete migration
+
+- **WHEN** an operator moves the quiesced Namespace to another host with a verified complete history
+- **THEN** its Epoch stays unchanged and the next successful publication continues above the preserved head.
+
+#### Scenario: Missing final history
+
+- **WHEN** a recovery device has the selected history but cannot establish the old final Revision
+- **THEN** it requires explicit local approval of the new Epoch even with valid recovery signatures, preserving current valid operation while paused.
+
 ## MODIFIED Requirements
 
 ### Requirement: Declarative resource editing
 
-Resource edit commands SHALL resolve ownership and validate the complete graph before writing. Local managed edits SHALL update the managed YAML file. Sync-owned edits SHALL use the synchronization workspace without implicit signing or publication. Neither path SHALL directly mutate runtime state.
+Resource edit commands SHALL resolve ownership and validate the complete graph before writing. Local file-backed managed edits SHALL update the managed YAML file. Sync-owned edits SHALL use the synchronization workspace without implicit signing or publication. Neither path SHALL directly mutate runtime state.
 
 #### Scenario: Create a managed resource
 
@@ -101,8 +115,8 @@ Resource edit commands SHALL resolve ownership and validate the complete graph b
 
 #### Scenario: Patch or delete a resource
 
-- **WHEN** an operator runs `config patch` or `config delete` for a locally managed resource
-  identity
+- **WHEN** an operator runs `config patch` or `config delete` for a resource managed in
+  the local YAML file
 - **THEN** the client applies the identity-based change to `managed.yaml`,
   rejects unresolved references or duplicates, and leaves all files unchanged
   when validation fails.
@@ -114,10 +128,15 @@ Resource edit commands SHALL resolve ownership and validate the complete graph b
 
 #### Scenario: Single-file source is read-only for resource editing
 
-- **WHEN** an operator requests a resource edit while the selected source is a
+- **WHEN** an operator requests an edit to a declaration in the selected
   single configuration file
 - **THEN** the client refuses the edit and instructs the operator to migrate to
   a directory source first.
+
+#### Scenario: Database resource beside a single user file
+
+- **WHEN** a sync-owned resource is held in managed storage alongside a single selected user file
+- **THEN** validated workspace edits remain available without changing that file or creating a managed YAML duplicate.
 
 ### Requirement: User-resource adoption
 
@@ -128,6 +147,11 @@ managed YAML file while preserving unrelated source content. It SHALL reject dir
 
 - **WHEN** a single or bulk adoption includes a sync-owned declaration
 - **THEN** the entire adoption stops before changing files and identifies the resource requiring localization.
+
+#### Scenario: User-owned declaration with sync associations
+
+- **WHEN** an otherwise eligible user file also carries content shared with a remote source
+- **THEN** adoption follows the normal local file procedure, preserves the associations and emits no second declaration.
 
 #### Scenario: Adopt one resource
 

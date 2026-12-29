@@ -7,10 +7,10 @@ Operators currently repeat configuration edits and fingerprint exchange across d
 ## What Changes
 
 - Introduce an optional Sync Server, `pathchord-sync`, with one HTTPS API and lightweight Web administration on Docker and Cloudflare Workers. Isolate data in multiple Namespaces without user accounts.
-- Separate offline Commit IDs, strictly increasing formal Namespace Revisions and verified Checkpoints. Require client-side reconciliation before publication and reserve fork handling for disaster recovery.
-- Allow multiple sources per client with independent access, filtering, transport, review and publication policies. Support local YAML and managed storage, offline signed edits, independent delivery to multiple destinations and activation by compatible atomic group. Share subscriptions only as complete, explicitly enabled sensitive definitions.
+- Identify formal versions by Namespace UUID, Epoch and Revision. Keep offline Commit IDs independent. Publish a signed Namespace Revision and its Checkpoint atomically. Require client-side reconciliation before publication and reserve fork handling for disaster recovery.
+- Allow multiple sources per client with independent access, filtering, transport, review and publication policies. Support local YAML and managed storage, offline signed edits, independent delivery to multiple destinations and activation by compatible atomic group. Share subscriptions only as complete, explicitly enabled sensitive definitions. Persist explicit unlink decisions until manual rebinding.
 - Share public identities and authorization decisions. Require local review unless a locally verified signer and local policy permit automatic acceptance. Retain local control over every connection even when the Egress configuration remains on disk. Distribute minimal permanent revocations separately from filtered resources.
-- Separate access Tokens, optional SSH signatures and local enforcement. Preserve standalone operation with no connectivity lease, forwarding dependency or change to per-Path TLS.
+- Separate access Tokens, optional SSH signatures and local enforcement. Preserve standalone operation with no connectivity lease, forwarding dependency or change to per-Path TLS. Support explicit disaster recovery with or without signing keys.
 
 ## Capabilities
 

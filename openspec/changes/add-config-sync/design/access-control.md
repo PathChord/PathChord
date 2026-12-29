@@ -12,6 +12,8 @@ The Sync Server uses capability Tokens without user accounts. HTTPS protects tra
 | Namespace Admin Token | Manage that Namespace, Tokens, invitations and storage policy within instance limits, with resource access subject to scope |
 | Owner, Admin or Recovery SSH key | Exercise the corresponding client-verified signing privilege independently of API access |
 
+A Namespace Admin Token can initiate manual recovery for an unsigned Namespace only within its access scope. No operation grants signing authority or introduces an Owner automatically. Every device reviews the recovered state independently and explicitly confirms any Epoch switch. Preserve locally confirmed permanent revocations. Review unsigned withdrawals from other devices independently.
+
 The Root Token can bootstrap or reset Namespace administration. Creating an invitation always requires a Namespace Admin Token. An SSH key grants no API access. Owning the host does not confer signing authority. Keep the two meanings of Admin distinct in UI labels. A Namespace administrator with access to credential issuance is a privileged operator, even for unsigned data.
 
 ## Bootstrap and lifecycle
@@ -36,9 +38,9 @@ After loss of access, clients retain local data and pause affected synchronizati
 
 ## Archives and resource exports
 
-A scoped resource export obeys ordinary visibility and cannot serve as a migration archive. Require authority over the complete Namespace for a backup. A restricted caller cannot bypass filtering through an archive endpoint. Export the complete retained history, current state, highest assigned Revision, retained Commit receipts, pending proposals, pins, original signatures, trust transitions, checkpoints, recovery evidence and permanent denials. Never include private keys, API Tokens, their verifiers, invitation credentials, local management credentials or device-local settings. Reissue access on the destination.
+A scoped resource export obeys ordinary visibility and cannot serve as a migration archive. Require authority over the complete Namespace for a backup. A restricted caller cannot bypass filtering through an archive endpoint. Export the complete retained history, current state, Epoch history, highest assigned Revision per Epoch, retained Commit receipts, pending proposals, pins, original signatures, trust transitions, checkpoints, recovery evidence and permanent denials. Never include private keys, API Tokens, their verifiers, invitation credentials, local management credentials or device-local settings. Reissue access on the destination.
 
-Before export and again before transferring an archive to an import destination, warn the operator about sensitive data including subscriptions and proxy credentials in current, historical and pending records. Identify the destination and require an explicit decision before the first archive byte leaves the source for that destination. Cancellation transfers nothing. Never silently filter a migration archive. Confirming archive transfer does not authorize later client uploads. Device reconstruction remains a separate recovery procedure.
+Before export and again before transferring an archive to an import destination, warn the operator about sensitive data including subscriptions and proxy credentials in current, historical and pending records. Identify the destination and require an explicit decision before the first archive byte leaves the source for that destination. Cancellation transfers nothing. Never silently filter a migration archive. Confirming archive transfer does not authorize later client uploads. Before destination review finishes, block all outbound resource data, including drafts, review attachments, retries and signed publications. Permit approved connectivity checks, baseline reads and authorized receipt queries by identifier only. A query never replays the original body. The same receipt-only rule applies to uncertain writes after local unlinking. Keep explicit unlink decisions across migration and Epoch changes. Device reconstruction remains a separate recovery procedure.
 
 ## Permanent key revocation directory
 

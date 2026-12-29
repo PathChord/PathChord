@@ -29,7 +29,7 @@ The server may lose, delay or falsify stored data. Explicitly shared credentials
 | Signed statements | Locally verified Owner, Admin and Recovery keys authorize specific operations |
 | Runtime | Each role validates local policy, references, credentials and compatibility before activation |
 
-Each source binds an HTTPS origin to a stable sync Namespace UUID, independent of display name and YAML `metadata.namespace`. Several distinct Namespaces can be active across hosts. One UUID cannot use two active origins. Each source has independent local access, transport, review and trust settings. None of these decisions travel with a resource.
+Each source binds an HTTPS origin to a stable sync Namespace UUID, independent of display name and YAML `metadata.namespace`. Several distinct Namespaces can be active across hosts. One UUID cannot use two active origins. A server move preserves the Epoch. A recovery Epoch changes version identity without resetting Namespace trust, resource associations or explicit exclusions. A localized resource stays unlinked across both events until a manual link. Each source has independent local access, transport, review and trust settings. None of these decisions travel with a resource.
 
 Share client models and validation across role-local adapters. Ingress publishes a complete validated graph and honors existing subscription ownership. Egress reconciles grants through its authorization store and generation checks. Keep local credentials, administrative access checks and restart boundaries intact. Neither daemon links the other runtime. Keep sync dependencies outside the protocol core. Cross-role process checks belong in the test-only end-to-end package.
 

@@ -114,6 +114,15 @@ Source, trust-policy, review and queue mutations SHALL use a durable `sync` gene
 - **WHEN** a restart interrupts detach after one owner commits
 - **THEN** the role isolates affected records until it completes the recorded operation idempotently or enters recovery review without restoring revoked access.
 
+### Requirement: Persisted source preconditions
+
+A preview affecting configuration SHALL bind the persisted source revision, file membership and affected file digests to its `preview_id`. The role SHALL recheck these under the source transaction lock before committing any change, including edits pending reload or restart. A stale preview SHALL fail without partial writes.
+
+#### Scenario: Persisted edit awaiting activation
+
+- **WHEN** an external edit changes a source file after a detach or localization preview but the active generation remains unchanged
+- **THEN** the operation reports `GENERATION_CONFLICT` before any write, preserves the edit and requires a fresh preview.
+
 ### Requirement: Sync invitation isolation
 
 Sync invitations SHALL carry a versioned kind distinct from Egress enrollment, include the issuer's known trusted checkpoint when available and identify an unverified baseline. Importers SHALL reject the wrong type before exchange. Deep links SHALL carry only non-secret locators, with the one-time secret supplied separately. Terminal QR output SHALL require interactive display before issuance.
@@ -139,24 +148,66 @@ Clients SHALL track delivery and review per destination, report partial success 
 
 ### Requirement: Ownership-aware configuration commands
 
-Existing configuration commands SHALL resolve ownership before editing. Clients SHALL reject duplicate creation and direct adoption of synchronized resources. For synchronized resources, patch and confirmed delete SHALL create uncommitted edits without implicit publication. `sync.localize` SHALL require `sync:write` and underlying resource permissions to transfer selected resources to local ownership without changing identity trust or deleting remote data.
+Existing configuration commands SHALL resolve ownership before editing. Clients SHALL reject duplicate creation and direct adoption of sync-owned resources. For sync-owned resources, patch and confirmed delete SHALL create uncommitted edits without implicit publication. `sync.localize` SHALL require `sync:write` and underlying resource permissions to transfer selected resources to local ownership without changing identity trust or deleting remote data.
 
 #### Scenario: Synchronized patch and delete
 
-- **WHEN** the client patches a synchronized resource and then declines a proposed deletion
+- **WHEN** the client patches a sync-owned resource and then declines a proposed deletion
 - **THEN** the patch remains uncommitted, the resource remains present and neither change has been published.
 
 #### Scenario: Explicit deletion
 
-- **WHEN** a user confirms a validated deletion of a synchronized resource
+- **WHEN** a user confirms a validated deletion of a sync-owned resource
 - **THEN** the workspace records an uncommitted deletion and no remote tombstone is published by the edit alone.
 
-#### Scenario: Bulk adoption contains a synchronized entry
+#### Scenario: Bulk adoption contains a sync-owned entry
 
-- **WHEN** an operator attempts to adopt a synchronized resource directly or through `config adopt --all-from`
+- **WHEN** an operator attempts to adopt a sync-owned resource directly or through `config adopt --all-from`
 - **THEN** the command refuses before modifying files and directs the user to `sync localize`.
 
 #### Scenario: Localize shared configuration
 
-- **WHEN** an authorized operator explicitly localizes a synchronized Egress
+- **WHEN** an authorized operator explicitly localizes a sync-owned Egress
 - **THEN** its content and local credentials survive, its sync links are removed, grants are not converted, permanent denials persist and other resources retain their source bindings.
+
+#### Scenario: User file associated with a remote source
+
+- **WHEN** a user adopts an eligible user-owned declaration that also matches a remote resource
+- **THEN** the client preserves its source associations and applies normal adoption rules without requiring localization.
+
+#### Scenario: Managed resource beside a single file
+
+- **WHEN** an operator patches a sync-owned database resource with a single user configuration file selected
+- **THEN** the client validates and stages the database edit while leaving the selected file read-only.
+
+### Requirement: Explicit link control
+
+Clients SHALL persist each explicit unlink by Namespace UUID and Resource UUID locally across migration and Epoch changes. A match SHALL suppress automatic association and delivery. Only a manually reviewed `sync.link` with `sync:write` and applicable resource permissions MAY rebind the selected pair. Clients SHALL pause affected unsent Commits intact and limit uncertain deliveries to receipt lookup.
+
+#### Scenario: Localized member of a pending batch
+
+- **WHEN** an operator localizes one member of an unsent atomic Commit and another submission containing it has no confirmed result
+- **THEN** the entire unsent Commit pauses and only a receipt lookup may resolve the uncertain submission without resending its content.
+
+#### Scenario: Explicit rebind after migration
+
+- **WHEN** a migrated source in a new Epoch matches a previously unlinked resource
+- **THEN** the client retains the unlink until manual comparison and confirmation and does not silently release previously paused work.
+
+### Requirement: Device recovery confirmation
+
+Each device SHALL explicitly confirm any Epoch switch and any unsigned Namespace recovery. The review SHALL show the prior and proposed histories and permanent denials. An unconfirmed device SHALL retain independently valid local operation while suspending the affected synchronization. An Admin Token SHALL NOT approve a device's trust decisions.
+
+#### Scenario: Recovery offered to an unsigned device
+
+- **WHEN** the user defers review of a server recovery initiated with a Namespace Admin Token
+- **THEN** the device keeps its existing valid configuration and local denials, introduces no signing key and keeps synchronization paused.
+
+### Requirement: Destination review before sending data
+
+Clients SHALL block outgoing resource data for a migrating destination until local destination review completes. This includes drafts, review attachments, signatures, retries and manual pushes. Independently authorized archive transfer SHALL confer no ongoing consent. Necessary endpoint checks, history and revocation reads and receipt queries MAY proceed without sending resource content.
+
+#### Scenario: Draft upload pending at cutover
+
+- **WHEN** an automatic upload of a pending subscription Commit would run before the new destination is approved
+- **THEN** the client sends no draft or retry body even though draft storage consumes no formal Revision.

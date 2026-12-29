@@ -68,7 +68,7 @@ Automatic signing SHALL default off per source and type and be limited to direct
 
 ### Requirement: Selective verification of signed batches
 
-A signed commit SHALL bind its Namespace, commit identity and Merkle root over canonical changes including resource identity, base, operation, compatibility and content. Clients SHALL verify a visible change independently using its inclusion proof and authorized signature without requiring hidden names or contents.
+A signed commit SHALL bind its Namespace, Epoch, commit identity and Merkle root over canonical changes including resource identity, base, operation, compatibility and content. Clients SHALL verify a visible change independently using its inclusion proof and authorized signature without requiring hidden names or contents.
 
 #### Scenario: Batch member substitution
 
@@ -96,7 +96,7 @@ One valid authorized signature per operation SHALL suffice. Clients SHALL diagno
 
 ### Requirement: Linear trusted checkpoints
 
-Clients SHALL persist the last verified checkpoint and validate continuity from the accepted invitation baseline or local history. Trusted Checkpoints SHALL bind Namespace, published Revision, parent digest, resource commitments, authority state and revocation directory version and commitment. Publication SHALL compare the observed storage tip atomically. The trusted parent SHALL be verified independently.
+Clients SHALL persist the last verified checkpoint and validate continuity from the accepted invitation baseline or local history. Trusted Checkpoints SHALL bind Namespace, Epoch, candidate Revision, parent digest, resource commitments, authority state and revocation directory version and commitment. Signed publication SHALL compare the observed tip and commit both statements atomically. The trusted parent SHALL be verified independently.
 
 #### Scenario: History rollback after restart
 
@@ -142,11 +142,11 @@ An inviting client with a verified checkpoint SHALL include its latest known bas
 
 ### Requirement: Explicit recovery of checkpoint history
 
-An authorized administrator SHALL be able to append a reviewed recovery record based on the last trusted parent while comparing the observed storage tip separately. The server SHALL preserve anomalous history and audit records. Clients SHALL verify the recovery independently before resuming. Valid forks SHALL require explicit disaster recovery without automatic preference by time or version.
+An authorized administrator SHALL be able to publish a fresh signed recovery Revision and Checkpoint together, naming the last trusted parent while comparing the observed storage tip separately. The server SHALL preserve anomalous history and audit records. Clients SHALL verify the recovery independently before resuming. Valid forks SHALL require explicit disaster recovery without automatic preference by time or version.
 
 #### Scenario: Invalid stored successor
 
-- **WHEN** checkpoint 101 is trusted and an invalid candidate occupies storage position 102
+- **WHEN** checkpoint 101 is trusted and stored Revision 102 fails signature validation
 - **THEN** automatic publication and application pause for that history, existing trusted operation continues and the administrator can reference the anomaly while extending trusted 101 without trusting 102.
 
 #### Scenario: Recovery races another write
@@ -161,7 +161,7 @@ An authorized administrator SHALL be able to append a reviewed recovery record b
 
 ### Requirement: Disaster recovery across accepted histories
 
-Clients SHALL resolve incompatible verified histories only through explicit disaster recovery. Administrators SHALL reconcile locally, preserve evidence and every verified permanent denial at its original scope, and publish above all known formal Revisions. The signed recovery decision SHALL identify the selected history and covered divergent heads. A device outside the selected history SHALL require coverage of its accepted head and local confirmation before resuming.
+Signed Namespaces SHALL resolve incompatible verified histories only through explicit disaster recovery. Administrators SHALL reconcile locally, preserve evidence and every verified permanent denial at its original scope, and publish above all known formal Revisions. The signed recovery decision SHALL identify the selected history and covered divergent heads. A device outside the selected history SHALL require coverage of its accepted head and local confirmation before resuming.
 
 #### Scenario: Devices previously accepted different branches
 
@@ -172,3 +172,17 @@ Clients SHALL resolve incompatible verified histories only through explicit disa
 
 - **WHEN** a device holds a verified divergent head absent from the recovery decision
 - **THEN** it preserves its baseline and pending changes and remains paused for further recovery even if the offered Revision is higher.
+
+### Requirement: Unsigned disaster recovery
+
+A Namespace Admin Token holder MAY initiate unsigned recovery without a signed Checkpoint. Each device SHALL independently review the recovery basis, previous versions, selected data and differences before resuming. Recovery SHALL preserve local permanent denials and SHALL NOT install an Owner or administrator keys, authorize peers automatically or downgrade a signed Namespace.
+
+#### Scenario: Two devices manually accepted different histories
+
+- **WHEN** one device confirms the unsigned recovery and another declines
+- **THEN** the first resumes unsigned operation, the second retains its valid local state with that source paused and neither acquires a signing root.
+
+#### Scenario: Unconfirmed withdrawal from another device
+
+- **WHEN** an unsigned recovery includes a previously unknown revocation report
+- **THEN** the recipient requests manual review while enforcing its own confirmed permanent denials and requiring explicit confirmation of any Epoch switch.

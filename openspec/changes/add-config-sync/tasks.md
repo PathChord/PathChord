@@ -3,11 +3,11 @@
 ## 1. Shared contracts and fixtures
 
 - [ ] 1.1 Define versioned OpenAPI schemas, status codes, idempotency, paging, quotas and retry limits. Validate positive and negative fixtures against the draft schema. Defer final bounds to both host adapters in phase 2.
-- [ ] 1.2 Specify UUID allocation, commit references, revision ordering, atomic groups and checkpoint ancestry. Exercise offline creation and two signed descendants through receipt assignment, retry, rename and recovery. Reject invalid parents and hold descendants of cancelled work.
+- [ ] 1.2 Specify UUID allocation, commit references, Epoch-scoped Revision ordering, atomic groups and checkpoint ancestry. Exercise offline creation and two signed descendants through receipt assignment, retry, rename and recovery. Reject invalid parents and hold descendants of cancelled work.
 - [ ] 1.3 Publish Rust and TypeScript JCS fixtures covering ordering, numbers, Unicode, YAML formatting and malformed inputs. Require identical canonical bytes and digests.
 - [ ] 1.4 Define SSHSIG purposes, Merkle leaf and tree encoding, proof limits, checkpoint commitments and historical verification rules. Verify a filtered object with authored cross-scope references and necessary proof structure intact. Reject supplementary hidden manifests, labels or statistics.
 - [ ] 1.5 Inventory role fields and minimum compatible versions. Add a CI completeness check that fails for an unclassified field, variant or feature.
-- [ ] 1.6 Freeze independent Commit, Revision and Checkpoint fixtures. Verify that draft creation, local review, signatures and rejection allocate no formal number and that an explicit unsigned publication still requires recipient review.
+- [ ] 1.6 Freeze distinct Commit, Epoch-scoped Revision and Checkpoint fixtures. Verify that draft creation, local review, signatures and rejection allocate no formal number and that an explicit unsigned publication still requires recipient review.
 
 ## 2. Server storage and API
 
@@ -16,14 +16,15 @@ Depends on the versioned envelopes and conditional write fixtures in phase 1.
 - [ ] 2.1 Isolate shared Hono handlers, SQLite and D1 adapters, Web assets and schema migrations. Verify clean initialization, incompatible schema rejection and persistence after restart. Exercise phase 1 fixtures on both adapters before freezing shared limits.
 - [ ] 2.2 Implement Root bootstrap and optional default Namespace, scoped device Tokens and Admin-only invitation exchange. Test expiry, cancellation, parallel redemption, privilege escalation, credential redaction and known versus unverified invitation baselines.
 - [ ] 2.3 Enforce selectors on old and new metadata, history, diffs, proof delivery, exports and retries. Test hidden IDs, stale cursors, relabeling and revoked access.
-- [ ] 2.4 Implement manifests, incremental views, pending alternatives, review outcomes and conditional commits. Inject partial writes and competing checkpoint updates on both stores and verify all-or-none results.
+- [ ] 2.4 Implement manifests, incremental views, pending alternatives, review outcomes and conditional commits. Inject partial writes and competing publication requests on both stores and verify all-or-none results.
 - [ ] 2.5 Implement retention overrides, quota accounting, pinning and forward-only restore. Exercise interrupted cleanup, pinned ancestry, missing bases, tombstones and signed versus unsigned restoration.
 - [ ] 2.6 Build the shared administration UI. Verify Root and scoped Token views, permission checks, invitations, quotas, history and backup actions without client-side trust authority.
 - [ ] 2.7 Serve a separate minimal permanent revocation directory to every valid reader. Test relabeling, empty resource scopes, unchanged manifests, expired Tokens and ordinary grant removals.
 - [ ] 2.8 Reserve capacity for permanent revocations and trust recovery on both hosts. Fill ordinary storage, then exhaust the reserve and verify atomic rejection, alerts and no false acknowledgement.
-- [ ] 2.9 Persist checkpoint candidates and explicit recovery records conditional on the storage tip. Race competing recoveries and verify preserved anomalies, audit evidence and no server trust decision.
+- [ ] 2.9 Commit each signed Revision with its matching Checkpoint, receipt and evidence, including explicit signed repair against the observed storage tip. Race competing recoveries and verify preserved anomalies, audit evidence and no server trust decision.
 - [ ] 2.10 Race formal publications against the same head on both hosts. Verify a single winner, stable retry receipts, strictly increasing allocation after pruning and no force or rewrite path.
 - [ ] 2.11 Compare the same visible object when a second member is hidden by the Token or by a client filter. Verify the authorized-group truncation indicator across page boundaries and no extra disclosure.
+- [ ] 2.12 Race non-reserving candidates on both adapters. Interrupt before and after commit, reject missing or late Checkpoints, verify no allocation on failure, and recover the complete durable result by receipt without resending content.
 
 ## 3. Client trust and signing
 
@@ -38,6 +39,8 @@ Depends on phase 1. Use server fixtures until phase 2 is available.
 - [ ] 3.7 Verify invalid-tip recovery from the last trusted parent, refusal of ordinary fork resolution and independent client resumption. Confirm both automatic publication and application pause without interrupting existing operation.
 - [ ] 3.8 Race a new revocation against the manifest fetch. Require verified coverage through the candidate Checkpoint before new automatic trust and keep existing eligible operation available.
 - [ ] 3.9 Exercise disaster recovery with two accepted forks and one unknown head. Verify explicit reconciliation, a higher formal Revision, all permanent denials, branch-specific confirmation and preserved pending work.
+- [ ] 3.10 Compare verified complete migration with incomplete reconstruction. Recover from A/100 into B/101, then introduce late A/101. Verify per-device Epoch confirmation, preserved trust, mappings, denials and unlink decisions, stale request rejection and no numeric cross-Epoch ordering.
+- [ ] 3.11 Exercise unsigned recovery with an Admin Token, a refused non-admin attempt and two devices making different decisions. Keep pending devices operational, require independent review of remote reports and install no signer.
 
 ## 4. Reconciliation and local workspaces
 
@@ -55,7 +58,9 @@ Depends on phases 1 and 3. Exercise integration against phase 2.
 - [ ] 4.10 Simulate three destinations with success, refusal and lost reply. Verify nonzero partial CLI status, independent review state, safe retry and no rollback of accepted work.
 - [ ] 4.11 Test identical user and remote YAML, divergence and removal of the local carrier. Require a single declaration, explicit transfer or unlink and no implicit file recreation or trust.
 - [ ] 4.12 Preflight projected file count, bytes and depth with existing user files. Verify boundary values, overflow diagnostics, unchanged live files and restartability.
-- [ ] 4.13 Apply a pending proposal locally, publish its competitor and reconcile without advancing the draft floor. Remove an offline parent, rebuild the chain locally and verify retained evidence, graph validation and renewed signatures.
+- [ ] 4.13 Apply a pending proposal locally, publish its competitor and reconcile without advancing the formal floor. Remove an offline parent, rebuild the chain locally and verify retained evidence, graph validation and renewed signatures.
+- [ ] 4.14 Localize one member of an unsent multi-resource Commit and repeat with a lost acknowledgement. Assert whole-Commit holds, receipt-only lookup and no automatic release after manual link. Verify unrelated targets progress.
+- [ ] 4.15 Exercise refresh, rename, local deletion, migration and Epoch transition with an explicit unlink. Test a new UUID collision and verify only a reviewed link clears the selected marker.
 
 ## 5. Identity and client management
 
@@ -73,6 +78,9 @@ Depends on phase 3 authority checks and phase 4 source handling.
 - [ ] 5.10 Test device-wide revoke and targeted revoke-key with both primary and staged keys, generation races and old revoked records. Verify no automatic promotion or remote propagation and durable fingerprint denials after deletion.
 - [ ] 5.11 Exercise create, view, validate, patch, confirmed delete and single and batch adopt by ownership. Verify localize preserves local credentials without granting trust, then verify eligible adoption and no duplicate files.
 - [ ] 5.12 Test actor-bound preview_id replay and stale or mismatched cross-store generations using the existing single expectation. Verify no partial writes on conflict and recovery after interruption.
+- [ ] 5.13 Modify files, including membership, between preview and execution before reload and during pending restart. Require conflict with unchanged runtime generations, no partial mutation and idempotent response to an already committed retry.
+- [ ] 5.14 Adopt eligible user YAML with remote associations and reject direct sync-owned adoption. With a single read-only file selected, edit a managed database resource without modifying the file.
+- [ ] 5.15 Inspect outbound requests before migration review. Block drafts, attachments, signatures, retries and manual pushes. Permit only necessary checks and body-free receipt lookup. Verify archive consent cannot release the queue.
 
 ## 6. Packaging and acceptance
 

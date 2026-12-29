@@ -9,10 +9,11 @@ Version the HTTPS JSON API independently of server packages, role releases, the 
 | Namespace UUID | Permanent across address changes, one active origin per local binding |
 | Resource UUID | Allocated locally per destination Namespace before the first commit is signed, stable across renames |
 | Commit ID | Created offline and immutable across retries of identical content |
-| Revision | Strictly increasing Namespace-wide number allocated atomically on successful formal publication only |
+| Epoch | Unique opaque recovery identifier, stable in normal operation and planned migration |
+| Revision | Strictly increasing and never reused in one Namespace and Epoch, allocated only on successful formal publication |
 | Resource base | Creation, a published resource at a Revision, or an earlier local Commit ID for that resource |
-| Storage tip | Conditional write validator for the latest stored checkpoint candidate, including an invalid candidate |
-| Checkpoint | Signed trusted state binding a published Revision, parent digest and revocation progress, verified independently by each client |
+| Storage tip | Conditional write validator for the stored publication, independent of client verification |
+| Checkpoint | Signed statement binding the Namespace UUID, Epoch, candidate Revision, parent digest and revocation progress, verified independently by each client |
 | Cursor and ETag | Opaque handles for an authorized view. Neither conveys trust or authority |
 
 Use prefix `/api/v1`. The table uses `N` for `/namespaces/{namespaceId}`. Accept bearer credentials over verified HTTPS. Keep secrets out of URLs, logs and shared caches. Support HTTP compression with bounds on compressed and expanded sizes.
@@ -26,19 +27,23 @@ Use prefix `/api/v1`. The table uses `N` for `/namespaces/{namespaceId}`. Accept
 | `GET N/resources/{uuid}/revisions` | Scoped history and immutable content references |
 | `POST N/commits` | Store an immutable proposal under its Commit ID without issuing a Revision |
 | `POST N/commits/{id}/reviews` | Attach a rejection or approval statement to exact content |
-| `POST N/publications` | Conditionally publish a reviewed Commit against the current formal Revision |
-| `GET N/checkpoints`, `POST N/checkpoints` | Read continuity proofs or conditionally append a normal or recovery record |
+| `GET N/publications/candidate` | Non-reserving next Revision, Epoch and current publication preconditions |
+| `POST N/publications` | Atomically publish a Commit and, in signed mode, its matching Checkpoint |
+| `GET N/checkpoints` | Read published Checkpoints and continuity proofs |
+| `GET N/receipts/{commitId}` | Query authorized delivery status by operation and identity without resending content |
 | `POST N/invitations`, `POST /invitations/redeem` | Create or consume an invitation |
 | `POST N/tokens`, `DELETE N/tokens/{id}` | Issue or revoke one credential |
 | `POST N/exports`, `POST /imports` | Produce or stage a complete Namespace archive after explicit risk confirmation |
 
 ## Envelope and validation
 
-Offline signatures reference stable values available to the author. Assigned revisions, receive timestamps and cursors are outside the offline signature. The checkpoint binds the published revision to its digest.
+Formal identity is `(namespaceId, epoch, revision)`. Compare Revision numbers only within a single Epoch. Scope bases, cursors, conditional validators, delivery receipts and retry identities to the Epoch. Preserve historical IDs in archives. Reject ordinary writes from an old Epoch even if the number matches. Resource UUIDs and explicit unlink decisions remain stable across Epochs. A new Epoch requires [disaster recovery](recovery.md#epoch-selection).
+
+Offline Commit signatures bind the destination Namespace, Epoch and recorded ancestry. The next formal number, receive timestamps and cursors are outside that signature. The independent Checkpoint signature binds the exact candidate publication. Prior-Epoch queued work needs local reconciliation and any necessary new signatures before sending.
 
 | Field | Meaning |
 | --- | --- |
-| `namespaceId`, `resourceId`, `commitId` | Sync Namespace, resource and submission identifiers |
+| `namespaceId`, `epoch`, `resourceId`, `commitId` | Sync Namespace, recovery generation, resource and submission identifiers |
 | `kind`, `metadata` | Resource kind, configuration namespace, name, labels and compatibility ranges by role |
 | `operation`, `base`, `groupId` | Typed action, expected predecessor or explicit create and atomic dependency group |
 | `content`, `digest` | Portable content and its canonical digest, or explicit deletion evidence |
@@ -54,9 +59,11 @@ A Commit ID identifies immutable content and its recorded ancestry. Upload, reje
 
 Before pushing, fetch current remote state. Resolve stale bases locally, including edits against an intervening formal publication. Validate the resulting graph and policy. If signed content or ancestry changes, create a replacement Commit ID linked to its predecessor and obtain the necessary fresh signatures. Never infer approval from a local merge. Retain the original proposal and audit outcome. If local changes overlap an incoming publication, preserve them for conflict handling.
 
-At formal publication compare the expected Namespace Revision and affected bases in one transaction. On success assign a strictly greater, never reused Revision, persist the group changes and receipt and advance the single head. A stale request gets 412 without any publication. Reconcile locally before retry. There is no force mode or server-side merge. A retried accepted publication returns the original receipt after authorization, even if the head has since advanced. Distinguish proposal storage receipts from publication receipts.
-
-In an unsigned Namespace an authorized writer may explicitly publish unsigned content. Recipients review it manually. In a signed Namespace the trusted view advances only with a verified Checkpoint binding the publication. Storage acknowledgement alone confers no authority. Keep draft IDs, formal Revisions, checkpoint storage validators and local trust progress separate.
+1. Fetch the destination mode, current Epoch, head validator, stored Checkpoint tip where applicable and a candidate next Revision. This read neither reserves a number nor creates a publication. A draft upload or review has no such effect either.
+2. In a signed Namespace, verify the parent locally and sign a separate Checkpoint covering the candidate version, reviewed Commit, resulting state and revocation progress. Send the approved Commit with its signature evidence and the matching signed Checkpoint in one conditional request. Unsigned proposals remain legal. An unsigned Namespace permits explicit unsigned formal publication by an authorized writer and requires manual acceptance at each recipient.
+3. In one transaction recheck mode, Epoch, candidate, observed head and affected bases, access, quota and required envelope structure. In signed mode check the presence, digest binding and parent references of both statements. The server makes no signer trust decision. Persist the Revision, state, matching Checkpoint when required, head and publication receipt together. There is no ordinary standalone Checkpoint write.
+4. A failed transaction consumes no Revision. After a stale precondition (412), fetch and reconcile locally. Sign the new candidate Checkpoint. Reuse a Commit signature only for exactly unchanged signed inputs. An authorized identical replay after a lost acknowledgement returns the original receipt, even if the head advanced. Separate proposal receipts from publication receipts.
+5. Clients validate signer authority, state and continuity independently. A stored invalid signature does not advance trust or free the assigned Revision for reuse. Never accept a missing or invalid Checkpoint as an unsigned publication of a locally signed Namespace.
 
 For example, two proposals A and B start at Revision 12. Applying B locally creates a dirty workspace. Publishing A allocates Revision 13. Compare B against 13 using 12 as the common base. Retain conflicts, and require a new reviewed publication for any merged result. Neither a later draft upload nor a higher cursor can block consideration of 13.
 
@@ -64,7 +71,7 @@ For example, two proposals A and B start at Revision 12. Applying B locally crea
 
 Allocate the destination resource UUID before signing even the first offline creation. For example, A creates a resource and B edits it while offline. B names A by commit ID and resource UUID within the same Namespace. For formal delivery, publish A first and resolve its receipt before B can advance the formal head. An unchanged B can use the resolved parent when it is still current. A proposal receipt alone cannot satisfy a formal predecessor. Preserve the signed reference when assigning revisions. Reject unknown, cyclic or cross-Namespace ancestry. Hold a dependent edit if A is cancelled or conflicts. A new base requires renewed review and a fresh signature for trusted publication. If a parent was rejected or pruned, preserve the offline chain and its audit evidence. Offer local reconstruction against the current head from retained bases and payloads. Missing evidence requires manual reconciliation. Never republish a rejected parent implicitly.
 
-A local action can target several Namespaces. Construct a separate projection and signed statement for each destination. Record the target commit ID, base and acknowledgement independently. There is no cross-server transaction. After a lost response, request the existing result under the original ID before retrying an uncertain delivery. A successful target stays committed if another fails. Report partial success and retry only outstanding targets. Cancelling unsent work never rolls back accepted work.
+A local action can target several Namespaces. Construct a separate projection and signed statement for each destination. Record the target commit ID, base and acknowledgement independently. There is no cross-server transaction. After a lost response, query the original operation receipt before retrying. During migration review or after explicit unlinking, only a body-free receipt lookup is allowed for uncertain deliveries. Never resend to settle them. A successful target stays committed if another fails. Report partial success and retry only outstanding targets. Cancelling unsent work never rolls back accepted work.
 
 ## Reads and reconciliation
 
@@ -76,7 +83,7 @@ A local action can target several Namespaces. Construct a separate projection an
 
 ## Writes and retries
 
-Several proposals can reference one base. A draft never advances the trusted head. Fetch before sending queued work. Submit immutable commit IDs and explicit expected bases. Formal publication checks the current Revision. Checkpoint submission separately uses `If-Match` against the observed checkpoint storage tip. A normal publication extends the verified parent at that tip. A recovery publication references the observed anomaly and separately names the last verified parent under the [recovery rules](signing-and-trust.md#checkpoint-recovery). Reject a stale storage validator with 412 and fetch again. Conflict resolution can produce a fresh unsigned commit. Never silently replace an already signed parent.
+Use `If-Match` against the observed publication state. A signed recovery operation references the anomalous stored tip separately from its last verified parent under the [recovery rules](signing-and-trust.md#checkpoint-recovery). Any recovery changing the head follows the same atomic publication boundary. Neither a retry nor a recovery request authorizes server-side merge, force replacement or history rewriting.
 
 Reauthorize before replaying an idempotent result. Reusing an ID with different content produces a conflict (409). Invalid credentials (401), denied scope (403 or indistinguishable 404), invalid input (400), oversized payload (413) and exhausted quota expose no partial writes. Stop affected operations until their cause changes. For transient failures and throttling honor retry hints and use bounded exponential backoff with jitter. Never split an atomic group merely to fit a limit.
 

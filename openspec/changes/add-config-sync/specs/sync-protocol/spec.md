@@ -8,7 +8,7 @@ Exchange versioned resources across independently released clients and servers w
 
 ### Requirement: Portable resource identity and signed representation
 
-The HTTPS JSON REST API SHALL have its own version and OpenAPI definition. Clients SHALL use RFC 8785 JCS for signed JSON and digest input, preserve array order and exclude YAML presentation. The envelope SHALL distinguish the stable Namespace UUID, resource UUID, configuration identity, revision, parents, operation, compatibility and content. A rename SHALL preserve the UUID and history without changing the local YAML schema. The server SHALL treat application content as opaque.
+The HTTPS JSON REST API SHALL have its own version and OpenAPI definition. Clients SHALL use RFC 8785 JCS for signed JSON and digest input, preserve array order and exclude YAML presentation. The envelope SHALL distinguish the stable Namespace UUID, Epoch, resource UUID, configuration identity, revision, parents, operation, compatibility and content. A rename SHALL preserve the UUID and history without changing the local YAML schema. The server SHALL treat application content as opaque.
 
 #### Scenario: Reformat without changing content
 
@@ -27,7 +27,7 @@ The HTTPS JSON REST API SHALL have its own version and OpenAPI definition. Clien
 
 ### Requirement: Conditional atomic commits
 
-A client SHALL identify each offline commit independently of server revisions. The server SHALL enforce conditional writes, authorize every member before committing a batch, publish all members or none and make retries of an identical accepted operation idempotent. Clients SHALL preserve concurrent pending proposals separately from signed publications. An intervening trusted parent SHALL require reconciliation and a new checkpoint signature.
+A client SHALL identify each offline commit independently of server revisions. The server SHALL enforce conditional writes, authorize every member before committing a batch, publish all members or none and make retries of an identical accepted operation idempotent. Clients SHALL preserve concurrent pending proposals separately from signed publications. A changed parent SHALL require reconciliation and, for signed publication, a fresh Checkpoint signature.
 
 #### Scenario: Failed member
 
@@ -98,7 +98,7 @@ Clients SHALL assign a resource UUID per destination at first local commit befor
 
 ### Requirement: Per-destination commit receipts
 
-A multi-target push SHALL commit atomically per destination, report outcomes separately, preserve successful receipts and retry only unresolved destinations. An uncertain delivery SHALL be reconciled under the same identifier before another submission. Cancellation SHALL affect only unsent work.
+A multi-target push SHALL commit atomically per destination, report outcomes separately, preserve successful receipts and retry only unresolved destinations. An uncertain delivery SHALL be reconciled under the original identity. During migration review or after unlinking, only body-free receipt lookup SHALL be allowed for that delivery. Cancellation SHALL affect only unsent work.
 
 #### Scenario: Mixed push result
 
@@ -135,7 +135,7 @@ An immutable Commit ID SHALL identify offline work and pending proposals. Only s
 
 ### Requirement: Linear publication and local reconciliation
 
-Clients SHALL fetch and reconcile changes locally before pushing, validate the result and renew signatures for changed signed content or ancestry. The server SHALL atomically compare the formal Namespace head before assigning a strictly greater Revision that is never reused. Normal operation SHALL prohibit force push, server-side merging, branches and history rewriting. Only disaster recovery MAY reconcile divergent formal histories.
+Clients SHALL fetch and reconcile changes locally before pushing, validate the result and renew signatures for changed signed content or ancestry. The server SHALL atomically compare the Epoch and formal head before assigning a strictly greater Revision never reused within that Epoch. Normal operation SHALL prohibit force push, server-side merging, branches and history rewriting. Only disaster recovery MAY reconcile divergent formal histories.
 
 #### Scenario: Concurrent publishers
 
@@ -151,3 +151,26 @@ Clients SHALL fetch and reconcile changes locally before pushing, validate the r
 
 - **WHEN** a queued chain depends on a rejected or pruned remote proposal
 - **THEN** dependent publication stops, the original work and audit history remain available and the client offers local reconstruction against the current formal state with manual review where the base is missing.
+
+### Requirement: Epoch-scoped formal versions
+
+A formal version SHALL consist of Namespace UUID, unique Epoch and Revision. Numeric comparison SHALL apply only within the same Namespace and Epoch. Receipts, bases, cursors and publication preconditions SHALL distinguish Epochs. Ordinary writes from a previous Epoch SHALL fail even when numbers coincide.
+
+#### Scenario: A late device has a matching number
+
+- **WHEN** the recovered Namespace publishes B/101 after recovery from A/100 and a device later presents A/101
+- **THEN** the client preserves both identities and the late evidence for review without equating versions or replaying the old write.
+
+### Requirement: Conditional signed publication
+
+The candidate Revision SHALL reserve no number. A signed Namespace SHALL accept unsigned proposals but require a Commit signature and separate matching Checkpoint signature for formal publication. A single transaction SHALL publish the candidate Revision, Checkpoint and receipt or none. Failure SHALL consume no Revision. Standalone ordinary Checkpoint writes SHALL be rejected.
+
+#### Scenario: Interruption between signature preparation and commit
+
+- **WHEN** a client stops after preparing a candidate or a transaction fails before durable commit
+- **THEN** neither head advances and that candidate number remains available if the base is unchanged.
+
+#### Scenario: Concurrent candidate or interrupted response
+
+- **WHEN** two writers prepare the same candidate and one commits but loses its response
+- **THEN** the winner can retrieve its atomic receipt, the other must reconcile and sign a new Checkpoint, and no delayed standalone signature can change the result.

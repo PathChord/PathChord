@@ -65,7 +65,7 @@ Clients SHALL preserve the origin of each synchronized Egress key outside YAML a
 
 ### Requirement: Stable resource identity and independent sources
 
-Each synchronized resource SHALL retain its UUID through acknowledged renames and moves. Runtime identity SHALL remain the configuration namespace, kind and name. Related references SHALL change atomically. Identical content at a common key SHALL share one effective declaration with distinct source UUIDs and provenance. Different definitions SHALL require resolution without last-file-wins replacement.
+Each synchronized resource SHALL retain its UUID through acknowledged renames and moves. Runtime identity SHALL remain the configuration namespace, kind and name. Related references SHALL change atomically. Eligible linked sources with identical content at a common key SHALL share one effective declaration with distinct source UUIDs and provenance. Different definitions SHALL require resolution without last-file-wins replacement.
 
 #### Scenario: Ambiguous external rename
 
@@ -79,7 +79,12 @@ Each synchronized resource SHALL retain its UUID through acknowledged renames an
 
 ### Requirement: Compatible revision selection
 
-Clients SHALL derive role-specific minimum SemVer requirements from used fields and features, conservatively restrict uncertain cases and permit users only to narrow known bounds. Clients SHALL select the newest compatible atomic group without splitting it, falling below any member’s applied revision or bypassing deletion or revocation. Missing ranges SHALL add no extra restriction. Local validation remains mandatory.
+Clients SHALL derive role-specific minimum SemVer requirements from used fields and features, conservatively restrict uncertain cases and permit users only to narrow known bounds. Clients SHALL select the newest compatible atomic group without splitting it, falling below any member’s applied Revision within the confirmed Epoch or bypassing deletion or revocation. Missing ranges SHALL add no extra restriction. Local validation remains mandatory.
+
+#### Scenario: Revision number reused in a recovered Epoch
+
+- **WHEN** the same Namespace offers a different Epoch with a previously seen numeric Revision
+- **THEN** the client defers switching until explicit local confirmation and reconciliation, preserves permanent denials and compares applied floors only within the confirmed Epoch.
 
 #### Scenario: Older client with an eligible history
 
@@ -207,7 +212,7 @@ User-owned YAML SHALL support one-way manual publication and optional automatic 
 
 ### Requirement: Local declaration ownership
 
-A matching user YAML declaration SHALL remain the sole carrier of an identical resource. Clients SHALL retain source associations separately, leave user files untouched by sync and require explicit ownership transfer before materializing the resource in the workspace. Loss of the local declaration SHALL require a choice between transfer and unlinking without automatic recreation or remote deletion.
+A matching user YAML declaration SHALL remain the sole carrier of an identical resource. Clients SHALL retain eligible source associations separately, leave user files untouched by sync and require explicit ownership transfer before materializing the resource in the workspace. Loss of the local declaration SHALL require a choice between transfer and unlinking without automatic recreation or remote deletion.
 
 #### Scenario: Local and remote declarations match
 
@@ -230,7 +235,7 @@ Before writing live files the client SHALL validate the complete projected tree 
 
 ### Requirement: Editing by ownership
 
-Configuration commands SHALL resolve resource ownership before mutation. They SHALL reject duplicate creation, show synchronization status and validate the complete graph. A patch to a sync-owned resource SHALL be an uncommitted edit. Deletion SHALL require confirmation and stage a local change. Clients SHALL reject direct adoption of synchronized resources, including batch adoption.
+Configuration commands SHALL resolve resource ownership before mutation. They SHALL reject duplicate creation, show synchronization status and validate the complete graph. A patch to a sync-owned resource SHALL be an uncommitted edit. Deletion SHALL require confirmation and stage a local change. Clients SHALL reject direct adoption of sync-owned resources, including batch adoption. Source associations alone SHALL NOT bar adoption.
 
 #### Scenario: Patch then delete
 
@@ -242,6 +247,16 @@ Configuration commands SHALL resolve resource ownership before mutation. They SH
 - **WHEN** an operator requests adoption of a sync-owned file
 - **THEN** the operation refuses without moving any declaration and offers explicit localization before normal adoption.
 
+#### Scenario: User YAML with a matching source
+
+- **WHEN** an eligible user-owned directory declaration with remote associations is adopted
+- **THEN** adoption preserves the associations and provenance while retaining one effective declaration.
+
+#### Scenario: Managed edits alongside a read-only file
+
+- **WHEN** the selected configuration is a single user file and the operator patches a sync-owned database resource
+- **THEN** the client validates the combined graph and stages the managed edit while refusing edits to the selected file itself.
+
 ### Requirement: Explicit resource localization
 
 `sync localize` SHALL preserve the selected content and private bindings under local database ownership and unlink its configuration sources. It SHALL NOT delete remote resources, create local grants, clear permanent denials or initiate forwarding. Directory mode SHALL maintain a single local declaration across conversion and subsequent adoption.
@@ -250,6 +265,39 @@ Configuration commands SHALL resolve resource ownership before mutation. They SH
 
 - **WHEN** an operator localizes an Egress with two contributing sources
 - **THEN** configuration associations are removed while independent identity policies remain in force and neither server receives a deletion.
+
+### Requirement: Persistent unlink decisions
+
+Clients SHALL persist each explicit unlink locally by Namespace UUID and Resource UUID. The decision SHALL take precedence over automatic association, filtering and forwarding across restart, migration and Epoch changes. Only a manually reviewed rebind SHALL restore that pair. Configuration unlinking SHALL NOT prevent processing permanent identity revocations.
+
+#### Scenario: Localized resource appears again
+
+- **WHEN** an unlinked resource returns unchanged, renamed or modified during a full refresh after migration or a confirmed Epoch change
+- **THEN** the client leaves it unlinked even if its local copy was deleted or the selection rules match.
+
+#### Scenario: New resource uses the old name
+
+- **WHEN** a new UUID appears under the former name
+- **THEN** the client evaluates it independently and prompts on a naming conflict without reviving the old association.
+
+#### Scenario: Explicitly rebind one source
+
+- **WHEN** a user approves a `sync link` after reviewing scope, differences and conflicts for one of two unlinked sources
+- **THEN** only the reviewed pair becomes eligible for reconciliation, with other unlink decisions and local trust controls preserved.
+
+### Requirement: Delivery protection after unlink
+
+Clients SHALL pause entire unsent Commits containing an unlinked association and block dependent deliveries. For uncertain outcomes they SHALL permit only receipt lookup without payload retransmission. Accepted results and unrelated work SHALL remain intact. Clients SHALL NOT silently split, rewrite or resume held Commits.
+
+#### Scenario: Mixed Commit awaiting transfer
+
+- **WHEN** the operator localizes one member of a queued atomic submission
+- **THEN** the whole submission stays paused pending explicit resolution, and removing a member requires a new validated Commit and any necessary fresh signatures.
+
+#### Scenario: Previous delivery is uncertain
+
+- **WHEN** an affected Commit lost its acknowledgement before localization
+- **THEN** the client may query its receipt without sending its body again and retains unresolved evidence if confirmation is unavailable.
 
 ### Requirement: Selection within authorized groups
 

@@ -126,7 +126,7 @@ The service SHALL enforce envelope, digest, quota and concurrency checks indepen
 
 ### Requirement: Linear Namespace publication
 
-The server SHALL allocate a strictly increasing, never reused Namespace Revision only on successful formal publication after atomically comparing the expected head. It SHALL keep Commit IDs and checkpoint storage independent. It SHALL reject stale publication, server-side merges, forced replacement and history rewrites. A writer MAY explicitly publish an unsigned Commit in an unsigned Namespace.
+The server SHALL allocate a strictly increasing, never reused Revision within each Namespace Epoch only on successful formal publication after atomically comparing the expected Epoch and head. Commit IDs SHALL remain independent of formal version allocation. The service SHALL reject stale publication, server-side merges, forced replacement and history rewrites. A writer MAY explicitly publish an unsigned Commit in an unsigned Namespace.
 
 #### Scenario: Draft approval competes with a newer publication
 
@@ -135,7 +135,7 @@ The server SHALL allocate a strictly increasing, never reused Namespace Revision
 
 #### Scenario: Review activity and duplicate requests
 
-- **WHEN** a client submits or rejects a draft, appends a Checkpoint or retries an accepted publication with identical identity and content
+- **WHEN** a client submits or rejects a draft, queries a candidate Revision or retries an accepted publication with identical identity and content
 - **THEN** none of those actions allocates another formal Revision and the authorized retry returns its original receipt.
 
 #### Scenario: Unsigned Namespace
@@ -143,9 +143,51 @@ The server SHALL allocate a strictly increasing, never reused Namespace Revision
 - **WHEN** a writer explicitly publishes a current unsigned proposal to an unsigned Namespace
 - **THEN** the new formal Revision conveys no automatic trust and readers require manual acceptance.
 
+### Requirement: Atomic signed publication
+
+The server SHALL offer candidate Revisions without reservation. A signed Namespace SHALL require distinct Commit and Checkpoint signatures for formal publication. The server SHALL check structure, digests, scope, candidate, bases and stored tip, then persist the Revision, matching Checkpoint and receipt in one transaction. It SHALL reject standalone normal Checkpoint writes. Clients SHALL decide signature trust.
+
+#### Scenario: Signing interrupted
+
+- **WHEN** the client reads a candidate but stops before submitting both signatures
+- **THEN** neither head advances and the candidate remains unallocated even if the draft is already stored.
+
+#### Scenario: Two writers prepare the same candidate
+
+- **WHEN** the server accepts one complete publication before another based on the same head arrives
+- **THEN** the second fails the precondition without consuming another Revision or appending a Checkpoint.
+
+#### Scenario: Interrupted transaction
+
+- **WHEN** persistence fails between writing resource data and storing the matching Checkpoint
+- **THEN** neither record becomes visible and allocation, usage and the success receipt roll back together.
+
+### Requirement: Receipt lookup without retransmission
+
+The server SHALL support authorized read-only receipt lookup by Namespace, Epoch and operation identity without a resource body. The client SHALL restrict uncertain delivery to receipt checks while outbound data is paused or explicitly unlinked. An unavailable receipt SHALL NOT establish that delivery failed.
+
+#### Scenario: Uncertain result while transfer is blocked
+
+- **WHEN** a client with current read authority checks an uncertain delivery after unlinking or during migration
+- **THEN** it can query the original receipt by identifier without uploading resource data or triggering another write.
+
+### Requirement: Recovery Epoch
+
+Servers SHALL preserve the Epoch during normal migration. Only disaster recovery with unprovable complete history MAY create a new unique Epoch for the same Namespace UUID. Recovery SHALL advance above known formal Revisions and preserve all verified permanent revocations. Every device SHALL explicitly confirm an Epoch change before resuming that source. A Namespace Admin Token SHALL be required to initiate unsigned recovery.
+
+#### Scenario: Archive from before an unknown last publication
+
+- **WHEN** surviving evidence cannot establish the previous final Revision
+- **THEN** recovery uses a fresh Epoch and an old-Epoch request cannot publish even if a numeric Revision matches.
+
+#### Scenario: Unsigned recovery
+
+- **WHEN** a Namespace Admin Token initiates recovery of an unsigned Namespace
+- **THEN** no signing key is installed, and each device keeps its locally confirmed denials and valid state with synchronization paused pending its own confirmation.
+
 ### Requirement: Conditional storage recovery
 
-The Sync Server SHALL distinguish the stored checkpoint tip from client trust. Explicit recovery SHALL conditionally append against the observed storage tip while referencing a separately identified last trusted parent. It SHALL preserve prior history, the recovery statement and audit evidence. Storage acceptance SHALL NOT decide signature trust.
+Signed repair SHALL compare the observed storage tip and reference the last trusted parent separately. The server SHALL append the recovery publication, matching Checkpoint and audit evidence atomically without erasing prior history or reusing a Revision. Storage acceptance SHALL NOT decide signature trust.
 
 #### Scenario: Invalid candidate occupies the tip
 
