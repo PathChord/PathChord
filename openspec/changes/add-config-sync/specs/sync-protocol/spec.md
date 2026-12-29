@@ -65,7 +65,7 @@ The API SHALL support conditional manifests, cursor-based deltas, bounded pages 
 
 ### Requirement: Compatible revisions and explicit deletion
 
-Clients SHALL select the latest eligible compatible atomic group under role-specific SemVer and local review policy. Every member SHALL respect applied floors, tombstones and permanent revocations. Restoration SHALL create a new forward revision. Local manual use or unsigned proposals MAY precede a fresh signature, which SHALL be required for trusted republication. Ordinary deletion SHALL require an explicit tombstone.
+Clients SHALL select the latest eligible compatible atomic group under role-specific SemVer and local review policy. Every member SHALL respect applied floors, tombstones and permanent revocations. Publishing restored content SHALL allocate a new forward Revision. Local manual use or unsigned proposals MAY precede a fresh signature, which SHALL be required for trusted republication. Ordinary deletion SHALL require an explicit tombstone.
 
 #### Scenario: Restore under different trust policies
 
@@ -89,7 +89,7 @@ Clients SHALL assign a resource UUID per destination at first local commit befor
 #### Scenario: Two signed edits before connectivity
 
 - **WHEN** a client creates and edits one resource offline and then publishes both commits in order
-- **THEN** the second references the first local commit and both signatures remain verifiable after server revisions are assigned.
+- **THEN** the second references the first local commit and the server resolves its formal parent receipt without mutating either signature, provided no intervening change requires reconciliation.
 
 #### Scenario: Cancelled predecessor
 
@@ -118,3 +118,36 @@ A commit MAY contain multiple independently applicable atomic groups. Clients SH
 
 - **WHEN** selecting a compatible predecessor would regress even one applied member
 - **THEN** the client keeps the still-valid active group, reports the mismatch and reevaluates on upgrade.
+
+### Requirement: Independent submission and publication identities
+
+An immutable Commit ID SHALL identify offline work and pending proposals. Only successful formal publication SHALL receive a Namespace Revision. Local application of a proposal SHALL retain its origin and base as a working copy without advancing formal or trusted floors. A Checkpoint SHALL independently identify trusted state. An authorized writer MAY explicitly publish unsigned content in an unsigned Namespace, subject to manual acceptance by each recipient.
+
+#### Scenario: Newer draft applied before earlier proposal approved
+
+- **WHEN** A and B both target Revision 12, a client manually applies B and A is subsequently published as 13
+- **THEN** B has consumed no Revision, the client considers 13 and reconciles the dirty working copy against it without discarding B.
+
+#### Scenario: Proposal rejected without publication
+
+- **WHEN** an uploaded proposal is signed then rejected before publication
+- **THEN** its Commit ID and review history remain distinct from the unchanged formal Revision and trusted Checkpoint.
+
+### Requirement: Linear publication and local reconciliation
+
+Clients SHALL fetch and reconcile changes locally before pushing, validate the result and renew signatures for changed signed content or ancestry. The server SHALL atomically compare the formal Namespace head before assigning a strictly greater Revision that is never reused. Normal operation SHALL prohibit force push, server-side merging, branches and history rewriting. Only disaster recovery MAY reconcile divergent formal histories.
+
+#### Scenario: Concurrent publishers
+
+- **WHEN** two publishers submit against Revision 100 and the first publishes 101
+- **THEN** the second publication fails without changes until the client fetches 101, reconciles and validates locally, obtains any required signatures and conditionally publishes against the current head.
+
+#### Scenario: Lost publication acknowledgement
+
+- **WHEN** an authorized publisher repeats an identical successful publication after a later Revision has appeared
+- **THEN** the original publication receipt is returned without advancing the head or confusing it with the proposal receipt.
+
+#### Scenario: Unpublished predecessor no longer available
+
+- **WHEN** a queued chain depends on a rejected or pruned remote proposal
+- **THEN** dependent publication stops, the original work and audit history remain available and the client offers local reconstruction against the current formal state with manual review where the base is missing.

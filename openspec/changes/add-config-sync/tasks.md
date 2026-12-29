@@ -7,6 +7,7 @@
 - [ ] 1.3 Publish Rust and TypeScript JCS fixtures covering ordering, numbers, Unicode, YAML formatting and malformed inputs. Require identical canonical bytes and digests.
 - [ ] 1.4 Define SSHSIG purposes, Merkle leaf and tree encoding, proof limits, checkpoint commitments and historical verification rules. Verify a filtered object with authored cross-scope references and necessary proof structure intact. Reject supplementary hidden manifests, labels or statistics.
 - [ ] 1.5 Inventory role fields and minimum compatible versions. Add a CI completeness check that fails for an unclassified field, variant or feature.
+- [ ] 1.6 Freeze independent Commit, Revision and Checkpoint fixtures. Verify that draft creation, local review, signatures and rejection allocate no formal number and that an explicit unsigned publication still requires recipient review.
 
 ## 2. Server storage and API
 
@@ -21,6 +22,8 @@ Depends on the versioned envelopes and conditional write fixtures in phase 1.
 - [ ] 2.7 Serve a separate minimal permanent revocation directory to every valid reader. Test relabeling, empty resource scopes, unchanged manifests, expired Tokens and ordinary grant removals.
 - [ ] 2.8 Reserve capacity for permanent revocations and trust recovery on both hosts. Fill ordinary storage, then exhaust the reserve and verify atomic rejection, alerts and no false acknowledgement.
 - [ ] 2.9 Persist checkpoint candidates and explicit recovery records conditional on the storage tip. Race competing recoveries and verify preserved anomalies, audit evidence and no server trust decision.
+- [ ] 2.10 Race formal publications against the same head on both hosts. Verify a single winner, stable retry receipts, strictly increasing allocation after pruning and no force or rewrite path.
+- [ ] 2.11 Compare the same visible object when a second member is hidden by the Token or by a client filter. Verify the authorized-group truncation indicator across page boundaries and no extra disclosure.
 
 ## 3. Client trust and signing
 
@@ -32,7 +35,9 @@ Depends on phase 1. Use server fixtures until phase 2 is available.
 - [ ] 3.4 Persist verified checkpoint floors independently. Verify invitation baselines, parent conflicts, re-signing, rollback rejection and freeze on observed divergence across restarts.
 - [ ] 3.5 Implement signer removal and compromise impact reports. Verify trusted history preservation, outstanding review blocks and batch reapproval or withdrawal after Owner recovery.
 - [ ] 3.6 Schedule dependency advisory checks for Rust, TypeScript and signing integrations. Verify actionable reports and algorithm migration fixtures without claiming untested provider support.
-- [ ] 3.7 Verify invalid-tip recovery from the last trusted parent, non-regressing manual fork selection and independent client resumption. Confirm both automatic publication and application pause without interrupting existing operation.
+- [ ] 3.7 Verify invalid-tip recovery from the last trusted parent, refusal of ordinary fork resolution and independent client resumption. Confirm both automatic publication and application pause without interrupting existing operation.
+- [ ] 3.8 Race a new revocation against the manifest fetch. Require verified coverage through the candidate Checkpoint before new automatic trust and keep existing eligible operation available.
+- [ ] 3.9 Exercise disaster recovery with two accepted forks and one unknown head. Verify explicit reconciliation, a higher formal Revision, all permanent denials, branch-specific confirmation and preserved pending work.
 
 ## 4. Reconciliation and local workspaces
 
@@ -48,6 +53,9 @@ Depends on phases 1 and 3. Exercise integration against phase 2.
 - [ ] 4.8 Exercise Token loss, permission recovery, detachment defaults and independent YAML export. Verify retained local credentials, permanent denials and no implicit forwarding to another source.
 - [ ] 4.9 Verify Subscription consent covers the entire definition, including authentication. With sharing off, assert no placeholder, metadata or tombstone. With sharing on, check local credential handling and exclusion of cached nodes.
 - [ ] 4.10 Simulate three destinations with success, refusal and lost reply. Verify nonzero partial CLI status, independent review state, safe retry and no rollback of accepted work.
+- [ ] 4.11 Test identical user and remote YAML, divergence and removal of the local carrier. Require a single declaration, explicit transfer or unlink and no implicit file recreation or trust.
+- [ ] 4.12 Preflight projected file count, bytes and depth with existing user files. Verify boundary values, overflow diagnostics, unchanged live files and restartability.
+- [ ] 4.13 Apply a pending proposal locally, publish its competitor and reconcile without advancing the draft floor. Remove an offline parent, rebuild the chain locally and verify retained evidence, graph validation and renewed signatures.
 
 ## 5. Identity and client management
 
@@ -62,6 +70,9 @@ Depends on phase 3 authority checks and phase 4 source handling.
 - [ ] 5.7 Exercise both Egress fingerprints with local and generated YAML through detach, localization, reload, lost provenance and restart. Verify immediate connection cleanup and no implicit grant.
 - [ ] 5.8 Check local operation permissions and generation conflicts. Interrupt detach between stores and verify recoverable receipts without reviving revoked grants. Reject mismatched invitations and redirected terminal QR before disclosure.
 - [ ] 5.9 Migrate an active source with sensitive queued commits. Verify retained Namespace decisions, a new Token, explicit endpoint and network approval, and renewed consent for uploads and each automation before queue resumption.
+- [ ] 5.10 Test device-wide revoke and targeted revoke-key with both primary and staged keys, generation races and old revoked records. Verify no automatic promotion or remote propagation and durable fingerprint denials after deletion.
+- [ ] 5.11 Exercise create, view, validate, patch, confirmed delete and single and batch adopt by ownership. Verify localize preserves local credentials without granting trust, then verify eligible adoption and no duplicate files.
+- [ ] 5.12 Test actor-bound preview_id replay and stale or mismatched cross-store generations using the existing single expectation. Verify no partial writes on conflict and recovery after interruption.
 
 ## 6. Packaging and acceptance
 
@@ -73,5 +84,5 @@ Depends on integrated phases 2 through 5. Record each evidence category separate
 - [ ] 6.4 Exercise native desktop and Android workflows, including independent Android review. Record actual OpenSSH, Bitwarden and 1Password Agent compatibility per tested host, including denied requests.
 - [ ] 6.5 Exercise Docker on amd64 and arm64 hosts with persistent storage, HTTPS, upgrades and restore. Distinguish image builds from actual runtime checks.
 - [ ] 6.6 Validate a deployed Worker and D1 through both deployment paths. Exercise competing writes, restricted sync, redeployment and recovery with live clients.
-- [ ] 6.7 Migrate in both directions, reconstruct from surviving clients and verify offline service through outages. Record any unrecoverable history explicitly.
+- [ ] 6.7 Migrate complete archives in both directions. Test export and pre-transfer cancellation with sensitive history, exclusion of local secrets, rejection of selective import, preservation of Revision floors and independent client consent. Reconstruct separately from surviving clients and verify offline service through outages. Record any unrecoverable history explicitly.
 - [ ] 6.8 Reconcile detailed contracts, paired main specifications, design documents and guides at integration. Check bilingual identities, links, anchors, examples, Markdown, strict OpenSpec and whitespace. Record evidence in the implementation snapshot before considering archive.

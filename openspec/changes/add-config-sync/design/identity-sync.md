@@ -10,7 +10,7 @@ Keep independent local switches per Namespace and confirmed source binding for t
 
 ## Local records and enforcement
 
-Attribute legacy enrollments to `Local` once, preserving current states, generation, staged keys, audit and existing revocations. Do not infer consent from existing files in a generated workspace.
+Attribute legacy enrollments to `Local` once, preserving current states, generation, staged keys, audit and existing revocations. Before allowing admission or deleting legacy records, add every identifiable fingerprint associated with a revoked record to the durable local denial set. Make migration idempotent, report incomplete evidence and never infer a fingerprint from a reused device name. No migration event triggers a remote publication.
 
 Share one fingerprint record while tracking role, peer ID, target and provenance on each grant. A direct local enrollment and two Namespace grants remain three distinct reasons to allow the same peer. An entry approved manually from a Namespace retains that provenance unless explicitly converted. Keep a local forced disable and permanent fingerprint denials outside the portable grant set.
 
@@ -42,14 +42,20 @@ Loss or compromise requires a fresh key and explicit replacement or new enrollme
 | Source unavailable, directory omission, Token loss or record deletion | Preserve local grants |
 | `remove-source` | Remove one selected grant, preserving other sources and permitting later explicit reauthorization |
 | Local `disable` or `enable` | Block admission across sources or clear the local block subject to remaining grants and denials |
-| Local `revoke` | Permanently deny the selected fingerprint on this device across all sources, terminate that record and require a separate explicit action to publish any withdrawal |
+| Local `revoke` | Atomically terminate the device record and permanently deny every currently associated fingerprint, including primary and staged, across local sources |
+| Local `revoke-key` | Permanently deny only the explicitly selected fingerprint across local sources and withdraw its resources |
+| Local `cancel-key` | Cancel staging without declaring compromise |
 | Local `delete` | Delete the inactive record after cleanup while preserving the permanent denial |
 | Accepted source compromise | Permanently deny this fingerprint in the source and remove affected active grants |
 | Requested global compromise | Apply the accepted source decision and prompt before widening unless local policy delegates global revocation |
 | Accepted global compromise | Persist a local denial across all sources and remove all grants for the fingerprint |
 
-Removing the final source leaves no effective authorization and triggers normal cleanup without recording compromise. Remember the removed source decision so replay of an unchanged grant cannot restore it. Local revocation affects all associations of the revoked fingerprint, including `Local`. Preserve existing record cleanup for staged keys without declaring a different fingerprint compromised solely by association.
+Removing the final source leaves no effective authorization and triggers normal cleanup without recording compromise. Remember the removed source decision so replay of an unchanged grant cannot restore it. Both local revocation commands affect all associations of each selected fingerprint, including `Local`. Neither publishes a withdrawal automatically. Require a separate explicit publication for other devices. Preserve the permanent denial across cleanup, deletion and re-enrollment. A fresh enrollment may reuse the name with a new key.
+
+At the approved authorization generation, preview and recheck the device ID, target and exact fingerprints before committing denials, grant changes and audit evidence. Reject stale or unrelated selectors. Stop pending admissions, invalidate tickets and close affected Sessions and dependent resources. Report cleanup per affected identity. Record-wide revocation keeps the existing terminal semantics. A key-only action never marks the other key compromised. If the staged key is revoked, retain the eligible primary. If the primary is revoked, keep a surviving staged key in its previous role under its own existing grants, expiry and local blocks. Do not promote it, inherit the old grants or accept a new proof from the revoked key. Any transition to primary requires explicit reviewed promotion under the existing checks or independently approved replacement. Without another eligible key, deny admission.
 
 Read the Namespace's permanent key revocation directory before ordinary configuration activation, independent of resource selectors and dirty files. Validate the minimal fingerprint, type, scope, version and verification evidence locally. A readable Token alone never authorizes enforcement. Ordinary grant withdrawals follow the individual grant relationship. Missing data is neither withdrawal nor proof of eligibility for a new automatic grant.
+
+Each candidate trusted checkpoint binds a Namespace revocation watermark. Recheck it when deciding automatic admission, including after a new page or concurrent publication. Require the locally verified directory to cover that watermark along the same history, including any newer known denials. A higher number from a conflicting branch cannot establish coverage. If coverage is incomplete, fetch missing records first and defer new automatic trust, including replacement, until verification succeeds. Continue independently valid existing grants and unrelated configuration work. No new lease or online startup check is required.
 
 Persist permanent denials before acknowledging removal. Preserve the revocation evidence on the server indefinitely and keep local rollback protection across detach, restoration and filtering changes. Catch up missed withdrawals on the next authorized sync independently of ordinary configuration conflicts. Offline peers can continue to use valid grants until they receive an applicable withdrawal. Report pending review separately from enforcement.

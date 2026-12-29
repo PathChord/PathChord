@@ -60,7 +60,7 @@ On verified migration clients SHALL retain Namespace trust history, authorizatio
 #### Scenario: Same Namespace on a different host
 
 - **WHEN** the client confirms the same Namespace and trusted history on a new server
-- **THEN** existing grants, local trust and filters remain effective but no queued or manual upload goes to the target before destination review.
+- **THEN** existing grants, local trust and filters remain effective but no queued or manual client publication goes to the target before destination review, independently of prior archive transfer consent.
 
 #### Scenario: Sensitive uploads declined after migration
 
@@ -71,3 +71,90 @@ On verified migration clients SHALL retain Namespace trust history, authorizatio
 
 - **WHEN** a pending multi-target change includes a migrating Namespace
 - **THEN** only that destination pauses, acknowledged deliveries remain acknowledged and other destinations retain their own settings.
+
+### Requirement: Complete transfer and independent device approval
+
+Migration SHALL preserve the complete retained Namespace and its highest allocated Revision. The operator SHALL confirm sensitive-data warnings before backup export and again before any transfer to the import target. Clients SHALL treat subsequent device publishing consent independently. Filtered exports SHALL NOT qualify for migration. Reconstruction of incomplete evidence SHALL be isolated from ordinary archive import.
+
+#### Scenario: Archive includes a former credential
+
+- **WHEN** a current configuration contains no credentials but a retained historical or pending change contains one
+- **THEN** the operator still receives both warnings and declining import prevents any archive transfer to the target.
+
+#### Scenario: Publication after migration
+
+- **WHEN** a full archive has been accepted and local delivery is still paused
+- **THEN** the server preserves the existing Revision floor and the device does not send queued changes until destination review and reconciliation complete.
+
+## MODIFIED Requirements
+
+### Requirement: Declarative resource editing
+
+Resource edit commands SHALL resolve ownership and validate the complete graph before writing. Local managed edits SHALL update the managed YAML file. Sync-owned edits SHALL use the synchronization workspace without implicit signing or publication. Neither path SHALL directly mutate runtime state.
+
+#### Scenario: Create a managed resource
+
+- **WHEN** an operator runs `config create` for a valid resource against a
+  directory source
+- **THEN** the client validates the complete candidate, atomically updates
+  `managed.yaml`, and reports the file change and restart or reload requirement.
+
+#### Scenario: Patch or delete a resource
+
+- **WHEN** an operator runs `config patch` or `config delete` for a locally managed resource
+  identity
+- **THEN** the client applies the identity-based change to `managed.yaml`,
+  rejects unresolved references or duplicates, and leaves all files unchanged
+  when validation fails.
+
+#### Scenario: Edit a sync-owned resource
+
+- **WHEN** an operator patches a sync-owned resource or explicitly confirms its deletion
+- **THEN** the client stages an uncommitted change in its owning workspace, reports activation separately and does not create a duplicate entry in `managed.yaml`.
+
+#### Scenario: Single-file source is read-only for resource editing
+
+- **WHEN** an operator requests a resource edit while the selected source is a
+  single configuration file
+- **THEN** the client refuses the edit and instructs the operator to migrate to
+  a directory source first.
+
+### Requirement: User-resource adoption
+
+The client SHALL support explicit adoption of user-authored resources into the
+managed YAML file while preserving unrelated source content. It SHALL reject direct adoption of sync-owned entries until explicit `sync localize` transfers ownership.
+
+#### Scenario: File contains a sync-owned resource
+
+- **WHEN** a single or bulk adoption includes a sync-owned declaration
+- **THEN** the entire adoption stops before changing files and identifies the resource requiring localization.
+
+#### Scenario: Adopt one resource
+
+- **WHEN** an operator runs `config adopt <kind>/<name>` for an eligible local declaration
+- **THEN** the client previews the managed addition and source removal, requires
+  a second confirmation, then commits both sides only after full validation.
+
+#### Scenario: Adopt all resources from one file
+
+- **WHEN** an operator runs `config adopt --all-from <file>` on eligible local declarations
+- **THEN** the client previews every selected resource and requires explicit
+  confirmation before moving them into `managed.yaml`.
+
+#### Scenario: Adoption preserves source organization
+
+- **WHEN** selected resources are adopted from a user-authored file
+- **THEN** only those resource documents are removed, while unrelated
+  documents, comments, and an empty source file remain present.
+
+#### Scenario: Adoption failure is atomic
+
+- **WHEN** validation, permission, fingerprint, or replacement checks fail
+- **THEN** neither the managed file nor source files are changed and the client
+  reports the failed check.
+
+#### Scenario: Interrupted adoption is recovered
+
+- **WHEN** adoption is interrupted while replacing files
+- **THEN** the next PathChord configuration load or edit recovers a complete
+  pre-adoption or post-adoption bundle before consuming it.

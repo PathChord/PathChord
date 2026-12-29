@@ -36,7 +36,7 @@ The Sync Server SHALL support multiple named Tokens per Namespace with Read, Wri
 
 ### Requirement: Resource-level access enforcement
 
-Each Namespace Token SHALL default to the whole Namespace and MAY be restricted by resource type, name, resource `metadata.namespace` and label selector. For ordinary resources the service SHALL intersect client filters with Token scope. It SHALL enforce visibility on individual reads, manifests, incremental results, history, differences, proofs and exports without adding hidden resource metadata. Writes SHALL check every applicable prior and resulting scope.
+Each Namespace Token SHALL default to the whole Namespace and MAY be restricted by resource type, name, resource `metadata.namespace` and label selector. For ordinary resources the service SHALL apply Token scope before client filters. It SHALL enforce visibility on individual reads, manifests, incremental results, history, differences, proofs and exports without adding hidden resource metadata. Writes SHALL check every applicable prior and resulting scope.
 
 #### Scenario: Relabeling to escape a restriction
 
@@ -57,6 +57,20 @@ Each Namespace Token SHALL default to the whole Namespace and MAY be restricted 
 
 - **WHEN** a client with an old cursor, history identifier or export link requests data beyond its current scope
 - **THEN** the service enforces the current restriction without leaking the excluded metadata or interpreting lost visibility as deletion.
+
+### Requirement: Authorized groups and client selection
+
+The service SHALL signal when client selection truncates a returned Token-authorized atomic group. This indication SHALL be independent of pagination and SHALL reveal no additional information about unauthorized members. A client SHALL defer a truncated group without blocking independent groups.
+
+#### Scenario: Permission hides the second member
+
+- **WHEN** a Token permits only A in group A/B and the client selects A
+- **THEN** the service returns the complete authorized view of A without a client truncation flag or additional B metadata.
+
+#### Scenario: Local exclusion hides the second member
+
+- **WHEN** a Token permits A and B but client filters select only A
+- **THEN** the service marks the result as truncated by selection and the client defers the group even if a local B already exists.
 
 ### Requirement: Independent permanent key revocation directory
 
@@ -98,7 +112,7 @@ Only a Namespace Admin Token SHALL authorize creation of a short-lived invitatio
 
 ### Requirement: Portable envelope storage
 
-The service SHALL enforce envelope, digest, quota and concurrency checks independently of resource semantics. It SHALL store supported envelopes containing unknown resource kinds. It SHALL retain pending unsigned revisions alongside signed publications and allow independent review across devices. It SHALL leave configuration validation, signature trust, merging and authorization to clients.
+The service SHALL enforce envelope, digest, quota and concurrency checks independently of resource semantics. It SHALL store supported envelopes containing unknown resource kinds. It SHALL retain pending unsigned proposals alongside signed publications and allow independent review across devices. It SHALL leave configuration validation, signature trust, merging and device enrollment decisions to clients.
 
 #### Scenario: Candidate from a newer client
 
@@ -109,6 +123,25 @@ The service SHALL enforce envelope, digest, quota and concurrency checks indepen
 
 - **WHEN** an existing deployment cannot open its store or finds an incompatible schema
 - **THEN** publication fails without silently substituting an empty store.
+
+### Requirement: Linear Namespace publication
+
+The server SHALL allocate a strictly increasing, never reused Namespace Revision only on successful formal publication after atomically comparing the expected head. It SHALL keep Commit IDs and checkpoint storage independent. It SHALL reject stale publication, server-side merges, forced replacement and history rewrites. A writer MAY explicitly publish an unsigned Commit in an unsigned Namespace.
+
+#### Scenario: Draft approval competes with a newer publication
+
+- **WHEN** two proposals reference the same formal Revision and one is published first
+- **THEN** only that publication advances the head and the other requires local reconciliation before a new publication attempt.
+
+#### Scenario: Review activity and duplicate requests
+
+- **WHEN** a client submits or rejects a draft, appends a Checkpoint or retries an accepted publication with identical identity and content
+- **THEN** none of those actions allocates another formal Revision and the authorized retry returns its original receipt.
+
+#### Scenario: Unsigned Namespace
+
+- **WHEN** a writer explicitly publishes a current unsigned proposal to an unsigned Namespace
+- **THEN** the new formal Revision conveys no automatic trust and readers require manual acceptance.
 
 ### Requirement: Conditional storage recovery
 
@@ -156,6 +189,20 @@ The service SHALL reserve bounded capacity for permanent key revocations and tru
 
 - **WHEN** even the reserved space cannot hold a recovery transaction
 - **THEN** the service reports an unpublished recovery and preserves the preceding storage tip and existing revocations.
+
+### Requirement: Complete migration archives
+
+Backup and migration SHALL use complete retained Namespace archives only. The service SHALL require full access for backup and exclude private keys, API access secrets, invitation material and local settings. Export and import clients SHALL warn about sensitive content and require explicit confirmation before export and before transfer to the import target. Archive confirmation SHALL NOT grant future upload consent.
+
+#### Scenario: Historical secret and cancelled transfer
+
+- **WHEN** an archive includes a removed subscription in retained history and an operator declines the import warning
+- **THEN** no archive data reaches the target, including staging storage.
+
+#### Scenario: Restricted export
+
+- **WHEN** a scoped reader requests migration of only the visible resources
+- **THEN** the service refuses selective migration and any permitted resource export remains ineligible for backup import.
 
 ### Requirement: Lightweight administration interface
 

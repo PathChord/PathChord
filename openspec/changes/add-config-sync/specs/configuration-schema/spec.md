@@ -132,7 +132,7 @@ Automatic three-way merge SHALL be limited to demonstrably compatible ordinary c
 #### Scenario: Independent edits
 
 - **WHEN** a verified common base permits a safe merge of compatible independent mapping edits
-- **THEN** the client validates the complete result and creates a fresh unsigned revision without inheriting either signature.
+- **THEN** the client validates the complete result and creates an unsigned candidate with a fresh Commit ID without inheriting either signature.
 
 #### Scenario: Source-specific deletion
 
@@ -146,7 +146,7 @@ Automatic three-way merge SHALL be limited to demonstrably compatible ordinary c
 
 ### Requirement: Directory and managed storage
 
-Clients SHALL default to directory mode with a writable configuration directory and provide managed mode for Android and other managed environments. Both SHALL use common validation and synchronization logic with a dedicated sync database in the data directory. Existing user files SHALL retain their ownership. Accepted directory resources SHALL be materialized as YAML and loaded by normal discovery. Managed resources SHALL join local declarations in one validated graph.
+Clients SHALL default to directory mode with a writable configuration directory and provide managed mode for Android and other managed environments. Both SHALL use common validation and synchronization logic with a dedicated sync database in the data directory. Existing user files SHALL retain their ownership. Accepted sync-owned directory resources SHALL be materialized as YAML and loaded by normal discovery. Managed resources SHALL join local declarations in one validated graph.
 
 #### Scenario: Managed startup
 
@@ -155,11 +155,11 @@ Clients SHALL default to directory mode with a writable configuration directory 
 
 ### Requirement: Resource files in the sync workspace
 
-Directory clients SHALL materialize one YAML file per effective synchronized resource under `synced/<metadata.namespace>/<kind>/<metadata.name>.yaml`, using lowercase kebab-case kinds and retaining `default`. The database SHALL map the single shared file to every contributing UUID. A dirty file SHALL block only its resource and associated atomic groups. User-owned publication files MAY contain multiple resources.
+Directory clients SHALL materialize one YAML file per sync-owned resource under `synced/<metadata.namespace>/<kind>/<metadata.name>.yaml`, using lowercase kebab-case kinds and retaining `default`. The database SHALL map the single shared file to every contributing UUID. A dirty file SHALL block only its resource and associated atomic groups. User-owned publication files MAY contain multiple resources.
 
 #### Scenario: Two sources share a default Egress
 
-- **WHEN** two Namespaces deliver identical Egress definitions named `hongkong` in the default configuration namespace
+- **WHEN** two Namespaces deliver identical Egress definitions named `hongkong` in the default configuration namespace with no pre-existing user declaration
 - **THEN** the workspace contains only `synced/default/egress/hongkong.yaml` with both source associations stored outside YAML.
 
 #### Scenario: Interrupted directory update
@@ -204,3 +204,72 @@ User-owned YAML SHALL support one-way manual publication and optional automatic 
 
 - **WHEN** opt-in automation observes a validated local update and an external file removal
 - **THEN** publication filters the update through field and credential policies, leaves it unsigned and waits for explicit deletion confirmation.
+
+### Requirement: Local declaration ownership
+
+A matching user YAML declaration SHALL remain the sole carrier of an identical resource. Clients SHALL retain source associations separately, leave user files untouched by sync and require explicit ownership transfer before materializing the resource in the workspace. Loss of the local declaration SHALL require a choice between transfer and unlinking without automatic recreation or remote deletion.
+
+#### Scenario: Local and remote declarations match
+
+- **WHEN** user YAML and two remote sources define the same Egress identically
+- **THEN** the client records both remote associations without writing a second declaration and reports later divergence as a conflict.
+
+#### Scenario: User removes the original declaration
+
+- **WHEN** a local declaration disappears while remote associations remain
+- **THEN** the client prompts for workspace transfer or unlinking, rechecks dependencies and grants and neither recreates the file nor uploads a tombstone automatically.
+
+### Requirement: Directory publication limits
+
+Before writing live files the client SHALL validate the complete projected tree against the existing discovery limits, including unchanged files. On overflow it SHALL reject the candidate, preserve active files and report current usage, projected usage and limits.
+
+#### Scenario: One additional file exceeds the directory budget
+
+- **WHEN** the combined candidate exceeds 1024 resource files, 4 MiB or 16 levels of subdirectories
+- **THEN** no live files or active generation change and the diagnostic identifies the exceeded limit.
+
+### Requirement: Editing by ownership
+
+Configuration commands SHALL resolve resource ownership before mutation. They SHALL reject duplicate creation, show synchronization status and validate the complete graph. A patch to a sync-owned resource SHALL be an uncommitted edit. Deletion SHALL require confirmation and stage a local change. Clients SHALL reject direct adoption of synchronized resources, including batch adoption.
+
+#### Scenario: Patch then delete
+
+- **WHEN** an operator patches a sync-owned resource and declines the subsequent delete confirmation
+- **THEN** the workspace retains the uncommitted patch with no tombstone, inherited signature or push.
+
+#### Scenario: Localize before adoption
+
+- **WHEN** an operator requests adoption of a sync-owned file
+- **THEN** the operation refuses without moving any declaration and offers explicit localization before normal adoption.
+
+### Requirement: Explicit resource localization
+
+`sync localize` SHALL preserve the selected content and private bindings under local database ownership and unlink its configuration sources. It SHALL NOT delete remote resources, create local grants, clear permanent denials or initiate forwarding. Directory mode SHALL maintain a single local declaration across conversion and subsequent adoption.
+
+#### Scenario: Localizing a shared Egress
+
+- **WHEN** an operator localizes an Egress with two contributing sources
+- **THEN** configuration associations are removed while independent identity policies remain in force and neither server receives a deletion.
+
+### Requirement: Selection within authorized groups
+
+Clients SHALL establish the Token-authorized group before local filtering. Local truncation of that group SHALL block activation until resolved. A group restricted by Token scope MAY use existing compatible dependencies outside that scope. Neither condition SHALL justify disclosing hidden object details.
+
+#### Scenario: Same visible member under different filters
+
+- **WHEN** the client sees only A from an A and B group and has a suitable local B
+- **THEN** a Token limited to A can allow activation after validation, but a local exclusion of authorized B holds the group.
+
+### Requirement: Pending workspace and ancestry recovery
+
+Manual application of a pending Commit SHALL remain a workspace edit without raising the applied Revision floor. Clients SHALL preserve local content and history for unresolved offline work. Missing or rejected predecessors SHALL block dependent publication until explicit reconciliation, validation and any required fresh signing.
+
+#### Scenario: Another candidate becomes official
+
+- **WHEN** a user applies pending B locally and pending A from the same base later becomes a formal Revision
+- **THEN** the client compares A with the local work using the retained base and protects dirty edits without treating B as a later formal Revision.
+
+#### Scenario: Pruned offline predecessor
+
+- **WHEN** an offline queue references a rejected or pruned ancestor
+- **THEN** the client retains the original work for review and offers a new Commit against current state without restoring the missing ancestor or carrying signatures onto changed ancestry.

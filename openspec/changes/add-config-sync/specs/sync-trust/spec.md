@@ -96,7 +96,7 @@ One valid authorized signature per operation SHALL suffice. Clients SHALL diagno
 
 ### Requirement: Linear trusted checkpoints
 
-Clients SHALL persist the last verified checkpoint and validate continuity from the accepted invitation baseline or local history. Trusted checkpoints SHALL bind Namespace, version, parent digest, resource commitments, authority state and permanent revocations. Publication SHALL compare the observed storage tip atomically. The trusted parent SHALL be verified independently.
+Clients SHALL persist the last verified checkpoint and validate continuity from the accepted invitation baseline or local history. Trusted Checkpoints SHALL bind Namespace, published Revision, parent digest, resource commitments, authority state and revocation directory version and commitment. Publication SHALL compare the observed storage tip atomically. The trusted parent SHALL be verified independently.
 
 #### Scenario: History rollback after restart
 
@@ -142,7 +142,7 @@ An inviting client with a verified checkpoint SHALL include its latest known bas
 
 ### Requirement: Explicit recovery of checkpoint history
 
-An authorized administrator SHALL be able to append a reviewed recovery record based on the last trusted parent while comparing the observed storage tip separately. The server SHALL preserve anomalous history and audit records. Clients SHALL verify the recovery independently before resuming. Valid forks SHALL require human selection without automatic preference by time or version.
+An authorized administrator SHALL be able to append a reviewed recovery record based on the last trusted parent while comparing the observed storage tip separately. The server SHALL preserve anomalous history and audit records. Clients SHALL verify the recovery independently before resuming. Valid forks SHALL require explicit disaster recovery without automatic preference by time or version.
 
 #### Scenario: Invalid stored successor
 
@@ -158,3 +158,17 @@ An authorized administrator SHALL be able to append a reviewed recovery record b
 
 - **WHEN** a competing valid branch has a higher version than the locally accepted branch
 - **THEN** the client requires an explicit branch decision, preserves local floors and permanent denials and resumes only after verifying continuity and authority.
+
+### Requirement: Disaster recovery across accepted histories
+
+Clients SHALL resolve incompatible verified histories only through explicit disaster recovery. Administrators SHALL reconcile locally, preserve evidence and every verified permanent denial at its original scope, and publish above all known formal Revisions. The signed recovery decision SHALL identify the selected history and covered divergent heads. A device outside the selected history SHALL require coverage of its accepted head and local confirmation before resuming.
+
+#### Scenario: Devices previously accepted different branches
+
+- **WHEN** one device accepted 102-A and another accepted 102-B and the administrator selects A
+- **THEN** the recovery continues above both histories, preserves verified denials from both, and the second device can resume only after verifying explicit coverage of B and confirming locally.
+
+#### Scenario: Unknown divergent head discovered late
+
+- **WHEN** a device holds a verified divergent head absent from the recovery decision
+- **THEN** it preserves its baseline and pending changes and remains paused for further recovery even if the offered Revision is higher.

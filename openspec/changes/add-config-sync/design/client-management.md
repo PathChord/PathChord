@@ -40,7 +40,9 @@ Group new operations under `pathchordctl sync` while preserving existing role se
 | `fetch`, `pull` | Stage only, or stage and reconcile eligible changes |
 | `commit`, `sign`, `push` | Capture an immutable edit, approve reviewed data, send queued work |
 | `merge`, `restore` | Review conflicts or explicitly discard edits with an impact preview |
-| `export`, `detach` | Write selected YAML separately or preview and change ownership |
+| `export`, `localize`, `detach` | Write selected YAML separately, transfer resource ownership locally or remove an entire source with an impact preview |
+
+Use [ownership-aware commands](local-workspace.md#ownership-aware-commands) for existing configuration edits. In `config view`, show redacted ownership and pending edits. Include each resource once in validation. When adoption encounters a synchronized entry, direct the operator to `pathchordctl sync localize` for an explicit ownership transfer. Keep other resources' source bindings intact.
 
 A combined commit, sign and push action reports each step separately. Retry from the last completed step. Show publication acceptance separately from activation on a device. An operator can select an unsigned directory fingerprint manually without copying it or granting future automatic trust.
 
@@ -51,14 +53,23 @@ Extend the [role control registry](../../../specs/ingress-control-plane/spec.md#
 | Local capability | Operations | Boundary |
 | --- | --- | --- |
 | `sync:read` | `sync.status`, `sync.diff`, `sync.history`, `sync.preview` | Redacted metadata and permitted resource reads only |
-| `sync:write` | `sync.fetch`, `sync.pull`, `sync.commit`, `sync.merge`, `sync.restore`, `sync.cancel`, `sync.push`, `sync.export` | Also require underlying grants for affected data and actions |
+| `sync:write` | `sync.fetch`, `sync.pull`, `sync.commit`, `sync.merge`, `sync.restore`, `sync.cancel`, `sync.push`, `sync.export`, `sync.localize` | Also require underlying grants for affected data and actions |
 | `sync:admin` | `sync.configure`, `sync.invite`, `sync.join`, `sync.detach`, `sync.migrate`, `sync.recover` | Source binding, policies, private Token input and lifetime |
 | `sync:trust` | `sync.trust`, `sync.review` | Roots, approval policy and identity decisions with explicit local authority |
 | `authorization:write` | `authorizations.remove_source` | Egress only, remove one grant via `remove-source` without detaching the whole source |
+| `authorization:write` | `authorizations.revoke`, `authorizations.revoke_key` | Egress only, revoke all current device keys or one explicitly identified fingerprint respectively |
+
+Keep `pathchordctl enroll revoke` device-wide. Add `pathchordctl enroll revoke-key` with device ID and required fingerprint. Preview the affected key set and check it against the current authorization generation on execution. Use the existing cleanup reporting and audit controls for both.
 
 Use the owning role's enrollment or authorization permission in addition to synchronization permissions for peer mutations. Ingress cannot mutate the Egress store. Requiring a signature hands exact content to a trusted client under its own signing policy. Granting local control access never grants generic Agent access.
 
-Add a durable `sync` generation for source, trust-policy, review and queue mutations. Bind the request ID, actor, source, expected sync generation and any affected configuration and authorization generations to the approved preview. Preserve existing comparison and idempotency rules for each owner. A fresh generation mismatch rejects the plan before any write and requires a new preview.
+## Cross-store previews and concurrency
+
+Add a durable `sync` scope alongside configuration, observation and authorization. Retain one `expected_generation` pair in the existing request envelope. Single-store mutations use their owner's generation. For a synchronization action touching multiple stores, use `sync` in the envelope and a `preview_id` in the operation body.
+
+1. The owning role persists a preview binding its opaque ID to the actor, operation, affected sources and resources, exact choices and current sync and affected configuration and authorization generations. Display the impact before confirmation.
+2. Submit the preview ID with the approved action and an execution request ID. Recheck authority. Honor matching actor-bound idempotent receipts before treating a retry as a new decision. Reusing a request ID for a different body returns `IDEMPOTENCY_CONFLICT`.
+3. Serialize affected writes. Check the binding, envelope and every captured generation before any owner commits. A stale generation returns `GENERATION_CONFLICT` (HTTP 409) without applying changes. Missing or mismatched previews cannot authorize a mutation. Require a fresh preview before changing the approved plan. Reject attempts to force past a multi-owner review.
 
 For detach, pause new work for the source, validate the resulting graph and journal one decision with its grant choices and recovery markers. Serialize affected writes, persist each owner's changes with its receipt and expose the complete result only after durable completion. Following interruption, isolate affected entries and resume the recorded decision idempotently before enabling them. A conflicting intervening change enters local recovery review. Never restore a denied grant or discard a newer revocation to replay an old plan.
 

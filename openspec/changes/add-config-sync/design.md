@@ -31,10 +31,17 @@ Exclude traffic relay, public hosting, user accounts, mandatory online checks, p
 ### Decision sequence
 
 1. Select a source and authenticate storage access. A Namespace isolates stored data. It conveys no connectivity. A device may use multiple independent sources.
-2. Check the separate permanent revocation directory before applying ordinary changes. Stage only authorized resource objects. Verify proof and trust continuity separately from storage revision checks. An unsigned candidate can receive local approval. A failed signature cannot silently fall back to that path.
+2. Check the permanent revocation directory first and verify its coverage of the candidate Checkpoint before automatic enrollment. Stage only authorized resource objects. Verify proof and trust continuity separately from storage revision checks. An unsigned candidate can receive local approval. A failed signature cannot silently fall back to that path.
 3. Enforce permanent denials, local overrides, scope, compatibility, dependency and credential policies. A valid signature skips only the locally delegated review. It cannot override any of these checks.
-4. Select complete compatible atomic groups within the authorized view. Materialize eligible configuration through existing graph validation and restart rules. Apply device grants separately through the owning role. Track pending work independently of running state.
+4. Determine the Token-authorized group before applying client filters. Defer locally truncated groups. Select complete compatible groups. Materialize eligible configuration through existing graph validation and restart rules. Apply device grants separately through the owning role. Track pending work independently of running state.
 5. Publish local changes using explicit ownership, direction and signing rules. Assign identities before offline signing. Track each destination independently. An unsigned proposal may await review without displacing the trusted head.
+
+### Cross-subsystem invariants
+
+- A device-level revoke covers primary and staged fingerprints. Revoking one key never promotes another. Removing a source alone never declares compromise.
+- One effective configuration key has one physical declaration. Existing user YAML stays authoritative for identical shared content. Localizing a synchronized resource changes ownership without granting identity trust.
+- Ordinary publication is append-only. Concurrent edits require local merge, validation and renewed signatures where applicable. No server merge, force push, branch management or history rewrite is available.
+- Only [disaster recovery](design/recovery.md#divergent-formal-history) may reconcile verified forks. Preserve all verified permanent denials, including those outside the selected history.
 
 ### Contract map
 
@@ -50,7 +57,7 @@ The new [protocol](specs/sync-protocol/spec.md), [server](specs/sync-server/spec
 
 ## Migration plan
 
-Start with no sources and no changes to existing local resources. Enabling a source requires explicit local scope and trust decisions. Preview ownership collisions before activation. Preserve existing role data and authorization generations. Attribute existing grants to Local without re-enabling disabled or revoked entries. A server migration preserves verified Namespace state, pauses the outbox and requires a fresh Token and explicit review of destination-specific permissions. Never create a second active binding.
+Start with no sources and no changes to existing local resources. Enabling a source requires explicit local scope and trust decisions. Preview ownership collisions before activation. Preserve existing role data and authorization generations. Attribute existing grants to Local without re-enabling disabled or revoked entries. Migration transfers the complete Namespace archive with separate risk confirmations before export and before import transfer. It preserves verified Namespace state, pauses the outbox and requires a fresh Token and independent review of destination-specific permissions. Never create a second active binding.
 
 For rollback, pause publication and preserve unsent changes, trust evidence and compatible storage backups. Detach with separate configuration and grant choices. Validate a standalone graph and verify continuing denials before switching to an earlier runtime. Never discard revocations to obtain an older schema or rewrite user-owned YAML during rollback.
 

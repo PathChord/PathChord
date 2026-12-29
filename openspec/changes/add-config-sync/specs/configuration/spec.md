@@ -69,7 +69,7 @@ Widening to all sources and local manual grants SHALL require explicit local app
 
 ### Requirement: Distinct local authorization operations
 
-Existing grants SHALL migrate to `Local` without resetting state. `remove-source` SHALL remove only the selected provenance. Local `revoke` SHALL permanently deny that fingerprint across all local sources and retain terminal record semantics without automatic propagation. `delete` SHALL wait for cleanup and preserve permanent denials. Another key for the same logical ID SHALL require rotation or replacement, never an additional primary.
+Existing grants SHALL migrate to `Local` without resetting state. `remove-source` SHALL remove only the selected provenance. Local `revoke` SHALL terminate the device record and permanently deny all currently associated fingerprints across local sources. `delete` SHALL wait for cleanup and preserve permanent denials. Another key for the same logical ID SHALL require rotation or replacement, never an additional primary.
 
 #### Scenario: Final grant removed without compromise
 
@@ -85,6 +85,30 @@ Existing grants SHALL migrate to `Local` without resetting state. `remove-source
 
 - **WHEN** a source proposes a new primary for the same Ingress ID as a migrated local record
 - **THEN** Egress preserves the local record and reports the conflict without expanding the allowed staging set.
+
+### Requirement: Device and fingerprint revocation
+
+Device-wide `revoke` SHALL include both primary and staged keys. `revoke-key` SHALL permanently deny only the specified fingerprint across all local associations. Both SHALL stop affected admissions, invalidate tickets and close matching Sessions without automatic remote publication. Revoking the primary SHALL NOT automatically promote another key. Migration SHALL permanently deny every identifiable fingerprint associated with a legacy revoked record locally.
+
+#### Scenario: Device lost during rotation
+
+- **WHEN** the operator revokes a device with both primary and staged fingerprints
+- **THEN** both fingerprints are permanently denied across local sources even after cleanup, deletion and restart, and no remote withdrawal is published automatically.
+
+#### Scenario: Primary alone compromised
+
+- **WHEN** the operator revokes only the primary fingerprint
+- **THEN** the staged key retains only its existing eligibility and requires explicit reviewed action to become primary.
+
+#### Scenario: Staged key withdrawn
+
+- **WHEN** the operator uses `revoke-key` for the staged fingerprint
+- **THEN** the primary retains its independent authorization and the staged fingerprint is permanently denied, unlike ordinary cancellation which records no compromise.
+
+#### Scenario: Upgrade with legacy revocations
+
+- **WHEN** migration encounters a revoked record with recoverable primary and staged fingerprints
+- **THEN** it persists both local denials before admission or record cleanup and rerunning migration cannot reopen access or trigger synchronization.
 
 ### Requirement: Independent eligibility of configured Egress keys
 
@@ -118,3 +142,17 @@ Clients SHALL process the independent permanent revocation directory before ordi
 
 - **WHEN** the client cannot verify the applicable revocation history for a proposed automatic grant
 - **THEN** it defers that automatic grant and retains independently valid existing grants and all known denials.
+
+### Requirement: Checkpoint coverage for automatic trust
+
+A trusted checkpoint SHALL bind the required Namespace revocation watermark. Clients SHALL verify continuous directory coverage through that watermark before granting new automatic identity trust, including replacements. A stale read, missing evidence or divergent history SHALL defer such decisions until reconciliation. Independently valid existing grants, known denials and unrelated configuration SHALL remain effective.
+
+#### Scenario: Concurrent withdrawal between reads
+
+- **WHEN** the client reads the directory through version 100 and receives a candidate checkpoint requiring version 101
+- **THEN** it fetches and verifies the missing records before trusting the candidate identity and enforces any applicable withdrawal first.
+
+#### Scenario: Numerically newer but divergent directory
+
+- **WHEN** a newer directory version cannot establish continuity with the candidate checkpoint
+- **THEN** the client withholds automatic trust and retains known permanent denials.

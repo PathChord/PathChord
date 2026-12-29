@@ -81,14 +81,33 @@ Both roles SHALL enforce `sync:read` for redacted inspection, `sync:write` for t
 - **WHEN** an authorized Egress operator uses `remove-source` on a grant with current authorization generation
 - **THEN** Egress audits the mutation, reports the effective state and cleanup and preserves unrelated grants and the source binding.
 
+### Requirement: Revocation target selection
+
+Egress SHALL require `authorization:write` for `authorizations.revoke` and `authorizations.revoke_key`. The former SHALL target the device record. The latter SHALL require an exact fingerprint associated with that device. Both SHALL verify the reviewed target set against the authorization generation and report durable audit and cleanup outcomes.
+
+#### Scenario: Rotation changed after preview
+
+- **WHEN** the staged fingerprint changes between approval and execution of a device-wide or key-specific revocation
+- **THEN** the stale mutation fails without denying the newly staged identity and requires fresh review.
+
 ### Requirement: Generation-checked synchronization mutations
 
-Source, trust-policy, review and queue mutations SHALL use a durable `sync` generation and the existing actor-bound idempotency rules. An approved detach SHALL also bind affected configuration and authorization generations. Clients SHALL persist a recoverable decision across stores and withhold completion until all affected owners durably acknowledge it.
+Source, trust-policy, review and queue mutations SHALL use a durable `sync` generation and the existing actor-bound idempotency rules. Cross-store operations SHALL carry one `sync` expectation in the existing envelope and an actor-bound `preview_id` in the body referencing the exact action and all affected generations. Clients SHALL persist a recoverable decision across stores and withhold completion until all affected owners durably acknowledge it.
 
 #### Scenario: Grant changed after detach preview
 
 - **WHEN** an affected authorization generation advances before detach starts
 - **THEN** the role rejects the stale preview without modifying source ownership, configuration or grants.
+
+#### Scenario: Configuration changed after localization preview
+
+- **WHEN** a localization request has the correct sync generation but a stale captured configuration generation
+- **THEN** the role reports `GENERATION_CONFLICT` with HTTP 409 on REST, leaves every store unchanged and requires a fresh preview.
+
+#### Scenario: Retry after a lost response
+
+- **WHEN** an authorized caller repeats an identical committed action with the original preview and request IDs
+- **THEN** the role returns the recorded outcome without applying it again or requiring a new preview for the same result.
 
 #### Scenario: Interrupted detach
 
@@ -117,3 +136,27 @@ Clients SHALL track delivery and review per destination, report partial success 
 
 - **WHEN** one Namespace accepts a commit, one refuses access and a third times out
 - **THEN** the client retains the accepted publication, reports each outcome and reconciles only unresolved destinations without cross-server rollback.
+
+### Requirement: Ownership-aware configuration commands
+
+Existing configuration commands SHALL resolve ownership before editing. Clients SHALL reject duplicate creation and direct adoption of synchronized resources. For synchronized resources, patch and confirmed delete SHALL create uncommitted edits without implicit publication. `sync.localize` SHALL require `sync:write` and underlying resource permissions to transfer selected resources to local ownership without changing identity trust or deleting remote data.
+
+#### Scenario: Synchronized patch and delete
+
+- **WHEN** the client patches a synchronized resource and then declines a proposed deletion
+- **THEN** the patch remains uncommitted, the resource remains present and neither change has been published.
+
+#### Scenario: Explicit deletion
+
+- **WHEN** a user confirms a validated deletion of a synchronized resource
+- **THEN** the workspace records an uncommitted deletion and no remote tombstone is published by the edit alone.
+
+#### Scenario: Bulk adoption contains a synchronized entry
+
+- **WHEN** an operator attempts to adopt a synchronized resource directly or through `config adopt --all-from`
+- **THEN** the command refuses before modifying files and directs the user to `sync localize`.
+
+#### Scenario: Localize shared configuration
+
+- **WHEN** an authorized operator explicitly localizes a synchronized Egress
+- **THEN** its content and local credentials survive, its sync links are removed, grants are not converted, permanent denials persist and other resources retain their source bindings.

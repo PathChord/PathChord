@@ -8,7 +8,7 @@ The Sync Server uses capability Tokens without user accounts. HTTPS protects tra
 | --- | --- |
 | Instance Root Token | Create and delete Namespaces, configure quotas and retention defaults, reset Namespace Admin access |
 | Namespace Read Token | Read allowed resources, permitted history, differences and exports |
-| Namespace Write Token | Read and submit permitted changes, including pending unsigned revisions |
+| Namespace Write Token | Read and submit permitted changes, including pending unsigned proposals |
 | Namespace Admin Token | Manage that Namespace, Tokens, invitations and storage policy within instance limits, with resource access subject to scope |
 | Owner, Admin or Recovery SSH key | Exercise the corresponding client-verified signing privilege independently of API access |
 
@@ -22,15 +22,23 @@ Mint individual device Tokens with a name or device note, permission level, opti
 
 ## Scope enforcement
 
-Scope defaults to the whole named Namespace. Constrain access by resource kind, name, resource `metadata.namespace` and label selector. For ordinary resources intersect Token restrictions with client filters. The permanent key revocation directory has its own read rule below. A resource's UUID, an old cursor, a previous invitation or a guessed URL never grants implicit access.
+Scope defaults to the whole named Namespace. Constrain access by resource kind, name, resource `metadata.namespace` and label selector. For ordinary resources determine the Token-authorized view first, then narrow it with client filters. The permanent key revocation directory has its own read rule below. A resource's UUID, an old cursor, a previous invitation or a guessed URL never grants implicit access.
 
 1. Authenticate, resolve the Namespace and authorize the operation before looking up visible data.
 2. Apply scope to manifests, individual objects, changes, tombstones, proofs, history, diffs, pins and exports. For history check the requested revision's metadata and current visibility. Require both sides for diffs. Use retained scope evidence for deleted entries. If visibility cannot be proven, omit the entry.
 3. For creation check the candidate. For modification including rename or relabel, require access before and after. For deletion check the previous record. Reject the whole write if any item exceeds scope.
 4. Return authorized objects intact, including any referenced names in their content. Supply independent inclusion proofs even when their structure reveals the batch shape. Never enrich the response with hidden object details, membership lists, labels, statistics or descriptive errors revealing hidden objects. Scope pagination and cache validators to the caller's view. Invalidate stale views on permission changes. Avoid distinguishing a hidden identifier from a missing one.
-5. Preserve the transaction boundary in storage. The visible subset can be applied only after local dependency checks. A missing dependency may suspend a group without granting a wider read.
+5. For each returned atomic group compute whether client filters omitted any Token-authorized members. Convey that truncation separately from page completion. The flag concerns only the authorized group. It never describes hidden members. Invalidate the view on a filter change as well as a permission change.
+
+If a Token permits only A from group A/B, returning A completes the authorized group. The client can use a suitable existing local dependency. If the Token permits both and client selection excludes B, returning A marks that group as truncated. Hold activation even when a local B exists. Only a complete permitted selection may resume that group. Do not expose excluded contents, names or counts through the marker.
 
 After loss of access, clients retain local data and pause affected synchronization. Where loss can be established, display the reason and offer explicit cleanup or conversion. Where an entry simply disappears from a filtered result, infer neither deletion nor revocation. Recheck versions and pending publication rights when access returns. No API operation can recall credentials already disclosed.
+
+## Archives and resource exports
+
+A scoped resource export obeys ordinary visibility and cannot serve as a migration archive. Require authority over the complete Namespace for a backup. A restricted caller cannot bypass filtering through an archive endpoint. Export the complete retained history, current state, highest assigned Revision, retained Commit receipts, pending proposals, pins, original signatures, trust transitions, checkpoints, recovery evidence and permanent denials. Never include private keys, API Tokens, their verifiers, invitation credentials, local management credentials or device-local settings. Reissue access on the destination.
+
+Before export and again before transferring an archive to an import destination, warn the operator about sensitive data including subscriptions and proxy credentials in current, historical and pending records. Identify the destination and require an explicit decision before the first archive byte leaves the source for that destination. Cancellation transfers nothing. Never silently filter a migration archive. Confirming archive transfer does not authorize later client uploads. Device reconstruction remains a separate recovery procedure.
 
 ## Permanent key revocation directory
 
