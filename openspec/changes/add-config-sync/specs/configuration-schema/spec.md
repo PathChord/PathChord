@@ -1,0 +1,160 @@
+# Synchronized resource projection and activation
+
+## ADDED Requirements
+
+### Requirement: Portable field allowlist
+
+Clients SHALL classify fields and feature-specific minimum versions together. Only selected portable declarative fields and explicitly permitted sensitive values MAY cross the synchronization boundary. Unknown fields SHALL default to denied in both directions. Local settings, secrets, runtime state and user preferences SHALL remain on their owner. Sync envelopes SHALL leave the authored YAML schema unchanged.
+
+#### Scenario: Subscription with imported nodes
+
+- **WHEN** Ingress publishes a subscription and a separately authored manual node
+- **THEN** it projects the subscription definition and manual node under the field policy, excluding the raw response, parsed nodes, caches, pins, runtime choices and observations.
+
+#### Scenario: Incoming local settings
+
+- **WHEN** a signed update includes listener settings, TUN or interface bindings, host paths, system DNS interception, forced disables, sync options or local trust policy
+- **THEN** it cannot change those local fields or cause a partial invalid graph to run.
+
+#### Scenario: Missing field classification
+
+- **WHEN** a new schema field has no classification
+- **THEN** coverage validation reports the omission and the field is ineligible for sync.
+
+### Requirement: Credential sharing and reuse boundaries
+
+Sharing SHALL default off per source and credential type with a first-use risk warning. Device and administrator private keys, sync Tokens and local management credentials SHALL stay private. Clients SHALL support default `reference` and optional `skip`. Use scopes and confirmations SHALL stay local. A host, port, protocol, authentication or TLS verification change SHALL require local reconfirmation before reuse even if signed.
+
+#### Scenario: Reference without a local value
+
+- **WHEN** a resource omits a sensitive value in reference mode
+- **THEN** the client preserves a compatible local binding or marks the candidate incomplete and inactive pending local input without automatically uploading that input.
+
+#### Scenario: Excluded credentials
+
+- **WHEN** a denied credential occurs in skip mode or cannot reliably be separated in either mode
+- **THEN** the entire resource is skipped without publishing credentials, weakening authentication or generating a deletion.
+
+#### Scenario: Signed endpoint change
+
+- **WHEN** a trusted revision changes the TLS verification conditions for a local credential
+- **THEN** the old valid configuration remains active and the client waits for local approval before using that credential with the changed target.
+
+### Requirement: Stable resource identity and independent sources
+
+Each synchronized resource SHALL retain its UUID through acknowledged renames and moves. Runtime identity SHALL remain the configuration namespace, kind and name. Related references SHALL change atomically. Identical content at a common key SHALL share one effective declaration with distinct source UUIDs and provenance. Different definitions SHALL require resolution without last-file-wins replacement.
+
+#### Scenario: Ambiguous external rename
+
+- **WHEN** external edits remove one declaration and add another without a reliable identity match
+- **THEN** the client asks before connecting their histories and checks all dependent references before publication.
+
+#### Scenario: Source divergence
+
+- **WHEN** previously identical definitions diverge without a remembered local choice
+- **THEN** the client preserves the active graph and offers keeping local content, choosing a source or saving a separate resource, with optional local binding to the chosen source.
+
+### Requirement: Compatible revision selection
+
+Clients SHALL derive role-specific minimum SemVer requirements from used fields and features, conservatively restrict uncertain cases and permit users only to narrow known bounds. They SHALL select the newest eligible compatible revision without retreating below the applied revision or bypassing deletion and revocation barriers. Missing ranges SHALL add no extra restriction. Local validation remains mandatory.
+
+#### Scenario: Older client with an eligible history
+
+- **WHEN** the newest revision requires a later client and an earlier trusted compatible revision is above the local floor
+- **THEN** the client selects the latter subject to graph validation and rechecks eligibility after upgrade.
+
+#### Scenario: History below the floor
+
+- **WHEN** every compatible candidate predates the applied revision or an effective deletion
+- **THEN** the client reports no eligible revision, preserves any still-valid active configuration and never restores deleted content.
+
+### Requirement: Scoped dependency resolution and atomic activation
+
+Source-specific selectors SHALL support kind, name, configuration namespace and labels within Token permissions. Dependencies SHALL use suitable existing local resources first. Missing dependencies SHALL follow the source policy of `prompt` by default, `strict` or `include`. Automatic inclusion SHALL respect explicit exclusions and never fetch from another source. Related changes SHALL activate together under complete graph, ownership and restart rules.
+
+#### Scenario: Missing dependency while unattended
+
+- **WHEN** a selected resource lacks a local dependency under prompt mode
+- **THEN** the group waits for a decision while unrelated groups can proceed through normal validation.
+
+#### Scenario: Excluded dependency
+
+- **WHEN** include mode encounters an explicitly excluded missing dependency
+- **THEN** it leaves the group pending without overriding selection or revealing restricted metadata.
+
+#### Scenario: Strict dependency policy
+
+- **WHEN** strict mode cannot resolve a dependency from the selected data and valid local graph
+- **THEN** it refuses that group without extending the selection.
+
+#### Scenario: Mixed restart requirements
+
+- **WHEN** an accepted candidate combines a dynamic rule with changed referenced TrafficPolicy contents
+- **THEN** it reports restart required and keeps the entire prior active generation until successful restart.
+
+### Requirement: Three-way reconciliation and deletion
+
+Automatic three-way merge SHALL be limited to demonstrably compatible ordinary changes with a shared base. Clients SHALL revalidate and produce an unsigned new result. Identity, authorization and administrator conflicts SHALL require manual review. Ordinary deletion SHALL require an explicit tombstone, with separate per-source automatic acceptance of trusted signed deletions off by default. Unsigned deletions SHALL require manual confirmation.
+
+#### Scenario: Ambiguous concurrent changes
+
+- **WHEN** the base was pruned, ordered rule changes are ambiguous or deletion races a local modification
+- **THEN** the client retains the competing versions for manual resolution without overwriting local changes.
+
+#### Scenario: Independent edits
+
+- **WHEN** a verified common base permits a safe merge of compatible independent mapping edits
+- **THEN** the client validates the complete result and creates a fresh unsigned revision without inheriting either signature.
+
+#### Scenario: Source-specific deletion
+
+- **WHEN** an accepted deletion affects a resource also provided identically by another source
+- **THEN** only the departing association is removed and the resource remains available.
+
+#### Scenario: Restoring ordinary data
+
+- **WHEN** a user restores a deleted configuration or explicitly recreates it
+- **THEN** restoration uses a new forward revision requiring fresh signing for trust, or recreation uses a new identity, without undoing permanent revocations.
+
+### Requirement: Directory and managed storage
+
+Clients SHALL default to directory mode with a writable configuration directory and provide managed mode for Android and other managed environments. Both SHALL use common validation and synchronization logic with a dedicated sync database in the data directory. Existing user files SHALL retain their ownership. Accepted directory resources SHALL be materialized as YAML and loaded by normal discovery. Managed resources SHALL join local declarations in one validated graph.
+
+#### Scenario: Interrupted directory update
+
+- **WHEN** publication stops after only part of a related file set was written
+- **THEN** no partial generation activates and restart reconciles the batch before loading it.
+
+#### Scenario: Explicit localization
+
+- **WHEN** a user removes a source using default choices
+- **THEN** the client preserves configuration and credential bindings as locally owned resources backed by local storage, drops that source's authorization, keeps permanent revocations and offers separate YAML export without automatic forwarding.
+
+#### Scenario: Lost access
+
+- **WHEN** a Token expires or loses permission
+- **THEN** the client retains existing local data, pauses affected transfers, reports the condition and checks current revisions before resuming after access returns.
+
+### Requirement: Ownership-aware publication
+
+User-owned YAML SHALL support one-way manual publication and optional automatic commit and push after validation, both automatic actions off by default. Remote changes SHALL NOT rewrite those files. External sync workspace edits SHALL require explicit commit before push. Neither file path SHALL automatically sign edits or propagate file deletion. Apply, Commit, Sign and Push SHALL be independent operations.
+
+#### Scenario: Edited workspace file
+
+- **WHEN** an external edit passes local validation
+- **THEN** normal reload rules apply and the changed content remains uncommitted without inherited signatures.
+
+#### Scenario: Background fetch during editing
+
+- **WHEN** remote updates arrive for a dirty file and unrelated clean resources
+- **THEN** the client stores the updates in its database, protects the dirty file until explicit merge, commit or discard and continues independent updates and permanent revocations.
+
+#### Scenario: Publishing device with several destinations
+
+- **WHEN** a local resource matches multiple writable sources
+- **THEN** the client requires explicit target selection unless a remembered choice applies, supports multiple destinations and prevents automatic forwarding of remote edits by default.
+
+#### Scenario: Automated publication of user YAML
+
+- **WHEN** opt-in automation observes a validated local update and an external file removal
+- **THEN** publication filters the update through field and credential policies, leaves it unsigned and waits for explicit deletion confirmation.

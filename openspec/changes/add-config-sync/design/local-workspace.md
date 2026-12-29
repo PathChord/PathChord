@@ -1,0 +1,47 @@
+# Local workspaces and offline publication
+
+## Ownership and persistence
+
+Reuse the existing local resource stores without forcing migration. Put the dedicated sync database below the service data directory outside configuration discovery. Record source associations, merge bases, fetched and pending revisions, signatures, review status, applied versions, conflicts and the durable local outbox. Protect trusted checkpoints and permanent revocation evidence separately as described in [recovery](recovery.md).
+
+| Mode | Active configuration | Editing |
+| --- | --- | --- |
+| `directory` | User YAML plus accepted resources materialized as YAML in a dedicated workspace | External editor, CLI or client |
+| `managed` | Local resources combined with accepted database resources at graph construction | CLI or client, with explicit YAML export |
+
+Default to `directory` when using a writable configuration directory. Use `managed` on Android and hosts without an appropriate writable tree. Keep the selected mode stable across permission failures. Preserve existing command-line and environment selection. Never implicitly write to a user-selected single file. Keep sync metadata, staging, old generations and private credentials outside the scanned tree. Store each shared identity once, respecting existing user declarations. Materialize local credential references using role-supported private bindings. A resource that cannot safely be expressed stays pending.
+
+Both modes use the same projection, trust, reconciliation and whole-graph validation. Directory startup reads the materialized configuration through normal discovery. It does not need a second copy of the same declarations from the database. Offline startup retains applicable identity and trust checks. A database entry alone cannot grant traffic authorization.
+
+## Publication boundary
+
+1. Download to staging in the sync database. Record the selected base and workspace file digests. Keep separate fetched, pending, locally applied and pushed states.
+2. Resolve eligible changes as described in [resource reconciliation](resource-sync.md). Validate against local declarations, private bindings, references, ownership rules and any outstanding management overrides. Reject an invalid candidate before publishing.
+3. For directory publication render the full affected set off-tree. Coordinate the daemon's writer and watcher with a durable publication journal, a generation marker and rollback copy. Recheck file digests before replacement. Abort on intervening editor changes, preserving both versions. Readers consume only a complete generation. Hold internal watcher events for the batch and reconcile any unrelated local edits afterwards. Debouncing alone cannot guarantee atomicity.
+4. Record the generation and activate via normal reload or stage the complete restart-required candidate. Acknowledgement distinguishes persistence from activation. On interrupted publication recover the last complete generation or finish a verified complete batch before scanning. Preserve unresolved external edits for review. In managed mode commit candidates and provenance in a local transaction before activation.
+5. Record generated file digests to suppress publication echoes. A later external edit is a new local change. Never treat changed bytes as an unchanged signed resource without checking canonical content.
+
+## Local editing and release
+
+| Operation | Effect |
+| --- | --- |
+| Apply | Validate local changes and apply normal live or restart rules without requiring a connection |
+| Commit | Capture a validated selection as an immutable local revision with a unique ID and base |
+| Sign | Approve exact content using the authorized local signer, including offline review |
+| Push | Publish selected commits to allowed targets after fetching remote state |
+
+User-owned YAML may be a one-way publication source. Manual publication is available. Automatic commit and push after validation are opt-in and off by default. Downloads never rewrite these files. External edits in the sync workspace become uncommitted changes after local validation. They require explicit commit before any automatic push. Neither form of file change triggers signing or propagates deletion without explicit confirmation. Observe the existing restart boundary even for uncommitted edits. Never carry signatures over changed content.
+
+Configure `pull`, `push`, `bidirectional` or `manual` separately per source. A push-only publisher can check conditional remote heads without importing resources. A pull-only client cannot upload. Manual mode leaves transfer to an explicit request. Intersect direction, resource selection and Token rights. With one eligible destination follow its policy. With several require explicit selection, allow multiple targets and optionally remember the choice locally. Recheck rights at push time. Newly created resources use the same selection. Block automatic forwarding of downloaded changes between sources, including generated files and localized copies.
+
+## Concurrent edits and queues
+
+Keep dirty files untouched when a remote update arrives. Store the update as pending and suspend only related groups. Allow explicit merge, commit or restore. Committing saves the local candidate for reconciliation before publication. Restore requires an explicit discard decision. Independent changes and permanent revocation processing continue.
+
+Persist offline commits, signatures and per-target push progress across restarts. Use client-generated unique IDs independently of server revisions. On reconnect fetch current state before pushing. Retry an unchanged request idempotently. Reconcile changed parents, revalidate merged content and require new signatures for changed signed data. Publish trusted checkpoints against a verified current parent. Cancel unsent commits locally, identifying dependent queued commits that need reconciliation. Retain acknowledgements for already published targets. No branch management is required.
+
+## Detachment
+
+Show configuration, authorization and dependency impact before explicit source removal. Choose configuration and grants separately. Default to retaining configuration as local database-owned resources and dropping only the departing grant source. Preserve local credential bindings. Drop provenance that would allow future remote modification, preserve permanent revocations and suppress automatic export to other targets. Keep other owners intact. For directory operation retain a single materialized local representation where needed for normal discovery. Never duplicate it on database loading. Offer separate explicit YAML export. Validate the resulting graph before applying destructive choices.
+
+Token expiry, revocation, reduced access, unavailable servers and missing remote Namespaces do not invoke detachment. Retain local content, pause affected transfers and expose cleanup or localization. Recheck revisions and reconcile when rights return.

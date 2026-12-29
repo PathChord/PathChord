@@ -1,0 +1,120 @@
+# Sync Server
+
+## Purpose
+
+Provide optional durable synchronization storage and scoped administration for independent Namespaces across interchangeable deployment targets.
+
+## ADDED Requirements
+
+### Requirement: Account-free Namespace administration
+
+The Sync Server SHALL isolate multiple Namespaces by stable UUID independently of host address, display name and resource `metadata.namespace`. It SHALL require the instance Root Token for Namespace creation, deletion, instance limits and Namespace Admin Token reset. It SHALL support explicit default Namespace provisioning during initialization without requiring user accounts.
+
+#### Scenario: Anonymous creation request
+
+- **WHEN** a requester without instance authority tries to create a Namespace
+- **THEN** the service refuses creation and issues no credential.
+
+#### Scenario: Repeat initialization
+
+- **WHEN** a provisioned default Namespace exists at restart
+- **THEN** its identity, data and access credentials remain unchanged.
+
+### Requirement: Independent device Tokens
+
+The Sync Server SHALL support multiple named Tokens per Namespace with Read, Write or Admin authority, selectable expiry and individual revocation. Write SHALL include permitted reads and submissions. Admin SHALL additionally manage Tokens, invitations and Namespace policy within instance limits. Delegation SHALL stay within the issuer's authority. API credentials SHALL confer no signing or traffic authorization.
+
+#### Scenario: One device loses access
+
+- **WHEN** an administrator revokes one Token or it expires
+- **THEN** subsequent requests including retries with that Token fail while other valid device Tokens remain usable.
+
+#### Scenario: Distinct administration credentials
+
+- **WHEN** a caller presents only an Owner SSH signature to mint a device Token
+- **THEN** the service denies the operation without Namespace Admin API authority.
+
+### Requirement: Resource-level access enforcement
+
+Each Namespace Token SHALL default to the whole Namespace and MAY be restricted by resource type, name, resource `metadata.namespace` and label selector. The service SHALL intersect client filters with those limits for every operation. It SHALL enforce visibility on individual reads, manifests, incremental results, history, differences, proofs and exports without revealing unauthorized resource metadata. Writes SHALL check every applicable prior and resulting scope.
+
+#### Scenario: Relabeling to escape a restriction
+
+- **WHEN** an update would move a resource into or out of a writer's authorized set without authority over both states
+- **THEN** the entire batch fails without publishing any resource.
+
+#### Scenario: Partial visibility of a signed batch
+
+- **WHEN** a reader can access only one resource in a batch
+- **THEN** the service supplies only its authorized data and independent verification material, omitting other names, labels, contents and membership lists.
+
+#### Scenario: Access narrowed after a read
+
+- **WHEN** a client with an old cursor, history identifier or export link requests data beyond its current scope
+- **THEN** the service enforces the current restriction without leaking the excluded metadata or interpreting lost visibility as deletion.
+
+### Requirement: Single-use device invitations
+
+Only a Namespace Admin Token SHALL authorize creation of a short-lived invitation. It SHALL bind the destination Namespace, resulting Token permissions, expiry policy and device note. The service SHALL support cancellation before redemption and atomically exchange each valid invitation for one independent device Token. It SHALL exclude reusable bearer credentials from invitation artifacts, logs and exports.
+
+#### Scenario: Concurrent redemption
+
+- **WHEN** two clients redeem the same invitation concurrently
+- **THEN** only one succeeds and exactly one device Token is created.
+
+#### Scenario: Invalid invitation
+
+- **WHEN** an expired, cancelled or consumed invitation is presented
+- **THEN** no additional credential is issued.
+
+#### Scenario: Root credentials alone
+
+- **WHEN** an instance operator attempts to create an invitation with only the Root Token
+- **THEN** the service requires a Namespace Admin Token.
+
+### Requirement: Portable envelope storage
+
+The service SHALL enforce envelope, digest, quota and concurrency checks independently of resource semantics. It SHALL store supported envelopes containing unknown resource kinds. It SHALL retain pending unsigned revisions alongside signed publications and allow independent review across devices. It SHALL leave configuration validation, signature trust, merging and authorization to clients.
+
+#### Scenario: Candidate from a newer client
+
+- **WHEN** an authorized client submits a well-formed unsigned candidate of a kind unknown to the server
+- **THEN** the candidate is available for review and the previous signed publication remains accessible.
+
+#### Scenario: Lost durable binding
+
+- **WHEN** an existing deployment cannot open its store or finds an incompatible schema
+- **THEN** publication fails without silently substituting an empty store.
+
+### Requirement: Protected revision retention
+
+The Sync Server SHALL support instance retention defaults, Namespace overrides and storage quotas, explicit revision pins and category-specific cleanup. It SHALL preserve current and still-needed signed versions, pending proposals until resolved or explicitly cleared, pinned revisions, compact deletion evidence, permanent revocations and the evidence needed to verify trust continuity. Quotas SHALL NOT override these protections.
+
+#### Scenario: Quota exhausted by protected records
+
+- **WHEN** an incoming transaction would exceed its Namespace quota after allowed cleanup
+- **THEN** the service reports the quota error without partial publication or pruning protected records.
+
+#### Scenario: Pin survives age limit
+
+- **WHEN** a pinned version reaches the ordinary history limit
+- **THEN** it remains available with the material required to verify it until unpinned.
+
+#### Scenario: Missing merge base
+
+- **WHEN** retention has removed a requested ordinary historical revision
+- **THEN** the service indicates unavailability without representing the resource as deleted.
+
+### Requirement: Lightweight administration interface
+
+Both deployment targets SHALL provide the same Web interface for Token-authenticated Namespace, quota, invitation, storage, version, diff and backup management. The interface SHALL display only permitted actions and the service SHALL enforce access independently. Configuration editing, local trust, device approval and signing SHALL remain with clients.
+
+#### Scenario: Direct API request from a read-only session
+
+- **WHEN** a Read Token holder bypasses the interface to submit a management mutation
+- **THEN** the service denies the request and preserves the existing state.
+
+#### Scenario: Administrator reviews a proposed change
+
+- **WHEN** a Namespace administrator inspects an allowed diff on the server
+- **THEN** the interface can display it without requesting private keys, invoking an SSH Agent or approving the change.
