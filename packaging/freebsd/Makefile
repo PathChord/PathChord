@@ -29,7 +29,6 @@ LICENSE_FILE=   ${WRKSRC}/LICENSE
 USES=           cargo
 PKGINSTALL=     ${WRKSRC}/packaging/freebsd/pkg-install
 PKGDEINSTALL=   ${WRKSRC}/packaging/freebsd/pkg-deinstall
-CARGO_BUILD_ARGS= --bin ${PORTNAME} --bin pathchordctl
 CARGO_INSTALL_PATH= crates/${PORTNAME} crates/pathchordctl
 PLIST_SUB=      ROLE=${PATHCHORD_ROLE} DAEMON=${PORTNAME}
 .if ${PATHCHORD_ROLE} == "ingress"
@@ -39,6 +38,13 @@ ROLE_TEMPLATE=  default-config.yaml
 CONFLICTS_INSTALL= pathchord-ingressd pathchord
 ROLE_TEMPLATE=  default-egress-config.yaml
 .endif
+
+do-build:
+.for binary in ${PORTNAME} pathchordctl
+	@${CARGO_CARGO_RUN} build --manifest-path ${CARGO_CARGOTOML} \
+		--verbose --verbose ${CARGO_BUILD_ARGS} -p ${binary} --bin ${binary}
+.endfor
+
 post-install:
 	${MKDIR} ${STAGEDIR}${PREFIX}/etc/pathchord/${PATHCHORD_ROLE} \
 		${STAGEDIR}${PREFIX}/etc/rc.d ${STAGEDIR}${PREFIX}/libexec \

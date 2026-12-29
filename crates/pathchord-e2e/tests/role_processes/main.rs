@@ -30,33 +30,42 @@ fn binaries() -> &'static BTreeMap<String, PathBuf> {
                 })
                 .collect();
         }
-        let mut build = Command::new(env!("CARGO"));
-        build.current_dir(env!("CARGO_MANIFEST_DIR")).args([
-            "build",
-            "--locked",
-            "--message-format=json-render-diagnostics",
-        ]);
-        for name in names {
-            build.args(["-p", name, "--bin", name]);
-        }
-        let output = build
-            .stderr(Stdio::inherit())
-            .output()
-            .expect("build role binaries");
-        assert!(output.status.success(), "role binary build failed");
-        String::from_utf8(output.stdout)
-            .expect("Cargo JSON output")
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).expect("Cargo build message"))
-            .filter(|message| message["reason"] == "compiler-artifact")
-            .filter_map(|message| {
-                Some((
-                    message["target"]["name"].as_str()?.to_owned(),
-                    PathBuf::from(message["executable"].as_str()?),
-                ))
-            })
-            .collect()
+        // A single Cargo invocation would enable the daemons' Web Gateway
+        // in the CLI via feature unification.
+        let (daemons, cli) = names.split_at(2);
+        let mut paths = build_binaries(daemons);
+        paths.extend(build_binaries(cli));
+        paths
     })
+}
+
+fn build_binaries(names: &[&str]) -> BTreeMap<String, PathBuf> {
+    let mut build = Command::new(env!("CARGO"));
+    build.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+        "build",
+        "--locked",
+        "--message-format=json-render-diagnostics",
+    ]);
+    for &name in names {
+        build.args(["-p", name, "--bin", name]);
+    }
+    let output = build
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("build role binaries");
+    assert!(output.status.success(), "role binary build failed");
+    String::from_utf8(output.stdout)
+        .expect("Cargo JSON output")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("Cargo build message"))
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter_map(|message| {
+            Some((
+                message["target"]["name"].as_str()?.to_owned(),
+                PathBuf::from(message["executable"].as_str()?),
+            ))
+        })
+        .collect()
 }
 
 struct Directory(PathBuf);

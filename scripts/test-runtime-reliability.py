@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Run bounded, local process soak checks using only synthetic private fixtures.
 
-Build first with cargo build --locked -p pathchord-ingressd -p pathchord-egressd
--p pathchordctl. No real subscriptions, remote machines, root, or network changes
-are needed. JSON output contains measurements and check names, never credentials.
+Build with `cargo build --locked -p pathchord-ingressd -p pathchord-egressd`
+and `cargo build --locked -p pathchordctl`. No real subscriptions, remote
+machines, root, or network changes are needed. JSON output contains measurements
+and check names, never credentials.
 """
 
 import argparse

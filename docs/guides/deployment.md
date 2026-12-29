@@ -24,10 +24,12 @@ test results. Desktop functionality is not guaranteed.
 
 ## Local explicit proxy
 
-Build the executable and run the direct-routing example:
+Build the daemons and CLI in separate Cargo invocations to keep the Web
+Gateway out of the CLI. Then start Ingress with the direct-routing example.
 
 ```sh
-cargo build --locked --release --bin pathchord-ingressd --bin pathchord-egressd --bin pathchordctl
+cargo build --locked --release -p pathchord-ingressd -p pathchord-egressd --bins
+cargo build --locked --release -p pathchordctl --bin pathchordctl
 ./target/release/pathchord-ingressd --config examples/ingress-direct.yaml
 ```
 

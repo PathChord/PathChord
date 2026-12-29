@@ -183,13 +183,17 @@ Check the release `SHA256SUMS` before [installation](docs/guides/desktop.md).
 ## Development
 
 Development and CI use Rust 1.100.1 with rustfmt and Clippy. The workspace
-requires Rust 1.100.0 or later.
+requires Rust 1.100.0 or later. Build `pathchordctl` separately because
+Cargo combines dependency features across packages in a single build.
+This keeps the daemons’ Web Gateway out of the CLI.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo build --locked --workspace --bins
-cargo test --locked --workspace --all-targets
+cargo build --locked -p pathchord-ingressd -p pathchord-egressd --bins
+cargo build --locked -p pathchordctl --bin pathchordctl
+cargo test --locked -p pathchordctl --all-targets
+cargo test --locked --workspace --exclude pathchordctl --all-targets
 cargo run -p pathchordctl -- --help
 ```
 

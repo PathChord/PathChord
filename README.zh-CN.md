@@ -147,12 +147,15 @@ Windows 默认不注册系统服务，Linux 服务和 CLI 无需图形库。
 ## 开发
 
 开发和 CI 使用 Rust 1.100.1，包含 rustfmt 和 Clippy。工作区要求 Rust 1.100.0 或更高版本。
+Cargo 会合并同一次构建中各包启用的依赖特性。请单独构建 `pathchordctl`，避免将守护进程的 Web Gateway 编入 CLI。
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo build --locked --workspace --bins
-cargo test --locked --workspace --all-targets
+cargo build --locked -p pathchord-ingressd -p pathchord-egressd --bins
+cargo build --locked -p pathchordctl --bin pathchordctl
+cargo test --locked -p pathchordctl --all-targets
+cargo test --locked --workspace --exclude pathchordctl --all-targets
 cargo run -p pathchordctl -- --help
 ```
 

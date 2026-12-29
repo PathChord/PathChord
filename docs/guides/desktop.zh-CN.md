@@ -36,7 +36,8 @@ Tauri 2 构建依赖、Node.js 和 npm。在仓库根目录构建当前平台的
 Linux 需要 WebKitGTK 4.1、GTK 3 和 AppIndicator 开发库。无界面部署可跳过这一步。
 
 ```sh
-cargo build --locked --release -p pathchord-ingressd -p pathchordctl
+cargo build --locked --release -p pathchord-ingressd --bin pathchord-ingressd
+cargo build --locked --release -p pathchordctl --bin pathchordctl
 cd desktop
 npm ci
 npm run bundle

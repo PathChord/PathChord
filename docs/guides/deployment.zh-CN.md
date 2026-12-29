@@ -20,10 +20,11 @@ macOS 仅提供尽力支持。发布版本可能没有 macOS 安装包或原生�
 
 ## 本地显式代理
 
-构建可执行文件并运行直接路由示例：
+分两次调用 Cargo 构建守护进程和 CLI，避免将 Web Gateway 编入 CLI。随后使用直接路由示例启动 Ingress。
 
 ```sh
-cargo build --locked --release --bin pathchord-ingressd --bin pathchord-egressd --bin pathchordctl
+cargo build --locked --release -p pathchord-ingressd -p pathchord-egressd --bins
+cargo build --locked --release -p pathchordctl --bin pathchordctl
 ./target/release/pathchord-ingressd --config examples/ingress-direct.yaml
 ```
 

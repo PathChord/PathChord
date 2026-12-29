@@ -58,8 +58,16 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      - name: Check Web Gateway isolation
+        run: scripts/check-control-features.sh
+
+      - name: Test local control without the Web Gateway
+        run: cargo test --locked -p pathchord-control --no-default-features --all-targets
+
       - name: Build role binaries used by process smoke tests
-        run: cargo build --locked --workspace --bins
+        run: |
+          cargo build --locked -p pathchord-ingressd -p pathchord-egressd --bins
+          cargo build --locked -p pathchordctl --bin pathchordctl
 
       - name: Check role artifact isolation
         run: scripts/check-role-artifacts.sh target/debug
@@ -73,7 +81,9 @@ jobs:
       - name: Run tests
         env:
           PATHCHORD_TEST_BIN_DIR: ${{ github.workspace }}/target/debug
-        run: cargo test --locked --workspace --all-targets
+        run: |
+          cargo test --locked -p pathchordctl --all-targets
+          cargo test --locked --workspace --exclude pathchordctl --all-targets
 
   dependency-audit:
     name: Dependency advisories

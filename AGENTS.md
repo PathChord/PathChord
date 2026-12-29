@@ -22,13 +22,17 @@ The Rust workspace separates the protocol, TLS Path transport, policy, Transit a
 
 ## Build, test, and development commands
 
-The Ingress and Egress daemons each own their startup. `pathchordctl` exposes local control commands. Build the role binaries used by process tests and run the workspace quality gates with:
+The Ingress and Egress daemons each own their startup. `pathchordctl` exposes local control commands. Build `pathchordctl` in a separate Cargo invocation so feature unification cannot enable the daemons’ Web Gateway in the CLI. Build the role binaries used by process tests and run the workspace quality gates with:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo build --locked --workspace --bins
-cargo test --locked --workspace --all-targets
+scripts/check-control-features.sh
+cargo test --locked -p pathchord-control --no-default-features --all-targets
+cargo build --locked -p pathchord-ingressd -p pathchord-egressd --bins
+cargo build --locked -p pathchordctl --bin pathchordctl
+cargo test --locked -p pathchordctl --all-targets
+cargo test --locked --workspace --exclude pathchordctl --all-targets
 ```
 
 For documentation changes, run these checks from the repository root.

@@ -55,6 +55,10 @@ pathchord-egressd     Egress 服务入口
 
 两个守护进程分别负责自身的启动，直接使用共享诊断模块，各自的生产依赖遵循角色划分。
 
+`pathchord-control` 的默认特性 `web-gateway` 将 Web Gateway 支持编入守护进程。
+监听器默认关闭，配置后才会启用。CLI 和桌面客户端关闭该特性并使用本地控制传输。
+单独构建客户端可以避免 Cargo 合并守护进程启用的特性。
+
 ## Ingress 控制面和可观测性
 
 Ingress 拥有一个类型化 command/query service，用于节点元数据、订阅、运行时快照、连接视图和结构化事件。权威本地适配器是 Linux 和 FreeBSD 上的 Unix domain socket，或 Windows 上的 Named Pipe，使用协议设计中选定的带版本长度分隔 JSON 封装。

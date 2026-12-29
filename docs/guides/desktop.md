@@ -43,7 +43,8 @@ from the repository root. Linux requires the development libraries for
 WebKitGTK 4.1, GTK 3 and AppIndicator. Skip this step on headless hosts.
 
 ```sh
-cargo build --locked --release -p pathchord-ingressd -p pathchordctl
+cargo build --locked --release -p pathchord-ingressd --bin pathchord-ingressd
+cargo build --locked --release -p pathchordctl --bin pathchordctl
 cd desktop
 npm ci
 npm run bundle

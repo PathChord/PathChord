@@ -4,9 +4,11 @@ pub mod client;
 mod local_protocol;
 mod local_server;
 pub mod management;
+#[cfg(feature = "web-gateway")]
 mod metrics_export;
 mod runtime_resource;
 mod shutdown;
+#[cfg(feature = "web-gateway")]
 mod web_gateway;
 
 pub use local_protocol::{
@@ -21,6 +23,7 @@ pub use local_server::{
 pub use local_server::{LocalPipePeer, local_pipe_peer};
 pub use runtime_resource::{RUNTIME_RESOURCES, RuntimeResource};
 pub use shutdown::{service_shutdown_signal, wait_for_shutdown};
+#[cfg(feature = "web-gateway")]
 pub use web_gateway::{
     SharedManagementDispatcher, WebBearerToken, WebGateway, WebGatewayConfig, WebGatewayError,
     WebRuleRequest, WebRuleStore,
@@ -63,7 +66,6 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     #[cfg(unix)]
     use tokio::net::UnixStream;
-    use tokio::sync::oneshot;
 
     static NEXT_SOCKET: AtomicU64 = AtomicU64::new(0);
 
@@ -125,6 +127,7 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(feature = "web-gateway")]
     #[tokio::test]
     async fn web_gateway_requires_and_accepts_the_configured_bearer_token() {
         let dispatcher =
@@ -149,7 +152,7 @@ mod tests {
         .await
         .expect("bind web gateway");
         let address = gateway.local_addr().expect("gateway address");
-        let (shutdown, signal) = oneshot::channel();
+        let (shutdown, signal) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(gateway.run_until_shutdown(async move {
             let _ = signal.await;
         }));

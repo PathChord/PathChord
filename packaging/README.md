@@ -53,14 +53,17 @@ Portable releases have one directory per OS and architecture with both daemons,
 one CLI, the license and the GUI where supported. The separate role archives
 are intermediate CI inputs for native packages and containers.
 
-For native packages select the role explicitly. Linux release builds set
+For native packages select the role explicitly. Build the CLI separately to
+prevent Cargo from enabling the daemon's Web Gateway dependencies in the CLI.
+Linux release builds set
 `PATHCHORD_GUI_BINARY` to the target desktop executable for Ingress. Use a
 native musl build for Alpine. The RPM recipe consumes the extracted DEB payload
 with RPM lifecycle hooks. Windows Ingress requires the GUI and WinSW inputs
 described in the [Windows build instructions](windows/README.md).
 
 ```sh
-cargo build --locked --release --bin pathchord-ingressd --bin pathchordctl
+cargo build --locked --release -p pathchord-ingressd --bin pathchord-ingressd
+cargo build --locked --release -p pathchordctl --bin pathchordctl
 make -C packaging ROLE=ingress package-deb
 make -C packaging ROLE=ingress package-alpine
 make -C packaging ROLE=ingress package-arch
@@ -100,7 +103,8 @@ the release signing identity appropriate to the build. Install the public key
 in the target host's `/etc/apk/keys` before signature-verified installation:
 
 ```sh
-cargo build --locked --release --target x86_64-unknown-linux-musl --bin pathchord-egressd --bin pathchordctl
+cargo build --locked --release --target x86_64-unknown-linux-musl -p pathchord-egressd --bin pathchord-egressd
+cargo build --locked --release --target x86_64-unknown-linux-musl -p pathchordctl --bin pathchordctl
 PATHCHORD_ROLE=egress PATHCHORD_DAEMON_BINARY=target/x86_64-unknown-linux-musl/release/pathchord-egressd PATHCHORDCTL_BINARY=target/x86_64-unknown-linux-musl/release/pathchordctl packaging/alpine/build.sh dist
 ```
 

@@ -148,32 +148,38 @@ def compiler_smoke(lab, build_root, tools, output):
     print(result.stdout.strip(), flush=True)
 
 
-def build(env, jobs, output):
-    command = ["cargo", "build", "--locked", "--workspace", "--all-targets", "--target", TARGET,
+def build_targets(env, jobs, messages, log, *packages):
+    command = ["cargo", "build", "--locked", *packages, "--all-targets", "--target", TARGET,
                "--jobs", str(jobs), "--message-format=json-render-diagnostics"]
     artifacts = []
     errors = []
-    with (output / "cargo-messages.jsonl").open("w") as messages, (output / "cargo-build.log").open("w") as log:
-        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-                                   stderr=log, text=True)
-        for line in process.stdout:
-            messages.write(line)
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if message.get("reason") == "compiler-artifact" and message.get("executable"):
-                artifacts.append({
-                    "path": message["executable"], "name": message["target"]["name"],
-                    "kind": message["target"]["kind"], "test": message["profile"]["test"],
-                    "package": message["package_id"],
-                })
-            if message.get("reason") == "compiler-message" and message["message"]["level"] == "error":
-                errors.append(message["message"].get("rendered", message["message"]["message"]))
-        status = process.wait()
+    process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                               stderr=log, text=True)
+    for line in process.stdout:
+        messages.write(line)
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("reason") == "compiler-artifact" and message.get("executable"):
+            artifacts.append({
+                "path": message["executable"], "name": message["target"]["name"],
+                "kind": message["target"]["kind"], "test": message["profile"]["test"],
+                "package": message["package_id"],
+            })
+        if message.get("reason") == "compiler-message" and message["message"]["level"] == "error":
+            errors.append(message["message"].get("rendered", message["message"]["message"]))
+    status = process.wait()
     if status:
-        details = "\n".join(errors[-3:]) or (output / "cargo-build.log").read_text()[-6000:]
+        details = "\n".join(errors[-3:]) or Path(log.name).read_text()[-6000:]
         raise RuntimeError("FreeBSD target build failed:\n" + details)
+    return artifacts
+
+
+def build(env, jobs, output):
+    with (output / "cargo-messages.jsonl").open("w") as messages, (output / "cargo-build.log").open("w") as log:
+        artifacts = build_targets(env, jobs, messages, log, "--workspace", "--exclude", "pathchordctl")
+        artifacts.extend(build_targets(env, jobs, messages, log, "-p", "pathchordctl"))
     unique = {artifact["path"]: artifact for artifact in artifacts}
     artifacts = list(unique.values())
     (output / "artifacts.json").write_text(json.dumps(artifacts, indent=2) + "\n")

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-root_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root_dir"
 artifact_dir=${1:-"$root_dir/target/release"}
 ingress_tree=$(cargo tree --offline --locked -p pathchord-ingressd --edges normal --prefix none)
@@ -21,6 +21,19 @@ for binary in pathchord-ingressd pathchord-egressd pathchordctl; do
 		echo "missing role artifact: $path" >&2
 		exit 1
 	}
+	# A standalone cargo tree cannot detect features unified by a combined
+	# build. Check the actual Cargo inputs when inspecting a build directory.
+	if [ -f "$path.d" ]; then
+		if grep -Fq 'pathchord-control/src/web_gateway.rs' "$path.d"; then
+			if [ "$binary" = pathchordctl ]; then
+				echo "CLI was built with Web Gateway support" >&2
+				exit 1
+			fi
+		elif [ "$binary" != pathchordctl ]; then
+			echo "$binary was built without Web Gateway support" >&2
+			exit 1
+		fi
+	fi
 	version=$("$path" --version)
 	printf '%s\n' "$version"
 done

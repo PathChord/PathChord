@@ -1174,6 +1174,12 @@ eviction, and reconnection. The original findings are recorded in the
 
 ## Runtime state publication and role isolation
 
+The default `web-gateway` feature of `pathchord-control` includes the Web
+Gateway, embedded assets and metrics exporter. CLI and desktop builds
+disable the feature while retaining local management. CI checks the four
+consumers separately and builds and tests the CLI in its own Cargo
+invocation to avoid feature unification with either daemon.
+
 The Ingress library coordinates hot reload across the durable control store,
 subscription visibility and the forwarding policy. The daemon supplies the
 platform update. The Session actor owns UDP association cleanup in a private

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exercise real Linux interception in disposable network namespaces.
 
-Build first with `cargo build --locked --bin pathchord-ingressd --bin pathchordctl`,
+Build with `cargo build --locked -p pathchord-ingressd` and
+`cargo build --locked -p pathchordctl`,
 then run `sudo -n python3 scripts/test-linux-platforms.py`. No host routing,
 firewall, sysctl or interface is changed. Logs and a JSON report are retained in
 --output (otherwise a temporary directory printed at startup).

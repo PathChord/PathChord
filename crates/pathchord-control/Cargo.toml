@@ -8,27 +8,41 @@ publish.workspace = true
 description = "Shared PathChord local control transport and service adapters"
 
 [features]
+default = ["web-gateway"]
+web-gateway = [
+    "dep:async-stream",
+    "dep:axum",
+    "dep:base64",
+    "dep:getrandom",
+    "dep:orion",
+    "dep:pathchord-policy",
+    "dep:qrcodegen",
+    "dep:subtle",
+    "dep:url",
+    "dep:zeroize",
+]
+
 # Compatibility with older test commands. The transport tests now run by default.
 legacy-ingress-tests = []
 
 [dependencies]
-async-stream.workspace = true
+async-stream = { workspace = true, optional = true }
 async-trait.workspace = true
-axum.workspace = true
-base64.workspace = true
-orion.workspace = true
-getrandom.workspace = true
+axum = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+orion = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 pathchord-core = { path = "../pathchord-core" }
-pathchord-policy = { path = "../pathchord-policy" }
-qrcodegen = "1.8.0"
+pathchord-policy = { path = "../pathchord-policy", optional = true }
+qrcodegen = { version = "1.8.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
-subtle.workspace = true
+subtle = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
-url.workspace = true
-zeroize.workspace = true
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 interprocess.workspace = true

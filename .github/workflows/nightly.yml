@@ -134,6 +134,7 @@ jobs:
         with:
           arch: ${{ matrix.msvc-arch }}
 
+      # Keep the CLI out of the daemons' Cargo feature resolution.
       - name: Build release binaries on Unix
         if: runner.os != 'Windows'
         shell: bash
@@ -142,7 +143,8 @@ jobs:
           BUILDER: ${{ matrix.builder }}
         run: |
           "$BUILDER" build --locked --release --target "$TARGET" \
-            --bin pathchord-ingressd --bin pathchord-egressd --bin pathchordctl
+            -p pathchord-ingressd -p pathchord-egressd --bins
+          "$BUILDER" build --locked --release --target "$TARGET" -p pathchordctl --bin pathchordctl
 
       - name: Build release binaries on Windows
         if: runner.os == 'Windows'
@@ -151,7 +153,9 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           cargo build --locked --release --target "$env:TARGET" `
-            --bin pathchord-ingressd --bin pathchord-egressd --bin pathchordctl
+            -p pathchord-ingressd -p pathchord-egressd --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target "$env:TARGET" -p pathchordctl --bin pathchordctl
 
       - name: Compile TLS v2 credential and provider tests
         if: matrix.builder == 'cross'

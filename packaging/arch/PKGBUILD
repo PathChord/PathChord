@@ -31,7 +31,8 @@ source=("PathChord-$pkgver.tar.gz::https://github.com/KagurazakaNyaa/PathChord/a
 sha256sums=('SKIP')
 build() {
     cd "PathChord-$pkgver"
-    cargo build --release --locked --bin "$pkgname" --bin pathchordctl
+    cargo build --release --locked -p "$pkgname" --bin "$pkgname"
+    cargo build --release --locked -p pathchordctl --bin pathchordctl
     if [ "$role" = ingress ]; then
         (cd desktop && npm ci && npm run build && cargo build --locked --release --manifest-path src-tauri/Cargo.toml)
     fi

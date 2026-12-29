@@ -73,6 +73,11 @@ pathchord-egressd     Egress service entry point
 Each daemon owns its startup and uses shared diagnostics directly. Their
 production dependency trees follow the role split.
 
+The default `web-gateway` feature of `pathchord-control` compiles Web Gateway
+support into the daemons. The listener stays disabled until configured.
+The CLI and desktop client disable this feature and use the local control
+transport. Separate Cargo builds prevent feature unification with the daemons.
+
 ## Ingress control plane and observability
 
 Ingress owns a typed command/query service for mutable node metadata,

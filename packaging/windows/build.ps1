@@ -21,8 +21,11 @@ $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $name = "pathchord-${Role}d"
 $Version = & (Join-Path $PSScriptRoot 'version.ps1') -Version $Version
 if (-not $SkipBuild -and [string]::IsNullOrWhiteSpace($DaemonBinary)) {
-    & $Cargo build --manifest-path (Join-Path $repoRoot 'Cargo.toml') --locked --release --bin $name --bin pathchordctl --target $Target
-    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed.' }
+    $manifest = Join-Path $repoRoot 'Cargo.toml'
+    & $Cargo build --manifest-path $manifest --locked --release --target $Target -p $name --bin $name
+    if ($LASTEXITCODE -ne 0) { throw "Failed to build $name." }
+    & $Cargo build --manifest-path $manifest --locked --release --target $Target -p pathchordctl --bin pathchordctl
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build pathchordctl.' }
 }
 if ([string]::IsNullOrWhiteSpace($DaemonBinary)) { $DaemonBinary = "target\$Target\release\$name.exe" }
 if ([string]::IsNullOrWhiteSpace($CtlBinary)) { $CtlBinary = "target\$Target\release\pathchordctl.exe" }
