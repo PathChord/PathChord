@@ -1412,6 +1412,110 @@ test("localized subscriptions use stable IDs, validate inputs and hide private a
   assert.equal(await page.evaluate(() => window.savedRows.length), 1);
 });
 
+test("manual Egress requires explicit fingerprint and restart confirmations", async (t) => {
+  const { page, btn } = await desktop(t);
+  page.setDefaultTimeout(6000);
+  await page.evaluate(() => {
+    window.fake.owner = "desktop";
+    window.saved = 0;
+    window.checks = 0;
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = (cmd, args) => {
+      const a = args.action;
+      if (a.type === "openProfile") return { revision: "1", rows: [] };
+      if (a.type === "checkProfile") {
+        window.checks++;
+        return { yaml: JSON.stringify(a.draft) };
+      }
+      if (a.type === "applyProfile") {
+        window.saved++;
+        return "2";
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Refresh").click();
+  await btn("Egress").click();
+  await btn("Enter manually").click();
+  await page.getByLabel("Egress ID", { exact: true }).fill("east");
+  await page.getByLabel("Server host", { exact: true }).fill("example.org");
+  await page.getByLabel("Public key fingerprint", { exact: true }).fill(
+    "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+  );
+  const counts = () => page.evaluate(() => [window.checks, window.saved]);
+  const prompts = [];
+  const decisions = [false, true, false, true, true];
+  page.on("dialog", async (dialog) => {
+    prompts.push(dialog.message());
+    if (decisions.shift()) await dialog.accept();
+    else await dialog.dismiss();
+  });
+  await btn("Save and restart").click();
+  assert.match(prompts[0], /independently verified/);
+  assert.deepEqual(await counts(), [0, 0]);
+
+  // A denied plugin command or a truthy Promise must never authorize a save.
+  await page.evaluate(() => {
+    window.nativeConfirm = window.confirm;
+    window.confirm = () => Promise.resolve(true);
+  });
+  await btn("Save and restart").click();
+  await page.evaluate(() => { window.confirm = () => Promise.reject("denied"); });
+  await btn("Save and restart").click();
+  await page.evaluate(() => { window.confirm = () => { throw new Error("denied"); }; });
+  await btn("Save and restart").click();
+  assert.deepEqual(await counts(), [0, 0]);
+  await page.evaluate(() => { window.confirm = window.nativeConfirm; });
+
+  await btn("Save and restart").click();
+  assert.match(prompts[2], /Restart Ingress/);
+  assert.deepEqual(await counts(), [1, 0]);
+  await btn("Save and restart").click();
+  await page.waitForFunction(() => window.saved === 1);
+  assert.deepEqual(await counts(), [2, 1]);
+  assert.equal(decisions.length, 0);
+});
+
+test("cancelling route changes keeps filters and the draft intact", async (t) => {
+  const { page, btn } = await desktop(t);
+  page.setDefaultTimeout(6000);
+  await page.evaluate(() => {
+    const invoke = window.__TAURI__.core.invoke;
+    window.__TAURI__.core.invoke = (cmd, args) => {
+      if (args.action.type === "openProfile")
+        return {
+          revision: "1",
+          rows: [{
+            kind: "ProxyRule",
+            metadata: { name: "office" },
+            spec: { order: 30, catchAll: true, select: "any", require: { udp: true } },
+          }],
+        };
+      return invoke(cmd, args);
+    };
+  });
+  await btn("Routes").click();
+  const messages = [];
+  page.on("dialog", async (dialog) => {
+    messages.push(dialog.message());
+    await dialog.dismiss();
+  });
+  const method = page.getByLabel("Connection method");
+  await method.selectOption("direct");
+  assert.equal(await method.inputValue(), "any");
+  await btn("Remove rule").click();
+  assert.equal(await method.inputValue(), "any");
+  const name = page.getByLabel("name", { exact: true });
+  await name.fill("work");
+  await btn("Nodes").click();
+  assert.equal(await name.inputValue(), "work");
+  assert.deepEqual(messages, [
+    "Switch to direct and remove the node filters?",
+    "Remove from draft?",
+    "Discard edits?",
+  ]);
+});
+
 test("resource aliases stay distinct from authentication and routing IDs", async (t) => {
   const { page, btn } = await desktop(t);
   page.setDefaultTimeout(4000);

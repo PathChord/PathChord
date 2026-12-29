@@ -1,4 +1,5 @@
 import {
+  confirmAction,
   platform,
   node,
   group,
@@ -469,7 +470,7 @@ function proxyDestination(spec: Fields, redraw: () => void) {
     if (select.value === "direct") {
       if (
         constrained &&
-        !confirm(
+        !confirmAction(
           t(
             "Switch to direct and remove the node filters?",
             "切换为直连并移除节点筛选条件？",
@@ -1607,7 +1608,7 @@ export async function editProfile(
             ? t("Remove rule", "删除规则")
             : t("Remove resource", "删除资源"),
           () => {
-            if (confirm(t("Remove from draft?", "从草稿中删除？"))) {
+            if (confirmAction(t("Remove from draft?", "从草稿中删除？"))) {
               rows.splice(index, 1);
               draw();
             }

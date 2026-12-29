@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod dialog;
 mod directory;
 mod geo_download;
 mod invitation;
@@ -16,7 +17,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tauri::{AppHandle, Emitter, Manager, menu::MenuBuilder, tray::TrayIconBuilder};
-use tauri_plugin_dialog::DialogExt;
+
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -328,16 +329,11 @@ async fn desktop(
     let shared = state.host.read().await;
     if matches!(action, Action::ExportMcpCertificate) {
         let pem = mcp::remote::public_certificate(&*shared.lock().await)?;
-        let app = window.app_handle().clone();
+        let path = dialog::pick(window.app_handle(), |dialog| {
+            dialog.set_file_name("pathchord-mcp.pem").save_file()
+        })
+        .await?;
         return tauri::async_runtime::spawn_blocking(move || {
-            let path = app
-                .dialog()
-                .file()
-                .set_file_name("pathchord-mcp.pem")
-                .blocking_save_file()
-                .ok_or("cancel")?
-                .into_path()
-                .map_err(|_| "file")?;
             let mut file = std::fs::File::create_new(path).map_err(|_| "export")?;
             file.write_all(pem.as_bytes())
                 .and_then(|_| file.sync_all())
@@ -348,20 +344,10 @@ async fn desktop(
         .map_err(|_| "file")?;
     }
     if let Action::PickDirectory { default } = &action {
-        let app = window.app_handle().clone();
         let path = if *default {
-            app_default(&app)?
+            app_default(window.app_handle())?
         } else {
-            tauri::async_runtime::spawn_blocking(move || {
-                app.dialog()
-                    .file()
-                    .blocking_pick_folder()
-                    .ok_or("cancel")?
-                    .into_path()
-                    .map_err(|_| "file")
-            })
-            .await
-            .map_err(|_| "file")??
+            dialog::pick(window.app_handle(), |dialog| dialog.pick_folder()).await?
         };
         return shared.lock().await.review_directory(path);
     }
@@ -382,17 +368,7 @@ async fn desktop(
     }
     // The native picker is the only file-input capability. No renderer path strings.
     if matches!(action, Action::PickGeo { .. } | Action::PickProcess) {
-        let app = window.app_handle().clone();
-        let path = tauri::async_runtime::spawn_blocking(move || {
-            app.dialog()
-                .file()
-                .blocking_pick_file()
-                .ok_or("cancel")?
-                .into_path()
-                .map_err(|_| "file")
-        })
-        .await
-        .map_err(|_| "file")??;
+        let path = dialog::pick(window.app_handle(), |dialog| dialog.pick_file()).await?;
         if let Action::PickGeo { site, revision } = action {
             return shared.lock().await.import_geo(&path, site, &revision);
         }
@@ -409,26 +385,19 @@ async fn desktop(
     let card_file = matches!(action, Action::CardFile);
     let qr_image = matches!(action, Action::Qr);
     let imported = if matches!(action, Action::Import | Action::CardFile | Action::Qr) {
-        let app = window.app_handle().clone();
+        let extensions: &[&str] = if qr_image {
+            &["png", "jpg", "jpeg"]
+        } else if card_file {
+            &["json"]
+        } else {
+            &["yaml", "yml", "json"]
+        };
+        let path = dialog::pick(window.app_handle(), move |dialog| {
+            dialog.add_filter("PathChord", extensions).pick_file()
+        })
+        .await?;
         Some(
             tauri::async_runtime::spawn_blocking(move || {
-                let path = app
-                    .dialog()
-                    .file()
-                    .add_filter(
-                        "PathChord",
-                        if qr_image {
-                            &["png", "jpg", "jpeg"][..]
-                        } else if card_file {
-                            &["json"][..]
-                        } else {
-                            &["yaml", "yml", "json"][..]
-                        },
-                    )
-                    .blocking_pick_file()
-                    .ok_or("cancel")?
-                    .into_path()
-                    .map_err(|_| "file")?;
                 Ok::<_, &'static str>((
                     path.file_stem()
                         .and_then(|s| s.to_str())
@@ -801,7 +770,6 @@ fn main() {
                 let _ = app.emit("directory-in-use", ());
             }
         }))
-        .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let data = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&data)?;

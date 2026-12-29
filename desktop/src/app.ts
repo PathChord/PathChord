@@ -358,11 +358,24 @@ const icons = [
   "M4 4h16v16H4zM8 9h8M8 13h8M8 17h4",
   "M3 5h7l2 3h9v12H3zM3 10h18",
 ];
+// A plugin can override window.confirm with an async function. Only a
+// synchronous, explicit acceptance may authorize a destructive edit.
+export function confirmAction(message: string): boolean {
+  try {
+    const answer: unknown = window.confirm(message);
+    if (answer instanceof Promise) void answer.catch(error);
+    return answer === true;
+  } catch (reason) {
+    error(reason);
+    return false;
+  }
+}
+
 function navigate(next: number) {
   if (
     editing &&
     (editorDirty?.() ?? true) &&
-    !confirm(t("Discard edits?", "放弃配置修改？"))
+    !confirmAction(t("Discard edits?", "放弃配置修改？"))
   )
     return;
   if (![0, 4].includes(next)) {
@@ -2783,7 +2796,7 @@ async function resourceEditor(m: Model, kind: string, id?: string) {
         ];
       resource.spec.publicKey = key!.value.trim();
       if (
-        !confirm(
+        !confirmAction(
           t(
             "Have you independently verified the server ID, endpoints and fingerprint?",
             "已通过可信渠道核对服务器 ID、端点和指纹？",
@@ -2838,7 +2851,7 @@ async function resourceEditor(m: Model, kind: string, id?: string) {
       if (checked.error) throw checked.error;
       if (
         m.owner === "desktop" &&
-        !confirm(
+        !confirmAction(
           t(
             "Restart Ingress and close active connections?",
             "重启 Ingress 并断开当前连接？",

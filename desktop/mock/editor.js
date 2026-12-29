@@ -1,4 +1,4 @@
-import { platform, node, group, actions, button, section, t, run, review, showDialog, errorText, } from "./app.js";
+import { confirmAction, platform, node, group, actions, button, section, t, run, review, showDialog, errorText, } from "./app.js";
 export function resourceName(row) {
     return typeof row.desktopDisplayName === "string"
         ? row.desktopDisplayName
@@ -385,7 +385,7 @@ function proxyDestination(spec, redraw) {
     select.onchange = () => {
         if (select.value === "direct") {
             if (constrained &&
-                !confirm(t("Switch to direct and remove the node filters?", "切换为直连并移除节点筛选条件？"))) {
+                !confirmAction(t("Switch to direct and remove the node filters?", "切换为直连并移除节点筛选条件？"))) {
                 select.value = "any";
                 return;
             }
@@ -1256,7 +1256,7 @@ export async function editProfile(name, running, close, saved, startOnRoutes = f
             detail.append(button(routing
                 ? t("Remove rule", "删除规则")
                 : t("Remove resource", "删除资源"), () => {
-                if (confirm(t("Remove from draft?", "从草稿中删除？"))) {
+                if (confirmAction(t("Remove from draft?", "从草稿中删除？"))) {
                     rows.splice(index, 1);
                     draw();
                 }
