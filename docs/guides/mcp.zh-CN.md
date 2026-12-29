@@ -19,7 +19,15 @@
 
 ## 远程 MCP 访问
 
-在 **设置 → 远程 MCP** 输入本机 IP 和端口，例如 `192.168.1.100:9843`。回环地址仅限本机访问。
+在 **设置 → 远程 MCP** 输入本机的具体 IP 和端口。
+
+- 如需在本机使用 HTTPS，请输入 `127.0.0.1:9843` 或 `[::1]:9843`。
+  省略 `Authorization` 头，无需密钥即可使用 `status:read`。
+  能访问该回环监听器的任何进程都能读取状态，包括本机其他用户的进程。
+  请勿转发此端口。在多人共用的机器上，建议使用本地 stdio。
+- 如需从其他机器连接，请绑定局域网地址，例如 `192.168.1.100:9843`。
+  该监听器要求所有客户端提供预共享密钥，包括从本机连接的客户端。
+
 选择 **生成证书** 可在不启动监听的情况下创建自签名证书。若两个文件均不存在，
 **启动远程 MCP** 也会生成证书。证书覆盖所填 IP，有效期一年。
 选择 **查看证书** 可检查或复制证书，选择 **下载证书** 可将公开证书保存为新的 PEM 文件。
@@ -30,45 +38,30 @@
 如缺失其中一个文件，须手动修复。通过防火墙限制可访问的客户端。
 用原生 Streamable HTTP 客户端连接界面显示的 URL。携带 Origin 的请求会被拒绝。
 
-- 自动化接入时，选择 **新建只读令牌** 或 **新建节点管理令牌**。将仅显示一次的值
-  保存到 Agent 的凭据存储。每次请求都发送 `Authorization: Bearer <token>`。
-  令牌有效期为一小时。轮换后旧令牌立即失效。停止监听或退出会清除所有桌面签发的
-  令牌。重启后需重新启动监听。
-- 节点管理令牌授予 `status:read` 和 `nodes:write`，无需逐次确认。桌面端托管
+如需为本机客户端增加权限或授权网络客户端，请为每个客户端单独签发预共享密钥。
+
+- 选择 **新建只读密钥** 或 **新建节点管理密钥**。将仅显示一次的值保存到 Agent 的凭据存储。
+  每次请求都发送 `Authorization: Bearer <key>`。桌面密钥在撤销、轮换、停止监听或退出桌面端时失效。
+  重启监听后需重新签发密钥。
+- 节点管理密钥授予 `status:read` 和 `nodes:write`，无需逐次确认。桌面端托管
   Ingress 时，先用 `get_status` 获取配置版本。调用 `probe_nodes` 或
   `set_node_preference` 时提供 `generation` 和唯一的 `request_key`。
   重试同一操作时复用该键。测速需要已配置的策略。偏好设置接受符合条件的
   `node_id`，传入 `null` 可清除。偏好仅对当前运行进程生效。
-- 交互式授权要求签发方强制使用授权码与 PKCE S256，以界面显示的 HTTPS URL
-  作为受众，并仅允许内省访问令牌。启动监听前在同一目录创建私有的
-  `mcp-oauth.json`，替换示例中的占位值。
 
-```json
-{
-  "issuer": "https://accounts.example",
-  "introspection_endpoint": "https://accounts.example/introspect",
-  "resource_client_id": "pathchord-desktop",
-  "resource_secret": "<resource-client-secret>",
-  "grants": [
-    {"client_id": "agent", "subject": "operator", "nodes_write": false}
-  ]
-}
-```
+从 OAuth 迁移时，本机回环只读客户端应移除原来的 Bearer 请求头，其他客户端应改用预共享密钥。
+服务不再读取 `mcp-oauth.json`，也不会自动删除它。迁移完成后，请撤销不再使用的签发方凭据并删除旧文件。
 
-签发方必须发布授权服务器元数据，并支持经过认证的令牌内省。客户端标识和主体
-必须完全匹配，且需要 `status:read`。更改节点还需要同时满足 `nodes_write`
-和 `nodes:write`。在签发方撤销令牌。修改本地授权后重启监听。
-
-遇到 HTTP 401 时检查令牌有效期、受众和签发方。遇到 HTTP 403 时检查权限和
-进程归属。遇到 HTTP 503 时检查私有日志 `mcp-audit.jsonl`。若文件超过 8 MiB，
+遇到 HTTP 401 时检查 Agent 是否只发送了一个当前有效的密钥。即使使用回环地址，无效密钥也会导致请求失败。
+遇到 HTTP 403 时检查权限和进程归属。遇到 HTTP 503 时检查私有日志 `mcp-audit.jsonl`。若文件超过 8 MiB，
 停止监听，将文件归档到私有位置后重启监听。
 
 ## MCP 权限和恢复
 
-使用 **本地权限** 或 **自定义令牌** 逐项授权，只开放 Agent 所需的操作。
+使用 **本地权限** 或 **自定义密钥** 逐项授权，只开放 Agent 所需的操作。
 选择 **执行前确认** 后，写入会进入一次性审批队列。在 **MCP 审批与恢复** 中选择
 **刷新请求**。批准后五分钟内使用原请求键重试完全相同的调用。拒绝或提案改变后
-需要重新审批。Agent 不能自行授权。不要把令牌粘贴到提示词中。使用 **审计记录**
+需要重新审批。Agent 不能自行授权。不要把密钥粘贴到提示词中。使用 **审计记录**
 查看近期结果。参见[权限矩阵](../../openspec/specs/ingress-control-plane/spec.zh-CN.md#requirement-mcp-scope-mapping)。
 
 1. 切换目录或启动 Ingress 后调用 `get_capabilities`。使用 `explain_route`
@@ -95,6 +88,8 @@
 
 独立服务拥有自己的目录、监听器、授权和 Ingress。按上文准备服务目录中的证书和
 私钥，使用与桌面端不同的端口。独立服务无法显示审批提示。
+即使使用回环地址，每次请求也必须通过 `Authorization: Bearer <key>` 提供独立服务自己的预共享密钥。
+独立服务的授权有效期为一小时。
 
 - Linux 桌面包提供 systemd 用户服务单元。创建权限为 `0700` 的
   `~/.local/share/pathchord-mcp`。默认监听 `127.0.0.1:9843`。
@@ -123,7 +118,5 @@ Windows 上请替换为状态目录绝对路径并使用随附的 CLI。标准�
 pathchordctl mcp-grant "$HOME/.local/share/pathchord-mcp" --scope config:read --scope diagnostics:run
 ```
 
-授权文件保存令牌验证值。删除私有目录中的 `mcp-grant-<id>.json` 即可立即撤销。
-轮换时先签发新授权，更新 Agent 后撤销旧授权。使用 OAuth 时，客户端授权可通过
-含有 `scopes` 和 `review` 数组的 `access` 对象替代节点快捷选项。
-仅令牌同时具备的权限生效。独立服务拒绝需要审批的变更。请通过桌面端完成注册。
+授权文件保存密钥验证值。删除私有目录中的 `mcp-grant-<id>.json` 即可立即撤销。
+轮换时先签发新授权，更新 Agent 后撤销旧授权。独立服务拒绝需要审批的变更。请通过桌面端完成注册。

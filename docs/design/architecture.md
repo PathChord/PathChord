@@ -342,8 +342,11 @@ follow stable provider ownership. Only local policy may choose direct routing.
 
 Desktop and independently installed MCP hosts own separate private directories
 and process lifetimes. Both use one tool registry, transaction validator and
-authorization policy. Remote credentials are accepted only by the protected
-HTTPS endpoint. The OS-protected local adapter narrows delegated commands and
+authorization policy. Only the desktop HTTPS listener permits keyless status
+access when both ends of the connection use loopback. This grant is separate
+from the local stdio grant. All other HTTPS access requires a per-client
+pre-shared key, including access to the independent service on loopback.
+The OS-protected local adapter narrows delegated commands and
 retains client attribution. Only the trusted desktop UI can approve an action.
 The recovery supervisor is independent of the agent connection and managed
 Ingress. It journals state before changes and restores owned state on loss

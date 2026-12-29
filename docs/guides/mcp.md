@@ -21,11 +21,19 @@ check the setting and reconnect.
 
 ## Remote MCP access
 
-In **Settings → Remote MCP**, enter a specific local IP and port, for example
-`192.168.1.100:9843`. Loopback allows only local connections. Choose **Generate
-certificate** to prepare a self-signed certificate without listening. **Start
-Remote MCP** also generates one if both files are absent. The certificate
-covers the chosen IP for one year. Use **View certificate** to inspect or
+In **Settings → Remote MCP**, choose a specific local IP and port.
+
+- For local HTTPS access, enter `127.0.0.1:9843` or `[::1]:9843`. Omit
+  `Authorization` to use `status:read` without a key. Any process that can
+  reach the loopback listener, including other users on the machine, can read
+  status. Do not forward this port. Prefer local stdio on shared machines.
+- To connect from another machine, bind a LAN address such as
+  `192.168.1.100:9843`. Every client needs a pre-shared key on this listener,
+  even when connecting from the same machine.
+
+Choose **Generate certificate** to prepare a self-signed certificate without
+listening. **Start Remote MCP** also generates one if both files are absent.
+The certificate covers the chosen IP for one year. Use **View certificate** to inspect or
 copy it, or **Download certificate** to save a new public PEM file. Verify
 the certificate independently before configuring trust in the agent.
 
@@ -36,52 +44,40 @@ pair while stopped. A missing half of a pair must be repaired manually.
 Restrict firewall access to the required clients. Use a native Streamable
 HTTP client with the displayed URL. Browser origins are rejected.
 
-- For automation, issue a **New read-only token** or **New node management
-  token**. Store the one-time value in the agent's credential store. Send
-  `Authorization: Bearer <token>` on every request. Tokens last one hour.
-  Rotation replaces a token immediately. Stopping the listener or quitting
-  clears all desktop-issued tokens. Start the listener again after restarting.
-- A node management token grants `status:read` and `nodes:write` without
+To give a local client additional permissions or authorize a network client,
+issue a separate pre-shared key for that client.
+
+- Choose **New read-only key** or **New node management key**. Save the value
+  shown once in the agent's credential store. Send
+  `Authorization: Bearer <key>` on every request. Desktop keys stay valid
+  until revoked or rotated, or until you stop the listener or quit. Issue
+  new keys after restarting the listener.
+- A node management key grants `status:read` and `nodes:write` without
   per-call confirmation. With desktop-owned Ingress, use `get_status` to
   obtain the generation. Supply `generation` and a unique `request_key` to
   `probe_nodes` or `set_node_preference`. Retry the same operation with the
   same key. Probes require a configured policy. A preference takes an eligible
   `node_id` or `null` to clear. The preference applies to the running process.
-- For interactive authorization, configure your issuer to require authorization
-  code with PKCE S256, use the displayed HTTPS URL as audience, and allow
-  introspection of access tokens only. Create private `mcp-oauth.json` in the
-  same directory before starting the listener. Replace the placeholders.
 
-```json
-{
-  "issuer": "https://accounts.example",
-  "introspection_endpoint": "https://accounts.example/introspect",
-  "resource_client_id": "pathchord-desktop",
-  "resource_secret": "<resource-client-secret>",
-  "grants": [
-    {"client_id": "agent", "subject": "operator", "nodes_write": false}
-  ]
-}
-```
+If upgrading from OAuth, remove the old Bearer header from local read-only
+clients and replace it with a pre-shared key for other clients. The host
+ignores `mcp-oauth.json` and leaves it on disk. Retire unused issuer
+credentials and remove the obsolete file after migration.
 
-The issuer must publish authorization server metadata and support authenticated
-token introspection. Match the client and subject exactly. Require `status:read`.
-Node changes also require both `nodes_write` and `nodes:write`. Revoke tokens
-at the issuer. Restart the listener after editing local grants.
-
-For HTTP 401, check the token lifetime, audience and issuer. For HTTP 403,
-check permissions and process ownership. For HTTP 503, check the private
+For HTTP 401, check that the agent sends a single current key. An invalid
+key fails even on loopback. For HTTP 403, check permissions and process
+ownership. For HTTP 503, check the private
 `mcp-audit.jsonl` log. If it exceeds 8 MiB, stop the listener and archive
 the file privately before restarting.
 
 ## MCP permissions and recovery
 
-Use **Local permissions** or **Custom token** to grant individual scopes.
+Use **Local permissions** or **Custom key** to grant individual scopes.
 Allow only the operations the agent needs. **Ask before applying** queues a
 one-time review. Inspect **MCP approvals and recovery** and choose **Refresh
 requests**. After approval, retry the identical call with its original key
 within five minutes. Rejection or a changed proposal requires another review.
-An agent cannot grant itself access. Never paste a token into a prompt.
+An agent cannot grant itself access. Never paste a key into a prompt.
 Use **Audit history** for recent outcomes. See the
 [scope matrix](../../openspec/specs/ingress-control-plane/spec.md#requirement-mcp-scope-mapping).
 
@@ -119,6 +115,8 @@ Editing listeners also requires `listeners:write`.
 A separate service uses its own directory, listener, grants and Ingress.
 Prepare the certificate and key there as described above. Use a separate
 port from the desktop. The service cannot display approval prompts.
+It requires its own pre-shared key on every request, even on loopback.
+Send `Authorization: Bearer <key>`. Service grants last one hour.
 
 - Linux desktop packages supply a systemd user unit. Create
   `~/.local/share/pathchord-mcp` with mode `0700`. The default bind is
@@ -152,7 +150,5 @@ pathchordctl mcp-grant "$HOME/.local/share/pathchord-mcp" --scope config:read --
 
 The grant file contains a verifier. To revoke immediately, remove
 `mcp-grant-<id>.json` in the private directory. For rotation, issue a new
-grant, update the agent and revoke the old grant. For OAuth, set the
-client grant's optional `access` object with `scopes` and `review` arrays
-instead of the node shortcut. Only scopes also present on the token apply.
+grant, update the agent and revoke the old grant.
 A service rejects changes needing approval. Use the desktop for enrollment.

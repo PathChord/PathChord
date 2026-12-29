@@ -292,9 +292,10 @@ async function invoke(_cmd, { action: a } = {}) {
       remote = a.address
         ? {
             url: "https://" + a.address + "/mcp",
+            loopbackReadOnly: /^(127\.|\[::1\]:)/.test(a.address),
             running: true,
             clients: [],
-            certificateUntil: Date.now() + 31536000000,
+            certificateUntil: Date.now() / 1000 + 31536000,
           }
         : null;
       return;
@@ -310,7 +311,7 @@ async function invoke(_cmd, { action: a } = {}) {
     }
     case "issueMcp":
       remote.clients = [
-        { id: "demo", expires: Date.now() / 1000 + 3600, write: a.write },
+        { id: "demo", write: a.write, access: a.access },
       ];
       return { token: "demo-only" };
     case "revokeMcp":

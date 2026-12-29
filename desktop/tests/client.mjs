@@ -123,10 +123,11 @@ async function desktop(t, camera = "absent", clock = false) {
           if (a.type === "remoteMcp") {
             window.fake.remoteMcp = a.address ? {
               url: "https://" + a.address + "/mcp", running: true, clients: [],
+              loopbackReadOnly: a.address === "127.0.0.1:9843",
             } : null;
           }
           if (a.type === "issueMcp") {
-            window.fake.remoteMcp.clients = [{id:"test-client",expires:2000000000, write:a.write}];
+            window.fake.remoteMcp.clients = [{id:"test-client", write:a.write}];
             return {token:"one-time-test-token"};
           }
           if (a.type === "revokeMcp") window.fake.remoteMcp.clients = [];
@@ -1054,25 +1055,28 @@ test("local MCP requires opt-in and hides configuration on disable", async (t) =
   assert.equal(await btn("Copy MCP configuration").count(), 0);
 });
 
-test("remote MCP is separate and the token disappears after review", async (t) => {
+test("loopback MCP explains keyless status access and hides keys after review", async (t) => {
   const { btn, page } = await desktop(t);
   await page.evaluate(() => { window.fake.directory = "/private"; });
   await btn("Refresh").click();
   await btn("Settings").click();
-  await page.getByLabel("Listen address and port").fill("127.0.0.1:9843");
+  assert.equal(await page.getByLabel("Listen address and port").inputValue(), "127.0.0.1:9843");
+  await page.getByText(/On loopback, any local user/).waitFor();
   await btn("Generate certificate").click();
   await btn("View certificate").click();
   await page.getByText("PUBLIC CERTIFICATE",{exact:true}).waitFor();
   await btn("Cancel").click();
   assert.equal(await page.evaluate(() => window.calls.includes("remoteMcp")), false);
   await btn("Start Remote MCP").click();
+  await page.getByText(/For additional permissions, send Authorization: Bearer/).waitFor();
   await btn("Download certificate").click();
   await page.waitForFunction(() => window.calls.includes("exportMcpCertificate"));
-  await btn("New node management token").click();
+  await btn("New node management key").click();
   await btn("Authorize").click();
   await page.getByText("one-time-test-token").waitFor();
   await btn("Done").click();
   await btn("Revoke").waitFor();
+  assert.equal(await page.getByText(/Invalid Date|one hour/).count(), 0);
   await page.getByText("one-time-test-token").waitFor({state:"detached"});
   await btn("Revoke").click();
   await page.getByText("test-client").waitFor({state:"detached"});
@@ -1080,6 +1084,18 @@ test("remote MCP is separate and the token disappears after review", async (t) =
   await btn("View certificate").waitFor();
   await btn("Start Remote MCP").waitFor();
   await btn("Enable MCP").waitFor();
+});
+
+test("non-loopback MCP requires a pre-shared key for every request", async (t) => {
+  const { btn, page } = await desktop(t);
+  await page.evaluate(() => { window.fake.directory = "/private"; });
+  await btn("Refresh").click();
+  await btn("Settings").click();
+  await page.getByLabel("Listen address and port").fill("192.168.1.100:9843");
+  await btn("Start Remote MCP").click();
+  await page.getByText(/Every request requires a pre-shared key/).waitFor();
+  assert.equal(await page.getByText(/without a key/).count(), 0);
+  await btn("New read-only key").waitFor();
 });
 
 test("custom local permissions and one-shot review stay in trusted settings", async (t) => {

@@ -222,7 +222,7 @@ function chooseGrant(m, local, submit) {
     const current = local ? m.local : undefined;
     const form = group("permissions", p(local
         ? t("Applies to all processes under your account. Disabling MCP or restarting resets permissions.", "授权适用于当前账户的所有进程，禁用 MCP 或重启后重置。")
-        : t("This token expires in one hour.", "令牌有效期一小时。")));
+        : t("Choose permissions for this pre-shared key.", "请选择此预共享密钥的权限。")));
     const sections = [
         [
             t("Status and diagnostics", "状态与诊断"),
@@ -381,7 +381,7 @@ function remoteSettings(m) {
     }));
     if (!remote) {
         const address = node("input");
-        address.placeholder = "192.168.1.100:9843";
+        address.placeholder = "127.0.0.1:9843";
         address.value =
             recentMcpAddress && recentMcpAddress.directory === m.directory
                 ? recentMcpAddress.address
@@ -399,7 +399,7 @@ function remoteSettings(m) {
         label.append(address);
         panel.append(p(m.mcpCertificateAvailable
             ? t("Uses the existing certificate. Enter a local IP covered by it.", "将复用已有证书，请输入证书覆盖的本机 IP。")
-            : t("First start creates a self-signed certificate for this IP. The private key stays in this directory.", "首次启动时会为此 IP 生成自签名证书，私钥仅保存在当前目录。")), node("code", m.directory), label, actions(...(!m.mcpCertificateAvailable
+            : t("First start creates a self-signed certificate for this IP. The private key stays in this directory.", "首次启动时会为此 IP 生成自签名证书，私钥仅保存在当前目录。")), node("code", m.directory), label, p(t("On loopback, any local user can read status without a key. Other addresses require a pre-shared key for every request.", "监听回环地址时，本机所有用户均可免密读取状态。监听其他地址时，每次请求都需要预共享密钥。")), actions(...(!m.mcpCertificateAvailable
             ? [
                 button(t("Generate certificate", "生成证书"), () => configure("generateMcpCertificate")),
             ]
@@ -415,14 +415,14 @@ function remoteSettings(m) {
             : write
                 ? t("This client can read status, run configured probes and change proxy preferences without further prompts.", "此客户端可以读取状态、执行已配置的测速和更改节点偏好，无需再次确认。")
                 : t("This client can read Ingress health.", "此客户端可以读取 Ingress 健康状态。");
-        review(t("Authorize for one hour", "授权一小时"), p(description), t("Authorize", "授权"), async () => {
+        review(t("Authorize a pre-shared key", "授权预共享密钥"), p(description), t("Authorize", "授权"), async () => {
             const { token } = await run("issueMcp", {
                 write,
                 rotate,
                 access,
             });
             const secret = node("code", token);
-            review(t("Save this bearer token now", "请立即保存此 Bearer 令牌"), secret, t("Done", "完成"), () => { });
+            review(t("Save this key now", "请立即保存此密钥"), group("stack", p(t("This key is shown only once. Store it in your client's credential store.", "密钥仅显示一次，请将其保存到客户端的凭据存储中。")), secret), t("Done", "完成"), () => { });
             const clearSecret = () => {
                 if (dialog.open)
                     return;
@@ -433,27 +433,29 @@ function remoteSettings(m) {
             await refresh();
         });
     };
-    panel.append(node("code", remote.url), button(t("Copy HTTPS configuration", "复制 HTTPS 配置"), () => copy(JSON.stringify({ mcpServers: { pathchord: { url: remote.url } } }, null, 2))), p(remote.certificateUntil
+    panel.append(node("code", remote.url), p(remote.loopbackReadOnly
+        ? t("Any local user can read status without a key. For additional permissions, send Authorization: Bearer <key>.", "本机所有用户均可免密读取状态。如需其他权限，请发送 Authorization: Bearer <key>。")
+        : t("Every request requires a pre-shared key. Send Authorization: Bearer <key>.", "每次请求都需要预共享密钥。请发送 Authorization: Bearer <key>。")), button(t("Copy HTTPS configuration", "复制 HTTPS 配置"), () => copy(JSON.stringify({ mcpServers: { pathchord: { url: remote.url } } }, null, 2))), p(remote.certificateUntil
         ? t("Certificate expires ", "证书到期时间 ") +
             new Date(remote.certificateUntil * 1000).toLocaleString()
-        : ""), p(t("Recent clients", "最近访问的客户端")), p(t("Stopping or quitting revokes desktop-issued tokens. Rotation invalidates the old token immediately.", "停止监听或退出会撤销桌面端签发的令牌。轮换后旧令牌立即失效。")), button(t("Stop remote MCP", "停止远程 MCP"), () => perform("remoteMcp", { address: null })));
+        : ""), p(t("Keys stay valid until revoked or rotated. Stopping the listener or quitting the desktop revokes all keys.", "密钥在撤销或轮换前持续有效。停止监听或退出桌面客户端会撤销所有密钥。")), button(t("Stop remote MCP", "停止远程 MCP"), () => perform("remoteMcp", { address: null })));
     if (!remote.running) {
         panel.append(p(t("Listener unavailable", "监听不可用")));
         return panel;
     }
-    panel.append(actions(button(t("New read-only token", "新建只读令牌"), () => issue(false)), button(t("New node management token", "新建节点管理令牌"), () => issue(true))));
+    panel.append(actions(button(t("New read-only key", "新建只读密钥"), () => issue(false)), button(t("New node management key", "新建节点管理密钥"), () => issue(true))));
     if (m.management)
-        panel.append(button(t("Custom token", "自定义令牌"), () => chooseGrant(m.management, false, (a) => issue(a.scopes.includes("nodes:write"), undefined, a))));
-    for (const [client, seen] of Object.entries(remote.lastSeen ?? {})) {
+        panel.append(button(t("Custom key", "自定义密钥"), () => chooseGrant(m.management, false, (a) => issue(a.scopes.includes("nodes:write"), undefined, a))));
+    const recent = Object.entries(remote.lastSeen ?? {});
+    if (recent.length)
+        panel.append(p(t("Recent clients", "最近访问的客户端")));
+    for (const [client, seen] of recent) {
         panel.append(node("code", client), p(t("Last request ", "最近请求 ") +
             new Date(seen * 1000).toLocaleString()));
     }
-    for (const { id, expires, write, access } of remote.clients) {
-        panel.append(node("code", id), p((access?.scopes.join(", ") ??
-            (write ? "status:read + nodes:write" : "status:read")) +
-            " · " +
-            t("Expires ", "到期时间 ") +
-            new Date(expires * 1000).toLocaleString()), actions(button(t("Rotate", "轮换"), () => issue(write, id, access)), button(t("Revoke", "撤销"), () => perform("revokeMcp", { id }))));
+    for (const { id, write, access } of remote.clients) {
+        panel.append(node("code", id), p(access?.scopes.join(", ") ??
+            (write ? "status:read + nodes:write" : "status:read")), actions(button(t("Rotate", "轮换"), () => issue(write, id, access)), button(t("Revoke", "撤销"), () => perform("revokeMcp", { id }))));
     }
     return panel;
 }

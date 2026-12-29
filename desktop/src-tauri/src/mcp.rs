@@ -2,7 +2,6 @@
 //! control capability. The host resolves targets and checks every grant.
 pub mod catalog;
 pub mod daemon;
-mod issuer;
 #[cfg(test)]
 #[path = "mcp/tests.rs"]
 mod management_tests;

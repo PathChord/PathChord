@@ -990,11 +990,17 @@ to disabled and require separate local opt-in.
 
 ### Requirement: Local client administration
 
-Desktop settings SHALL show
-effective listener address, port, certificate health, connected clients,
-grants, expiry and audit history. Local administrators SHALL be able to
-authorize, rotate and revoke clients, configure permissions and export
-credential-free connection settings. Headless packages SHALL remain independent.
+Desktop settings SHALL show the effective listener address, port, certificate
+health, access requirements, connected clients, grants and audit history.
+Local administrators SHALL be able to issue, rotate and revoke pre-shared
+keys, configure permissions and export credential-free connection settings.
+Headless packages SHALL remain independent.
+
+#### Scenario: Loopback access boundary
+
+- **WHEN** the owner starts a desktop listener on loopback
+- **THEN** settings indicate that local clients may read status without a key
+- **AND** clients need a key for additional permissions
 
 #### Scenario: Configure only local access
 
@@ -1109,7 +1115,7 @@ The desktop SHALL support generating a self-signed certificate for a specific li
 
 The stdio adapter is `pathchordctl mcp-stdio <endpoint>`. It MUST use the
 explicit desktop endpoint only. Each desktop session owns its listener,
-automation grants and child processes. Local permission extensions expire
+pre-shared key grants and child processes. Local permission extensions expire
 on disable or exit. The OS service entry is `--mcp-service <root> <address>`.
 Each host MUST exclusively lock a separate private state directory. A service
 MUST NOT inherit an interactive grant, request elevation or assume ownership

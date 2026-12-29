@@ -479,53 +479,70 @@ Local preference and probe operations SHALL require nodes:write and the observed
 
 ### Requirement: Authenticated MCP transports
 
-MCP SHALL support local stdio under an OS-verified user and explicit local
-grant, and remote Streamable HTTP over HTTPS only. Every HTTP request to the
-MCP endpoint SHALL require a valid bearer credential in the Authorization
-header, including initialization, discovery, stream resumption and deletion.
-No address, session identifier, proxy header or configuration switch SHALL
-bypass authentication.
+MCP SHALL support local stdio with OS identity checks and an explicit grant,
+and Streamable HTTP over HTTPS only. Only desktop requests with both a
+loopback bind and a loopback peer MAY omit `Authorization`, granting only
+`status:read`. All other HTTPS requests, including independent service
+requests on loopback, SHALL require a per-client pre-shared key.
+Proxy headers and session identifiers SHALL NOT grant access.
+
+#### Scenario: Desktop loopback without credentials
+
+- **WHEN** a loopback peer omits `Authorization` on a desktop loopback listener
+- **THEN** it can query status and only discover tools permitted by `status:read`
+- **AND** a write attempt returns HTTP 403
 
 #### Scenario: Session ID alone
 
 - **WHEN** a caller supplies only a session ID
-- **THEN** the endpoint requires fresh authentication
+- **THEN** the endpoint rejects the request
 
 ### Requirement: MCP credential validation
 
-Public OAuth metadata MAY identify the resource without management data.
-Interactive clients SHALL use OAuth 2.1 authorization code with PKCE S256
-and protected resource discovery. Automation SHALL support separately issued,
-expiring, revocable per-client access tokens. The server SHALL validate issuer,
-authenticity, resource audience, lifetime, client grant and revocation before
-dispatch.
+A supplied credential SHALL be a single `Authorization: Bearer <key>` header.
+The server SHALL validate the key against its current grant before dispatch.
+A malformed, duplicate, revoked or unknown credential SHALL fail even on
+desktop loopback. Desktop keys SHALL remain valid until rotation, revocation,
+listener shutdown or desktop exit. Service grants SHALL expire after one hour.
+The endpoint SHALL NOT accept external issuer credentials or advertise
+authorization server metadata.
+
+#### Scenario: Invalid key on desktop loopback
+
+- **WHEN** a caller sends an invalid key to the desktop loopback listener
+- **THEN** the request returns HTTP 401 without falling back to read-only access
+
+#### Scenario: Desktop listener restarts
+
+- **WHEN** a client presents a desktop key after the listener restarts
+- **THEN** the server rejects that key
 
 #### Scenario: Expired automation token
 
-- **WHEN** an automation token expires
-- **THEN** the token no longer grants access
+- **WHEN** an independent service grant expires
+- **THEN** the key no longer grants access
 
 ### Requirement: MCP request limits
 
-The server SHALL reject disallowed Origin values, bind sessions to the
-authenticated principal and client, and enforce finite connection, concurrency,
-request size, request rate and failed authentication limits before expensive work.
+The server SHALL reject Origin and session ID headers, and enforce finite
+connection, concurrency, request size, request rate and failed authentication
+limits before expensive work.
 
 #### Scenario: Anonymous initialization on a trusted network
 
-- **WHEN** a LAN or loopback caller initializes or lists tools without credentials
-- **THEN** HTTP returns 401 with a Bearer challenge and protected resource metadata reference
+- **WHEN** a client initializes or lists tools without a key on a non-loopback desktop listener or any independent service listener
+- **THEN** HTTP returns 401 with a Bearer challenge
 - **AND** no MCP session or tool result is issued
 
 #### Scenario: Wrong resource or revoked access
 
-- **WHEN** a token targets another resource, expires or is revoked
-- **THEN** subsequent requests receive 401 and existing streams cease delivering data
+- **WHEN** a client presents a key from another host or a revoked or expired key
+- **THEN** subsequent requests with that key receive 401
 - **AND** presenting an earlier session ID cannot restore access
 
 #### Scenario: Cross-client reuse
 
-- **WHEN** a different authenticated client presents an active session identifier
+- **WHEN** a different authenticated client presents a session identifier
 - **THEN** the server rejects access without revealing session contents
 
 ### Requirement: Scoped agent operations
@@ -790,8 +807,7 @@ Desktop MCP SHALL omit profile creation, cloning, listing, deletion and selectio
 
 ### MCP wire and recovery contract
 
-The HTTPS resource is `/mcp`. The only public discovery resource is
-`/.well-known/oauth-protected-resource/mcp`. JSON-RPC POST requests use
+The only HTTPS resource is `/mcp`. JSON-RPC POST requests use
 `application/json` with one message per body. Notifications return 202.
 The stateless endpoint issues no session IDs. Origin and session headers
 are refused. The request body limit is 65,536 bytes. Each stdio line has
@@ -799,11 +815,12 @@ the same limit including its newline. An HTTPS host admits at most 16
 concurrent connections and 40 connection attempts per second, including
 authentication failures. Unknown tools never reach Ingress.
 
-OAuth requires a trusted HTTPS issuer supporting code and S256. The
-introspection result must be an active Bearer access token with the exact
-issuer, resource audience, unexpired lifetime and an allowed client and
-subject. Token scopes intersect the local grant. Automation credentials
-are separate one-hour bearer grants. OS-protected delegation accepts only
+Loopback means IPv4 `127.0.0.0/8` or IPv6 `::1`. Keyless desktop requests
+use a dedicated audit identity independent of the local stdio grant.
+A pre-shared key has the form `pc1.<id>.<secret>`. The server keeps a verifier
+and rechecks the grant after reading the body. HTTP 401 responses include
+`WWW-Authenticate: Bearer realm="PathChord"`.
+OS-protected delegation accepts only
 `mcp.nodes.probe` and `mcp.nodes.prefer` with a client identifier and
 typed arguments. It cannot supply Ingress admin capabilities.
 

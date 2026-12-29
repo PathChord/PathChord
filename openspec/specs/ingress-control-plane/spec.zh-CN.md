@@ -459,41 +459,63 @@ Android SHALL 在所有激活入口集中审核运行中 VPN 的全部待应用�
 
 ### Requirement: Authenticated MCP transports
 
-本地 stdio 必须要求操作系统验证用户并由本地显式授权，远程 Streamable HTTP 只能使用 HTTPS。访问 MCP 端点的每个 HTTP 请求都必须在 Authorization 头中携带有效的 Bearer 凭据，包括初始化、发现、流恢复和删除。任何地址、会话标识、代理头或配置开关都不能绕过鉴权。
+MCP 必须支持由操作系统验证用户并经本地显式授权的 stdio，以及仅通过 HTTPS 传输的 Streamable HTTP。
+只有桌面端的监听地址和套接字对端地址均为回环地址时，才允许请求省略 `Authorization` 头。
+此类请求仅具备 `status:read` 权限。其他所有 HTTPS 请求（包括访问独立操作系统服务的回环请求）
+均须提供单独为该客户端签发的预共享密钥。代理头和会话标识不得赋予访问权限。
+
+#### Scenario: Desktop loopback without credentials
+
+- **WHEN** 回环对端访问桌面端回环监听器时省略 `Authorization`
+- **THEN** 客户端可以查询状态，并且只能发现 `status:read` 允许使用的工具
+- **AND** 尝试写入时返回 HTTP 403
 
 #### Scenario: Session ID alone
 
 - **WHEN** 调用者仅提供会话标识
-- **THEN** 端点要求重新鉴权
+- **THEN** 端点拒绝请求
 
 ### Requirement: MCP credential validation
 
-公开 OAuth 元数据可以标识资源，但不得包含管理数据。交互客户端必须使用 OAuth 2.1 授权码、PKCE S256 和受保护资源发现。自动化必须支持为每个客户端单独签发可过期、可撤销的访问令牌。分派前必须验证签发者、真实性、目标资源受众、有效期、客户端授权及撤销状态。
+提供凭据时必须使用唯一的 `Authorization: Bearer <key>` 头。服务端分派前必须按当前授权校验密钥。
+即使在桌面回环监听器上，也必须拒绝格式错误、重复、已撤销或未知的凭据。
+桌面密钥在轮换、撤销、停止监听或退出桌面端时失效。独立服务的授权一小时后失效。
+端点不得接受外部签发方的凭据或发布授权服务器元数据。
+
+#### Scenario: Invalid key on desktop loopback
+
+- **WHEN** 调用者向桌面回环监听器发送无效密钥
+- **THEN** 请求返回 HTTP 401，不得回退到只读访问
+
+#### Scenario: Desktop listener restarts
+
+- **WHEN** 客户端在监听器重启后出示之前的桌面密钥
+- **THEN** 服务端拒绝该密钥
 
 #### Scenario: Expired automation token
 
-- **WHEN** 自动化令牌过期
-- **THEN** 该令牌失去访问权限
+- **WHEN** 独立服务的授权过期
+- **THEN** 该密钥失去访问权限
 
 ### Requirement: MCP request limits
 
-服务必须拒绝不允许的 Origin，将会话绑定到已认证主体和客户端，并在高成本处理之前限制连接数、并发数、请求大小、请求频率和鉴权失败次数。
+服务必须拒绝携带 Origin 或会话标识头的请求，并在高成本处理之前限制连接数、并发数、请求大小、请求频率和鉴权失败次数。
 
 #### Scenario: Anonymous initialization on a trusted network
 
-- **WHEN** 局域网或回环地址调用者无凭据初始化或列出工具
-- **THEN** HTTP 返回 401、Bearer 质询和受保护资源元数据引用
+- **WHEN** 客户端在桌面端非回环监听器或独立服务任一监听器上无密钥初始化或列出工具
+- **THEN** HTTP 返回 401 和 Bearer 质询
 - **AND** 不签发 MCP 会话或返回工具结果
 
 #### Scenario: Wrong resource or revoked access
 
-- **WHEN** 令牌面向其他资源、过期或被撤销
-- **THEN** 后续请求收到 401，已有流停止传输数据
+- **WHEN** 客户端出示其他主机的密钥，或已撤销、已过期的密钥
+- **THEN** 后续使用该密钥的请求收到 401
 - **AND** 出示旧会话标识不能恢复访问
 
 #### Scenario: Cross-client reuse
 
-- **WHEN** 另一已认证客户端出示活跃会话标识
+- **WHEN** 另一已认证客户端出示会话标识
 - **THEN** 服务拒绝访问且不泄露会话内容
 
 ### Requirement: Scoped agent operations
@@ -722,16 +744,15 @@ GET /api/v1/egresses 返回公开设备请求、已保存的服务器和版本�
 
 ### MCP 传输与恢复契约
 
-HTTPS 资源为 `/mcp`。唯一公开的发现资源为
-`/.well-known/oauth-protected-resource/mcp`。JSON-RPC POST 请求使用
+唯一的 HTTPS 资源为 `/mcp`。JSON-RPC POST 请求使用
 `application/json`，每个请求体只包含一条消息。通知返回 202。
 无状态端点不签发会话标识，拒绝 Origin 和会话标识头。请求体上限为 65,536 字节。
 stdio 每行含换行符也受此限制。每个 HTTPS 主机最多允许 16 个并发连接，
 每秒最多接纳 40 次连接尝试，包括鉴权失败。未知工具不得转发至 Ingress。
 
-OAuth 要求受信任的 HTTPS 签发方支持授权码和 S256。内省结果必须为活跃的
-Bearer 访问令牌，签发方和资源受众必须匹配，令牌未过期且客户端和主体在允许范围内。
-令牌权限与本地授权取交集。自动化凭据为单独签发的一小时 Bearer 授权。
+回环地址指 IPv4 `127.0.0.0/8` 或 IPv6 `::1`。桌面端无密钥请求使用专用审计身份，与本地 stdio 授权相互独立。
+预共享密钥格式为 `pc1.<id>.<secret>`。服务端保存验证值，读取请求体后再次检查授权。
+HTTP 401 响应包含 `WWW-Authenticate: Bearer realm="PathChord"`。
 操作系统保护的委托仅接受带客户端标识和类型化参数的 `mcp.nodes.probe`
 和 `mcp.nodes.prefer`，不能提供 Ingress 管理员权限。
 

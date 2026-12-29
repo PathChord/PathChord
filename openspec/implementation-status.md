@@ -34,7 +34,11 @@ and isolation of the public leaf from a combined PEM. Chromium exercised
 the simulated certificate controls at widths of 390 and 831 pixels.
 
 The desktop exposes an opt-in stdio bridge and a separately enabled HTTPS
-Streamable HTTP resource. Its registry omits profile management. Per-client scopes,
+Streamable HTTP resource. A desktop loopback listener accepts keyless
+status requests from loopback peers. Other desktop requests use scoped
+pre-shared keys kept until rotation, revocation or listener shutdown.
+The independent service requires time-limited keys even on loopback.
+The registry omits profile management. Per-client scopes,
 approval, snapshot references, private replay receipts and journaled
 120-second confirmed commits cover desktop-owned management. A dedicated
 service host has a separate private directory. Route explanations simulate
@@ -42,8 +46,11 @@ the static policy. Elevated capture
 and operations needing interactive review in a headless service are denied.
 
 - Rust workspace gates passed with 1,499 tests passed and 126 ignored.
-  Desktop tests passed separately. Chromium exercised 23 cases with a
-  simulated Tauri bridge including permission editing and one-time tokens.
+  The Linux desktop suite passed 22 tests with 10 ignored. A loopback
+  HTTPS test exercised keyless status, denied writes, key rotation and
+  revocation. Separate checks covered service grants and address policy.
+  Chromium exercised 35 cases with a simulated Tauri bridge, including
+  permission editing and pre-shared key management.
 - Linux x86-64 QEMU/KVM ran eight native Rust desktop and sidecar tests
   as an unprivileged user. An isolated agent network namespace accessed
   the service over a virtual Ethernet pair. Anonymous POST returned 401.
@@ -55,10 +62,8 @@ and operations needing interactive review in a headless service are denied.
   disconnected and revoked its token, another client observed a ready
   Ingress after the 120-second deadline. An independent service remained
   reachable across the desktop test process lifetime.
-- SDK tests used TypeScript MCP SDK 1.32.3. OAuth resource metadata,
-  introspection, issuer outage and grant intersections used a TLS fixture.
-  These results do not establish deployed OAuth authorization, a physical
-  LAN or interactive Windows proxy activation. The recovery task runs in
+- Prior SDK tests used TypeScript MCP SDK 1.32.3. The earlier guest runs
+  predate the desktop authentication change. The recovery task runs in
   the management host. Host termination requires restart for journal replay.
 
 ## Client feature alignment

@@ -1,4 +1,4 @@
-//! One allowlist for discovery, execution, local grant editing and OAuth scopes.
+//! One allowlist for discovery, execution, local grant editing and key scopes.
 use super::{Host, Result, Value, json};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
