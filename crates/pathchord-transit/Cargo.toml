@@ -27,7 +27,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 trojan-proto = "=0.18.0"
-sha2 = "0.11.3"
+sha2.workspace = true
 shake = "0.1.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 hmac = "0.13.0"

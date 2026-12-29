@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
-orion.workspace = true
+sha2.workspace = true
 pathchord-core = { path = "../pathchord-core" }
 pathchord-path = { path = "../pathchord-path" }
 rusqlite.workspace = true

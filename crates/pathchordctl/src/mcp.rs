@@ -2,6 +2,7 @@
 //! desktop owner, including discovery. No fallback to an Ingress socket.
 use super::{CliError, Path, Value, request_id};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read, Write};
 
 async fn exchange(socket: &Path, body: Value) -> Result<Value, CliError> {
@@ -110,10 +111,10 @@ pub fn grant(root: &Path, mut scopes: Vec<String>) -> Result<(), CliError> {
     scopes.push("status:read".into());
     let id = request_id()?;
     let token = zeroize::Zeroizing::new(format!("pc1.{id}.{}{}", request_id()?, request_id()?));
-    let verifier = orion::hazardous::hash::sha2::sha256::Sha256::digest(token.as_bytes())
-        .map_err(|_| CliError::InvalidResponse)?;
+    let verifier = Sha256::digest(token.as_bytes());
     let expires = super::now_unix_ms() / 1000 + 3600;
-    let grant = json!({"verifier":verifier.as_ref(),"expires":expires,"access":{"scopes":scopes}});
+    let grant =
+        json!({"verifier":verifier.as_slice(),"expires":expires,"access":{"scopes":scopes}});
     super::write_json_file(&root.join(format!("mcp-grant-{id}.json")), &grant)
         .map_err(|_| CliError::Config("Could not store the MCP grant".into()))?;
     writeln!(

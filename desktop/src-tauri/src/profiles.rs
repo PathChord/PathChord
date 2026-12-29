@@ -7,6 +7,7 @@ use pathchord_policy::{
     CompiledPolicy, Generation, KubeConfig, pairing::Document, resource_objects,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::Path};
 
 pub const DEFAULT: &str = include_str!("../../../examples/ingress-direct.yaml");
@@ -97,9 +98,7 @@ pub(crate) fn revision(s: &str) -> String {
 }
 
 pub(crate) fn revision_bytes(bytes: &[u8]) -> String {
-    orion::hazardous::hash::sha2::sha256::Sha256::digest(bytes)
-        .expect("bounded profile")
-        .as_ref()
+    Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

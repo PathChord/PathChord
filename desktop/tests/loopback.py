@@ -1,7 +1,7 @@
 """Exercise the desktop Rust bridge with a real loopback Egress and printable invitation.
 
 Pass a compiled pathchord-desktop test executable. PATHCHORD_TEST_BIN_DIR must
-contain pathchord-egressd and pathchordctl. Requires Linux script(1) and openssl.
+contain both daemons and pathchordctl. Requires Linux script(1) and openssl.
 """
 
 import http.client
@@ -39,6 +39,30 @@ def port():
         return sock.getsockname()[1]
 
 
+def server_context(directory):
+    # Trust only the temporary CA. The server presents a distinct IP-bound leaf.
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=directory, check=True, stderr=subprocess.DEVNULL)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-keyout", "ca.key", "-out", "ca.crt", "-subj", "/CN=PathChord loopback test CA",
+            "-addext", "subjectKeyIdentifier=hash",
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "tls.key",
+            "-out", "tls.csr", "-subj", "/CN=127.0.0.1")
+    (directory / "tls.ext").write_text(
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+        "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n"
+        "authorityKeyIdentifier=keyid:always\n"
+    )
+    openssl("x509", "-req", "-in", "tls.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "1", "-extfile", "tls.ext", "-out", "tls.crt")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(directory / "tls.crt", directory / "tls.key")
+    return tls
+
+
 class Exchange(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path not in ("/api/v1/pairing/submit", "/api/v1/pairing/receipt"):
@@ -71,16 +95,13 @@ def main():
         directory = Path(tmp)
         (directory / "bearer").write_text(admin)
         (directory / "bearer").chmod(0o600)
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                        "-keyout", "tls.key", "-out", "tls.crt", "-days", "1", "-subj", "/CN=127.0.0.1",
-                        "-addext", "subjectAltName=IP:127.0.0.1"], cwd=tmp, check=True, stderr=subprocess.DEVNULL)
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls.load_cert_chain(directory / "tls.crt", directory / "tls.key")
+        tls = server_context(directory)
         proxy.socket = tls.wrap_socket(proxy.socket, server_side=True)
         threading.Thread(target=proxy.serve_forever, daemon=True).start()
         env = dict(os.environ, HOME=tmp, XDG_RUNTIME_DIR=tmp, PATHCHORD_TEST_BIN_DIR=str(binaries),
-                   PATH=str(binaries) + os.pathsep + os.environ["PATH"], SSL_CERT_FILE=str(directory / "tls.crt"),
+                   PATH=str(binaries) + os.pathsep + os.environ["PATH"], SSL_CERT_FILE=str(directory / "ca.crt"),
                    PC_TEST_ORIGIN=origin, NO_PROXY="127.0.0.1")
+        env.pop("SSL_CERT_DIR", None)
         pin = subprocess.check_output(["pathchordctl", "keygen", "--identity-file", "egress.key"],
                                       cwd=tmp, env=env, text=True).strip()
         env["PC_TEST_EGRESS_PIN"] = pin

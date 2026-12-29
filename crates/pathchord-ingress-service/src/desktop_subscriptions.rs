@@ -3,6 +3,7 @@ use super::*;
 use pathchord_config::SourceTransaction;
 use pathchord_transit::CacheLoadOutcome;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 fn unavailable() -> ServiceError {
@@ -29,13 +30,8 @@ async fn checked_config(
         return Err(unavailable());
     }
     let text = files.documents.into_iter().next().ok_or_else(unavailable)?;
-    let digest = orion::hazardous::hash::sha2::sha256::Sha256::digest(text.as_bytes())
-        .map_err(|_| unavailable())?;
-    let revision: String = digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let digest = Sha256::digest(text.as_bytes());
+    let revision: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     if revision != expected {
         return Err(unavailable());
     }

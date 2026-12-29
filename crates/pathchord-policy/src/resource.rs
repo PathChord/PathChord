@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+
 /// The owning configuration identity, separate from wire identities and opaque
 /// credential references. Resource kind is carried by the typed ID/collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +71,10 @@ impl<'a> ResourceIdentity<'a> {
             self.name.to_owned()
         } else {
             use std::fmt::Write as _;
-            let digest =
-                orion::hazardous::hash::sha2::sha256::Sha256::digest(self.into_id().as_bytes())
-                    .expect("bounded resource identity fits SHA-256");
+            let digest = Sha256::digest(self.into_id().as_bytes());
             let mut component = String::with_capacity(65);
             component.push('_');
-            for byte in digest.as_ref() {
+            for byte in digest {
                 write!(component, "{byte:02x}").expect("writing to a String cannot fail");
             }
             component
@@ -126,6 +126,12 @@ mod tests {
             assert!(components.insert(component.clone()));
             if namespace == "default" {
                 assert_eq!(component, "tproxy");
+            } else if namespace == "tenant-a" {
+                // Existing journals use the lowercase digest of @8:tenant-a/tproxy.
+                assert_eq!(
+                    component,
+                    "_5a8a4941840a91715344eef22af9c833cb0e44f67c2824b1516ce3bc64e52d17"
+                );
             }
         }
         let namespace = "n".repeat(127);

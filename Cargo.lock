@@ -403,6 +403,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -818,6 +819,7 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -2049,18 +2051,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
-name = "orion"
-version = "0.18.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84f0aada8804ae528b6e68c4b3c255d41a6ed3d6dfbc4e0d5e90c3af728dbbb6"
-dependencies = [
- "cmov",
- "fiat-crypto",
- "subtle",
- "zeroize",
-]
-
-[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2156,13 +2146,13 @@ dependencies = [
  "base64",
  "getrandom 0.4.4",
  "interprocess",
- "orion",
  "pathchord-core",
  "pathchord-policy",
  "qrcodegen",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "subtle",
  "thiserror",
@@ -2208,12 +2198,12 @@ version = "0.4.2"
 dependencies = [
  "async-trait",
  "base64",
- "orion",
  "pathchord-core",
  "pathchord-path",
  "rcgen",
  "rusqlite",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -2254,7 +2244,6 @@ dependencies = [
  "netsock",
  "nix 0.32.0",
  "notify",
- "orion",
  "pathchord-config",
  "pathchord-control",
  "pathchord-core",
@@ -2266,6 +2255,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "smoltcp",
  "socket2",
  "subtle",
@@ -2288,7 +2278,6 @@ dependencies = [
  "getrandom 0.4.4",
  "noyalib",
  "noyalib-serde-yaml",
- "orion",
  "pathchord-config",
  "pathchord-control",
  "pathchord-core",
@@ -2299,6 +2288,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2343,12 +2333,12 @@ dependencies = [
  "base64",
  "noyalib",
  "noyalib-serde-yaml",
- "orion",
  "prost",
  "regex",
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "url",
 ]
@@ -2418,7 +2408,6 @@ dependencies = [
  "nix 0.32.0",
  "noyalib",
  "noyalib-serde-yaml",
- "orion",
  "pathchord-config",
  "pathchord-control",
  "pathchord-path",
@@ -2428,6 +2417,7 @@ dependencies = [
  "rcgen",
  "schemars",
  "serde_json",
+ "sha2",
  "terminal_size",
  "thiserror",
  "tokio",

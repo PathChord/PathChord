@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::IpAddr;
@@ -553,12 +554,10 @@ impl CompiledGeodata {
             let id = database.id.as_str();
             let path = geodata_path(&database.path, source_dir, id)?;
             let bytes = read_geodata(&path, id)?;
-            let digest = orion::hazardous::hash::sha2::sha256::Sha256::digest(&bytes)
-                .map_err(|_| geodata_error(id, None, "could not be hashed"))?;
-            result.fingerprint.insert(
-                format!("site:{id}"),
-                digest.as_ref().try_into().expect("SHA-256 length"),
-            );
+            let digest = Sha256::digest(&bytes);
+            result
+                .fingerprint
+                .insert(format!("site:{id}"), digest.into());
             let data = GeoSiteDatabase::decode(&bytes)
                 .map_err(|error| geodata_decode_error(id, None, &error))?;
             for set in sets {
@@ -577,12 +576,8 @@ impl CompiledGeodata {
             let id = database.id.as_str();
             let path = geodata_path(&database.path, source_dir, id)?;
             let bytes = read_geodata(&path, id)?;
-            let digest = orion::hazardous::hash::sha2::sha256::Sha256::digest(&bytes)
-                .map_err(|_| geodata_error(id, None, "could not be hashed"))?;
-            result.fingerprint.insert(
-                format!("ip:{id}"),
-                digest.as_ref().try_into().expect("SHA-256 length"),
-            );
+            let digest = Sha256::digest(&bytes);
+            result.fingerprint.insert(format!("ip:{id}"), digest.into());
             let data = GeoIpDatabase::decode(&bytes)
                 .map_err(|error| geodata_decode_error(id, None, &error))?;
             for set in sets {

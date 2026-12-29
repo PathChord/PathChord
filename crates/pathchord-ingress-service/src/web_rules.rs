@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use orion::hazardous::hash::sha2::sha256::Sha256;
 use pathchord_config::{
     ConfigurationDocuments, ConfigurationSource, MAX_CONFIGURATION_BYTES, ResourceChange,
     SourceTransaction,
@@ -14,6 +13,7 @@ use pathchord_policy::{
     decode_resource_yaml, resource_objects, valid_display_name,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 type Failure = (ErrorCode, &'static str);
 type Result<T> = std::result::Result<T, Failure>;
@@ -71,7 +71,7 @@ impl WebRuleStore for RuleStore {
         let mut files = source.load().await.map_err(|_| IO)?;
         // Parsing and compiling the graph may include local geodata reads.
         let (_guard, revision, changes, result) = tokio::task::spawn_blocking(move || {
-            let revision = revision_of(&files)?;
+            let revision = revision_of(&files);
             let changes = match request {
                 WebRuleRequest::View | WebRuleRequest::Egresses => Vec::new(),
                 WebRuleRequest::AddEgress(body) => {
@@ -84,7 +84,7 @@ impl WebRuleStore for RuleStore {
                 }
             };
             let token = if write {
-                revision_of(&files)?
+                revision_of(&files)
             } else {
                 revision.clone()
             };
@@ -105,7 +105,7 @@ impl WebRuleStore for RuleStore {
             let transaction = SourceTransaction::begin(source.base_directory().to_owned())
                 .await
                 .map_err(|_| IO)?;
-            if revision_of(&source.load_unlocked().await.map_err(|_| IO)?)? != revision {
+            if revision_of(&source.load_unlocked().await.map_err(|_| IO)?) != revision {
                 return Err(STALE);
             }
             if !changes.is_empty() {
@@ -240,22 +240,20 @@ fn append_card(
     Ok(vec![change])
 }
 
-fn revision_of(files: &ConfigurationDocuments) -> Result<String> {
+fn revision_of(files: &ConfigurationDocuments) -> String {
+    use std::fmt::Write as _;
     let mut hash = Sha256::new();
     for (path, text) in files.files.iter().zip(&files.documents) {
         for part in [path.as_os_str().as_encoded_bytes(), text.as_bytes()] {
-            hash.update(&(part.len() as u64).to_be_bytes())
-                .map_err(|_| IO)?;
-            hash.update(part).map_err(|_| IO)?;
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
         }
     }
-    let bytes = hash.finalize().map_err(|_| IO)?;
-    use std::fmt::Write;
-    let mut revision = String::new();
-    for byte in bytes.as_ref() {
+    let mut revision = String::with_capacity(64);
+    for byte in hash.finalize() {
         write!(revision, "{byte:02x}").expect("writing to string");
     }
-    Ok(revision)
+    revision
 }
 
 fn key(rule: &Value) -> Option<Key> {

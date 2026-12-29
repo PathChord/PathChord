@@ -12,7 +12,7 @@ schema = ["dep:schemars"]
 [dependencies]
 aho-corasick.workspace = true
 base64.workspace = true
-orion.workspace = true
+sha2.workspace = true
 prost.workspace = true
 regex.workspace = true
 serde.workspace = true

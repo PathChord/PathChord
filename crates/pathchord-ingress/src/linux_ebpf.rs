@@ -6,6 +6,7 @@
 //! userspace listener, original-destination handling, UDP associations, and
 //! Path/Session data plane remain unchanged.
 
+use sha2::{Digest, Sha256};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -103,11 +104,8 @@ impl LinuxEbpfInterception {
         // Conversely bpffs cannot hold the ELF object or the durable journal.
         let canonical_data = std::fs::canonicalize(data_dir)
             .map_err(|error| LinuxEbpfError::Command(error.to_string()))?;
-        let digest = orion::hazardous::hash::sha2::sha256::Sha256::digest(
-            canonical_data.as_os_str().as_encoded_bytes(),
-        )
-        .map_err(|error| LinuxEbpfError::Command(error.to_string()))?;
-        let owner = digest.as_ref()[..16]
+        let digest = Sha256::digest(canonical_data.as_os_str().as_encoded_bytes());
+        let owner = digest[..16]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();

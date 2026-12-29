@@ -10,6 +10,7 @@ use hyper::{
     header,
     service::service_fn,
 };
+use sha2::{Digest, Sha256};
 
 use std::sync::Arc;
 use std::{
@@ -81,10 +82,7 @@ pub(super) fn digest(token: &str) -> Vec<u8> {
     digest_bytes(token.as_bytes())
 }
 pub(super) fn digest_bytes(bytes: &[u8]) -> Vec<u8> {
-    orion::hazardous::hash::sha2::sha256::Sha256::digest(bytes)
-        .expect("bounded input")
-        .as_ref()
-        .to_vec()
+    Sha256::digest(bytes).to_vec()
 }
 // Export only the parsed leaf, even if an operator supplied a combined PEM.
 pub fn public_certificate(h: &Host) -> Result<String> {

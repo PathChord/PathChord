@@ -1,4 +1,5 @@
 use super::*;
+use sha2::{Digest, Sha256};
 
 const REQUEST: &[&str] = &[
     "identity",
@@ -273,6 +274,6 @@ async fn invitation_displays_only_on_terminal_and_sends_only_digest() {
     let token = URL_SAFE_NO_PAD
         .decode(value["token"].as_str().unwrap())
         .unwrap();
-    let hash = orion::hazardous::hash::sha2::sha256::Sha256::digest(&token).unwrap();
-    assert_eq!(digest, URL_SAFE_NO_PAD.encode(hash.as_ref()));
+    let hash = Sha256::digest(&token);
+    assert_eq!(digest, URL_SAFE_NO_PAD.encode(hash));
 }

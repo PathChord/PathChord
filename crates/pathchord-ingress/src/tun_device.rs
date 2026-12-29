@@ -125,6 +125,7 @@ impl TunRsPacketDevice {
                 .with_file_name("wintun.dll");
             // Do not load an unverified DLL from a user-writable installation.
             // Hold a read-only shared handle across LoadLibrary.
+            use sha2::{Digest, Sha256};
             use std::{io::Read, os::windows::fs::OpenOptionsExt};
             let mut file = std::fs::File::options()
                 .read(true)
@@ -145,10 +146,8 @@ impl TunRsPacketDevice {
                     ));
                 }
             };
-            let digest = orion::hazardous::hash::sha2::sha256::Sha256::digest(&bytes)
-                .map_err(|_| PacketDeviceError::Io("driver verification failed".into()))?;
+            let digest = Sha256::digest(&bytes);
             if digest
-                .as_ref()
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()

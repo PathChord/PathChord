@@ -2157,7 +2157,6 @@ mod tests {
     #[tokio::test]
     async fn pairing_exchange_is_opt_in_bounded_and_separate_from_administration() {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use orion::hazardous::hash::sha2::sha256::Sha256;
         let token = "0123456789abcdef0123456789abcdef";
         let mut config = WebGatewayConfig {
             authorizations_enabled: true,
@@ -2190,9 +2189,10 @@ mod tests {
                 assert_eq!(request.actor.capabilities, ["invitation:exchange"]);
                 match request.operation.as_str() {
                     "invite.submit" => {
+                        // SHA-256 of the 32 decoded token bytes, encoded as unpadded base64url.
                         assert_eq!(
                             request.body["token_hash"],
-                            URL_SAFE_NO_PAD.encode(Sha256::digest(&[2; 32]).unwrap().as_ref())
+                            "dYd7tB05O1-4RVzmDs2N2gAdBjFklrFN-n-JVlbuyko"
                         );
                         assert!(request.body.get("token").is_none());
                         receipt_hash = request.body["receipt_hash"].clone();

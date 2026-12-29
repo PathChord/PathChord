@@ -4,6 +4,7 @@
 //! a future REST/SSE or GraphQL adapter should call this service instead of
 //! editing configuration, caches, or runtime state directly.
 
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -3738,10 +3739,9 @@ fn now_ms() -> u64 {
 
 pub(crate) fn fingerprint_digest(fingerprint: &str) -> String {
     use std::fmt::Write as _;
-    let digest = orion::hazardous::hash::sha2::sha256::Sha256::digest(fingerprint.as_bytes())
-        .expect("bounded management fingerprint");
+    let digest = Sha256::digest(fingerprint.as_bytes());
     let mut result = String::from("sha256:");
-    for byte in digest.as_ref() {
+    for byte in digest {
         write!(result, "{byte:02x}").expect("writing to a String cannot fail");
     }
     result

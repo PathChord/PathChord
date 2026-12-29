@@ -9,6 +9,7 @@ mod view;
 use clap::{CommandFactory, FromArgMatches};
 use health::{CheckArgs, ShowArgs, WaitArgs};
 use reads::split_selector;
+use sha2::{Digest, Sha256};
 use view::display_value;
 
 use pathchord_config::{Role, RoleLayout, SelectedSource};
@@ -1171,8 +1172,7 @@ fn run_keygen(args: KeygenArgs, output: Output) -> Result<(), CliError> {
 fn write_identity(path: &Path) -> Result<String, CliError> {
     let key = Zeroizing::new(rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?);
     let certificate = rcgen::CertificateParams::new(Vec::new())?.self_signed(&*key)?;
-    let fingerprint = orion::hazardous::hash::sha2::sha256::Sha256::digest(key.public_key_raw())
-        .expect("fixed-size ML-DSA-65 public key");
+    let fingerprint = Sha256::digest(key.public_key_raw());
     let private_pem = Zeroizing::new(key.serialize_pem());
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1186,7 +1186,7 @@ fn write_identity(path: &Path) -> Result<String, CliError> {
     file.write_all(certificate.pem().as_bytes())?;
     file.write_all(private_pem.as_bytes())?;
     file.sync_all()?;
-    Ok(URL_SAFE_NO_PAD.encode(fingerprint.as_ref()))
+    Ok(URL_SAFE_NO_PAD.encode(fingerprint))
 }
 
 async fn call_local(socket: &Path, request: RequestEnvelope) -> Result<ResponseEnvelope, CliError> {

@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
@@ -711,10 +712,9 @@ fn migrate_request_fingerprints(connection: &Connection) -> Result<(), rusqlite:
 
 pub(crate) fn fingerprint_digest(value: &str) -> String {
     use std::fmt::Write as _;
-    let digest = orion::hazardous::hash::sha2::sha256::Sha256::digest(value.as_bytes())
-        .expect("bounded authorization fingerprint");
+    let digest = Sha256::digest(value.as_bytes());
     let mut result = String::from("sha256:");
-    for byte in digest.as_ref() {
+    for byte in digest {
         write!(result, "{byte:02x}").expect("writing to a String cannot fail");
     }
     result

@@ -2,9 +2,9 @@
 //! have an isolated budget, fixed actor, closed input types and minimal results.
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use orion::hazardous::hash::sha2::sha256::Sha256;
 use pathchord_policy::pairing::Document;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 pub(super) fn admin_routes<D: ManagementDispatcher>(
     api: Router<WebState<D>>,
@@ -146,7 +146,7 @@ fn secret_hash(encoded: String) -> Option<String> {
 }
 
 fn digest(raw: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(raw).expect("32-byte secret").as_ref())
+    URL_SAFE_NO_PAD.encode(Sha256::digest(raw))
 }
 
 async fn submit<D: ManagementDispatcher>(

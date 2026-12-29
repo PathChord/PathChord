@@ -19,7 +19,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util.workspace = true
 notify = "9.0.1"
-orion.workspace = true
+sha2.workspace = true
 pathchord-core = { path = "../pathchord-core" }
 pathchord-config = { path = "../pathchord-config" }
 pathchord-control = { path = "../pathchord-control" }

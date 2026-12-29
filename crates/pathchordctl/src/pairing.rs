@@ -1,5 +1,6 @@
 use super::*;
 use pathchord_policy::pairing::{Document, Endpoint, MAX_BYTES};
+use sha2::{Digest, Sha256};
 use std::io::Read;
 
 #[derive(Debug, Subcommand)]
@@ -157,8 +158,7 @@ impl Invite {
             .ok_or(CliError::MissingGeneration)?;
         let mut token = Zeroizing::new([0u8; 32]);
         fill(token.as_mut()).map_err(|e| CliError::RequestId(e.to_string()))?;
-        let hash = orion::hazardous::hash::sha2::sha256::Sha256::digest(token.as_ref())
-            .map_err(|_| invalid("cannot prepare invitation"))?;
+        let hash = Sha256::digest(token.as_slice());
         let invitation = pathchord_policy::pairing::Invitation::new(
             connection(status, self.endpoints)?,
             origin.into(),
@@ -185,7 +185,7 @@ impl Invite {
         let mut create = request_with_generation(
             "invite.create",
             actor,
-            serde_json::json!({"id":id,"token_hash":URL_SAFE_NO_PAD.encode(hash.as_ref())}),
+            serde_json::json!({"id":id,"token_hash":URL_SAFE_NO_PAD.encode(hash)}),
             vec!["authorization:write"],
             generation,
         );
