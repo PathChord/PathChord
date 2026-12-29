@@ -52,7 +52,7 @@ tokio-util = { version = "0.7.20", features = ["compat"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 zeroize.workspace = true
 url.workspace = true
-uuid = "1.29.3"
+uuid = "1.30.0"
 x509-parser = "0.18.1"
 yamux = "=0.14.1"
 
