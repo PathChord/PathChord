@@ -13,7 +13,7 @@ Version the HTTPS JSON API independently of server packages, role releases, the 
 | Revision | Strictly increasing and never reused in one Namespace and Epoch, allocated only on successful formal publication |
 | Resource base | Creation, a published resource at a Revision, or an earlier local Commit ID for that resource |
 | Storage tip | Conditional write validator for the stored publication, independent of client verification |
-| Checkpoint | Signed statement binding the Namespace UUID, Epoch, candidate Revision, parent digest and revocation progress, verified independently by each client |
+| Checkpoint | Signed statement binding the Namespace UUID, Epoch, candidate Revision, parent digest (except Genesis) and revocation progress, verified independently by each client |
 | Cursor and ETag | Opaque handles for an authorized view. Neither conveys trust or authority |
 
 Use prefix `/api/v1`. The table uses `N` for `/namespaces/{namespaceId}`. Accept bearer credentials over verified HTTPS. Keep secrets out of URLs, logs and shared caches. Support HTTP compression with bounds on compressed and expanded sizes.
@@ -53,6 +53,15 @@ Project selected fields before constructing the envelope. Use I-JSON. Reject dup
 
 Follow the [signing design](signing-and-trust.md). The server checks envelope structure and digests. Clients check operation authority, membership proofs, checkpoint ancestry and compatibility. An unrecognized envelope version cannot activate. An unfamiliar resource kind within a supported envelope can be retained without execution. Never materialize unknown fields into local YAML.
 
+## Genesis transaction
+
+Use a distinct `genesis` operation on the conditional publication endpoint. It targets the current unsigned Namespace UUID and Epoch. The expected predecessor is the exact unsigned formal head or an explicit empty head. Bind its Revision and digest when present. Only Genesis has no parent Checkpoint. Do not invent a signed predecessor or change Epoch.
+
+1. A full-scope Namespace Admin selects the first Owner and optional Recovery Key. Review the proposed keys, previous head and candidate Revision. Obtain the first Owner’s separate signatures on the initialization Commit and Genesis Checkpoint. This operation makes no ordinary resource edits.
+2. Recheck unfiltered Admin authority, unsigned mode, Epoch, previous head, candidate, signature envelopes and matching references at commit time. A changed base requires fresh review and signatures. Concurrent initializations cannot both succeed. An identical authorized retry returns the original result.
+3. Commit the mode change and complete publication atomically. Failed transactions leave the previous state intact and consume no Revision. Reject all subsequent initialization attempts and stale unsigned formal writes. Continue accepting unsigned proposals.
+4. Retain prior content, drafts, grants and revocations. The previous head identifies history only. Publish reviewed legacy resources later through normal signed Commits, individually or in batches. Follow [local root verification](signing-and-trust.md#initial-signing-authority) before automatic acceptance.
+
 ## Draft, publication and trust
 
 A Commit ID identifies immutable content and its recorded ancestry. Upload, rejection, cancellation, review or signature alone never allocates a Revision. Drafts may share a base. Review is distinct from publication. A locally applied proposal is a working copy with its source and base retained. Fetching, reviewing or applying it never advances a formal or trusted floor.
@@ -60,10 +69,10 @@ A Commit ID identifies immutable content and its recorded ancestry. Upload, reje
 Before pushing, fetch current remote state. Resolve stale bases locally, including edits against an intervening formal publication. Validate the resulting graph and policy. If signed content or ancestry changes, create a replacement Commit ID linked to its predecessor and obtain the necessary fresh signatures. Never infer approval from a local merge. Retain the original proposal and audit outcome. If local changes overlap an incoming publication, preserve them for conflict handling.
 
 1. Fetch the destination mode, current Epoch, head validator, stored Checkpoint tip where applicable and a candidate next Revision. This read neither reserves a number nor creates a publication. A draft upload or review has no such effect either.
-2. In a signed Namespace, verify the parent locally and sign a separate Checkpoint covering the candidate version, reviewed Commit, resulting state and revocation progress. Send the approved Commit with its signature evidence and the matching signed Checkpoint in one conditional request. Unsigned proposals remain legal. An unsigned Namespace permits explicit unsigned formal publication by an authorized writer and requires manual acceptance at each recipient.
+2. For ordinary signed publication, verify the parent locally and sign a separate Checkpoint covering the candidate version, reviewed Commit, resulting state and revocation progress. Send the approved Commit with its signature evidence and the matching signed Checkpoint in one conditional request. Unsigned proposals remain legal. An unsigned Namespace permits explicit unsigned formal publication by an authorized writer and requires manual acceptance at each recipient.
 3. In one transaction recheck mode, Epoch, candidate, observed head and affected bases, access, quota and required envelope structure. In signed mode check the presence, digest binding and parent references of both statements. The server makes no signer trust decision. Persist the Revision, state, matching Checkpoint when required, head and publication receipt together. There is no ordinary standalone Checkpoint write.
 4. A failed transaction consumes no Revision. After a stale precondition (412), fetch and reconcile locally. Sign the new candidate Checkpoint. Reuse a Commit signature only for exactly unchanged signed inputs. An authorized identical replay after a lost acknowledgement returns the original receipt, even if the head advanced. Separate proposal receipts from publication receipts.
-5. Clients validate signer authority, state and continuity independently. A stored invalid signature does not advance trust or free the assigned Revision for reuse. Never accept a missing or invalid Checkpoint as an unsigned publication of a locally signed Namespace.
+5. Clients validate state, continuity and signer authority separately for each required statement. Additional invalid signatures are diagnostic. If a required statement lacks valid authorization, preserve the last trusted state and never reuse the allocated Revision. Never accept a missing or invalid Checkpoint as an unsigned publication of a locally signed Namespace.
 
 For example, two proposals A and B start at Revision 12. Applying B locally creates a dirty workspace. Publishing A allocates Revision 13. Compare B against 13 using 12 as the common base. Retain conflicts, and require a new reviewed publication for any merged result. Neither a later draft upload nor a higher cursor can block consideration of 13.
 

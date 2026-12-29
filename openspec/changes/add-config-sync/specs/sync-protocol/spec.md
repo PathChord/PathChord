@@ -174,3 +174,22 @@ The candidate Revision SHALL reserve no number. A signed Namespace SHALL accept 
 
 - **WHEN** two writers prepare the same candidate and one commits but loses its response
 - **THEN** the winner can retrieve its atomic receipt, the other must reconcile and sign a new Checkpoint, and no delayed standalone signature can change the result.
+
+### Requirement: Genesis publication boundary
+
+The initialization operation SHALL require an unsigned Namespace and bind the current UUID, Epoch, unsigned head or explicit empty head and non-reserved candidate Revision. It SHALL carry first Owner signatures on distinct initialization and Genesis statements. It SHALL compare the mode and head atomically with the one-way transition. An authorized identical retry SHALL return the original receipt.
+
+#### Scenario: First publication in an empty Namespace
+
+- **WHEN** the first Owner and a full-scope Namespace Admin initialize an empty Namespace
+- **THEN** Genesis binds the explicit empty baseline without a parent Checkpoint and the new Revision and signed mode become visible together.
+
+#### Scenario: Competing first Owners
+
+- **WHEN** two distinct initialization requests target the same unsigned head
+- **THEN** only one transition succeeds, the other cannot replace the Owner or consume a Revision and retrying the winner returns its existing receipt.
+
+#### Scenario: Interruption during initialization
+
+- **WHEN** a write fails before all initialization state and evidence are durable
+- **THEN** the entire transaction rolls back, retaining the unsigned mode, original head and pending proposals.

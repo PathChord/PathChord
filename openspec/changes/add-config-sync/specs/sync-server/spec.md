@@ -22,7 +22,7 @@ The Sync Server SHALL isolate multiple Namespaces by stable UUID independently o
 
 ### Requirement: Independent device Tokens
 
-The Sync Server SHALL support multiple named Tokens per Namespace with Read, Write or Admin authority, selectable expiry and individual revocation. Write SHALL include permitted reads and submissions. Admin SHALL additionally manage Tokens, invitations and Namespace policy within instance limits. Delegation SHALL stay within the issuer's authority. API credentials SHALL confer no signing or traffic authorization.
+The Sync Server SHALL support multiple named Tokens per Namespace with Read, Write or Admin authority, selectable expiry and individual revocation. Write SHALL include permitted reads and submissions. Admin SHALL additionally manage delegated Tokens and invitations within scope. Delegation SHALL stay within the issuer's authority. API credentials SHALL confer no signing or traffic authorization.
 
 #### Scenario: One device loses access
 
@@ -33,6 +33,34 @@ The Sync Server SHALL support multiple named Tokens per Namespace with Read, Wri
 
 - **WHEN** a caller presents only an Owner SSH signature to mint a device Token
 - **THEN** the service denies the operation without Namespace Admin API authority.
+
+### Requirement: Namespace administration by declared scope
+
+Only a Namespace Admin Token without configured resource restrictions SHALL have full scope. Namespace-wide Token management, retention changes, complete archive export and import, signing initialization, disaster recovery and Epoch changes SHALL require a full-scope Namespace Admin Token. Root authority SHALL remain separate. API authorization SHALL NOT replace an operation's required signing authority.
+
+#### Scenario: Selector happens to cover all data
+
+- **WHEN** a restricted Admin matches every current resource and requests an Epoch change, complete archive or Namespace-wide policy update
+- **THEN** the service denies the request regardless of the current contents and permits only authorized object operations such as exporting recovery evidence.
+
+#### Scenario: Instance administration alone
+
+- **WHEN** the caller presents only the instance Root Token after provisioning the destination
+- **THEN** complete import still requires a full-scope destination Namespace Admin Token.
+
+### Requirement: Restricted delegation
+
+Restricted Admins SHALL be able to issue Tokens and invitations within their authority and revoke Tokens they issued. The service SHALL enforce containment at issuance and redemption, reject unverifiable or wider grants and prevent restricted Admins from managing unrelated Tokens.
+
+#### Scenario: Indirect scope expansion
+
+- **WHEN** a restricted Admin requests an unrestricted child Admin Token directly or via invitation
+- **THEN** the service refuses the wider grant even when the issuer can currently see every object.
+
+#### Scenario: Delegation within scope
+
+- **WHEN** a restricted Admin issues a narrower invitation that a device redeems
+- **THEN** the device Token retains its restrictions and the issuer can revoke it without receiving control over unrelated Tokens.
 
 ### Requirement: Resource-level access enforcement
 
@@ -143,6 +171,34 @@ The server SHALL allocate a strictly increasing, never reused Revision within ea
 - **WHEN** a writer explicitly publishes a current unsigned proposal to an unsigned Namespace
 - **THEN** the new formal Revision conveys no automatic trust and readers require manual acceptance.
 
+### Requirement: Atomic signing initialization
+
+The server SHALL require full-scope Namespace Admin access, a first Owner-signed initialization Commit and a separately Owner-signed Genesis Checkpoint without a parent Checkpoint. It SHALL check structural bindings to the Namespace, Epoch, expected unsigned head and candidate Revision. It SHALL commit the mode, authority metadata, Revision, Commit, Genesis Checkpoint and receipt atomically. Only clients SHALL decide signature trust.
+
+#### Scenario: Initialize an existing unsigned Namespace
+
+- **WHEN** the first Owner and a full-scope administrator initialize signing against the current unsigned head
+- **THEN** the service preserves history, pending proposals, grants and permanent denials, without conferring trust on existing content or approving it for any device.
+
+#### Scenario: Authorization or evidence missing
+
+- **WHEN** a caller presents only a full-scope Admin Token, only Owner signatures, or Owner signatures with a restricted Admin Token
+- **THEN** the server refuses initialization without changing mode or consuming a Revision.
+
+#### Scenario: Concurrent unsigned publication
+
+- **WHEN** an unsigned publication advances the expected head before signing initialization commits
+- **THEN** initialization fails atomically and requires fresh review against the new head, while an unsigned formal write racing after a successful transition fails the mode check.
+
+### Requirement: Irreversible signed mode
+
+The service SHALL prohibit in-place downgrade of a signed Namespace, including by Root or full-scope Admin operations. It SHALL continue to permit unsigned proposals for review. Neither reset nor recovery SHALL remove signed publication requirements.
+
+#### Scenario: Pre-initialization archive
+
+- **WHEN** an operator attempts to restore an earlier unsigned archive over a signed Namespace
+- **THEN** the service rejects the downgrade and leaves signed mode unchanged.
+
 ### Requirement: Atomic signed publication
 
 The server SHALL offer candidate Revisions without reservation. A signed Namespace SHALL require distinct Commit and Checkpoint signatures for formal publication. The server SHALL check structure, digests, scope, candidate, bases and stored tip, then persist the Revision, matching Checkpoint and receipt in one transaction. It SHALL reject standalone normal Checkpoint writes. Clients SHALL decide signature trust.
@@ -173,7 +229,7 @@ The server SHALL support authorized read-only receipt lookup by Namespace, Epoch
 
 ### Requirement: Recovery Epoch
 
-Servers SHALL preserve the Epoch during normal migration. Only disaster recovery with unprovable complete history MAY create a new unique Epoch for the same Namespace UUID. Recovery SHALL advance above known formal Revisions and preserve all verified permanent revocations. Every device SHALL explicitly confirm an Epoch change before resuming that source. A Namespace Admin Token SHALL be required to initiate unsigned recovery.
+Servers SHALL preserve the Epoch during normal migration. Only disaster recovery with unprovable complete history MAY create a new unique Epoch for the same Namespace UUID. Recovery SHALL advance above known formal Revisions and preserve all verified permanent revocations. Every device SHALL explicitly confirm an Epoch change before resuming that source. A full-scope Namespace Admin Token SHALL be required to initiate recovery.
 
 #### Scenario: Archive from before an unknown last publication
 
@@ -182,7 +238,7 @@ Servers SHALL preserve the Epoch during normal migration. Only disaster recovery
 
 #### Scenario: Unsigned recovery
 
-- **WHEN** a Namespace Admin Token initiates recovery of an unsigned Namespace
+- **WHEN** a full-scope Namespace Admin Token initiates recovery of an unsigned Namespace
 - **THEN** no signing key is installed, and each device keeps its locally confirmed denials and valid state with synchronization paused pending its own confirmation.
 
 ### Requirement: Conditional storage recovery
@@ -191,7 +247,7 @@ Signed repair SHALL compare the observed storage tip and reference the last trus
 
 #### Scenario: Invalid candidate occupies the tip
 
-- **WHEN** an authorized writer submits a recovery record referencing an earlier trusted parent and the unchanged current storage tip
+- **WHEN** a full-scope Namespace Admin submits a recovery record with the required signatures referencing an earlier trusted parent and the unchanged current storage tip
 - **THEN** the service appends the recovery record and audit entry atomically without discarding the intervening history.
 
 #### Scenario: Concurrent recovery
@@ -234,7 +290,7 @@ The service SHALL reserve bounded capacity for permanent key revocations and tru
 
 ### Requirement: Complete migration archives
 
-Backup and migration SHALL use complete retained Namespace archives only. The service SHALL require full access for backup and exclude private keys, API access secrets, invitation material and local settings. Export and import clients SHALL warn about sensitive content and require explicit confirmation before export and before transfer to the import target. Archive confirmation SHALL NOT grant future upload consent.
+Backup and migration SHALL use complete retained Namespace archives only. The service SHALL require full-scope Namespace Admin access for export and import and exclude private keys, API access secrets, invitation material and local settings. Export and import clients SHALL warn about sensitive content and require explicit confirmation before export and before transfer to the import target. Archive confirmation SHALL NOT grant future upload consent.
 
 #### Scenario: Historical secret and cancelled transfer
 

@@ -200,7 +200,7 @@ Each device SHALL explicitly confirm any Epoch switch and any unsigned Namespace
 
 #### Scenario: Recovery offered to an unsigned device
 
-- **WHEN** the user defers review of a server recovery initiated with a Namespace Admin Token
+- **WHEN** the user defers review of a server recovery initiated with a full-scope Namespace Admin Token
 - **THEN** the device keeps its existing valid configuration and local denials, introduces no signing key and keeps synchronization paused.
 
 ### Requirement: Destination review before sending data
@@ -211,3 +211,12 @@ Clients SHALL block outgoing resource data for a migrating destination until loc
 
 - **WHEN** an automatic upload of a pending subscription Commit would run before the new destination is approved
 - **THEN** the client sends no draft or retry body even though draft storage consumes no formal Revision.
+
+### Requirement: Local signing initialization review
+
+Clients SHALL require local administration and trust review authority for signing initialization, display the unsigned head and proposed fingerprints and distinguish server mode from local root confirmation. An unconfirmed device SHALL retain local operation without enabling automatic acceptance or unsigned formal publication to a signed Namespace.
+
+#### Scenario: Device defers Genesis confirmation
+
+- **WHEN** a device observes the transition while its own proposals are queued
+- **THEN** it reports pending root confirmation and permits manual review or draft submission under existing policy without treating old proposals as approved.

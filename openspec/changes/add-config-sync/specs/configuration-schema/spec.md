@@ -266,6 +266,20 @@ Configuration commands SHALL resolve resource ownership before mutation. They SH
 - **WHEN** an operator localizes an Egress with two contributing sources
 - **THEN** configuration associations are removed while independent identity policies remain in force and neither server receives a deletion.
 
+### Requirement: Editing localized database resources
+
+Clients SHALL apply `config patch` and confirmed `config delete` to local database-owned resources without requiring adoption. They SHALL validate the complete graph and commit a recoverable local transaction preserving provenance and unlink decisions. These edits SHALL NOT write a selected single user file, create grants, enqueue synchronization changes or release held work.
+
+#### Scenario: Local database edit after localization
+
+- **WHEN** an operator localizes a resource beside a read-only user file and patches it
+- **THEN** the validated edit persists in the local database across restart without changing the file, granting trust or creating a pending Commit.
+
+#### Scenario: Directory deletion after localization
+
+- **WHEN** a confirmed deletion of a localized database resource passes full directory validation
+- **THEN** the database record and its sole materialized declaration are removed as one recoverable operation without a remote tombstone, and existing unlink decisions remain effective.
+
 ### Requirement: Persistent unlink decisions
 
 Clients SHALL persist each explicit unlink locally by Namespace UUID and Resource UUID. The decision SHALL take precedence over automatic association, filtering and forwarding across restart, migration and Epoch changes. Only a manually reviewed rebind SHALL restore that pair. Configuration unlinking SHALL NOT prevent processing permanent identity revocations.
@@ -298,6 +312,20 @@ Clients SHALL pause entire unsent Commits containing an unlinked association and
 
 - **WHEN** an affected Commit lost its acknowledgement before localization
 - **THEN** the client may query its receipt without sending its body again and retains unresolved evidence if confirmation is unavailable.
+
+### Requirement: Recovery of local ownership and delivery decisions
+
+Clients SHALL independently persist and back up local ownership, unlink decisions, queue holds and receipt evidence outside the ordinary sync database. Before refreshing or sending after recovery they SHALL reconcile this evidence with recovered work. If the evidence is incomplete or stale, affected automatic association and delivery SHALL remain paused pending local review.
+
+#### Scenario: Full refresh after restoring an older workspace
+
+- **WHEN** the restored workspace predates a confirmed unlink and a full refresh returns the same UUID
+- **THEN** the independent unlink and queue holds prevail, no automatic link is created and an uncertain transfer remains restricted to receipt lookup.
+
+#### Scenario: Missing ownership evidence
+
+- **WHEN** a damaged database leaves no reliable evidence that a resource is eligible for synchronization
+- **THEN** the client preserves independently valid local operation and requires manual review without inferring permission from a matching remote object.
 
 ### Requirement: Selection within authorized groups
 

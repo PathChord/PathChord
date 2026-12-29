@@ -100,11 +100,25 @@ Only disaster recovery with incomplete history SHALL replace an existing Epoch. 
 - **WHEN** a recovery device has the selected history but cannot establish the old final Revision
 - **THEN** it requires explicit local approval of the new Epoch even with valid recovery signatures, preserving current valid operation while paused.
 
+### Requirement: Epoch-aware reconstruction
+
+Reconstruction SHALL distinguish formal publications by Namespace UUID, Epoch and Revision, and resource occurrences by that version plus Resource UUID. Digest equality MAY permit payload reuse but SHALL NOT coalesce distinct history, parentage, receipts, signatures or Checkpoints. Conflicting evidence under the same identity SHALL remain available for review.
+
+#### Scenario: Same content in different Epochs
+
+- **WHEN** two devices supply the same Resource UUID and digest at A/101 and B/101 for one Namespace
+- **THEN** both history entries retain their separate parents, receipts and verification evidence.
+
+#### Scenario: Competing evidence under one version
+
+- **WHEN** two copies identify the same Namespace, Epoch, Revision and Resource UUID with different payloads or conflicting ancestry
+- **THEN** reconstruction retains both for review without choosing by arrival order.
+
 ## MODIFIED Requirements
 
 ### Requirement: Declarative resource editing
 
-Resource edit commands SHALL resolve ownership and validate the complete graph before writing. Local file-backed managed edits SHALL update the managed YAML file. Sync-owned edits SHALL use the synchronization workspace without implicit signing or publication. Neither path SHALL directly mutate runtime state.
+Resource edit commands SHALL resolve ownership and validate the complete graph before writing. Local file-backed managed edits SHALL update the managed YAML file. Sync-owned edits SHALL use the synchronization workspace without implicit signing or publication. Local database edits SHALL use the owning local transaction without adoption. No edit SHALL directly mutate runtime state.
 
 #### Scenario: Create a managed resource
 
@@ -137,6 +151,11 @@ Resource edit commands SHALL resolve ownership and validate the complete graph b
 
 - **WHEN** a sync-owned resource is held in managed storage alongside a single selected user file
 - **THEN** validated workspace edits remain available without changing that file or creating a managed YAML duplicate.
+
+#### Scenario: Editing after localization
+
+- **WHEN** an operator patches or confirms deletion of a localized database resource
+- **THEN** the local transaction preserves unlink decisions and updates any materialized copy consistently without writing a selected single user file, requiring adoption or queuing synchronization.
 
 ### Requirement: User-resource adoption
 

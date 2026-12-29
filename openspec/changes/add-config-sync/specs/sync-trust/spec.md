@@ -15,9 +15,32 @@ Clients SHALL permit indefinitely unsigned Namespaces and explicit local approva
 - **WHEN** the server advertises a new Owner for a previously unsigned source
 - **THEN** each client continues manual review until it independently confirms the fingerprint.
 
+### Requirement: Initial signing authority
+
+Only a full-scope Namespace Admin Token together with first Owner signatures on the initialization Commit and Genesis Checkpoint SHALL enable signing. Genesis SHALL bind the Namespace, Epoch, previous unsigned head or explicit empty state, candidate Revision and proposed trust roots without a parent Checkpoint. Each device SHALL independently verify the evidence and confirm the fingerprints. No in-place downgrade SHALL be permitted.
+
+#### Scenario: Existing devices confirm independently
+
+- **WHEN** one device confirms Genesis and another defers
+- **THEN** the latter retains valid configuration, grants and denials and can manually review unsigned data without automatically trusting the proposed root.
+
+#### Scenario: Downgrade through administration or restore
+
+- **WHEN** an operator attempts to restore an unsigned image over a signed Namespace or disable signing using administrative credentials
+- **THEN** the transition is rejected and signed history remains authoritative.
+
+### Requirement: Progressive review of legacy resources
+
+Genesis SHALL preserve previous configuration, grants, permanent denials, pending proposals and unsigned history. It SHALL confer no approval on those resources. Clients SHALL support later individual and batch approval by new signed publication without rewriting prior records.
+
+#### Scenario: Partial endorsement after initialization
+
+- **WHEN** Genesis follows Revision 100 and the Owner later signs only two of fifty resources
+- **THEN** only the two reviewed resources gain signed approval subject to local checks, all other legacy entries remain unsigned and pending proposals stay available for review.
+
 ### Requirement: Administrator succession and recovery
 
-A signed Namespace SHALL have one Owner, zero or more Admins and at most one distinct Recovery Key. Owner authority SHALL permit ordinary management, Admin membership changes, Owner rotation and initial recovery delegation. Admin authority SHALL cover ordinary configuration and device decisions within scope. Each authority transition SHALL require proof from the preceding trusted authority.
+A signed Namespace SHALL have one Owner, zero or more Admins and at most one distinct Recovery Key. Owner authority SHALL permit ordinary management, Admin membership changes, Owner rotation and initial recovery delegation. Admin authority SHALL cover ordinary configuration and device decisions within scope. After Genesis each authority transition SHALL require proof from the preceding trusted authority.
 
 #### Scenario: Owner rotates without recovery
 
@@ -77,7 +100,7 @@ A signed commit SHALL bind its Namespace, Epoch, commit identity and Merkle root
 
 ### Requirement: Independent signature evaluation
 
-One valid authorized signature per operation SHALL suffice. Clients SHALL diagnose unknown and invalid signatures separately and SHALL NOT silently downgrade failed verification to unsigned data. Signature envelopes SHALL distinguish version, purpose, signer and algorithms and support multiple signatures and separate generation and historical verification policies.
+Each required statement SHALL independently require one valid authorized signature covering its operation. Extra failed signatures SHALL NOT veto a valid approval. Clients SHALL diagnose unknown and invalid signatures separately and SHALL NOT silently downgrade failed verification to unsigned data. Signature envelopes SHALL distinguish version, purpose, signer and algorithms and support multiple signatures and separate generation and historical verification policies.
 
 #### Scenario: Restricted reader verifies a batch member
 
@@ -94,9 +117,19 @@ One valid authorized signature per operation SHALL suffice. Clients SHALL diagno
 - **WHEN** a batch presents only a failed signature
 - **THEN** it cannot use the unsigned acceptance path.
 
+#### Scenario: Valid approvals with invalid extras
+
+- **WHEN** both Commit and Checkpoint have authorized valid signatures and either also carries invalid or unknown signatures
+- **THEN** clients report the extras and continue normal processing.
+
+#### Scenario: Only one statement is approved
+
+- **WHEN** either the Commit or the Checkpoint lacks an authorized valid signature while the other passes
+- **THEN** the client suspends affected automatic acceptance and publication, preserves its last verified state and rejects unsigned fallback.
+
 ### Requirement: Linear trusted checkpoints
 
-Clients SHALL persist the last verified checkpoint and validate continuity from the accepted invitation baseline or local history. Trusted Checkpoints SHALL bind Namespace, Epoch, candidate Revision, parent digest, resource commitments, authority state and revocation directory version and commitment. Signed publication SHALL compare the observed tip and commit both statements atomically. The trusted parent SHALL be verified independently.
+Clients SHALL persist the last verified checkpoint and validate continuity from the accepted invitation baseline or local history. Trusted Checkpoints SHALL bind Namespace, Epoch, candidate Revision, parent digest, resource commitments, authority state and revocation directory version and commitment. Signed publication SHALL compare the observed tip and commit both statements atomically. Except for Genesis, clients SHALL independently verify the trusted parent.
 
 #### Scenario: History rollback after restart
 
@@ -142,7 +175,7 @@ An inviting client with a verified checkpoint SHALL include its latest known bas
 
 ### Requirement: Explicit recovery of checkpoint history
 
-An authorized administrator SHALL be able to publish a fresh signed recovery Revision and Checkpoint together, naming the last trusted parent while comparing the observed storage tip separately. The server SHALL preserve anomalous history and audit records. Clients SHALL verify the recovery independently before resuming. Valid forks SHALL require explicit disaster recovery without automatic preference by time or version.
+Signed recovery SHALL require full-scope Namespace administration and authorized signatures. It SHALL publish a fresh Revision and Checkpoint together, naming the last trusted parent while comparing the observed storage tip separately. The server SHALL preserve anomalous history and audit records. Clients SHALL verify the recovery independently before resuming. Valid forks SHALL require explicit disaster recovery without automatic preference by time or version.
 
 #### Scenario: Invalid stored successor
 
@@ -161,7 +194,7 @@ An authorized administrator SHALL be able to publish a fresh signed recovery Rev
 
 ### Requirement: Disaster recovery across accepted histories
 
-Signed Namespaces SHALL resolve incompatible verified histories only through explicit disaster recovery. Administrators SHALL reconcile locally, preserve evidence and every verified permanent denial at its original scope, and publish above all known formal Revisions. The signed recovery decision SHALL identify the selected history and covered divergent heads. A device outside the selected history SHALL require coverage of its accepted head and local confirmation before resuming.
+Signed forks SHALL require explicit disaster recovery with full-scope Namespace Admin access and signing approvals. Operators SHALL reconcile locally, preserve evidence and all verified denials in scope and publish above known Revisions. The signed decision SHALL identify the chosen history and covered heads. Devices on other histories SHALL require coverage of their accepted head and local confirmation before resuming.
 
 #### Scenario: Devices previously accepted different branches
 
@@ -175,7 +208,7 @@ Signed Namespaces SHALL resolve incompatible verified histories only through exp
 
 ### Requirement: Unsigned disaster recovery
 
-A Namespace Admin Token holder MAY initiate unsigned recovery without a signed Checkpoint. Each device SHALL independently review the recovery basis, previous versions, selected data and differences before resuming. Recovery SHALL preserve local permanent denials and SHALL NOT install an Owner or administrator keys, authorize peers automatically or downgrade a signed Namespace.
+Only a full-scope Namespace Admin Token holder MAY initiate unsigned recovery without a signed Checkpoint. Each device SHALL independently review the recovery basis, previous versions, selected data and differences before resuming. Recovery SHALL preserve local permanent denials and SHALL NOT install an Owner or administrator keys, authorize peers automatically or downgrade a signed Namespace.
 
 #### Scenario: Two devices manually accepted different histories
 

@@ -8,6 +8,7 @@
 - [ ] 1.4 Define SSHSIG purposes, Merkle leaf and tree encoding, proof limits, checkpoint commitments and historical verification rules. Verify a filtered object with authored cross-scope references and necessary proof structure intact. Reject supplementary hidden manifests, labels or statistics.
 - [ ] 1.5 Inventory role fields and minimum compatible versions. Add a CI completeness check that fails for an unclassified field, variant or feature.
 - [ ] 1.6 Freeze distinct Commit, Epoch-scoped Revision and Checkpoint fixtures. Verify that draft creation, local review, signatures and rejection allocate no formal number and that an explicit unsigned publication still requires recipient review.
+- [ ] 1.7 Define Genesis fixtures for empty and populated unsigned heads. Verify separate first Owner statements bind the Epoch, baseline, candidate and proposed keys without a parent Checkpoint or retroactive endorsement.
 
 ## 2. Server storage and API
 
@@ -25,6 +26,8 @@ Depends on the versioned envelopes and conditional write fixtures in phase 1.
 - [ ] 2.10 Race formal publications against the same head on both hosts. Verify a single winner, stable retry receipts, strictly increasing allocation after pruning and no force or rewrite path.
 - [ ] 2.11 Compare the same visible object when a second member is hidden by the Token or by a client filter. Verify the authorized-group truncation indicator across page boundaries and no extra disclosure.
 - [ ] 2.12 Race non-reserving candidates on both adapters. Interrupt before and after commit, reject missing or late Checkpoints, verify no allocation on failure, and recover the complete durable result by receipt without resending content.
+- [ ] 2.13 Test restricted and full-scope Admin boundaries on both adapters. Deny global actions even for an all-matching selector. Verify narrower direct and invited delegation, revocation of issued Tokens, unrelated Token isolation and enforcement on redemption.
+- [ ] 2.14 Race initialization against another Owner and an unsigned publication. Inject failure before commit and lose a successful reply. Verify mode and evidence atomicity, unchanged allocation on failure, stable retries and rejection of stale unsigned writes and downgrade attempts.
 
 ## 3. Client trust and signing
 
@@ -40,7 +43,9 @@ Depends on phase 1. Use server fixtures until phase 2 is available.
 - [ ] 3.8 Race a new revocation against the manifest fetch. Require verified coverage through the candidate Checkpoint before new automatic trust and keep existing eligible operation available.
 - [ ] 3.9 Exercise disaster recovery with two accepted forks and one unknown head. Verify explicit reconciliation, a higher formal Revision, all permanent denials, branch-specific confirmation and preserved pending work.
 - [ ] 3.10 Compare verified complete migration with incomplete reconstruction. Recover from A/100 into B/101, then introduce late A/101. Verify per-device Epoch confirmation, preserved trust, mappings, denials and unlink decisions, stale request rejection and no numeric cross-Epoch ordering.
-- [ ] 3.11 Exercise unsigned recovery with an Admin Token, a refused non-admin attempt and two devices making different decisions. Keep pending devices operational, require independent review of remote reports and install no signer.
+- [ ] 3.11 Exercise unsigned recovery with a full-scope Namespace Admin Token, rejected restricted and non-admin attempts and two devices making different decisions. Keep pending devices operational, require independent review of remote reports and install no signer.
+- [ ] 3.12 Exercise Genesis with missing API or signing authority, deferred confirmation and later device bootstrap. Preserve prior grants, denials, drafts and unsigned history. Sign a subset individually and in batches and verify only reviewed content becomes eligible.
+- [ ] 3.13 Test valid plus invalid signatures on both statements independently, including Genesis and recovery. Require diagnostic-only treatment of extras and block trusted acceptance if either statement lacks authorized approval.
 
 ## 4. Reconciliation and local workspaces
 
@@ -61,6 +66,7 @@ Depends on phases 1 and 3. Exercise integration against phase 2.
 - [ ] 4.13 Apply a pending proposal locally, publish its competitor and reconcile without advancing the formal floor. Remove an offline parent, rebuild the chain locally and verify retained evidence, graph validation and renewed signatures.
 - [ ] 4.14 Localize one member of an unsent multi-resource Commit and repeat with a lost acknowledgement. Assert whole-Commit holds, receipt-only lookup and no automatic release after manual link. Verify unrelated targets progress.
 - [ ] 4.15 Exercise refresh, rename, local deletion, migration and Epoch transition with an explicit unlink. Test a new UUID collision and verify only a reviewed link clears the selected marker.
+- [ ] 4.16 Patch and delete localized database-owned resources in managed and directory modes, including interruption during materialization. Require no adoption, user-file changes, synchronization submissions or loss of unlink decisions.
 
 ## 5. Identity and client management
 
@@ -81,6 +87,8 @@ Depends on phase 3 authority checks and phase 4 source handling.
 - [ ] 5.13 Modify files, including membership, between preview and execution before reload and during pending restart. Require conflict with unchanged runtime generations, no partial mutation and idempotent response to an already committed retry.
 - [ ] 5.14 Adopt eligible user YAML with remote associations and reject direct sync-owned adoption. With a single read-only file selected, edit a managed database resource without modifying the file.
 - [ ] 5.15 Inspect outbound requests before migration review. Block drafts, attachments, signatures, retries and manual pushes. Permit only necessary checks and body-free receipt lookup. Verify archive consent cannot release the queue.
+- [ ] 5.16 Restore an older workspace after unlinking and losing a receipt. Verify independent ownership and hold recovery, receipt-only checks, no silent association or replay and manual review on incomplete evidence.
+- [ ] 5.17 Reconstruct identical Resource UUIDs and payloads at A/101 and B/101. Preserve both histories and their distinct receipts, signatures and Checkpoints. Retain conflicting same-version evidence for review.
 
 ## 6. Packaging and acceptance
 

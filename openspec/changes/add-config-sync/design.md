@@ -31,15 +31,18 @@ Exclude traffic relay, public hosting, user accounts, mandatory online checks, p
 ### Decision sequence
 
 1. Select a source and authenticate storage access. A Namespace isolates stored data. It conveys no connectivity. A device may use multiple independent sources.
-2. Check the permanent revocation directory first and verify its coverage of the candidate Checkpoint before automatic enrollment. Stage only authorized resource objects. Verify proof and trust continuity separately from storage revision checks. An unsigned candidate can receive local approval. A failed signature cannot silently fall back to that path.
+2. Check the permanent revocation directory first and verify its coverage of the candidate Checkpoint before automatic enrollment. Stage only authorized resource objects. Verify proof and trust continuity separately from storage revision checks. An unsigned candidate can receive local approval. Each required statement needs at least one valid authorized signature. Invalid extras are diagnostic. A failed statement cannot silently fall back to unsigned review.
 3. Enforce permanent denials, local overrides, scope, compatibility, dependency and credential policies. A valid signature skips only the locally delegated review. It cannot override any of these checks.
 4. Determine the Token-authorized group before applying client filters. Defer locally truncated groups. Select complete compatible groups. Materialize eligible configuration through existing graph validation and restart rules. Apply device grants separately through the owning role. Track pending work independently of running state.
 5. Publish local changes using explicit ownership, direction and signing rules. Assign identities before offline signing. Track each destination independently. A pending Commit has no formal Revision. In signed mode the Commit signature and Checkpoint have distinct purposes. One transaction publishes the Revision and Checkpoint together. Each client verifies both before trust advances.
 
 ### Cross-subsystem invariants
 
+- Only a full-scope Namespace Admin Token with no resource restrictions can authorize global Namespace actions. Restricted delegation stays within the issuer’s authority. Instance lifecycle and quota ceilings remain with Root.
+- [Signing initialization](design/signing-and-trust.md#initial-signing-authority) combines that API authority with first Owner signatures. The one-way transition preserves prior unsigned records without endorsing them. Each device decides locally whether to accept the root.
+
 - A device-level revoke covers primary and staged fingerprints. Revoking one key never promotes another. Removing a source alone never declares compromise.
-- One effective configuration key has one physical declaration. Existing user YAML stays authoritative for identical shared content. Localizing a synchronized resource changes ownership without granting identity trust.
+- One effective configuration key has one physical declaration. Existing user YAML stays authoritative for identical shared content. Localizing a synchronized resource changes ownership without granting identity trust. Local database edits preserve unlink decisions and never queue transfers implicitly.
 - The complete version is (Namespace UUID, Epoch, Revision). Ordinary publication is append-only within an Epoch. Concurrent edits require local merge, validation and renewed signatures where applicable. No server merge, force push, branch management or history rewrite is available.
 - Only [disaster recovery](design/recovery.md#divergent-formal-history) may reconcile forks. Incomplete history requires a fresh Epoch and explicit confirmation on every device. Unsigned recovery always requires individual review. Preserve all verified permanent denials, including those outside the selected history.
 

@@ -6,7 +6,7 @@ Reuse the existing local resource stores without forcing migration. Put the dedi
 
 | Mode | Active configuration | Editing |
 | --- | --- | --- |
-| `directory` | User YAML plus accepted sync-owned resources materialized as YAML in a dedicated workspace | External editor, CLI or client |
+| `directory` | User YAML plus one materialized declaration per sync-owned or localized database resource | External editor, CLI or client |
 | `managed` | Local resources combined with accepted database resources at graph construction | CLI or client, with explicit YAML export |
 
 Default to `directory` when using a writable configuration directory. Use `managed` on Android and hosts without an appropriate writable tree. Keep the selected mode stable across permission failures. Preserve existing command-line and environment selection. A single selected user file stays read-only for configuration commands. Independently owned database resources remain editable through managed mode. Validate edits against the combined graph without modifying the selected file. Keep sync metadata, staging, old generations and private credentials outside the scanned tree. Store each shared identity once, respecting existing user declarations. Materialize local credential references using role-supported private bindings. A resource that cannot safely be expressed stays pending.
@@ -34,7 +34,7 @@ Both modes use the same projection, trust, reconciliation and whole-graph valida
 | Sign | Approve exact content using the authorized local signer, including offline review |
 | Push | Submit proposals or request formal publication after reconciling with each target |
 
-User-owned YAML may be a one-way publication source. Manual publication is available. Automatic commit and push after validation are opt-in and off by default. Downloads never rewrite these files. External edits in the sync workspace become uncommitted changes after local validation. They require explicit commit before any automatic push. File changes never trigger automatic signing. Both paths require explicit confirmation to propagate deletion. Observe the existing restart boundary even for uncommitted edits. Never carry signatures over changed content.
+User-owned YAML may be a one-way publication source. Manual publication is available. Automatic commit and push after validation are opt-in and off by default. Downloads never rewrite these files. External edits to sync-owned declarations become uncommitted changes after local validation. They require explicit commit before any automatic push. File changes never trigger automatic signing. Both paths require explicit confirmation to propagate deletion. Observe the existing restart boundary even for uncommitted edits. Never carry signatures over changed content.
 
 Configure `pull`, `push`, `bidirectional` or `manual` separately per source. A push-only publisher can check conditional remote heads without importing resources. A pull-only client cannot upload. Manual mode leaves transfer to an explicit request. Intersect direction, resource selection and Token rights. With one eligible destination follow its policy. With several require explicit selection, allow multiple targets and optionally remember the choice locally. Recheck rights at push time. Newly created resources use the same selection. Block automatic forwarding of downloaded changes between sources, including generated files and localized copies.
 
@@ -44,6 +44,12 @@ Resolve ownership by configuration identity and stored provenance before editing
 
 Decide adoption by actual ownership. A user-owned declaration with sync associations remains eligible under ordinary directory adoption rules. Preserve those associations and provenance when moving it. Reject the entire `config adopt` or `--all-from` operation before moving any sync-owned declaration. Offer `sync localize` to convert the selected resource into a local database-owned resource with existing credential bindings. Remove its configuration sync associations without deleting remote resources, converting identity grants or clearing permanent denials. Keep a single local materialization in directory mode. Subsequent explicit adoption can transfer that declaration to `managed.yaml` under existing checks, preserving provenance. Do not auto-publish localized content.
 
+### Editing after localization
+
+After localization or retention on detach, route `config patch` and confirmed `config delete` to the local database owner without requiring adoption. Validate the complete candidate graph and local credential bindings before committing a local transaction. Preserve provenance and unlink decisions even on deletion. Neither action creates a sync edit, Commit, remote tombstone or grant, or releases queued work.
+
+In managed mode leave any selected user file untouched. In directory mode use the publication journal to update or remove the sole materialized declaration with its database record as one recoverable operation. Apply the same checks to external edits of that local copy. Recover a complete old or new state before loading after interruption. A validation failure preserves the previous accepted state. Normal reload and restart rules still apply.
+
 ## Persistent unlinking
 
 Record each explicitly unlinked configuration pair `(Namespace UUID, Resource UUID)` in durable local state. Localization of a shared resource records all removed pairs. If a user removes a local declaration and chooses unlink, record the same decision. Commit the markers, ownership change and affected queue holds together before resuming workers. Preserve markers across restart, refresh, remote rename, local deletion, server migration and confirmed Epoch changes. Keep them out of synchronized data and migration archives.
@@ -51,6 +57,10 @@ Record each explicitly unlinked configuration pair `(Namespace UUID, Resource UU
 Check markers before matching selectors, shared content, remembered destinations, dependency expansion or automatic publication. Do not relink, materialize, upload or silently allocate another UUID for the same unlinked association. A remote recreation with a different UUID goes through normal selection and conflict review. Only an explicit local `sync link` can clear a selected pair after rechecking source identity, permissions, differences, conflicts and dependencies. Other pairs remain unlinked. Permanent revocations continue independently.
 
 Pause each affected unsent Commit as a whole, including submissions for review. Hold dependent work. Never split a signed batch or drop an unlinked member. Allow cancellation of unsent work or explicit reconstruction of remaining changes with validation and fresh signatures where required. A delivery already in flight or of uncertain outcome permits only receipt lookup, never retransmission of its body. Retain the evidence if lookup cannot settle it. Preserve accepted deliveries and let unrelated work continue. A rebind does not silently send held content.
+
+### Restoring local decisions
+
+Independently persist and back up ownership, explicit unlink decisions, affected Commit and dependency holds, delivery status and receipt evidence alongside the local trust backup. Record a common recovery generation. Keep this evidence device-local. Before full refresh or queue processing reconcile recovered decisions against the workspace and outbox. A stale backup or missing marker cannot establish consent. If continuity is uncertain, preserve independently valid local operation, suspend affected automatic association and upload, and require local review. Keep unknown deliveries restricted to receipt lookup. A review alone cannot clear a confirmed unlink.
 
 ## Concurrent edits and queues
 
