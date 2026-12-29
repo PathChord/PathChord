@@ -86,9 +86,32 @@ Normal migration SHALL preserve the complete retained Namespace, Epoch and highe
 - **WHEN** a full archive has been accepted and local delivery is still paused
 - **THEN** the server preserves the existing Revision floor and the device does not send queued changes until destination review and reconciliation complete.
 
+### Requirement: Original Genesis restoration
+
+Only the identical original signed initialization Commit and Genesis Checkpoint from a trusted retained copy SHALL be eligible to repair damaged Genesis storage. Clients SHALL verify both initial Owner approvals and the original publication identity independently. Repair SHALL preserve evidence, audit, authority, Epoch, Revision and later history. A newly signed substitute SHALL NOT be accepted.
+
+#### Scenario: Verified original recovered
+
+- **WHEN** an independent backup supplies the exact original signed statements and publication references
+- **THEN** storage repair consumes no Revision and clients verify continuity and local root confirmation before resuming.
+
+#### Scenario: Same Owner submits a replacement
+
+- **WHEN** a full-scope Admin offers a regenerated Genesis signed by the original Owner
+- **THEN** the replacement is refused even if its keys and proposed settings match.
+
+### Requirement: Recovery without an original trust root
+
+When an identical valid Genesis cannot be recovered after review, the old Namespace SHALL be frozen. Recovery SHALL use a new Namespace UUID, fresh initialization, independent device confirmation and renewed review of salvaged data. Clients SHALL retain valid local configuration, permanent denials and explicit unlink decisions. No Token, Epoch switch or restoration SHALL reset the original root.
+
+#### Scenario: Reconstruct under a fresh identity
+
+- **WHEN** the original signed initialization cannot be verified from any trusted copy
+- **THEN** the previous history stays frozen, the new Namespace receives no inherited trust or queued uploads, and recovered resources remain subject to review and local exclusions.
+
 ### Requirement: Recovery Epoch confirmation
 
-Only disaster recovery with incomplete history SHALL replace an existing Epoch. Every device SHALL explicitly confirm a change before resuming the source. Clients SHALL preserve the Namespace UUID, trust decisions, grants, permanent denials, resource mappings, unlink markers and pending work. Old-Epoch writes SHALL NOT transfer automatically.
+Only incomplete-history recovery MAY replace an existing Epoch. Signed recovery SHALL require a verifiable original root. Every device SHALL explicitly confirm a change before resuming the source. Clients SHALL preserve the Namespace UUID, trust decisions, grants, permanent denials, resource mappings, unlink markers and pending work. Old-Epoch writes SHALL NOT transfer automatically.
 
 #### Scenario: Complete migration
 

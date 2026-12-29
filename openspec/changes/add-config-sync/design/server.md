@@ -14,8 +14,9 @@ Scope formal versions by Namespace UUID, Epoch and Revision. Epoch is a unique r
 
 | Record | Stored information |
 | --- | --- |
-| Namespace | Stable identifier, name, retention overrides, quota, usage, active Epoch, signed or unsigned mode, formal head and highest allocated Revision per Epoch |
-| Access | Token verifiers and restrictions, pending invitation verifiers, expiry and redemption state |
+| Namespace | Stable identifier, name, retention overrides, quota, usage, active Epoch, signed or unsigned mode, freeze status, formal head and highest allocated Revision per Epoch |
+| Access | Token and invitation verifiers, recorded and effective grants, deadlines and redemption state |
+| Delegation | Stable issuer and child IDs, original issuer class, inherited restrictions, cumulative reductions, revocation state and audit history |
 | Resource history | Resource UUID, immutable revisions, base references, indexed metadata, content digest, payload and deletion records |
 | Commit | Client-assigned Commit ID, proposal state, transaction membership, immutable content references, signatures and inclusion proofs |
 | Publication | Epoch, Revision, parent, Commit ID and idempotent publication receipt |
@@ -27,6 +28,8 @@ Distinguish three responsibilities. An offline Commit ID names immutable content
 
 For example, A and B both reference Revision 12 in the same Epoch. A device tries B locally. Publishing A assigns the next Revision, 13 in this example. The device must reconcile B against 13. Approval of B alone cannot replace A. Clients must fetch, merge, validate and renew affected signatures locally before publishing against 13. A change to content or signed ancestry requires a new Commit ID with a link to the original proposal. Retain the previous publication until the new one commits.
 
+Enforce [delegation lifetime](access-control.md#delegation-lifetime) at the point of use. Serialize issuance, redemption, restriction changes and cascades with authorization checks. A revocation racing a new dependent Token must either prevent issuance or invalidate the new descendant. Preserve historical links through issuer expiry, reset and restart for impact previews and explicit full cascades. Record the durable result and audit together. A failed transition cannot expose partial enforcement or report success.
+
 ## Atomic persistence
 
 A new Namespace can remain unsigned indefinitely. The [Genesis transaction](sync-protocol.md#genesis-transaction) is the only transition into signed mode. Recheck full-scope Namespace Admin authority inside the write transaction. Reject resource-restricted administrators even if their filters currently match everything. Check the initialization envelope and first Owner evidence structurally. Persist the mode, initialization Commit, new Revision, Genesis Checkpoint, audit and receipt together. An ordinary writer losing the race cannot publish unsigned content. Preserve pending proposals and prior history. No restore, administration or Token reset can switch the same signed Namespace back to unsigned.
@@ -37,7 +40,9 @@ A new Namespace can remain unsigned indefinitely. The [Genesis transaction](sync
 4. In one durable transaction store the exact candidate Revision, Commit references, complete group data, signed Checkpoint when required, indices, audit, usage, high-water mark and receipt. Advance both signed heads together or neither. Failed requests consume no number. Never reuse an allocated number in the Epoch after pruning. A lost reply after a durable write leaves the complete publication available by its original receipt.
 5. Scope receipts by Namespace, Epoch, operation and submission identity. An authorized receipt lookup needs no resource payload and cannot publish or retry a write. Unconfirmed delivery during migration or after explicit unlinking permits only this check. A missing receipt does not establish non-delivery. Retain the uncertainty for review without resending data.
 
-A structurally consistent submission can advance storage while failing client trust checks. Extra invalid signatures alone cannot cause a trust failure when every required statement has a valid authorized signature. Explicit repair preserves the rejected history and audit evidence. Compare the actual storage tip while recording the separately identified last trusted parent. Any replacement publication advances to a fresh Revision with all required signatures and Checkpoint in the same transaction. If storage changes, stop and require fresh review. Resolve incompatible histories only through [disaster recovery](recovery.md). Preserve every verified permanent denial. In an unsigned Namespace only a full-scope Namespace Admin Token can initiate manual recovery without creating a signer or granting automatic trust. Each device retains its valid local state and pauses that source until it explicitly accepts recovery.
+A structurally consistent submission can advance storage while failing client trust checks. Extra invalid signatures alone cannot cause a trust failure when every required statement has a valid authorized signature. If Genesis itself cannot be verified, follow [original evidence restoration or freeze](recovery.md#genesis-recovery). Persist the freeze and its audit atomically. Recheck frozen state before every write to the history.
+
+For a later failure with a trusted parent, explicit repair preserves the rejected history and audit evidence. Compare the actual storage tip while recording the separately identified last trusted parent. Any replacement publication advances to a fresh Revision with all required signatures and Checkpoint in the same transaction. If storage changes, stop and require fresh review. Resolve incompatible histories only through [disaster recovery](recovery.md). Preserve every verified permanent denial. In an unsigned Namespace only a full-scope Namespace Admin Token can initiate manual recovery without creating a signer or granting automatic trust. Each device retains its valid local state and pauses that source until it explicitly accepts recovery.
 
 Use SQLite transactions on a persistent volume. Use D1 transactional batches with database-enforced guards that fail the entire batch on an unmet precondition. A statement affecting zero rows cannot by itself signal rollback. Test concurrent writers against the actual adapters. Authenticate a retry before returning any saved result. A repeated request cannot bypass a later scope reduction. No cross-request correctness depends on a process lock, in-memory cursor or running timer.
 
@@ -55,7 +60,7 @@ Start with instance defaults and apply Namespace-specific retention and storage 
 | Ordinary history and rejected proposals | Apply configured age and count windows |
 | Deleted resources | Allow payload history to age out while retaining compact deletion evidence |
 | Permanent compromise revocations | Retain permanently, independent of local cleanup or device acknowledgements |
-| Administrator transitions and checkpoints | Preserve Genesis, its baseline evidence and all links required to verify continuity and protected revisions |
+| Administrator transitions and checkpoints | Preserve Genesis, its baseline evidence and all links required to verify continuity and protected revisions. Serve [minimal verification evidence](access-control.md#minimum-trust-evidence) separately from filtered history |
 | Operational diagnostics | Bound retention separately and omit secret values |
 
 Mark protected references before deleting anything. Recheck protection at deletion so a concurrent pin or new reference wins. Perform cleanup in bounded, restartable batches. A quota below protected usage blocks further oversized writes and reports the condition. It never authorizes silent deletion of evidence. Restoration prepares a new Commit that can remain unsigned for local review. Only formal publication creates a forward Revision. A new trusted publication requires a fresh signature. If a merge base is gone, report the gap and let clients request manual resolution. A missing record never implies remote deletion.
@@ -64,6 +69,6 @@ Keep a bounded emergency reserve separate from ordinary write capacity. Admit on
 
 ## Server administration
 
-Serve a lightweight Web interface on both hosts. Accept Root or Namespace Tokens, display actions according to scope and recheck every API call. Provide Namespace management, quota and usage, Token inventory, invitation generation including QR presentation, permitted history and diffs, pinning and authorized backup or restore. Label scoped resource exports as partial and ineligible for backup restoration. Offer complete Namespace backups and migration only under the [archive rules](access-control.md#archives-and-resource-exports). Keep private responses out of shared caches.
+Serve a lightweight Web interface on both hosts. Accept Root or Namespace Tokens, display actions according to scope and recheck every API call. Provide Namespace management, quota and usage, Token inventory with scoped delegation and revocation previews, invitation generation including QR presentation, permitted history and diffs, pinning and authorized backup or restore. Label scoped resource exports as partial and ineligible for backup restoration. Offer complete Namespace backups and migration only under the [archive rules](access-control.md#archives-and-resource-exports). Keep private responses out of shared caches.
 
 Configuration editors, approval of device identities, local trust settings and signing belong to clients. The service must handle all displayed content as untrusted data. It has no access to local private keys or an SSH Agent. See [access control](access-control.md) for the management boundary.

@@ -38,6 +38,29 @@ Genesis SHALL preserve previous configuration, grants, permanent denials, pendin
 - **WHEN** Genesis follows Revision 100 and the Owner later signs only two of fifty resources
 - **THEN** only the two reviewed resources gain signed approval subject to local checks, all other legacy entries remain unsigned and pending proposals stay available for review.
 
+### Requirement: Initial evidence failure
+
+Clients SHALL distinguish an uncommitted attempt, missing evidence, pending local confirmation and failed verification of a committed Genesis. They SHALL preserve valid local operation and suspend affected automatic decisions on failure. Without a trusted parent, ordinary Checkpoint repair SHALL NOT substitute another root. A single client report SHALL NOT trigger an automatic Namespace freeze.
+
+#### Scenario: Confirmation deferred or evidence temporarily unavailable
+
+- **WHEN** an invited device has not confirmed the fingerprints or cannot fetch a required link
+- **THEN** it withholds automatic acceptance without declaring the original Genesis invalid, reinitializing the Namespace or freezing other devices.
+
+#### Scenario: Committed Genesis has no valid first Owner signature
+
+- **WHEN** a structurally accepted initialization fails authorization on either required statement and no trusted parent exists
+- **THEN** the client preserves evidence and its valid local state, pauses affected synchronization and requires recovery of the original evidence without unsigned fallback.
+
+### Requirement: Minimal public trust evidence
+
+Every valid Namespace reader SHALL be able to retrieve the minimum public evidence needed to verify Genesis, authority changes, Checkpoint continuity and applicable permanent revocations regardless of ordinary selectors. Evidence SHALL exclude unrelated resource details, private material and administrative annotations. Clients SHALL verify continuity independently and defer affected automatic decisions on gaps.
+
+#### Scenario: No ordinary resources after Owner rotation
+
+- **WHEN** a late reader with no matching ordinary objects verifies the permanent revocation directory after Owner rotation
+- **THEN** it can obtain the necessary initial and successor evidence without listing excluded objects and must still confirm the initial root locally.
+
 ### Requirement: Administrator succession and recovery
 
 A signed Namespace SHALL have one Owner, zero or more Admins and at most one distinct Recovery Key. Owner authority SHALL permit ordinary management, Admin membership changes, Owner rotation and initial recovery delegation. Admin authority SHALL cover ordinary configuration and device decisions within scope. After Genesis each authority transition SHALL require proof from the preceding trusted authority.

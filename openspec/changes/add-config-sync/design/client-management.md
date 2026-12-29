@@ -41,6 +41,7 @@ Group new operations under `pathchordctl sync` while preserving existing role se
 | `commit`, `sign`, `push` | Capture an immutable edit, approve reviewed data, send queued work |
 | `merge`, `restore` | Review conflicts or explicitly discard edits with an impact preview |
 | `export`, `localize`, `detach` | Write selected YAML separately, transfer resource ownership locally or remove an entire source with an impact preview |
+| `initialize-signing` | Preview the unsigned head and proposed roots, then request the reviewed Genesis transition |
 | `link` | Explicitly rebind one previously unlinked source after reviewing differences, scope and conflicts |
 
 Use [ownership-aware commands](local-workspace.md#ownership-aware-commands) for existing configuration edits. In `config view`, show redacted ownership and pending edits. Include each resource once in validation. Only sync-owned entries block adoption and require `pathchordctl sync localize` first. A matching source association leaves user YAML eligible for normal adoption with its associations preserved. Keep a selected single user file read-only while allowing validated edits to separately managed database resources. Never write an edit back into that single file. After localization, route patches and confirmed deletes directly to the local database transaction without adoption or queueing.
@@ -61,6 +62,7 @@ Extend the [role control registry](../../../specs/ingress-control-plane/spec.md#
 | `sync:write` | `sync.fetch`, `sync.pull`, `sync.commit`, `sync.merge`, `sync.restore`, `sync.cancel`, `sync.push`, `sync.export`, `sync.localize`, `sync.link` | Also require underlying grants for affected data and actions |
 | `sync:admin` | `sync.configure`, `sync.invite`, `sync.join`, `sync.detach`, `sync.migrate`, `sync.recover` | Source binding, policies, private Token input and lifetime |
 | `sync:trust` | `sync.trust`, `sync.review` | Roots, approval policy and identity decisions with explicit local authority |
+| `sync:admin` and `sync:trust` | `sync.initialize_signing` | Both permissions on the initiating actor, full-scope Namespace Admin API access and first Owner approval |
 | `authorization:write` | `authorizations.remove_source` | Egress only, remove one grant via `remove-source` without detaching the whole source |
 | `authorization:write` | `authorizations.revoke`, `authorizations.revoke_key` | Egress only, revoke all current device keys or one explicitly identified fingerprint respectively |
 
@@ -80,7 +82,9 @@ For detach, pause new work for the source, validate the resulting graph and jour
 
 ## Initialization and review
 
-Show effective Token class separately from SSH key authority. A restriction matching every current resource still makes an Admin restricted. Use local administration and trust review permissions for initialization. The client must show the selected unsigned head, proposed Owner and optional Recovery Key fingerprints and the absence of any automatic endorsement of old resources. Require explicit first Owner signing on the trusted client and a full-scope Namespace Admin Token for the [Genesis transaction](sync-protocol.md#genesis-transaction). No server Web access to signing keys is needed.
+Show effective Token class separately from SSH key authority. A restriction matching every current resource still makes an Admin restricted. Map `pathchordctl sync initialize-signing` to `sync.initialize_signing`. Require both local permissions before preparing an initialization preview and again on execution. The client must show the selected unsigned head, proposed Owner and optional Recovery Key fingerprints and the absence of any automatic endorsement of old resources. Require explicit first Owner signing on the trusted client and a full-scope Namespace Admin Token for the [Genesis transaction](sync-protocol.md#genesis-transaction). No server Web access to signing keys is needed.
+
+Bind `preview_id` to the actor, source, sync generation, unsigned mode, Namespace UUID, Epoch, previous head or empty baseline, candidate Revision and proposed fingerprints. Use the [ordinary preview checks](#cross-store-previews-and-concurrency) for affected local state. Require the approved preview, request ID, full-scope API access and first Owner signatures on both statements. Never hold a local lock while waiting for the signer or server. A changed base requires fresh review and affected signatures. Reconcile uncertain delivery by receipt before retrying. Honor the original result on an authorized identical retry. Audit attempts, denials and outcomes without secrets.
 
 Expose pending local fingerprint confirmation separately from server mode. Offer later review of individual resources or batches. Pending devices may manually review unsigned data and keep their valid state. No client may offer a downgrade or unsigned formal publication once the server has transitioned.
 

@@ -28,6 +28,9 @@ Depends on the versioned envelopes and conditional write fixtures in phase 1.
 - [ ] 2.12 Race non-reserving candidates on both adapters. Interrupt before and after commit, reject missing or late Checkpoints, verify no allocation on failure, and recover the complete durable result by receipt without resending content.
 - [ ] 2.13 Test restricted and full-scope Admin boundaries on both adapters. Deny global actions even for an all-matching selector. Verify narrower direct and invited delegation, revocation of issued Tokens, unrelated Token isolation and enforcement on redemption.
 - [ ] 2.14 Race initialization against another Owner and an unsigned publication. Inject failure before commit and lose a successful reply. Verify mode and evidence atomicity, unchanged allocation on failure, stable retries and rejection of stale unsigned writes and downgrade attempts.
+- [ ] 2.15 Exercise full-scope independent issuance and restricted multi-level delegation on both stores. Verify expiry ceilings, unbounded chains, narrowing without automatic restoration, reclassification and invitation rechecks after expiry, reset or scope changes.
+- [ ] 2.16 Race redemption and issuance against revocation. Verify dependent cascades, independent children surviving routine resets, explicit historical subtree revocation, scoped previews and redacted audit across restart.
+- [ ] 2.17 Verify the Web console distinguishes mandatory and optional cascade effects and shows only permitted lineage. Check that loss of API access preserves already valid local configuration and grants.
 
 ## 3. Client trust and signing
 
@@ -46,6 +49,8 @@ Depends on phase 1. Use server fixtures until phase 2 is available.
 - [ ] 3.11 Exercise unsigned recovery with a full-scope Namespace Admin Token, rejected restricted and non-admin attempts and two devices making different decisions. Keep pending devices operational, require independent review of remote reports and install no signer.
 - [ ] 3.12 Exercise Genesis with missing API or signing authority, deferred confirmation and later device bootstrap. Preserve prior grants, denials, drafts and unsigned history. Sign a subset individually and in batches and verify only reviewed content becomes eligible.
 - [ ] 3.13 Test valid plus invalid signatures on both statements independently, including Genesis and recovery. Require diagnostic-only treatment of extras and block trusted acceptance if either statement lacks authorized approval.
+- [ ] 3.14 Distinguish failed initialization, deferred confirmation, missing evidence and invalid committed Genesis. Restore an identical trusted original without changing heads. Reject regenerated evidence, even under the same Owner, and preserve audit on interrupted repair.
+- [ ] 3.15 Fetch minimal evidence after Owner rotation with no visible ordinary resources. Test access loss between pages, missing links, permanent revocation verification and absence of hidden resource or administrator metadata.
 
 ## 4. Reconciliation and local workspaces
 
@@ -67,6 +72,7 @@ Depends on phases 1 and 3. Exercise integration against phase 2.
 - [ ] 4.14 Localize one member of an unsent multi-resource Commit and repeat with a lost acknowledgement. Assert whole-Commit holds, receipt-only lookup and no automatic release after manual link. Verify unrelated targets progress.
 - [ ] 4.15 Exercise refresh, rename, local deletion, migration and Epoch transition with an explicit unlink. Test a new UUID collision and verify only a reviewed link clears the selected marker.
 - [ ] 4.16 Patch and delete localized database-owned resources in managed and directory modes, including interruption during materialization. Require no adoption, user-file changes, synchronization submissions or loss of unlink decisions.
+- [ ] 4.17 Edit localized YAML externally, restart and verify its local database transaction, sole materialization, unlink decisions and absence of uncommitted sync changes, signatures or delivery.
 
 ## 5. Identity and client management
 
@@ -89,6 +95,8 @@ Depends on phase 3 authority checks and phase 4 source handling.
 - [ ] 5.15 Inspect outbound requests before migration review. Block drafts, attachments, signatures, retries and manual pushes. Permit only necessary checks and body-free receipt lookup. Verify archive consent cannot release the queue.
 - [ ] 5.16 Restore an older workspace after unlinking and losing a receipt. Verify independent ownership and hold recovery, receipt-only checks, no silent association or replay and manual review on incomplete evidence.
 - [ ] 5.17 Reconstruct identical Resource UUIDs and payloads at A/101 and B/101. Preserve both histories and their distinct receipts, signatures and Checkpoints. Retain conflicting same-version evidence for review.
+- [ ] 5.18 Check sync.initialize_signing registration, denial of either missing local capability, remote scope, Owner approval, stale previews, authorized retries, redaction and audit across management surfaces.
+- [ ] 5.19 Freeze an unrecoverable Namespace during a queued publication. Verify restart and protected export, then initialize a new UUID. Exercise fresh review, preserved configuration, permanent denials, mapped local exclusions, ambiguous mappings and no inherited trust or automatic retry.
 
 ## 6. Packaging and acceptance
 

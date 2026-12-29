@@ -20,14 +20,14 @@ The Sync Server SHALL isolate multiple Namespaces by stable UUID independently o
 - **WHEN** a provisioned default Namespace exists at restart
 - **THEN** its identity, data and access credentials remain unchanged.
 
-### Requirement: Independent device Tokens
+### Requirement: Per-device Tokens
 
 The Sync Server SHALL support multiple named Tokens per Namespace with Read, Write or Admin authority, selectable expiry and individual revocation. Write SHALL include permitted reads and submissions. Admin SHALL additionally manage delegated Tokens and invitations within scope. Delegation SHALL stay within the issuer's authority. API credentials SHALL confer no signing or traffic authorization.
 
 #### Scenario: One device loses access
 
 - **WHEN** an administrator revokes one Token or it expires
-- **THEN** subsequent requests including retries with that Token fail while other valid device Tokens remain usable.
+- **THEN** subsequent requests including retries with that Token fail while unrelated valid device Tokens remain usable.
 
 #### Scenario: Distinct administration credentials
 
@@ -36,7 +36,7 @@ The Sync Server SHALL support multiple named Tokens per Namespace with Read, Wri
 
 ### Requirement: Namespace administration by declared scope
 
-Only a Namespace Admin Token without configured resource restrictions SHALL have full scope. Namespace-wide Token management, retention changes, complete archive export and import, signing initialization, disaster recovery and Epoch changes SHALL require a full-scope Namespace Admin Token. Root authority SHALL remain separate. API authorization SHALL NOT replace an operation's required signing authority.
+Only a Namespace Admin Token free of configured and inherited resource restrictions SHALL have full scope. Namespace-wide Token management, retention changes, complete archive export and import, signing initialization, disaster recovery and Epoch changes SHALL require a full-scope Namespace Admin Token. Root authority SHALL remain separate. API authorization SHALL NOT replace an operation's required signing authority.
 
 #### Scenario: Selector happens to cover all data
 
@@ -62,9 +62,56 @@ Restricted Admins SHALL be able to issue Tokens and invitations within their aut
 - **WHEN** a restricted Admin issues a narrower invitation that a device redeems
 - **THEN** the device Token retains its restrictions and the issuer can revoke it without receiving control over unrelated Tokens.
 
+### Requirement: Independent and dependent Token lifetimes
+
+The service SHALL retain issuer identity and issuance class for every Token. Full-scope Admin issuance SHALL permit independent expiry, including permanent Tokens. Later issuer expiry, ordinary revocation, reset or narrowing SHALL leave these issued grants unchanged. Restricted Admin issuance SHALL bind descendants to effective ancestor permissions and absolute expiry within the delegated subtree.
+
+#### Scenario: Routine administrator reset
+
+- **WHEN** a full-scope Admin is reset after issuing a permanent device Token and a restricted Admin Token
+- **THEN** both remain usable under their own grants and the restricted Admin's children continue to depend on that restricted Admin.
+
+#### Scenario: Delegation exceeds remaining time
+
+- **WHEN** an expiring restricted Admin requests a permanent Token or any Token expiring later than its effective deadline
+- **THEN** the service refuses issuance, including through another restricted Admin or invitation.
+
+#### Scenario: Unbounded restricted grant
+
+- **WHEN** a restricted Admin with no effective deadline issues a permanent Token within its authority
+- **THEN** the Token has no time limit but retains the restricted delegation relationship.
+
+### Requirement: Descendant enforcement and explicit cascade
+
+Revocation or expiry SHALL invalidate all dependent descendants at every depth. Narrowing SHALL immediately reduce dependent grants and later expansion SHALL NOT automatically restore rights or remove inherited limits. A full-scope Namespace Admin MAY explicitly revoke all historical descendants across independent issuance boundaries. Token loss SHALL NOT remove local configuration or traffic grants.
+
+#### Scenario: Restricted chain changes
+
+- **WHEN** a restricted Admin issues another restricted Admin that issues a device Token and the first Admin loses access to a resource
+- **THEN** neither descendant can access that resource, even after the first Admin regains it, and revoking the first Admin invalidates both descendants.
+
+#### Scenario: Original issuance class survives reclassification
+
+- **WHEN** a full-scope issuer is narrowed and issues a new child before revocation
+- **THEN** ordinary revocation invalidates the new dependent child and leaves the independently issued older children valid.
+
+#### Scenario: Explicit full cascade
+
+- **WHEN** a full-scope Admin confirms revocation including historical descendants of a former full-scope issuer
+- **THEN** the service invalidates all affected branches, including independently issued children, without affecting unrelated issuers.
+
+### Requirement: Delegation visibility and audit
+
+The service SHALL provide scoped lineage and revocation impact previews and durably audit issuance, redemption, narrowing and revocation outcomes without secrets. Changes SHALL serialize against concurrent issuance and use of affected grants.
+
+#### Scenario: Issuance during cascade
+
+- **WHEN** redemption races revocation of the restricted issuer
+- **THEN** redemption fails or its dependent Token is covered by revocation, and the audit reflects the actual outcome.
+
 ### Requirement: Resource-level access enforcement
 
-Each Namespace Token SHALL default to the whole Namespace and MAY be restricted by resource type, name, resource `metadata.namespace` and label selector. For ordinary resources the service SHALL apply Token scope before client filters. It SHALL enforce visibility on individual reads, manifests, incremental results, history, differences, proofs and exports without adding hidden resource metadata. Writes SHALL check every applicable prior and resulting scope.
+Tokens MAY restrict kind, name, resource `metadata.namespace` and labels. Whole Namespace access SHALL be the default only without inherited restrictions. For ordinary resources the service SHALL apply Token scope before client filters. It SHALL enforce visibility on individual reads, manifests, incremental results, history, differences, proofs and exports without adding hidden resource metadata. Writes SHALL check every applicable prior and resulting scope.
 
 #### Scenario: Relabeling to escape a restriction
 
@@ -100,6 +147,20 @@ The service SHALL signal when client selection truncates a returned Token-author
 - **WHEN** a Token permits A and B but client filters select only A
 - **THEN** the service marks the result as truncated by selection and the client defers the group even if a local B already exists.
 
+### Requirement: Minimum trust evidence for every reader
+
+All valid Namespace readers SHALL have access to the public evidence needed for independent verification regardless of ordinary selectors. Evidence SHALL include necessary Genesis, public key succession, Admin grants and withdrawals, recovery, Epoch and Checkpoint continuity proofs. It SHALL omit hidden resource details, unrelated management data and secrets. Clients SHALL retain local verification and confirmation requirements.
+
+#### Scenario: Empty visible set after rotation
+
+- **WHEN** a late device with a valid Read Token matches no ordinary resources after an Owner rotation and Admin withdrawal
+- **THEN** it can obtain the minimum evidence to verify succession and withdrawal without receiving hidden resource names, payloads, counts or management notes.
+
+#### Scenario: Evidence access revoked during paging
+
+- **WHEN** a reader loses access between requests for verification evidence
+- **THEN** the service refuses further reads and the client retains its last verified baseline without inferring trust from incomplete history.
+
 ### Requirement: Independent permanent key revocation directory
 
 The service SHALL retain a separate permanent key revocation directory per Namespace and grant every valid Namespace reader access regardless of ordinary filters. Entries SHALL contain only fingerprint, type, scope, version and necessary verification evidence. Ordinary grant removal SHALL remain scoped to its grant. Directory access SHALL NOT permit additional writes or change local trust.
@@ -116,7 +177,7 @@ The service SHALL retain a separate permanent key revocation directory per Names
 
 ### Requirement: Single-use device invitations
 
-Only a Namespace Admin Token SHALL authorize creation of a short-lived invitation. It SHALL bind the destination Namespace, resulting Token permissions, expiry policy and device note. The service SHALL support cancellation before redemption and atomically exchange each valid invitation for one independent device Token. It SHALL exclude reusable bearer credentials from invitation artifacts, logs and exports.
+Only a Namespace Admin Token SHALL authorize creation of a short-lived invitation. It SHALL bind the destination Namespace, resulting Token permissions, expiry policy and device note. The service SHALL support cancellation before redemption and atomically exchange each valid invitation for one device Token subject to its delegation chain. It SHALL exclude reusable bearer credentials from invitation artifacts, logs and exports.
 
 #### Scenario: Web invitation lacks a trusted baseline
 
@@ -137,6 +198,20 @@ Only a Namespace Admin Token SHALL authorize creation of a short-lived invitatio
 
 - **WHEN** an instance operator attempts to create an invitation with only the Root Token
 - **THEN** the service requires a Namespace Admin Token.
+
+### Requirement: Invitation authority at redemption
+
+Every redemption SHALL recheck the original issuer's current validity, delegation chain, Admin authority, requested permissions and resulting Token expiry atomically with consumption. The invitation and current authority SHALL both limit the resulting grant. Redemption SHALL preserve applicable issuer dependencies. The invitation expiry SHALL remain distinct from the device Token deadline.
+
+#### Scenario: Full-scope issuer expires before redemption
+
+- **WHEN** an unused invitation still has time remaining but its issuer has expired, been reset or been revoked
+- **THEN** redemption fails without creating a Token even though independent Tokens already issued by that administrator remain valid.
+
+#### Scenario: Scope or deadline changed
+
+- **WHEN** an invitation requests a grant that now exceeds the issuer's effective permissions or deadline
+- **THEN** redemption fails without issuing the broader or longer-lived credential.
 
 ### Requirement: Portable envelope storage
 
@@ -315,3 +390,12 @@ Both deployment targets SHALL provide the same Web interface for Token-authentic
 
 - **WHEN** a Namespace administrator inspects an allowed diff on the server
 - **THEN** the interface can display it without requesting private keys, invoking an SSH Agent or approving the change.
+
+### Requirement: Frozen Namespace after unrecoverable Genesis
+
+A full-scope Namespace Admin SHALL be able to freeze an unrecoverable Namespace without removing signed mode. Freeze SHALL serialize with ordinary writes, persist across restart and preserve history and audit. The service SHALL reject mutation of frozen history, further initialization and in-place trust reset. Authorized read-only inspection, receipt lookup and protected export SHALL remain possible.
+
+#### Scenario: Publication races a freeze
+
+- **WHEN** the freeze commits before a queued write reaches its durable commit boundary
+- **THEN** the write is rejected without allocating a Revision and the frozen history remains available to authorized reviewers after restart.

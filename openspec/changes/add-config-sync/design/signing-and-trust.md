@@ -24,6 +24,22 @@ Each device checks both statements against the proposed Owner, independently con
 
 For example, Genesis at Revision 101 records unsigned head 100. No legacy resource, peer or pending Commit becomes trusted by inclusion in that baseline. Later signed publications can approve selected resources in batches. Leave the rest unsigned, preserve pending work and recheck the current base before publishing it. Never alter historical signatures or infer new grants. Preserve all permanent revocations. No in-place downgrade is allowed, including during recovery.
 
+### Initial verification outcomes
+
+| Observation | Local response |
+| --- | --- |
+| Transaction failed before commit | The Namespace remains unsigned. Retry initialization against the current head |
+| Authenticated evidence is unavailable or incomplete | Wait for evidence and preserve existing valid state. Do not infer corruption |
+| Valid evidence, fingerprint confirmation deferred | Continue manual review. No automatic acceptance or global freeze |
+| Initialization Commit or Genesis Checkpoint has no valid first Owner approval | Pause affected synchronization and investigate the original record. Preserve the failure evidence |
+| A previously trusted successor fails validation | Use ordinary checkpoint recovery only with a known trusted parent |
+
+A device reporting a mismatch cannot by itself freeze the server. Check independent retained evidence and rule out incomplete reads and local verifier errors first. A valid additional signature on the same required statement still counts. An invalid first publication cannot authorize its own replacement. Follow [Genesis recovery](recovery.md#genesis-recovery) when no trusted parent exists.
+
+### Evidence for restricted readers
+
+Every valid Namespace reader needs the original public trust baseline and the minimum succession, delegation, withdrawal, recovery and Checkpoint evidence needed for its permitted view and the permanent revocation directory. This includes a newly invited reader with no matching ordinary objects after an Owner rotation. Fetch the proof independently of ordinary filters. Verify continuity and appropriate signing authority locally before accepting the current signer. Do not infer missing links from the advertised current Owner or invite. Never return unrelated resource data, administrator notes, private material or a directory of hidden objects through this channel.
+
 ## Key handling
 
 Use SSHSIG for v1. Support local OpenSSH key import including passphrase protection, automatic generation and compatible SSH Agent signing for Owner, Admin and Recovery credentials. An agent signs on its host without exporting private keys. Include Bitwarden and 1Password in interoperability tests. Honor prompts and refusals. Keep Web clients away from host private keys and arbitrary agent calls.
@@ -44,7 +60,7 @@ A server can withhold unseen changes. Local history detects rollback and observe
 
 ## Checkpoint recovery
 
-Track the atomic publication validator separately from the last locally verified Epoch, Revision and Checkpoint digest. Neither a successful upload nor a later storage position grants trust. A stored candidate may be invalid even when its server-side conditional write succeeded.
+For an invalid Genesis use [the original-copy procedure](recovery.md#genesis-recovery) instead. With a previously verified parent, track the atomic publication validator separately from the last locally verified Epoch, Revision and Checkpoint digest. Neither a successful upload nor a later storage position grants trust. A stored candidate may be invalid even when its server-side conditional write succeeded.
 
 1. On an invalid candidate, rollback or verified fork, preserve the local baseline, effective grants and running configuration. Pause automatic publication and application for the affected history. Retain the suspect evidence for inspection. Independently verifiable permanent revocations still take priority. Do not treat an unverified branch as a source of new authority.
 2. An authorized administrator reviews the last trusted checkpoint, observed tip and conflicting records. Two incompatible verified histories require the [disaster recovery procedure](recovery.md#divergent-formal-history). Ordinary checkpoint repair cannot select a branch. Show the impact and preserve permanent denials. A conflicting branch cannot silently lower any device's accepted floor.

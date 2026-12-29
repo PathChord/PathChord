@@ -48,7 +48,7 @@ Decide adoption by actual ownership. A user-owned declaration with sync associat
 
 After localization or retention on detach, route `config patch` and confirmed `config delete` to the local database owner without requiring adoption. Validate the complete candidate graph and local credential bindings before committing a local transaction. Preserve provenance and unlink decisions even on deletion. Neither action creates a sync edit, Commit, remote tombstone or grant, or releases queued work.
 
-In managed mode leave any selected user file untouched. In directory mode use the publication journal to update or remove the sole materialized declaration with its database record as one recoverable operation. Apply the same checks to external edits of that local copy. Recover a complete old or new state before loading after interruption. A validation failure preserves the previous accepted state. Normal reload and restart rules still apply.
+In managed mode leave any selected user file untouched. In directory mode use the publication journal to update or remove the sole materialized declaration with its database record as one recoverable operation. Dispatch external edits by actual ownership even when the file remains under `synced/`. After validation update the localized database and its single materialization under the same journal. Do not mark a sync change, enqueue a Commit or release held work. Recover a complete old or new state before loading after interruption. A validation failure preserves the previous accepted state. Normal reload and restart rules still apply.
 
 ## Persistent unlinking
 
@@ -61,6 +61,12 @@ Pause each affected unsent Commit as a whole, including submissions for review. 
 ### Restoring local decisions
 
 Independently persist and back up ownership, explicit unlink decisions, affected Commit and dependency holds, delivery status and receipt evidence alongside the local trust backup. Record a common recovery generation. Keep this evidence device-local. Before full refresh or queue processing reconcile recovered decisions against the workspace and outbox. A stale backup or missing marker cannot establish consent. If continuity is uncertain, preserve independently valid local operation, suspend affected automatic association and upload, and require local review. Keep unknown deliveries restricted to receipt lookup. A review alone cannot clear a confirmed unlink.
+
+### Unlink decisions after unrecoverable Genesis
+
+When the original Genesis cannot be recovered, freeze the original source and keep its unlink markers, queue holds, permanent denials and valid local configuration. A new Namespace UUID requires separate enrollment, independent root confirmation and fresh review of recovered data. Never retarget the original delivery queue or transfer trust to the new Namespace.
+
+Before activating recovered resources, review the local mapping from original Namespace and resource UUIDs to replacement pairs. Keep original markers intact. For each confirmed mapping of an unlinked resource, record an unlink for the replacement pair as well. This mapping preserves exclusions only. It creates no link, identity grant or upload permission. Hold ambiguous mappings for review without matching by name or content alone. Only an explicit `sync link` can subsequently restore a reviewed association.
 
 ## Concurrent edits and queues
 

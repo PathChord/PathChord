@@ -18,7 +18,7 @@ The CLI SHALL provide complete management through role-local controls. Desktop, 
 
 ### Requirement: Explicit invitation and trust bootstrap
 
-Clients SHALL support manual setup, QR codes including printable terminal output, deep links and invitation files. They SHALL exchange short-lived single-use invitations for independent device Tokens and require independent local confirmation of initial Owner and optional Recovery Key fingerprints. An invitation SHALL NOT enable automatic trust. Without a verified root the client SHALL allow manual review and prohibit automatic trust.
+Clients SHALL support manual setup, QR codes including printable terminal output, deep links and invitation files. They SHALL exchange short-lived single-use invitations for individually revocable device Tokens subject to issuer dependencies and require independent local confirmation of initial Owner and optional Recovery Key fingerprints. An invitation SHALL NOT enable automatic trust. Without a verified root the client SHALL allow manual review and prohibit automatic trust.
 
 #### Scenario: Valid invite with unconfirmed root
 
@@ -214,9 +214,33 @@ Clients SHALL block outgoing resource data for a migrating destination until loc
 
 ### Requirement: Local signing initialization review
 
-Clients SHALL require local administration and trust review authority for signing initialization, display the unsigned head and proposed fingerprints and distinguish server mode from local root confirmation. An unconfirmed device SHALL retain local operation without enabling automatic acceptance or unsigned formal publication to a signed Namespace.
+The `sync.initialize_signing` operation SHALL require both `sync:admin` and `sync:trust`, full-scope Namespace Admin API authority and the first Owner’s approval of both statements. Clients SHALL display the unsigned head and proposed fingerprints and distinguish server mode from local root confirmation. An unconfirmed device SHALL retain local operation without enabling automatic acceptance or unsigned formal publication to a signed Namespace.
 
 #### Scenario: Device defers Genesis confirmation
 
 - **WHEN** a device observes the transition while its own proposals are queued
 - **THEN** it reports pending root confirmation and permits manual review or draft submission under existing policy without treating old proposals as approved.
+
+#### Scenario: Only one local permission
+
+- **WHEN** the caller has only one of `sync:admin` and `sync:trust`, even with valid remote credentials and first Owner approval
+- **THEN** the role denies initialization before requesting signatures or sending changes and audits the denial.
+
+### Requirement: Reviewed initialization execution
+
+Initialization SHALL use a generation-checked actor-bound preview covering the Namespace, Epoch, unsigned head, candidate Revision and proposed roots. The role SHALL audit the operation and enforce request idempotency without disclosing secrets. Local permissions SHALL NOT substitute for remote access or either Owner signature.
+
+#### Scenario: Initialization loses local authority
+
+- **WHEN** the actor loses either required local permission after preview
+- **THEN** execution fails before publication and requires authorized review.
+
+#### Scenario: Changed initialization preview
+
+- **WHEN** the sync generation or proposed keys differ from the approved preview
+- **THEN** the role rejects the stale or mismatched request without submitting the Genesis transaction.
+
+#### Scenario: Initialization response lost
+
+- **WHEN** an authorized caller repeats the same initialization request after an uncertain response
+- **THEN** the role reconciles the original receipt and returns a recorded success without allocating a second Revision.

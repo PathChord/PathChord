@@ -188,11 +188,11 @@ Clients SHALL distinguish intentional detachment from permission loss. They SHAL
 
 ### Requirement: Ownership-aware publication
 
-User-owned YAML SHALL support one-way manual publication and optional automatic commit and push after validation, both automatic actions off by default. Remote changes SHALL NOT rewrite those files. External sync workspace edits SHALL require explicit commit before push. Neither file path SHALL automatically sign edits or propagate file deletion. Apply, Commit, Sign and Push SHALL be independent operations.
+User-owned YAML SHALL support one-way manual publication and optional automatic commit and push after validation, both automatic actions off by default. Remote changes SHALL NOT rewrite those files. External edits SHALL follow actual ownership regardless of path. Sync-owned edits SHALL require explicit commit before push. Neither file path SHALL automatically sign edits or propagate file deletion. Apply, Commit, Sign and Push SHALL be independent operations.
 
 #### Scenario: Edited workspace file
 
-- **WHEN** an external edit passes local validation
+- **WHEN** an external edit of a sync-owned declaration passes local validation
 - **THEN** normal reload rules apply and the changed content remains uncommitted without inherited signatures.
 
 #### Scenario: Background fetch during editing
@@ -280,6 +280,11 @@ Clients SHALL apply `config patch` and confirmed `config delete` to local databa
 - **WHEN** a confirmed deletion of a localized database resource passes full directory validation
 - **THEN** the database record and its sole materialized declaration are removed as one recoverable operation without a remote tombstone, and existing unlink decisions remain effective.
 
+#### Scenario: External edit of a localized YAML file
+
+- **WHEN** a user edits the materialized YAML of a localized database resource under `synced/` and the complete graph validates
+- **THEN** the local transaction preserves the edit across restart with no uncommitted sync change, queued transfer or automatic association.
+
 ### Requirement: Persistent unlink decisions
 
 Clients SHALL persist each explicit unlink locally by Namespace UUID and Resource UUID. The decision SHALL take precedence over automatic association, filtering and forwarding across restart, migration and Epoch changes. Only a manually reviewed rebind SHALL restore that pair. Configuration unlinking SHALL NOT prevent processing permanent identity revocations.
@@ -298,6 +303,20 @@ Clients SHALL persist each explicit unlink locally by Namespace UUID and Resourc
 
 - **WHEN** a user approves a `sync link` after reviewing scope, differences and conflicts for one of two unlinked sources
 - **THEN** only the reviewed pair becomes eligible for reconciliation, with other unlink decisions and local trust controls preserved.
+
+### Requirement: Local exclusion continuity across Namespace replacement
+
+After unrecoverable Genesis failure clients SHALL retain original unlink decisions and review local mappings to replacement resources before activation. Confirmed mappings of unlinked entries SHALL preserve the exclusion under both UUID pairs. Mapping SHALL NOT confer trust, create a link or redirect queued work. Unresolved mappings SHALL remain paused.
+
+#### Scenario: Unlinked resource restored under a new Namespace UUID
+
+- **WHEN** an operator confirms the local mapping of a previously unlinked resource to a reviewed replacement
+- **THEN** both pairs remain excluded and the replacement requires explicit manual linking without inheriting the original trust or deliveries.
+
+#### Scenario: Ambiguous restored identity
+
+- **WHEN** a restored resource matches an excluded local name but the UUID mapping remains uncertain
+- **THEN** the client waits for explicit local review without inferring a link or publishing local content.
 
 ### Requirement: Delivery protection after unlink
 

@@ -38,8 +38,8 @@ Exclude traffic relay, public hosting, user accounts, mandatory online checks, p
 
 ### Cross-subsystem invariants
 
-- Only a full-scope Namespace Admin Token with no resource restrictions can authorize global Namespace actions. Restricted delegation stays within the issuer’s authority. Instance lifecycle and quota ceilings remain with Root.
-- [Signing initialization](design/signing-and-trust.md#initial-signing-authority) combines that API authority with first Owner signatures. The one-way transition preserves prior unsigned records without endorsing them. Each device decides locally whether to accept the root.
+- Only a full-scope Namespace Admin Token with no resource restrictions can authorize global Namespace actions. Restricted delegation inherits scope, expiry and withdrawal constraints. Full-scope issuance creates independent credentials by default. See [access control](design/access-control.md). Instance lifecycle and quota ceilings remain with Root.
+- [Signing initialization](design/signing-and-trust.md#initial-signing-authority) combines that API authority with first Owner signatures. The one-way transition preserves prior unsigned records without endorsing them. Each device decides locally whether to accept the root using minimal verification evidence. If the original Genesis cannot be restored, [freeze the Namespace](design/recovery.md#unrecoverable-genesis) and start a new trust history under a new UUID.
 
 - A device-level revoke covers primary and staged fingerprints. Revoking one key never promotes another. Removing a source alone never declares compromise.
 - One effective configuration key has one physical declaration. Existing user YAML stays authoritative for identical shared content. Localizing a synchronized resource changes ownership without granting identity trust. Local database edits preserve unlink decisions and never queue transfers implicitly.
