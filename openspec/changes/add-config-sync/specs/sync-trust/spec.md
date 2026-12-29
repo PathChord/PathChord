@@ -96,7 +96,7 @@ One valid authorized signature per operation SHALL suffice. Clients SHALL diagno
 
 ### Requirement: Linear trusted checkpoints
 
-Clients SHALL persist the last verified checkpoint and validate continuity from the accepted invitation baseline or local history. Trusted checkpoints SHALL bind Namespace, version, parent digest, resource commitments, authority state and permanent revocations. Publication SHALL compare the expected parent atomically.
+Clients SHALL persist the last verified checkpoint and validate continuity from the accepted invitation baseline or local history. Trusted checkpoints SHALL bind Namespace, version, parent digest, resource commitments, authority state and permanent revocations. Publication SHALL compare the observed storage tip atomically. The trusted parent SHALL be verified independently.
 
 #### Scenario: History rollback after restart
 
@@ -105,7 +105,7 @@ Clients SHALL persist the last verified checkpoint and validate continuity from 
 
 ### Requirement: Checkpoint enforcement
 
-Clients SHALL verify operation authority separately from checkpoint publication and reject rollback. Incompatible signed histories SHALL suspend automatic application and report divergence. Unsigned sources SHALL retain version checks and manual review. Local service SHALL require neither periodic re-signing nor a server lease.
+Clients SHALL verify operation authority separately from checkpoint publication and reject rollback. Invalid checkpoints and incompatible histories SHALL suspend affected automatic publication and application and report the anomaly. Unsigned sources SHALL retain version checks and manual review. Local service SHALL require neither periodic re-signing nor a server lease.
 
 #### Scenario: Concurrent checkpoint publication
 
@@ -130,3 +130,31 @@ Clients SHALL distinguish removal from compromise. Removal SHALL preserve alread
 
 - **WHEN** recovery follows Owner compromise
 - **THEN** the client reports affected changes for review without undoing permanent revocations or automatically disabling all devices.
+
+### Requirement: Invitation continuity
+
+An inviting client with a verified checkpoint SHALL include its latest known baseline. Recipients SHALL distinguish missing or unverified evidence from an independently verified baseline. Redemption alone SHALL NOT establish trust.
+
+#### Scenario: Older invitation after local progress
+
+- **WHEN** an invitation includes a checkpoint predating the recipient's locally verified history
+- **THEN** the client retains the later verified baseline and rejects any resulting regression.
+
+### Requirement: Explicit recovery of checkpoint history
+
+An authorized administrator SHALL be able to append a reviewed recovery record based on the last trusted parent while comparing the observed storage tip separately. The server SHALL preserve anomalous history and audit records. Clients SHALL verify the recovery independently before resuming. Valid forks SHALL require human selection without automatic preference by time or version.
+
+#### Scenario: Invalid stored successor
+
+- **WHEN** checkpoint 101 is trusted and an invalid candidate occupies storage position 102
+- **THEN** automatic publication and application pause for that history, existing trusted operation continues and the administrator can reference the anomaly while extending trusted 101 without trusting 102.
+
+#### Scenario: Recovery races another write
+
+- **WHEN** the storage tip changes before a reviewed recovery record is appended
+- **THEN** the service refuses the stale append without deleting evidence and the administrator reviews the new tip before retry.
+
+#### Scenario: Divergent signed histories
+
+- **WHEN** a competing valid branch has a higher version than the locally accepted branch
+- **THEN** the client requires an explicit branch decision, preserves local floors and permanent denials and resumes only after verifying continuity and authority.

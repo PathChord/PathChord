@@ -66,3 +66,55 @@ Widening to all sources and local manual grants SHALL require explicit local app
 
 - **WHEN** a record disappears, a Token loses access or the server becomes unreachable
 - **THEN** the role preserves existing local grants without inferring withdrawal or imposing a connectivity lease.
+
+### Requirement: Distinct local authorization operations
+
+Existing grants SHALL migrate to `Local` without resetting state. `remove-source` SHALL remove only the selected provenance. Local `revoke` SHALL permanently deny that fingerprint across all local sources and retain terminal record semantics without automatic propagation. `delete` SHALL wait for cleanup and preserve permanent denials. Another key for the same logical ID SHALL require rotation or replacement, never an additional primary.
+
+#### Scenario: Final grant removed without compromise
+
+- **WHEN** an operator removes the only source for a fingerprint
+- **THEN** the role stops admission and cleans up active connections, ignores replay of the removed grant and permits a subsequent explicit enrollment.
+
+#### Scenario: Terminal local revocation
+
+- **WHEN** a locally revoked fingerprint returns through another source after deletion and restart
+- **THEN** it remains denied on that device and no other device receives an automatic withdrawal.
+
+#### Scenario: Conflicting key for a legacy enrollment
+
+- **WHEN** a source proposes a new primary for the same Ingress ID as a migrated local record
+- **THEN** Egress preserves the local record and reports the conflict without expanding the allowed staging set.
+
+### Requirement: Independent eligibility of configured Egress keys
+
+Ingress SHALL retain synchronized Egress descriptors but evaluate `publicKey` and `nextPublicKey` independently under local identity policy. Losing effective authorization SHALL immediately stop affected connections. Generated YAML, localization, reload and restart SHALL NOT establish trust. User-authored local YAML SHALL retain its explicit enrollment semantics subject to local disable and permanent fingerprint denial.
+
+#### Scenario: Retained descriptor after detach
+
+- **WHEN** configuration survives detachment but the last grant for the primary is removed
+- **THEN** its connections stop and it remains visible but ineligible after restart until explicitly authorized again.
+
+#### Scenario: Secondary fingerprint in a signed configuration
+
+- **WHEN** a signed configuration adds a second Egress key without an approved identity operation
+- **THEN** the additional key remains ineligible while the independently authorized primary can continue operating.
+
+#### Scenario: Local configuration follows revocation
+
+- **WHEN** user-authored YAML names a locally revoked fingerprint
+- **THEN** the local denial prevails.
+
+### Requirement: Priority of compromise processing
+
+Clients SHALL process the independent permanent revocation directory before ordinary configuration on authorized synchronization regardless of resource filters and working file conflicts. They SHALL verify and enforce applicable entries according to local policy. Ordinary withdrawals SHALL remain scoped to their grant relationships.
+
+#### Scenario: Changed labels after enrollment
+
+- **WHEN** an enrolled key no longer matches a device's resource selector but its Namespace remains readable
+- **THEN** its permanent revocation remains available for local verification and enforcement without access to the excluded resource.
+
+#### Scenario: Revocation history incomplete during enrollment
+
+- **WHEN** the client cannot verify the applicable revocation history for a proposed automatic grant
+- **THEN** it defers that automatic grant and retains independently valid existing grants and all known denials.

@@ -46,7 +46,7 @@ A client SHALL identify each offline commit independently of server revisions. T
 
 ### Requirement: Restricted incremental synchronization
 
-The API SHALL support conditional manifests, cursor-based deltas, bounded pages and recovery by full authorized comparison. It SHALL disclose only permitted resources and independent proofs without exposing other resource names, labels, content or revision metadata. Clients SHALL stage complete visible groups before activation and track fetch progress separately from local acceptance, activation and trusted checkpoints. Missing results SHALL NOT imply deletion.
+The API SHALL support conditional manifests, cursor-based deltas, bounded pages and recovery by full authorized comparison. It SHALL return authorized objects intact, including authored references and necessary proofs. It SHALL NOT add hidden object details, lists or statistics. Clients SHALL stage complete visible groups before activation and track fetch progress separately from local acceptance, activation and trusted checkpoints. Missing results SHALL NOT imply deletion.
 
 #### Scenario: Partial transaction visibility
 
@@ -65,7 +65,12 @@ The API SHALL support conditional manifests, cursor-based deltas, bounded pages 
 
 ### Requirement: Compatible revisions and explicit deletion
 
-Clients SHALL select the latest compatible eligible revision under signed SemVer constraints and local review policy. They SHALL enforce local version floors, accepted tombstones and permanent fingerprint revocations before selection. Restoration SHALL create a fresh revision requiring fresh approval or signature. Ordinary deletion SHALL require an explicit tombstone.
+Clients SHALL select the latest eligible compatible atomic group under role-specific SemVer and local review policy. Every member SHALL respect applied floors, tombstones and permanent revocations. Restoration SHALL create a new forward revision. Local manual use or unsigned proposals MAY precede a fresh signature, which SHALL be required for trusted republication. Ordinary deletion SHALL require an explicit tombstone.
+
+#### Scenario: Restore under different trust policies
+
+- **WHEN** a user restores a pinned historical resource
+- **THEN** a manually reviewed copy can be used locally or submitted unsigned, but no original signature authorizes its new revision.
 
 #### Scenario: Compatible predecessor
 
@@ -76,3 +81,40 @@ Clients SHALL select the latest compatible eligible revision under signed SemVer
 
 - **WHEN** no eligible revision remains after history pruning, a tombstone or a version floor check
 - **THEN** the client reports the cause, retains any still-valid local state and never resurrects deleted or revoked data.
+
+### Requirement: Stable offline ancestry
+
+Clients SHALL assign a resource UUID per destination at first local commit before signing. A signed base SHALL support a preceding local commit ID for the same Namespace and resource. Publication SHALL resolve previous receipts without rewriting signed references. Unresolved parents SHALL block dependent publication.
+
+#### Scenario: Two signed edits before connectivity
+
+- **WHEN** a client creates and edits one resource offline and then publishes both commits in order
+- **THEN** the second references the first local commit and both signatures remain verifiable after server revisions are assigned.
+
+#### Scenario: Cancelled predecessor
+
+- **WHEN** a user cancels a queued parent with dependent signed edits
+- **THEN** dependent edits wait for reconciliation and any change to their signed ancestry requires fresh signing for trusted publication.
+
+### Requirement: Per-destination commit receipts
+
+A multi-target push SHALL commit atomically per destination, report outcomes separately, preserve successful receipts and retry only unresolved destinations. An uncertain delivery SHALL be reconciled under the same identifier before another submission. Cancellation SHALL affect only unsent work.
+
+#### Scenario: Mixed push result
+
+- **WHEN** one target accepts a change, one refuses permission and one times out
+- **THEN** the client reports partial success, leaves the accepted target intact and checks the uncertain receipt before retry without duplicating accepted revisions.
+
+### Requirement: Complete visible groups
+
+A commit MAY contain multiple independently applicable atomic groups. Clients SHALL verify completeness of each authorized group view before activation. They SHALL NOT mix revisions from different group versions to bypass compatibility or silently omit visible members. Existing suitable local dependencies MAY satisfy references outside the authorized view.
+
+#### Scenario: One incompatible member
+
+- **WHEN** A2 and B2 form one group, only B2 is incompatible, and A1 and B1 together remain eligible
+- **THEN** the client keeps A1 and B1 together, excludes the mixed A2 and B1 pair and can independently apply another eligible group in the commit.
+
+#### Scenario: No group clears all floors
+
+- **WHEN** selecting a compatible predecessor would regress even one applied member
+- **THEN** the client keeps the still-valid active group, reports the mismatch and reevaluates on upgrade.

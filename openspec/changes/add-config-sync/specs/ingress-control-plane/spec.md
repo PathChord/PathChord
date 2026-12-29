@@ -66,3 +66,54 @@ Each source SHALL support pull, push, bidirectional and manual operation. Push-o
 
 - **WHEN** a remembered upload destination no longer allows writes
 - **THEN** the client retains the queued change and reports the restriction without redirecting it to another source.
+
+### Requirement: Local synchronization capabilities
+
+Both roles SHALL enforce `sync:read` for redacted inspection, `sync:write` for transfers and queue edits, `sync:admin` for source administration and `sync:trust` for trust roots and approval decisions. Underlying resource permissions SHALL remain mandatory. Egress SHALL expose `authorizations.remove_source` with `authorization:write` to remove one grant without removing the whole source.
+
+#### Scenario: Operator can transfer but cannot delegate trust
+
+- **WHEN** a caller with only synchronization write permission requests automatic peer approval or a new signing root
+- **THEN** the role rejects the request without changing policy, even if a remote Admin Token is available.
+
+#### Scenario: Remove one grant
+
+- **WHEN** an authorized Egress operator uses `remove-source` on a grant with current authorization generation
+- **THEN** Egress audits the mutation, reports the effective state and cleanup and preserves unrelated grants and the source binding.
+
+### Requirement: Generation-checked synchronization mutations
+
+Source, trust-policy, review and queue mutations SHALL use a durable `sync` generation and the existing actor-bound idempotency rules. An approved detach SHALL also bind affected configuration and authorization generations. Clients SHALL persist a recoverable decision across stores and withhold completion until all affected owners durably acknowledge it.
+
+#### Scenario: Grant changed after detach preview
+
+- **WHEN** an affected authorization generation advances before detach starts
+- **THEN** the role rejects the stale preview without modifying source ownership, configuration or grants.
+
+#### Scenario: Interrupted detach
+
+- **WHEN** a restart interrupts detach after one owner commits
+- **THEN** the role isolates affected records until it completes the recorded operation idempotently or enters recovery review without restoring revoked access.
+
+### Requirement: Sync invitation isolation
+
+Sync invitations SHALL carry a versioned kind distinct from Egress enrollment, include the issuer's known trusted checkpoint when available and identify an unverified baseline. Importers SHALL reject the wrong type before exchange. Deep links SHALL carry only non-secret locators, with the one-time secret supplied separately. Terminal QR output SHALL require interactive display before issuance.
+
+#### Scenario: Invitation misrouted or redirected
+
+- **WHEN** the sync importer receives a pairing invitation or CLI output is redirected during creation of a terminal QR invitation
+- **THEN** the client rejects the operation before redemption or issuance and discloses no secret.
+
+#### Scenario: Server-only invitation without a verified baseline
+
+- **WHEN** a server-only invitation has no independently verified baseline
+- **THEN** the recipient displays that limitation and preserves any higher locally accepted checkpoint.
+
+### Requirement: Independent destination outcomes
+
+Clients SHALL track delivery and review per destination, report partial success as a nonzero CLI result and preserve successful receipts. Cancellation SHALL apply only to unsent work. Uncertain outcomes SHALL require reconciliation before retry or reporting cancellation.
+
+#### Scenario: Mixed delivery outcomes
+
+- **WHEN** one Namespace accepts a commit, one refuses access and a third times out
+- **THEN** the client retains the accepted publication, reports each outcome and reconciles only unresolved destinations without cross-server rollback.

@@ -7,8 +7,8 @@ Operators currently repeat configuration edits and fingerprint exchange across d
 ## What Changes
 
 - Introduce an optional Sync Server, `pathchord-sync`, with one HTTPS API and lightweight Web administration on Docker and Cloudflare Workers. Isolate data in multiple Namespaces without user accounts.
-- Allow multiple sources per client with independent access, filtering, transport, review and publication policies. Support local YAML and managed storage, pending changes, offline commits, history, recovery and atomic activation.
-- Share public identities and authorization decisions. Require local review unless a locally verified signer and local policy permit automatic acceptance. Keep private keys and trust settings on their owners.
+- Allow multiple sources per client with independent access, filtering, transport, review and publication policies. Support local YAML and managed storage, offline signed edits, independent delivery to multiple destinations and activation by compatible atomic group. Share subscriptions only as complete, explicitly enabled sensitive definitions.
+- Share public identities and authorization decisions. Require local review unless a locally verified signer and local policy permit automatic acceptance. Retain local control over every connection even when the Egress configuration remains on disk. Distribute minimal permanent revocations separately from filtered resources.
 - Separate access Tokens, optional SSH signatures and local enforcement. Preserve standalone operation with no connectivity lease, forwarding dependency or change to per-Path TLS.
 
 ## Capabilities
@@ -28,4 +28,4 @@ Operators currently repeat configuration edits and fingerprint exchange across d
 
 ## Impact
 
-The change affects role-local persistence, existing graph validation and authorization transactions, CLI, desktop, Android and role Web interfaces. Server packaging and release dependencies stay outside Rust daemon builds. Enabling sync is optional. Existing configuration files, data-plane protocol, manual enrollment and service defaults remain usable without migration.
+The change affects role-local persistence, existing graph validation and authorization transactions, CLI, desktop, Android and role Web interfaces. Server packaging and release dependencies stay outside Rust daemon builds. Enabling sync is optional. Existing user files, data-plane protocol, manual enrollment and service defaults remain usable without joining a source. Preserve existing authorizations under Local ownership. Local revoke permanently denies the fingerprint across sources, including after record deletion. Removing a source grant remains reversible.

@@ -22,11 +22,11 @@ Identify each binding by origin and Namespace UUID. Support manual entry and [in
 | Direction | Inbound resources | Outbound resources |
 | --- | --- | --- |
 | `pull` | Automatic fetch with local review policy | Disabled |
-| `push` | Only reconciliation and continuity checks needed for publication | Eligible committed work |
+| `push` | Reconciliation, revocation and continuity checks without importing ordinary resources | Eligible committed work |
 | `bidirectional` | Automatic fetch with local review policy | Eligible committed work |
 | `manual` | Explicit fetch | Explicit push |
 
-The intersection of Token scope and local filters limits all operations. A single eligible write target can follow policy. For multiple matches ask for one or several destinations and offer to remember that choice locally. Recheck rights every time. Never automatically relay imported content, including a resource converted to local ownership. Explicit republication requires a new scope check, credential projection and appropriate signatures for the destination.
+The intersection of Token scope and local filters limits ordinary resource transfers. The permanent revocation directory remains readable under its separate Namespace rule. A single eligible write target can follow policy. For multiple matches ask for one or several destinations and offer to remember that choice locally. Recheck rights every time. Never automatically relay imported content, including a resource converted to local ownership. Explicit republication requires a new scope check, credential projection and appropriate signatures for the destination.
 
 For automatic sources, check at startup, after network recovery and every five minutes by default. Make the interval configurable per source. Keep timers independent. Use capped exponential backoff with jitter on transient errors. Manual checks remain available. Reconcile before pushing. Never bootstrap routing with a candidate awaiting download. Direct HTTPS uses the underlying network by default. System proxy, explicit HTTP or SOCKS5, and current Ingress routing are opt-in. Reject self-capture and recursive provider dependencies before sending credentials. Keep proxy secrets local. No implicit direct fallback.
 
@@ -43,3 +43,27 @@ Group new operations under `pathchordctl sync` while preserving existing role se
 | `export`, `detach` | Write selected YAML separately or preview and change ownership |
 
 A combined commit, sign and push action reports each step separately. Retry from the last completed step. Show publication acceptance separately from activation on a device. An operator can select an unsigned directory fingerprint manually without copying it or granting future automatic trust.
+
+## Local operation registry
+
+Extend the [role control registry](../../../specs/ingress-control-plane/spec.md#operation-registry) with the following operations and capabilities. These grants govern local actions. They cannot substitute for a remote Token, signer authority, per-resource rights or interactive confirmation. Restrict discovery and execution to the applicable role, actor and platform. Recheck every operation.
+
+| Local capability | Operations | Boundary |
+| --- | --- | --- |
+| `sync:read` | `sync.status`, `sync.diff`, `sync.history`, `sync.preview` | Redacted metadata and permitted resource reads only |
+| `sync:write` | `sync.fetch`, `sync.pull`, `sync.commit`, `sync.merge`, `sync.restore`, `sync.cancel`, `sync.push`, `sync.export` | Also require underlying grants for affected data and actions |
+| `sync:admin` | `sync.configure`, `sync.invite`, `sync.join`, `sync.detach`, `sync.migrate`, `sync.recover` | Source binding, policies, private Token input and lifetime |
+| `sync:trust` | `sync.trust`, `sync.review` | Roots, approval policy and identity decisions with explicit local authority |
+| `authorization:write` | `authorizations.remove_source` | Egress only, remove one grant via `remove-source` without detaching the whole source |
+
+Use the owning role's enrollment or authorization permission in addition to synchronization permissions for peer mutations. Ingress cannot mutate the Egress store. Requiring a signature hands exact content to a trusted client under its own signing policy. Granting local control access never grants generic Agent access.
+
+Add a durable `sync` generation for source, trust-policy, review and queue mutations. Bind the request ID, actor, source, expected sync generation and any affected configuration and authorization generations to the approved preview. Preserve existing comparison and idempotency rules for each owner. A fresh generation mismatch rejects the plan before any write and requires a new preview.
+
+For detach, pause new work for the source, validate the resulting graph and journal one decision with its grant choices and recovery markers. Serialize affected writes, persist each owner's changes with its receipt and expose the complete result only after durable completion. Following interruption, isolate affected entries and resume the recorded decision idempotently before enabling them. A conflicting intervening change enters local recovery review. Never restore a denied grant or discard a newer revocation to replay an old plan.
+
+## Invitations and delivery results
+
+Give synchronization invitations a distinct versioned kind. Reject an Egress enrollment invitation in the sync importer and vice versa before any network exchange. Include the issuer's latest known trusted checkpoint when available. Clearly mark an invitation without an independently verified baseline. Deep links carry non-secret locators only. Supply the redemption secret via separate local entry or protected import. Keep secrets out of URLs, process arguments, logs and ordinary exports. Check for an interactive terminal before creating or displaying a terminal QR invitation.
+
+Track delivery by commit and destination. Report partial success with a nonzero CLI status and per-target accepted, refused or unconfirmed results. Never compensate a successful publication on a different target. On timeout reconcile by idempotent lookup or retry with the same identifier. Retry unresolved targets only after rechecking permissions and current state. Cancel only unsent work. Retain accepted receipts and reconcile uncertain attempts before claiming cancellation. Report review, signature and activation separately per source.

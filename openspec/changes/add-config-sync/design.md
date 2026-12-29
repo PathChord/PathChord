@@ -31,10 +31,10 @@ Exclude traffic relay, public hosting, user accounts, mandatory online checks, p
 ### Decision sequence
 
 1. Select a source and authenticate storage access. A Namespace isolates stored data. It conveys no connectivity. A device may use multiple independent sources.
-2. Stage only authorized resources. Verify proof and trust continuity separately from storage revision checks. An unsigned candidate can receive local approval. A failed signature cannot silently fall back to that path.
+2. Check the separate permanent revocation directory before applying ordinary changes. Stage only authorized resource objects. Verify proof and trust continuity separately from storage revision checks. An unsigned candidate can receive local approval. A failed signature cannot silently fall back to that path.
 3. Enforce permanent denials, local overrides, scope, compatibility, dependency and credential policies. A valid signature skips only the locally delegated review. It cannot override any of these checks.
-4. Materialize eligible configuration through existing graph validation and restart rules. Apply device grants separately through the owning role. Track pending work independently of running state.
-5. Publish local changes using explicit ownership, direction and signing rules. A commit may exist offline and an unsigned proposal may await review without displacing the trusted head.
+4. Select complete compatible atomic groups within the authorized view. Materialize eligible configuration through existing graph validation and restart rules. Apply device grants separately through the owning role. Track pending work independently of running state.
+5. Publish local changes using explicit ownership, direction and signing rules. Assign identities before offline signing. Track each destination independently. An unsigned proposal may await review without displacing the trusted head.
 
 ### Contract map
 
@@ -44,16 +44,16 @@ The new [protocol](specs/sync-protocol/spec.md), [server](specs/sync-server/spec
 
 - Offline availability permits delayed revocation. Clients report their observed state. A server can conceal unseen events even with signed checkpoints.
 - Readers and the server can see explicitly shared secrets. A Token scope reduction cannot recall previously disclosed values. Operators must rotate compromised credentials at their origin.
-- Restricted access can omit required dependencies. Pause only incomplete groups. Avoid leaking inaccessible membership in responses or diagnostic details.
+- Restricted access can omit required dependencies. Pause only incomplete groups. References inside readable objects and proof structure remain visible. Omit supplementary data about hidden objects.
 - Maintaining writable YAML alongside durable metadata requires coordinated publication and crash recovery. Protect local edits before replacing generated files.
 - Storage cleanup can remove merge bases. Keep protected evidence and require manual resolution when ancestry is insufficient.
 
 ## Migration plan
 
-Start with no sources and no changes to existing local resources. Enabling a source requires explicit local scope and trust decisions. Preview ownership collisions before activation. Preserve existing role data and authorization generations. A server upgrade or migration must preserve protected history and never create a second active binding.
+Start with no sources and no changes to existing local resources. Enabling a source requires explicit local scope and trust decisions. Preview ownership collisions before activation. Preserve existing role data and authorization generations. Attribute existing grants to Local without re-enabling disabled or revoked entries. A server migration preserves verified Namespace state, pauses the outbox and requires a fresh Token and explicit review of destination-specific permissions. Never create a second active binding.
 
 For rollback, pause publication and preserve unsent changes, trust evidence and compatible storage backups. Detach with separate configuration and grant choices. Validate a standalone graph and verify continuing denials before switching to an earlier runtime. Never discard revocations to obtain an older schema or rewrite user-owned YAML during rollback.
 
 ## Open questions
 
-Measure common request and proof bounds, retention defaults and retry ceilings on both deployment targets. Freeze exact API schemas, signature encodings and CLI arguments against interoperability fixtures. These implementation parameters do not change the accepted trust, offline or ownership policies.
+Measure common request and proof bounds, emergency storage reserves, retention defaults and retry ceilings on both deployment targets. Freeze exact API schemas, signature encodings and CLI arguments against interoperability fixtures. These implementation parameters do not change the accepted trust, offline or ownership policies.

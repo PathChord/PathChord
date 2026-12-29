@@ -8,7 +8,7 @@ Clients SHALL classify fields and feature-specific minimum versions together. On
 
 #### Scenario: Subscription with imported nodes
 
-- **WHEN** Ingress publishes a subscription and a separately authored manual node
+- **WHEN** Ingress publishes an explicitly permitted subscription and a separately authored manual node
 - **THEN** it projects the subscription definition and manual node under the field policy, excluding the raw response, parsed nodes, caches, pins, runtime choices and observations.
 
 #### Scenario: Incoming local settings
@@ -21,9 +21,23 @@ Clients SHALL classify fields and feature-specific minimum versions together. On
 - **WHEN** a new schema field has no classification
 - **THEN** coverage validation reports the omission and the field is ineligible for sync.
 
+### Requirement: Whole subscription consent
+
+Clients SHALL classify each Subscription as one sensitive resource, defaulting to `skip` without a `reference` alternative. Only explicit per-source consent SHALL permit synchronization of its complete portable definition and required authentication data. Existing URL validation, private storage, host-local fields and forbidden-secret exclusions SHALL remain in force.
+
+#### Scenario: Subscription excluded despite reference mode
+
+- **WHEN** credential references are enabled for other resources but Subscription sharing is off
+- **THEN** no Subscription entry, name, URL, policy, placeholder or tombstone is published and dependent resources follow the configured dependency policy.
+
+#### Scenario: Subscription accepted in directory mode
+
+- **WHEN** an approved definition can be materialized under the current schema
+- **THEN** Ingress uses the existing URL and private credential model without a new URL reference field and fetches its own subscription content.
+
 ### Requirement: Credential sharing and reuse boundaries
 
-Sharing SHALL default off per source and credential type with a first-use risk warning. Device and administrator private keys, sync Tokens and local management credentials SHALL stay private. Clients SHALL support default `reference` and optional `skip`. Use scopes and confirmations SHALL stay local. A host, port, protocol, authentication or TLS verification change SHALL require local reconfirmation before reuse even if signed.
+Sharing SHALL default off per source and credential type with a first-use risk warning. Device and administrator private keys, sync Tokens and local management credentials SHALL stay private. Other sensitive resources SHALL support default `reference` and optional `skip`. Use scopes and confirmations SHALL stay local. A host, port, protocol, authentication or TLS verification change SHALL require local reconfirmation before reuse even if signed.
 
 #### Scenario: Reference without a local value
 
@@ -39,6 +53,15 @@ Sharing SHALL default off per source and credential type with a first-use risk w
 
 - **WHEN** a trusted revision changes the TLS verification conditions for a local credential
 - **THEN** the old valid configuration remains active and the client waits for local approval before using that credential with the changed target.
+
+### Requirement: Egress descriptor provenance
+
+Clients SHALL preserve the origin of each synchronized Egress key outside YAML across reload, localization, detach and restart. An unknown origin in a synchronized workspace SHALL prevent inferring local enrollment. Existing explicit user-authored declarations SHALL retain their local meaning subject to permanent denials and forced disable.
+
+#### Scenario: Missing workspace provenance
+
+- **WHEN** a materialized Egress descriptor remains on disk but its source metadata cannot be recovered
+- **THEN** the client keeps the descriptor available for review without treating its presence as a manual grant.
 
 ### Requirement: Stable resource identity and independent sources
 
@@ -56,12 +79,17 @@ Each synchronized resource SHALL retain its UUID through acknowledged renames an
 
 ### Requirement: Compatible revision selection
 
-Clients SHALL derive role-specific minimum SemVer requirements from used fields and features, conservatively restrict uncertain cases and permit users only to narrow known bounds. They SHALL select the newest eligible compatible revision without retreating below the applied revision or bypassing deletion and revocation barriers. Missing ranges SHALL add no extra restriction. Local validation remains mandatory.
+Clients SHALL derive role-specific minimum SemVer requirements from used fields and features, conservatively restrict uncertain cases and permit users only to narrow known bounds. Clients SHALL select the newest compatible atomic group without splitting it, falling below any member’s applied revision or bypassing deletion or revocation. Missing ranges SHALL add no extra restriction. Local validation remains mandatory.
 
 #### Scenario: Older client with an eligible history
 
 - **WHEN** the newest revision requires a later client and an earlier trusted compatible revision is above the local floor
 - **THEN** the client selects the latter subject to graph validation and rechecks eligibility after upgrade.
+
+#### Scenario: Mixed compatibility in one commit
+
+- **WHEN** an atomic group contains A2 and B2 but only A2 is compatible and another group in the same commit is eligible
+- **THEN** the client can use an eligible A1 and B1 group together, never A2 with B1, and updates the independent group separately.
 
 #### Scenario: History below the floor
 
@@ -120,10 +148,28 @@ Automatic three-way merge SHALL be limited to demonstrably compatible ordinary c
 
 Clients SHALL default to directory mode with a writable configuration directory and provide managed mode for Android and other managed environments. Both SHALL use common validation and synchronization logic with a dedicated sync database in the data directory. Existing user files SHALL retain their ownership. Accepted directory resources SHALL be materialized as YAML and loaded by normal discovery. Managed resources SHALL join local declarations in one validated graph.
 
+#### Scenario: Managed startup
+
+- **WHEN** Android starts offline with accepted managed resources
+- **THEN** graph construction combines the database resources and local declarations once and validates the result before activation.
+
+### Requirement: Resource files in the sync workspace
+
+Directory clients SHALL materialize one YAML file per effective synchronized resource under `synced/<metadata.namespace>/<kind>/<metadata.name>.yaml`, using lowercase kebab-case kinds and retaining `default`. The database SHALL map the single shared file to every contributing UUID. A dirty file SHALL block only its resource and associated atomic groups. User-owned publication files MAY contain multiple resources.
+
+#### Scenario: Two sources share a default Egress
+
+- **WHEN** two Namespaces deliver identical Egress definitions named `hongkong` in the default configuration namespace
+- **THEN** the workspace contains only `synced/default/egress/hongkong.yaml` with both source associations stored outside YAML.
+
 #### Scenario: Interrupted directory update
 
 - **WHEN** publication stops after only part of a related file set was written
 - **THEN** no partial generation activates and restart reconciles the batch before loading it.
+
+### Requirement: Source detachment and permission loss
+
+Clients SHALL distinguish intentional detachment from permission loss. They SHALL allow independent grant and configuration choices and preserve local credential bindings when retaining resources. Source loss alone SHALL NOT trigger cleanup.
 
 #### Scenario: Explicit localization
 

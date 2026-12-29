@@ -36,7 +36,7 @@ The Sync Server SHALL support multiple named Tokens per Namespace with Read, Wri
 
 ### Requirement: Resource-level access enforcement
 
-Each Namespace Token SHALL default to the whole Namespace and MAY be restricted by resource type, name, resource `metadata.namespace` and label selector. The service SHALL intersect client filters with those limits for every operation. It SHALL enforce visibility on individual reads, manifests, incremental results, history, differences, proofs and exports without revealing unauthorized resource metadata. Writes SHALL check every applicable prior and resulting scope.
+Each Namespace Token SHALL default to the whole Namespace and MAY be restricted by resource type, name, resource `metadata.namespace` and label selector. For ordinary resources the service SHALL intersect client filters with Token scope. It SHALL enforce visibility on individual reads, manifests, incremental results, history, differences, proofs and exports without adding hidden resource metadata. Writes SHALL check every applicable prior and resulting scope.
 
 #### Scenario: Relabeling to escape a restriction
 
@@ -46,16 +46,40 @@ Each Namespace Token SHALL default to the whole Namespace and MAY be restricted 
 #### Scenario: Partial visibility of a signed batch
 
 - **WHEN** a reader can access only one resource in a batch
-- **THEN** the service supplies only its authorized data and independent verification material, omitting other names, labels, contents and membership lists.
+- **THEN** the service returns that object intact with its independent proof, allowing the batch structure inherent in the proof while withholding added lists and statistics about hidden resources.
+
+#### Scenario: Authorized object references a hidden resource
+
+- **WHEN** an authorized rule names an Egress outside the Token scope
+- **THEN** the rule retains the reference verbatim without disclosing additional Egress content or metadata, and the reference grants no access to that Egress.
 
 #### Scenario: Access narrowed after a read
 
 - **WHEN** a client with an old cursor, history identifier or export link requests data beyond its current scope
 - **THEN** the service enforces the current restriction without leaking the excluded metadata or interpreting lost visibility as deletion.
 
+### Requirement: Independent permanent key revocation directory
+
+The service SHALL retain a separate permanent key revocation directory per Namespace and grant every valid Namespace reader access regardless of ordinary filters. Entries SHALL contain only fingerprint, type, scope, version and necessary verification evidence. Ordinary grant removal SHALL remain scoped to its grant. Directory access SHALL NOT permit additional writes or change local trust.
+
+#### Scenario: Labels no longer match
+
+- **WHEN** a valid read Token loses visibility of a previously trusted device after relabeling
+- **THEN** its holder can still fetch permanent key revocations without receiving device names, labels, addresses or other extra metadata.
+
+#### Scenario: Token revoked
+
+- **WHEN** a caller loses Namespace read authority
+- **THEN** it cannot retrieve further entries even through a previously issued directory cursor.
+
 ### Requirement: Single-use device invitations
 
 Only a Namespace Admin Token SHALL authorize creation of a short-lived invitation. It SHALL bind the destination Namespace, resulting Token permissions, expiry policy and device note. The service SHALL support cancellation before redemption and atomically exchange each valid invitation for one independent device Token. It SHALL exclude reusable bearer credentials from invitation artifacts, logs and exports.
+
+#### Scenario: Web invitation lacks a trusted baseline
+
+- **WHEN** the server Web interface creates an invitation without an independently trusted checkpoint
+- **THEN** it marks the baseline unverified and conveys no automatic trust or traffic approval.
 
 #### Scenario: Concurrent redemption
 
@@ -86,13 +110,27 @@ The service SHALL enforce envelope, digest, quota and concurrency checks indepen
 - **WHEN** an existing deployment cannot open its store or finds an incompatible schema
 - **THEN** publication fails without silently substituting an empty store.
 
+### Requirement: Conditional storage recovery
+
+The Sync Server SHALL distinguish the stored checkpoint tip from client trust. Explicit recovery SHALL conditionally append against the observed storage tip while referencing a separately identified last trusted parent. It SHALL preserve prior history, the recovery statement and audit evidence. Storage acceptance SHALL NOT decide signature trust.
+
+#### Scenario: Invalid candidate occupies the tip
+
+- **WHEN** an authorized writer submits a recovery record referencing an earlier trusted parent and the unchanged current storage tip
+- **THEN** the service appends the recovery record and audit entry atomically without discarding the intervening history.
+
+#### Scenario: Concurrent recovery
+
+- **WHEN** the storage tip changes before recovery commits
+- **THEN** publication fails the precondition without partial changes and requires the writer to fetch the new state.
+
 ### Requirement: Protected revision retention
 
 The Sync Server SHALL support instance retention defaults, Namespace overrides and storage quotas, explicit revision pins and category-specific cleanup. It SHALL preserve current and still-needed signed versions, pending proposals until resolved or explicitly cleared, pinned revisions, compact deletion evidence, permanent revocations and the evidence needed to verify trust continuity. Quotas SHALL NOT override these protections.
 
 #### Scenario: Quota exhausted by protected records
 
-- **WHEN** an incoming transaction would exceed its Namespace quota after allowed cleanup
+- **WHEN** an ordinary transaction would exceed its Namespace quota after allowed cleanup
 - **THEN** the service reports the quota error without partial publication or pruning protected records.
 
 #### Scenario: Pin survives age limit
@@ -104,6 +142,20 @@ The Sync Server SHALL support instance retention defaults, Namespace overrides a
 
 - **WHEN** retention has removed a requested ordinary historical revision
 - **THEN** the service indicates unavailability without representing the resource as deleted.
+
+### Requirement: Reserved emergency capacity
+
+The service SHALL reserve bounded capacity for permanent key revocations and trust recovery including required evidence, checkpoint and audit writes. Ordinary writes SHALL NOT consume this reserve. On failure to persist an emergency transaction the service SHALL alert the operator, reject the entire transaction and never acknowledge publication.
+
+#### Scenario: Ordinary quota full
+
+- **WHEN** ordinary data cannot grow but an authorized revocation with its evidence fits the reserve
+- **THEN** the service can commit it without evicting protected history.
+
+#### Scenario: Emergency reserve exhausted
+
+- **WHEN** even the reserved space cannot hold a recovery transaction
+- **THEN** the service reports an unpublished recovery and preserves the preceding storage tip and existing revocations.
 
 ### Requirement: Lightweight administration interface
 

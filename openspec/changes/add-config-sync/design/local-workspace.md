@@ -11,7 +11,9 @@ Reuse the existing local resource stores without forcing migration. Put the dedi
 
 Default to `directory` when using a writable configuration directory. Use `managed` on Android and hosts without an appropriate writable tree. Keep the selected mode stable across permission failures. Preserve existing command-line and environment selection. Never implicitly write to a user-selected single file. Keep sync metadata, staging, old generations and private credentials outside the scanned tree. Store each shared identity once, respecting existing user declarations. Materialize local credential references using role-supported private bindings. A resource that cannot safely be expressed stays pending.
 
-Both modes use the same projection, trust, reconciliation and whole-graph validation. Directory startup reads the materialized configuration through normal discovery. It does not need a second copy of the same declarations from the database. Offline startup retains applicable identity and trust checks. A database entry alone cannot grant traffic authorization.
+In the `synced/` workspace use one file per resource at `<metadata.namespace>/<kind>/<metadata.name>.yaml`. Always include the namespace, even `default`. Map canonical kinds to stable lowercase kebab-case directories, for example `default/egress/hongkong.yaml` and `default/traffic-policy/balanced.yaml`. Record all contributing UUIDs in the database for a shared file. Move paths and references together on confirmed rename. Reject unsafe paths and collisions without overwriting files. User-maintained YAML may still contain multiple resources.
+
+Both modes use the same projection, trust, reconciliation and whole-graph validation. Directory startup reads the materialized configuration through normal discovery. It does not need a second copy of the same declarations from the database. Offline startup retains applicable identity and trust checks. Persist the distinction between user-authored and materialized Egress keys independently of editable file content. Enforce it on initial load, external edits, reload, localization and restart. Conversion changes resource ownership only. Never infer a Local grant from generated YAML or a missing provenance record. If provenance is uncertain, require independent confirmation before admission. Directly authored local declarations retain existing explicit enrollment semantics subject to forced disable and permanent revocation.
 
 ## Publication boundary
 
@@ -30,7 +32,7 @@ Both modes use the same projection, trust, reconciliation and whole-graph valida
 | Sign | Approve exact content using the authorized local signer, including offline review |
 | Push | Publish selected commits to allowed targets after fetching remote state |
 
-User-owned YAML may be a one-way publication source. Manual publication is available. Automatic commit and push after validation are opt-in and off by default. Downloads never rewrite these files. External edits in the sync workspace become uncommitted changes after local validation. They require explicit commit before any automatic push. Neither form of file change triggers signing or propagates deletion without explicit confirmation. Observe the existing restart boundary even for uncommitted edits. Never carry signatures over changed content.
+User-owned YAML may be a one-way publication source. Manual publication is available. Automatic commit and push after validation are opt-in and off by default. Downloads never rewrite these files. External edits in the sync workspace become uncommitted changes after local validation. They require explicit commit before any automatic push. File changes never trigger automatic signing. Both paths require explicit confirmation to propagate deletion. Observe the existing restart boundary even for uncommitted edits. Never carry signatures over changed content.
 
 Configure `pull`, `push`, `bidirectional` or `manual` separately per source. A push-only publisher can check conditional remote heads without importing resources. A pull-only client cannot upload. Manual mode leaves transfer to an explicit request. Intersect direction, resource selection and Token rights. With one eligible destination follow its policy. With several require explicit selection, allow multiple targets and optionally remember the choice locally. Recheck rights at push time. Newly created resources use the same selection. Block automatic forwarding of downloaded changes between sources, including generated files and localized copies.
 
@@ -38,7 +40,11 @@ Configure `pull`, `push`, `bidirectional` or `manual` separately per source. A p
 
 Keep dirty files untouched when a remote update arrives. Store the update as pending and suspend only related groups. Allow explicit merge, commit or restore. Committing saves the local candidate for reconciliation before publication. Restore requires an explicit discard decision. Independent changes and permanent revocation processing continue.
 
+Allocate per-target resource and commit identifiers before signing. A second offline edit references its immediate unpublished parent by local commit ID. Deliver ancestors first and record the remote revision mapping without rewriting signed ancestry. Reconciliation that changes ancestry requires new signatures for affected signed descendants.
+
 Persist offline commits, signatures and per-target push progress across restarts. Use client-generated unique IDs independently of server revisions. On reconnect fetch current state before pushing. Retry an unchanged request idempotently. Reconcile changed parents, revalidate merged content and require new signatures for changed signed data. Publish trusted checkpoints against a verified current parent. Cancel unsent commits locally, identifying dependent queued commits that need reconciliation. Retain acknowledgements for already published targets. No branch management is required.
+
+Each target is an independent transaction. Report one outcome per Namespace, including acceptance, pending review, failure and uncertain delivery. Return partial success when only some targets accept. Never roll back other targets. Retry only unresolved targets after receipt reconciliation and permission checks. Cancellation removes only unsent work, preserving accepted results and unresolved delivery evidence.
 
 ## Detachment
 
