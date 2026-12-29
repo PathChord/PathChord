@@ -28,15 +28,22 @@ jobs:
             --target aarch64-linux-android,x86_64-linux-android
           cargo install cargo-ndk --locked --version 4.1.2
 
+      - name: Check embedded Ingress isolation
+        run: |
+          for target in aarch64-linux-android x86_64-linux-android; do
+            cargo tree --locked --target "$target" -p pathchord-android --edges normal --prefix none > deps.txt
+            if grep -E '^(pathchord-egressd?|axum|async-stream|notify|getifaddrs) ' deps.txt; then
+              echo "Unexpected standalone dependency for $target" >&2
+              exit 1
+            fi
+          done
+          cargo test --locked --no-default-features -p pathchord-ingress-service -p pathchord-android --all-targets
+
       - name: Package and inspect both ABIs
         run: |
           scripts/build-android.sh
           android/gradlew -p android :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest :app:lintDebug
           python3 android/check-apk.py
-          for target in aarch64-linux-android x86_64-linux-android; do
-            cargo tree --locked --target "$target" -p pathchord-android --edges normal > deps.txt
-            if grep -F 'pathchord-egress' deps.txt; then exit 1; fi
-          done
 
       - name: Enable emulator acceleration
         run: |

@@ -71,6 +71,7 @@ mod tests {
         assert!(!AndroidProfile::preflight(PROFILE.as_bytes()).unwrap());
         for extra in [
             PROFILE,
+            "apiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {name: client}\nspec: {web: {bind: '127.0.0.1:9843'}}",
             "apiVersion: pathchord.io/v1\nkind: GeoIpDatabase\nmetadata: {name: geo}\nspec: {path: ../../private/metadata}",
             "apiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {name: client}\nspec: {identity: /tmp/identity}",
             "apiVersion: pathchord.io/v1\nkind: Subscription\nmetadata: {name: nodes}\nspec: {source: {type: clash, url: 'https://example.org/nodes'}, cache: {path: ../../cache, maxAgeSeconds: 90}}",

@@ -22,8 +22,8 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs_
 zeroize.workspace = true
 jni = "=0.22.5"
 nix = { workspace = true, features = ["fs"] }
-pathchord-ingress = { path = "../pathchord-ingress" }
-pathchord-ingress-service = { path = "../pathchord-ingress-service" }
+pathchord-ingress = { path = "../pathchord-ingress", default-features = false }
+pathchord-ingress-service = { path = "../pathchord-ingress-service", default-features = false }
 pathchord-transit = { path = "../pathchord-transit" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
 

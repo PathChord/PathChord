@@ -353,7 +353,21 @@ uninstaller removed all four installed files.
 
 ### Android builds and emulators
 
-The Android 14 API 34 x86_64 Google APIs image on Emulator 37.3.10 passed
+The Android library uses the embedded Ingress build. CI resolves the normal
+dependency tree separately for each Android ABI and checks that the Egress
+runtime, Web Gateway, file watcher and interface enumerator are absent.
+The embedded tests run separately from the default workspace build to
+prevent Cargo feature unification with standalone services.
+
+A local comparison against `2a8d357` with NDK 30.0.16248370 and API 28
+removed 16 packages from the normal dependency graph of each ABI. The
+stripped debug JNI library shrank from 48,765,984 to 45,097,104 bytes on
+ARM64 and from 55,351,720 to 51,293,080 bytes on x86_64. Both libraries
+passed APK inspection. All 19 JVM tests and 29 Android 14 x86_64 emulator
+tests passed. Lint reported one existing target SDK warning. This run did
+not exercise a physical device.
+
+An earlier run on the Android 14 API 34 x86_64 Google APIs image on Emulator 37.3.10 passed
 all 27 smoke tests. The disposable runner grants notification permission
 on API 33 and later before testing keyboard focus. It still tests VPN
 consent denial and approval separately. Debug and instrumentation builds,

@@ -1,9 +1,12 @@
+#[cfg(any(test, feature = "file-watch"))]
 use std::collections::BTreeSet;
+#[cfg(feature = "file-watch")]
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "file-watch")]
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use pathchord_policy::{
     CompileError, CompiledPolicy, ConfigError, Generation, KubeConfig, PolicyConfig,
@@ -11,11 +14,16 @@ use pathchord_policy::{
 };
 use serde::Serialize;
 use thiserror::Error;
+#[cfg(feature = "file-watch")]
 use tokio::sync::mpsc;
 
-use pathchord_config::{ConfigurationError, ConfigurationSource, is_configuration_file};
+use pathchord_config::ConfigurationError;
+#[cfg(feature = "file-watch")]
+use pathchord_config::{ConfigurationSource, is_configuration_file};
 
+#[cfg(feature = "file-watch")]
 const MAX_WATCH_EVENTS: usize = 64;
+#[cfg(feature = "file-watch")]
 const RELOAD_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(40);
 
 #[derive(Debug, Clone)]
@@ -462,6 +470,7 @@ impl ConfigReloadHandle {
         }
     }
 
+    #[cfg(feature = "file-watch")]
     fn replace_status(&self, next: ReloadStatus) {
         if let Ok(mut state) = self.state.write() {
             state.pending = None;
@@ -470,6 +479,7 @@ impl ConfigReloadHandle {
     }
 }
 
+#[cfg(feature = "file-watch")]
 pub struct ConfigHotReloader {
     source: ConfigurationSource,
     directories: BTreeSet<PathBuf>,
@@ -481,6 +491,7 @@ pub struct ConfigHotReloader {
     event_overflow: Arc<tokio::sync::Notify>,
 }
 
+#[cfg(feature = "file-watch")]
 impl std::fmt::Debug for ConfigHotReloader {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -490,6 +501,7 @@ impl std::fmt::Debug for ConfigHotReloader {
     }
 }
 
+#[cfg(feature = "file-watch")]
 impl ConfigHotReloader {
     pub async fn bind(path: impl Into<PathBuf>, generation: u64) -> Result<Self, ReloadError> {
         let source = ConfigurationSource::bind(path.into()).await?;
@@ -816,6 +828,7 @@ impl ConfigHotReloader {
     }
 }
 
+#[cfg(feature = "file-watch")]
 fn queue_watch_event(
     sender: &mpsc::Sender<Result<Event, notify::Error>>,
     overflow: &tokio::sync::Notify,
@@ -828,6 +841,7 @@ fn queue_watch_event(
     }
 }
 
+#[cfg(feature = "file-watch")]
 fn watch_existing_file(
     watcher: &mut RecommendedWatcher,
     path: &std::path::Path,
@@ -1191,9 +1205,8 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const VALID: &str = r#"
+    pub(super) const VALID: &str = r#"
 apiVersion: pathchord.io/v1
 kind: List
 metadata:
@@ -1239,16 +1252,6 @@ items:
       authentication:
         mode: disabled
 "#;
-
-    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
-
-    fn config_path() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "pathchord-reload-{}-{}.yaml",
-            std::process::id(),
-            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
-        ))
-    }
 
     #[test]
     fn managed_reload_waits_for_runtime_and_durable_commit() {
@@ -1544,6 +1547,23 @@ items:
         );
         assert_eq!(handle.snapshot().unwrap().generation, 3);
         assert_eq!(handle.status().state, ReloadState::RestartRequired);
+    }
+}
+
+#[cfg(all(test, feature = "file-watch"))]
+mod watcher_tests {
+    use super::tests::VALID;
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    fn config_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pathchord-reload-{}-{}.yaml",
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 
     #[tokio::test]

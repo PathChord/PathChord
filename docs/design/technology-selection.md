@@ -81,6 +81,13 @@ handling. The CLI omits Tokio signal support. The desktop MCP service
 handles its own signals. Separate Cargo builds prevent feature unification
 with the daemons.
 
+The Android VPN host supplies an in-memory profile and a private management
+channel. It disables the default features of both `pathchord-ingress` and
+`pathchord-ingress-service`. The service's `standalone` feature enables file
+watching, the Web Gateway and local interface enumeration. The shared
+runtime still protects DNS, Egress, Transit Proxy and subscription endpoints
+during network changes and subscription refreshes.
+
 ## Ingress control plane and observability
 
 Ingress owns a typed command/query service for mutable node metadata,

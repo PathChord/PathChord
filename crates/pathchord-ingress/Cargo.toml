@@ -7,6 +7,19 @@ license-file.workspace = true
 publish.workspace = true
 build = "build.rs"
 
+[features]
+default = ["file-watch", "web-gateway"]
+file-watch = ["dep:notify"]
+web-gateway = ["pathchord-control/web-gateway"]
+
+[[example]]
+name = "web_gateway_demo"
+required-features = ["web-gateway"]
+
+[[test]]
+name = "control_transports"
+required-features = ["web-gateway"]
+
 [dependencies]
 tokio-rustls = "0.26.6"
 atomic-write-file.workspace = true
@@ -18,11 +31,11 @@ hickory-proto.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util.workspace = true
-notify = "9.0.1"
+notify = { version = "9.0.1", optional = true }
 sha2.workspace = true
 pathchord-core = { path = "../pathchord-core" }
 pathchord-config = { path = "../pathchord-config" }
-pathchord-control = { path = "../pathchord-control" }
+pathchord-control = { path = "../pathchord-control", default-features = false }
 pathchord-path = { path = "../pathchord-path" }
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-transit = { path = "../pathchord-transit" }

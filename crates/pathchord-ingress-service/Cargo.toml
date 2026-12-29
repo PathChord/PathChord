@@ -7,17 +7,31 @@ license-file.workspace = true
 publish.workspace = true
 description = "Shared PathChord Ingress startup and supervision"
 
+[features]
+default = ["standalone"]
+# The Android VPN host supplies an in-memory profile and its own management channel.
+standalone = [
+    "pathchord-ingress/file-watch",
+    "pathchord-ingress/web-gateway",
+    "dep:base64",
+    "dep:getifaddrs",
+    "dep:getrandom",
+    "dep:noyalib",
+    "dep:serde_yaml",
+    "dep:sha2",
+]
+
 [dependencies]
-base64.workspace = true
+base64 = { workspace = true, optional = true }
 async-trait.workspace = true
-getifaddrs.workspace = true
-noyalib = "=0.0.65"
-sha2.workspace = true
-serde_yaml.workspace = true
+getifaddrs = { workspace = true, optional = true }
+noyalib = { version = "=0.0.65", optional = true }
+sha2 = { workspace = true, optional = true }
+serde_yaml = { workspace = true, optional = true }
 pathchord-config = { path = "../pathchord-config" }
-pathchord-control = { path = "../pathchord-control" }
+pathchord-control = { path = "../pathchord-control", default-features = false }
 pathchord-core = { path = "../pathchord-core" }
-pathchord-ingress = { path = "../pathchord-ingress" }
+pathchord-ingress = { path = "../pathchord-ingress", default-features = false }
 pathchord-path = { path = "../pathchord-path" }
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-transit = { path = "../pathchord-transit" }
@@ -29,9 +43,10 @@ tokio = { workspace = true, features = ["fs", "io-util", "net", "rt-multi-thread
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-getrandom.workspace = true
+getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64.workspace = true
 tempfile = "3.27.0"
 rusqlite.workspace = true
 

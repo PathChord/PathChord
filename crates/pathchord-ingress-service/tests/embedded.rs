@@ -1,5 +1,6 @@
 #![cfg(not(target_os = "freebsd"))]
 
+#[cfg(feature = "standalone")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use pathchord_ingress::{
     FakePacketDevice, IngressPlatformFactories, PacketDevice, TunDeviceConfig,
     TunPacketDeviceFactory,
 };
+#[cfg(feature = "standalone")]
 use pathchord_ingress_service::{ServiceError, preflight_embedded, run_embedded};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -24,10 +26,12 @@ impl TunPacketDeviceFactory for TestTun {
     }
 }
 
+#[cfg(feature = "standalone")]
 fn example() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/ingress-tun.yaml")
 }
 
+#[cfg(feature = "standalone")]
 #[tokio::test]
 async fn preflight_rejects_host_overrides_and_invalid_capture_before_device_acquisition() {
     let temp = tempfile::tempdir().unwrap();
@@ -66,6 +70,7 @@ async fn preflight_rejects_host_overrides_and_invalid_capture_before_device_acqu
     }
 }
 
+#[cfg(feature = "standalone")]
 #[tokio::test]
 async fn stopping_before_start_does_not_claim_the_device_or_signal_readiness() {
     let temp = tempfile::tempdir().unwrap();
@@ -85,6 +90,7 @@ async fn stopping_before_start_does_not_claim_the_device_or_signal_readiness() {
     assert!(temp.path().read_dir().unwrap().next().is_none());
 }
 
+#[cfg(feature = "standalone")]
 #[tokio::test]
 async fn embedded_service_releases_the_tun_on_stop_and_host_disconnect() {
     let temp = tempfile::tempdir().unwrap();
@@ -118,6 +124,7 @@ async fn embedded_service_releases_the_tun_on_stop_and_host_disconnect() {
     }
 }
 
+#[cfg(feature = "standalone")]
 #[tokio::test]
 async fn revoke_during_tun_handoff_suppresses_readiness_and_joins_workers() {
     #[derive(Debug)]

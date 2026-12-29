@@ -15,7 +15,12 @@ use tokio::task::JoinSet;
 enum Destination {
     Address(SocketAddr),
     Hostname(String, u16),
-    LocalInterfaces { port: u16, ipv4: bool, ipv6: bool },
+    #[cfg(feature = "standalone")]
+    LocalInterfaces {
+        port: u16,
+        ipv4: bool,
+        ipv6: bool,
+    },
 }
 
 impl Destination {
@@ -36,6 +41,7 @@ enum Source {
     Configured,
     Subscriptions,
     Adapters,
+    #[cfg(feature = "standalone")]
     Web,
 }
 
@@ -60,6 +66,7 @@ impl Registry {
                 },
             }
         }
+        #[cfg(feature = "standalone")]
         let ipv4_wildcard_port = self
             .sources
             .get(&Source::Web)
@@ -75,6 +82,8 @@ impl Registry {
                     None
                 }
             });
+        #[cfg(not(feature = "standalone"))]
+        let ipv4_wildcard_port = None;
         target.publish(endpoints, pending, ipv4_wildcard_port);
     }
 }
@@ -190,6 +199,7 @@ impl EndpointProtection {
         );
     }
 
+    #[cfg(feature = "standalone")]
     pub(super) fn web(&self, address: SocketAddr, accepts_ipv4: bool) {
         let destination = if address.ip().is_unspecified() && self.capture {
             Destination::LocalInterfaces {
@@ -282,7 +292,7 @@ async fn resolve(hosts: BTreeSet<Destination>) -> BTreeMap<Destination, BTreeSet
                 break;
             };
             lookups.spawn(async move {
-                let addresses = match &destination {
+                let addresses: BTreeSet<SocketAddr> = match &destination {
                     Destination::Hostname(host, port) => tokio::time::timeout(
                         Duration::from_secs(5),
                         pathchord_transit::outbound::lookup_host((host.as_str(), *port)),
@@ -291,6 +301,7 @@ async fn resolve(hosts: BTreeSet<Destination>) -> BTreeMap<Destination, BTreeSet
                     .ok()?
                     .ok()?
                     .collect(),
+                    #[cfg(feature = "standalone")]
                     Destination::LocalInterfaces { port, ipv4, ipv6 } => {
                         let (port, ipv4, ipv6) = (*port, *ipv4, *ipv6);
                         tokio::task::spawn_blocking(move || wildcard_addresses(port, ipv4, ipv6))
@@ -313,6 +324,7 @@ async fn resolve(hosts: BTreeSet<Destination>) -> BTreeMap<Destination, BTreeSet
     }
 }
 
+#[cfg(feature = "standalone")]
 fn wildcard_addresses(port: u16, ipv4: bool, ipv6: bool) -> std::io::Result<BTreeSet<SocketAddr>> {
     let mut addresses = BTreeSet::new();
     for interface in getifaddrs::getifaddrs()? {
@@ -358,9 +370,11 @@ mod tests {
     #[tokio::test]
     async fn web_protection_survives_static_changes_and_subscription_refreshes() {
         let protection = EndpointProtection::with_capture(true);
+        #[cfg(feature = "standalone")]
         let web = "127.0.0.1:50001".parse().unwrap();
         let proxy = "192.0.2.3:443".parse().unwrap();
         let removed = "192.0.2.1:8080".parse().unwrap();
+        #[cfg(feature = "standalone")]
         protection.web(web, true);
         protection.replace(
             Source::Adapters,
@@ -370,7 +384,12 @@ mod tests {
         protection.configure(&PolicyConfig::default());
         assert_eq!(
             protection.endpoints.snapshot(),
-            BTreeSet::from([web, proxy, removed])
+            BTreeSet::from([
+                #[cfg(feature = "standalone")]
+                web,
+                proxy,
+                removed
+            ])
         );
         protection.subscriptions(&[source("https://localhost/")]);
         assert!(protection.endpoints.resolution_pending());
@@ -388,6 +407,7 @@ mod tests {
         })
         .await
         .unwrap();
+        #[cfg(feature = "standalone")]
         assert!(protection.endpoints.contains(&web));
         assert!(protection.endpoints.contains(&proxy));
         assert!(!protection.endpoints.contains(&removed));
@@ -403,6 +423,7 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[cfg(feature = "standalone")]
     #[tokio::test]
     async fn wildcard_excludes_only_local_interfaces_on_the_gateway_port_after_refresh() {
         let protection = EndpointProtection::with_capture(true);

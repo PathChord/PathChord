@@ -8,27 +8,31 @@ use std::time::Duration;
 
 #[cfg(test)]
 use async_trait::async_trait;
+#[cfg(any(test, feature = "standalone"))]
 use base64::Engine as _;
-use pathchord_config::{ConfigurationSource, RoleLayout};
+use pathchord_config::ConfigurationSource;
+#[cfg(feature = "standalone")]
+use pathchord_config::RoleLayout;
 use pathchord_control::wait_for_shutdown;
+use pathchord_ingress::RuntimeError;
 use pathchord_ingress::TunDeviceConfig;
 #[cfg(not(windows))]
 use pathchord_ingress::UnsupportedPlatformProxyAdapter;
 #[cfg(windows)]
 use pathchord_ingress::WindowsSystemProxyAdapter;
+#[cfg(feature = "standalone")]
+use pathchord_ingress::{ConfigHotReloader, WebBearerToken, WebGateway, WebGatewayConfig};
 use pathchord_ingress::{
-    ConfigHotReloader, ConfigReloadHandle, DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS, DnsAdapters,
-    DnsRuntime, EndpointStateObservation, IngressControlService, IngressControlStore,
-    IngressDataPlane, IngressDataPlaneConfig, IngressPlatformConfig, IngressPlatformFactories,
+    ConfigReloadHandle, DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS, DnsAdapters, DnsRuntime,
+    EndpointStateObservation, IngressControlService, IngressControlStore, IngressDataPlane,
+    IngressDataPlaneConfig, IngressPlatformConfig, IngressPlatformFactories,
     IngressPlatformRuntime, ListenerCredentialError, ListenerCredentialVerifier,
     ListenerCredentialVerifierFactory, ListenerDescriptor, ListenerKind, LocalControlDispatcher,
     LocalControlServer, LocalDnsAdapter, MAX_NODE_COUNT, NodeHealthState, NodeId, NodeObservation,
     PathObservation, PlatformProxyAdapter, RejectListenerCredentials, SessionObservation,
     StaticListenerCredentialVerifier, StreamObservation, SubscriptionId as ControlSubscriptionId,
-    SystemProxyPlatform, TcpFlowOpener, TransitProbeState, UdpFlowOpener, WebGateway,
-    WebGatewayConfig, adapter_capabilities,
+    SystemProxyPlatform, TcpFlowOpener, TransitProbeState, UdpFlowOpener, adapter_capabilities,
 };
-use pathchord_ingress::{RuntimeError, WebBearerToken};
 #[cfg(test)]
 use pathchord_ingress::{TargetAddress, TargetHost};
 use pathchord_path::diagnostics::{DiagnosticLevel, DiagnosticRole, log_service_event};
@@ -47,13 +51,17 @@ use pathchord_transit::{
 use thiserror::Error;
 use tokio::sync::oneshot;
 mod android_profile;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(all(feature = "standalone", any(windows, target_os = "linux")))]
 mod desktop_capture;
+#[cfg(feature = "standalone")]
 mod desktop_network;
+#[cfg(feature = "standalone")]
 mod desktop_subscriptions;
-#[cfg(windows)]
+#[cfg(all(feature = "standalone", windows))]
 pub use desktop_capture::windows::helper as desktop_tun_helper;
+#[cfg(feature = "standalone")]
 pub use desktop_subscriptions::desktop_subscription_cache;
+#[cfg(feature = "standalone")]
 mod web_rules;
 pub use android_profile::AndroidProfile;
 mod management;
@@ -92,8 +100,10 @@ pub enum ServiceError {
     InvalidIdentity,
     #[error("identity file permissions must deny group and other access")]
     InsecureIdentityPermissions,
+    #[cfg(feature = "standalone")]
     #[error("Web bearer token file is invalid")]
     InvalidWebToken,
+    #[cfg(feature = "standalone")]
     #[error("Web bearer token file permissions must deny group and other access")]
     InsecureWebTokenPermissions,
     #[error("identity file I/O failed: {0}")]
@@ -122,6 +132,7 @@ pub enum ServiceError {
     ControlStore(#[from] pathchord_ingress::IngressControlStoreError),
     #[error("configuration hot reload failed: {0}")]
     Reload(#[from] pathchord_ingress::ReloadError),
+    #[cfg(feature = "standalone")]
     #[error("Web Gateway failed: {0}")]
     WebGateway(#[from] pathchord_ingress::WebGatewayError),
     #[error("Ingress platform runtime failed: {0}")]
@@ -139,13 +150,16 @@ impl ServiceError {
             Self::ConfigurationLoad { .. } | Self::SharedConfiguration(_) | Self::Config(_) => {
                 "configuration_failed"
             }
-            Self::LocalServer(_) | Self::WebGateway(_) => "management_failed",
+            Self::LocalServer(_) => "management_failed",
+            #[cfg(feature = "standalone")]
+            Self::WebGateway(_) => "management_failed",
             _ => "service_failed",
         }
     }
 }
 
 enum Host {
+    #[cfg(feature = "standalone")]
     Daemon {
         layout: RoleLayout,
         socket: Option<PathBuf>,
@@ -157,6 +171,7 @@ enum Host {
     },
 }
 
+#[cfg(feature = "standalone")]
 /// Run with the standalone daemon's preselected configuration and shutdown source.
 pub async fn run_daemon(
     source: ConfigurationSource,
@@ -220,6 +235,7 @@ fn embedded_tun(config: &PolicyConfig) -> Result<TunDeviceConfig, ServiceError> 
     .map_err(|_| ServiceError::InvalidEmbeddedProfile)
 }
 
+#[cfg(feature = "standalone")]
 /// Validate the exact graph used for the VPN plan before asking the OS for a descriptor.
 /// Startup repeats validation against the active snapshot before opening any network backend.
 pub async fn preflight_embedded(config: PathBuf) -> Result<TunDeviceConfig, ServiceError> {
@@ -230,6 +246,7 @@ pub async fn preflight_embedded(config: PathBuf) -> Result<TunDeviceConfig, Serv
     embedded_tun(&reloader.handle().snapshot()?.config)
 }
 
+#[cfg(feature = "standalone")]
 /// Host an in-process VPN without account discovery, external control transports or signals.
 /// Closing the stop channel also requests shutdown. Await completion before reusing storage.
 pub async fn run_embedded(
@@ -314,20 +331,26 @@ async fn run(
     ready: impl FnOnce(),
     stop: impl Future<Output = std::io::Result<()>>,
 ) -> Result<(), ServiceError> {
-    let (reloader, reload_handle, mut management, embedded_identity) =
-        if let Some((receiver, profile)) = managed {
-            (None, profile.handle()?, Some(receiver), profile.identity)
-        } else {
-            let reloader = ConfigHotReloader::bind(source.path().to_owned(), 1)
+    #[cfg(feature = "standalone")]
+    let mut reloader = None;
+    let (reload_handle, mut management, embedded_identity) = match managed {
+        Some((receiver, profile)) => (profile.handle()?, Some(receiver), profile.identity),
+        #[cfg(not(feature = "standalone"))]
+        None => return Err(ServiceError::InvalidEmbeddedProfile),
+        #[cfg(feature = "standalone")]
+        None => {
+            let watcher = ConfigHotReloader::bind(source.path().to_owned(), 1)
                 .await
                 .map_err(|error| ServiceError::ConfigurationLoad {
                     path: source.path().to_owned(),
                     source: error,
                 })?;
-            let handle = reloader.handle();
+            let handle = watcher.handle();
             handle.enable_runtime_commit()?;
-            (Some(reloader), handle, None, None)
-        };
+            reloader = Some(watcher);
+            (handle, None, None)
+        }
+    };
     let initial_snapshot = reload_handle.snapshot()?;
     let policy_config = (*initial_snapshot.config).clone();
     let policy =
@@ -336,6 +359,7 @@ async fn run(
     let settings = policy_config.ingress_service.as_ref();
     let base = source.base_directory();
     let (socket, data_dir, credentials_dir, identity_path, factories) = match host {
+        #[cfg(feature = "standalone")]
         Host::Daemon {
             layout,
             socket,
@@ -375,7 +399,7 @@ async fn run(
             let identity =
                 (!policy_config.egresses.is_empty()).then(|| private_dir.join("identity.json"));
             (
-                None,
+                None::<PathBuf>,
                 private_dir.join("state"),
                 private_dir.join("credentials"),
                 identity,
@@ -393,6 +417,7 @@ async fn run(
     let ingress_id = settings
         .and_then(|spec| spec.ingress_id.clone())
         .unwrap_or_else(|| "local-ingress".to_owned());
+    #[cfg(feature = "standalone")]
     let public_request = identity
         .as_ref()
         .map(|key| {
@@ -416,6 +441,7 @@ async fn run(
     }
     let data_plane = Arc::new(data_plane);
     std::fs::create_dir_all(&data_dir)?;
+    #[cfg(feature = "standalone")]
     let _desktop_cache_owner = if settings.and_then(|s| s.data_dir.as_deref())
         == Some(std::path::Path::new("../state"))
         && base.ends_with("config")
@@ -610,7 +636,7 @@ async fn run(
         }),
         ..IngressPlatformFactories::default()
     });
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(all(feature = "standalone", any(windows, target_os = "linux")))]
     let platform_factories = if socket.is_some()
         && let Some(tun) = desktop_capture::prepare(&policy_config).await?
     {
@@ -683,71 +709,62 @@ async fn run(
         startup_generation,
     )
     .await?;
-    let web = settings.and_then(|spec| spec.web.as_ref());
-    let token_path = web
-        .and_then(|settings| settings.token_file.as_deref())
-        .map(|path| base.join(path));
-    if let Some(path) = &token_path {
-        source.validate_private_path("web.tokenFile", path)?;
-    }
-    let web_bind = web.and_then(|settings| settings.bind);
-    let web_origins = web.map_or_else(Default::default, |settings| {
-        settings.allowed_origins.clone()
-    });
-    let web_protected = web
-        .and_then(|settings| settings.protected_transport)
-        .unwrap_or(false);
-    let web_gateway = if let Some(bind) = web_bind {
-        let bearer_token = token_path.as_deref().map(load_web_token).transpose()?;
-        let mut gateway_config = WebGatewayConfig::default();
-        if bearer_token.is_some() && management.is_none() {
-            if web.is_some_and(|settings| settings.edit_rules) {
-                gateway_config
-                    .actor_capabilities
-                    .insert("rules:write".into());
-            }
-            let mut store = web_rules::RuleStore::new(source);
-            if web.is_some_and(|settings| settings.edit_resources) {
-                gateway_config
-                    .actor_capabilities
-                    .insert("resources:write".into());
-                store.request = public_request;
-            }
-            gateway_config.rule_store = Some(Arc::new(store));
+    #[cfg(feature = "standalone")]
+    let web_gateway = {
+        let web = settings.and_then(|spec| spec.web.as_ref());
+        let token_path = web
+            .and_then(|settings| settings.token_file.as_deref())
+            .map(|path| base.join(path));
+        if let Some(path) = &token_path {
+            source.validate_private_path("web.tokenFile", path)?;
         }
-        let gateway = WebGateway::bind(
-            WebGatewayConfig {
-                bind,
-                bearer_token,
-                allowed_origins: web_origins,
-                protected_transport: web_protected,
-                ..gateway_config
-            },
-            Arc::clone(&control_dispatcher),
-        )
-        .await?;
-        Some(gateway)
-    } else {
-        None
+        let web_bind = web.and_then(|settings| settings.bind);
+        let web_origins = web.map_or_else(Default::default, |settings| {
+            settings.allowed_origins.clone()
+        });
+        let web_protected = web
+            .and_then(|settings| settings.protected_transport)
+            .unwrap_or(false);
+        let web_gateway = if let Some(bind) = web_bind {
+            let bearer_token = token_path.as_deref().map(load_web_token).transpose()?;
+            let mut gateway_config = WebGatewayConfig::default();
+            if bearer_token.is_some() && management.is_none() {
+                if web.is_some_and(|settings| settings.edit_rules) {
+                    gateway_config
+                        .actor_capabilities
+                        .insert("rules:write".into());
+                }
+                let mut store = web_rules::RuleStore::new(source);
+                if web.is_some_and(|settings| settings.edit_resources) {
+                    gateway_config
+                        .actor_capabilities
+                        .insert("resources:write".into());
+                    store.request = public_request;
+                }
+                gateway_config.rule_store = Some(Arc::new(store));
+            }
+            let gateway = WebGateway::bind(
+                WebGatewayConfig {
+                    bind,
+                    bearer_token,
+                    allowed_origins: web_origins,
+                    protected_transport: web_protected,
+                    ..gateway_config
+                },
+                Arc::clone(&control_dispatcher),
+            )
+            .await?;
+            Some(gateway)
+        } else {
+            None
+        };
+        if let Some(gateway) = &web_gateway {
+            protection.web(gateway.local_addr()?, gateway.wildcard_accepts_ipv4()?);
+        }
+        web_gateway
     };
-    if let Some(gateway) = &web_gateway {
-        protection.web(gateway.local_addr()?, gateway.wildcard_accepts_ipv4()?);
-    }
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let runtime_future = runtime.run_until_shutdown(wait_for_shutdown(shutdown.subscribe()));
-    let web_shutdown = shutdown.subscribe();
-    let web_future = async move {
-        match web_gateway {
-            Some(gateway) => gateway
-                .run_until_shutdown(wait_for_shutdown(web_shutdown))
-                .await
-                .map_err(ServiceError::from),
-            None => {
-                wait_for_shutdown(web_shutdown).await;
-                Ok(())
-            }
-        }
-    };
     let observation_plane = Arc::clone(&data_plane);
     let observation_dynamic_snapshot = Arc::clone(&dynamic_snapshot);
     let observation_egresses: Vec<String> = policy_config
@@ -988,21 +1005,21 @@ async fn run(
         Ok::<(), ServiceError>(())
     };
     let reload_future = async {
-        let Some(reloader) = reloader else {
-            return Ok(());
-        };
-        let watcher = reloader.run_until_shutdown(wait_for_shutdown(shutdown.subscribe()));
-        let apply = apply_reloaded_policies(
-            reload_handle,
-            Arc::clone(&data_plane),
-            control_dispatcher.clone(),
-            Arc::clone(&adapter_registry),
-            protection.clone(),
-            shutdown.subscribe(),
-        );
-        tokio::try_join!(Box::pin(apply), async {
-            Box::pin(watcher).await.map_err(ServiceError::from)
-        })?;
+        #[cfg(feature = "standalone")]
+        if let Some(reloader) = reloader {
+            let watcher = reloader.run_until_shutdown(wait_for_shutdown(shutdown.subscribe()));
+            let apply = apply_reloaded_policies(
+                reload_handle,
+                Arc::clone(&data_plane),
+                control_dispatcher.clone(),
+                Arc::clone(&adapter_registry),
+                protection.clone(),
+                shutdown.subscribe(),
+            );
+            tokio::try_join!(Box::pin(apply), async {
+                Box::pin(watcher).await.map_err(ServiceError::from)
+            })?;
+        }
         Ok::<(), ServiceError>(())
     };
     let protection_future = protection.run(shutdown.subscribe());
@@ -1023,7 +1040,16 @@ async fn run(
                 .map_err(ServiceError::from)
         });
     }
-    network_tasks.spawn(web_future);
+    #[cfg(feature = "standalone")]
+    if let Some(gateway) = web_gateway {
+        let web_shutdown = shutdown.subscribe();
+        network_tasks.spawn(async move {
+            gateway
+                .run_until_shutdown(wait_for_shutdown(web_shutdown))
+                .await
+                .map_err(ServiceError::from)
+        });
+    }
     network_tasks.spawn(probe_future);
     let network = async move {
         while let Some(result) = network_tasks.join_next().await {
@@ -1356,6 +1382,7 @@ async fn run_data_plane_maintenance(
     }
 }
 
+#[cfg(feature = "standalone")]
 #[allow(clippy::too_many_arguments)]
 async fn apply_reloaded_policies(
     handle: ConfigReloadHandle,
@@ -1765,6 +1792,7 @@ fn load_identity(
         .map_err(|_| ServiceError::InvalidIdentity)
 }
 
+#[cfg(feature = "standalone")]
 fn load_web_token(path: &std::path::Path) -> Result<WebBearerToken, ServiceError> {
     pathchord_config::read_web_token(path)
         .map(|token| WebBearerToken::new(token.as_str()))

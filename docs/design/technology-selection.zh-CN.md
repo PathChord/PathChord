@@ -60,6 +60,11 @@ pathchord-egressd     Egress 服务入口
 两个守护进程显式启用 `service-signals` 处理退出信号。CLI 不启用 Tokio 信号支持。
 桌面端 MCP 服务自行处理信号。单独构建客户端可以避免 Cargo 合并守护进程启用的特性。
 
+Android VPN 宿主提供内存配置和私有管理通道，同时关闭 `pathchord-ingress` 和
+`pathchord-ingress-service` 的默认特性。服务的 `standalone` 特性启用文件监听、
+Web Gateway 和本机网络接口枚举。网络切换或订阅刷新时，共享运行时仍会保护
+DNS、Egress、Transit Proxy 和订阅端点。
+
 ## Ingress 控制面和可观测性
 
 Ingress 拥有一个类型化 command/query service，用于节点元数据、订阅、运行时快照、连接视图和结构化事件。权威本地适配器是 Linux 和 FreeBSD 上的 Unix domain socket，或 Windows 上的 Named Pipe，使用协议设计中选定的带版本长度分隔 JSON 封装。

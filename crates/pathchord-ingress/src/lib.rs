@@ -131,9 +131,12 @@ pub use pathchord_config::load_configuration_documents;
 pub use pathchord_control::{
     Actor, DEFAULT_MAX_CONCURRENT_CONTROL_REQUESTS, ErrorBody, ErrorCode, GenerationExpectation,
     LOCAL_API_VERSION, LocalControlServer, LocalProtocolError, LocalServerError,
-    MAX_ENVELOPE_BYTES, RequestEnvelope, ResponseEnvelope, SharedManagementDispatcher,
-    WebBearerToken, WebGateway, WebGatewayConfig, WebGatewayError, decode_object, encode_object,
+    MAX_ENVELOPE_BYTES, RequestEnvelope, ResponseEnvelope, decode_object, encode_object,
     read_object, read_object_with_deadlines, write_object,
+};
+#[cfg(feature = "web-gateway")]
+pub use pathchord_control::{
+    SharedManagementDispatcher, WebBearerToken, WebGateway, WebGatewayConfig, WebGatewayError,
 };
 #[cfg(windows)]
 pub use platform::WindowsSystemProxyAdapter;
@@ -154,9 +157,11 @@ pub use process_metadata::{
     NoopProcessMetadataProvider, ProcessMetadataProvider, ProcessSocketTuple,
     SystemProcessMetadataProvider, UnavailableProcessMetadataProvider,
 };
+#[cfg(feature = "file-watch")]
+pub use reload::ConfigHotReloader;
 pub use reload::{
-    ConfigHotReloader, ConfigReloadHandle, ReloadDiagnostic, ReloadError, ReloadOutcome,
-    ReloadSnapshot, ReloadState, ReloadStatus,
+    ConfigReloadHandle, ReloadDiagnostic, ReloadError, ReloadOutcome, ReloadSnapshot, ReloadState,
+    ReloadStatus,
 };
 pub use runtime::{
     DEFAULT_MAX_CONNECTIONS, ListenerRuntime, ListenerRuntimeConfig, ListenerRuntimeEvent,
