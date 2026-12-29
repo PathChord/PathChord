@@ -133,7 +133,7 @@ struct DialedPath {
 // bootstrap if a concurrent maintenance pass retires the slot.
 struct SessionTls {
     id: SessionId,
-    client: rustls::ClientConfig,
+    client: tokio_rustls::rustls::ClientConfig,
     tickets: Arc<ClientTicketStore>,
     capabilities: u64,
 }

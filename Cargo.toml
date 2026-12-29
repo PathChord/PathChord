@@ -32,13 +32,13 @@ getifaddrs = "0.6.2"
 getrandom = "0.4.4"
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 http-body-util = "0.1.5"
-hyper = { version = "1.13.1", default-features = false, features = ["client", "server", "http1"] }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 interprocess = { version = "2.4.11", default-features = false, features = ["tokio"] }
-nix = { version = "0.32.0", default-features = false, features = ["net", "socket", "uio"] }
+nix = { version = "0.32.0", default-features = false }
 netsock = "0.9.0"
 orion = { version = "0.18.2", default-features = false, features = ["zeroize"] }
-proptest = "1.12.0"
+proptest = { version = "1.12.0", default-features = false, features = ["std", "fork", "timeout"] }
 prost = "0.14.6"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
