@@ -11,7 +11,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use pathchord_core::management::{
     ErrorBody, ErrorCode, GenerationExpectation, LOCAL_API_VERSION, ManagementDispatcher,
-    ManagementSource, RequestEnvelope, ResponseEnvelope,
+    ManagementSource, RequestEnvelope, ResponseEnvelope, SyncDispatcher, SyncOperation, SyncRole,
 };
 use serde_json::{Value, json};
 
@@ -44,6 +44,7 @@ pub struct AuthorizationControlDispatcher {
     status_hook: Arc<StatusHook>,
     resources_hook: Arc<ResourcesHook>,
     events: Arc<Mutex<AuthorizationEvents>>,
+    sync: Option<Arc<dyn SyncDispatcher>>,
 }
 
 impl std::fmt::Debug for AuthorizationControlDispatcher {
@@ -60,6 +61,7 @@ impl AuthorizationControlDispatcher {
     pub fn new(store: Arc<AuthorizationStore>) -> Self {
         Self {
             store,
+            sync: None,
             invitation_exchange: false,
             cleanup_hook: Arc::new(|_| Box::pin(async { Ok(AuthorizationCleanup::default()) })),
             status_hook: Arc::new(|| Box::pin(async { Ok(Value::Object(Default::default())) })),
@@ -68,6 +70,12 @@ impl AuthorizationControlDispatcher {
             }),
             events: Arc::new(Mutex::new(AuthorizationEvents::default())),
         }
+    }
+
+    #[must_use]
+    pub fn with_sync_dispatcher(mut self, dispatcher: Arc<dyn SyncDispatcher>) -> Self {
+        self.sync = Some(dispatcher);
+        self
     }
 
     #[must_use]
@@ -121,6 +129,59 @@ impl AuthorizationControlDispatcher {
         request: RequestEnvelope,
         source: ManagementSource,
     ) -> ResponseEnvelope {
+        // Keep private source input out of the authorization failure cache,
+        // and never hold the authorization writer while waiting on sync I/O.
+        if request.operation.starts_with("sync.") {
+            let generation = GenerationExpectation {
+                scope: "sync".into(),
+                value: 0,
+            };
+            if let (Some(dispatcher), Some(operation)) =
+                (&self.sync, SyncOperation::parse(&request.operation))
+            {
+                if let Err(error) = operation.authorize_from(&request, SyncRole::Egress, source) {
+                    // Dispatch was refused before the sync owner could log
+                    // it. Store only the trusted operation and identifiers.
+                    if self
+                        .store
+                        .record_mutation_failure(
+                            crate::authorization_store::AuthorizationFailureAudit {
+                                actor: safe_audit_identifier(&request.actor.id),
+                                request_id: safe_audit_identifier(&request.request_id),
+                                operation: operation.as_str(),
+                                ingress_id: "",
+                                expected_generation: None,
+                                result: "denied",
+                                reason: if error.code == ErrorCode::CapabilityDenied {
+                                    "CAPABILITY_DENIED"
+                                } else {
+                                    "INVALID_REQUEST"
+                                },
+                                source: source.as_str(),
+                            },
+                        )
+                        .is_err()
+                    {
+                        return failure(
+                            request.request_id,
+                            generation,
+                            ErrorCode::PersistenceUnavailable,
+                            "sync audit unavailable",
+                            None,
+                        );
+                    }
+                    return ResponseEnvelope::failure(request.request_id, generation, error);
+                }
+                return dispatcher.dispatch_sync(request, source).await;
+            }
+            return failure(
+                request.request_id,
+                generation,
+                ErrorCode::UnsupportedOperation,
+                "synchronization operation unavailable",
+                None,
+            );
+        }
         let audit = request.clone();
         // Serialize the complete check/apply/failure-cache transaction for all
         // dispatcher clones that share this store, including asynchronous cleanup.
@@ -292,6 +353,13 @@ impl AuthorizationControlDispatcher {
             "authorizations.enable" => self.mutate(request, MutationKind::Enable, source).await,
             "authorizations.disable" => self.mutate(request, MutationKind::Disable, source).await,
             "authorizations.revoke" => self.mutate(request, MutationKind::Revoke, source).await,
+            "authorizations.revoke_key" => {
+                self.mutate(request, MutationKind::RevokeKey, source).await
+            }
+            "authorizations.remove_source" => {
+                self.mutate(request, MutationKind::RemoveSource, source)
+                    .await
+            }
             "authorizations.delete" => self.mutate(request, MutationKind::Delete, source).await,
             operation => failure(
                 request.request_id,
@@ -355,6 +423,7 @@ impl AuthorizationControlDispatcher {
                             replayed,
                             cleanup: AuthorizationCleanup::default(),
                             cleanup_complete: true,
+                            key_authorized: None,
                         },
                     );
                 } else if !replayed
@@ -719,10 +788,39 @@ impl AuthorizationControlDispatcher {
             );
         };
         let runtime = (self.status_hook)().await.ok();
+        let mut result = record_value(&snapshot, record, runtime.as_ref());
+        if request
+            .actor
+            .capabilities
+            .iter()
+            .any(|c| c == "authorization:write")
+        {
+            let preview = (|| -> Result<(), AuthorizationStoreError> {
+                result["grant_sources"] = json!(
+                    self.store
+                        .grant_sources(&record.ingress_id, &record.ingress_public_key)?
+                );
+                if let Some(staged) = snapshot.staged_keys.get(&record.ingress_id) {
+                    result["staged_grant_sources"] =
+                        json!(self.store.grant_sources(&record.ingress_id, staged)?);
+                }
+                let current = self.store.generation()?;
+                if snapshot.generation() != current {
+                    return Err(AuthorizationStoreError::GenerationConflict {
+                        expected: snapshot.generation(),
+                        current,
+                    });
+                }
+                Ok(())
+            })();
+            if let Err(error) = preview {
+                return self.store_failure(request.request_id, error);
+            }
+        }
         ResponseEnvelope::success(
             request.request_id,
             generation(snapshot.generation()),
-            record_value(&snapshot, record, runtime.as_ref()),
+            result,
         )
     }
 
@@ -739,12 +837,18 @@ impl AuthorizationControlDispatcher {
         }
         let expected_generation = match request.expected_generation.as_ref() {
             Some(expected) if expected.scope == AUTHORIZATION_SCOPE => expected.value,
-            None if !matches!(kind, MutationKind::PromoteKey | MutationKind::CancelKey)
-                && request
-                    .actor
-                    .capabilities
-                    .iter()
-                    .any(|value| value == "force") =>
+            None if !matches!(
+                kind,
+                MutationKind::PromoteKey
+                    | MutationKind::CancelKey
+                    | MutationKind::Revoke
+                    | MutationKind::RevokeKey
+                    | MutationKind::RemoveSource
+            ) && request
+                .actor
+                .capabilities
+                .iter()
+                .any(|value| value == "force") =>
             {
                 self.store
                     .snapshot()
@@ -825,6 +929,30 @@ impl AuthorizationControlDispatcher {
         } else {
             None
         };
+        let reviewed_keys =
+            if kind == MutationKind::Revoke && request.body.get("reviewed_public_keys").is_some() {
+                let keys = request.body["reviewed_public_keys"]
+                    .as_array()
+                    .filter(|items| (1..=2).contains(&items.len()))
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .map(|v| decode_public_key(v.as_str()?).ok())
+                            .collect::<Option<Vec<_>>>()
+                    });
+                let Some(keys) = keys else {
+                    return failure(
+                        request.request_id,
+                        self.observed_generation(),
+                        ErrorCode::ValidationFailed,
+                        "invalid device fingerprint preview",
+                        None,
+                    );
+                };
+                Some(keys)
+            } else {
+                None
+            };
         let actor_id = request.actor.id.clone();
         let mut result = match self.store.mutate_reviewed(
             AuthorizationMutationRequest {
@@ -836,6 +964,7 @@ impl AuthorizationControlDispatcher {
             },
             source.as_str(),
             review,
+            reviewed_keys.as_deref(),
         ) {
             Ok(result) => result,
             Err(error) => return self.store_failure(request.request_id, error),
@@ -848,6 +977,8 @@ impl AuthorizationControlDispatcher {
             kind,
             MutationKind::Disable
                 | MutationKind::Revoke
+                | MutationKind::RevokeKey
+                | MutationKind::RemoveSource
                 | MutationKind::Delete
                 | MutationKind::PromoteKey
                 | MutationKind::CancelKey
@@ -926,10 +1057,56 @@ impl AuthorizationControlDispatcher {
         request: &RequestEnvelope,
         kind: MutationKind,
     ) -> Result<AuthorizationMutation, Box<ResponseEnvelope>> {
+        let invalid = || {
+            Box::new(failure(
+                request.request_id.clone(),
+                self.observed_generation(),
+                ErrorCode::ValidationFailed,
+                "invalid authorization target",
+                None,
+            ))
+        };
+        if kind == MutationKind::Revoke
+            && request.body.as_object().is_none_or(|o| {
+                o.keys()
+                    .any(|k| !matches!(k.as_str(), "ingress_id" | "reviewed_public_keys"))
+            })
+        {
+            return Err(invalid());
+        }
         let simple = match kind {
             MutationKind::Enable => Some(AuthorizationMutation::Enable),
             MutationKind::Disable => Some(AuthorizationMutation::Disable),
             MutationKind::Revoke => Some(AuthorizationMutation::Revoke),
+            MutationKind::RevokeKey | MutationKind::RemoveSource => {
+                let body = request.body.as_object().ok_or_else(invalid)?;
+                let expected = if kind == MutationKind::RevokeKey {
+                    2
+                } else {
+                    3
+                };
+                if body.len() != expected {
+                    return Err(invalid());
+                }
+                let public_key = body
+                    .get("public_key")
+                    .and_then(Value::as_str)
+                    .and_then(|s| decode_public_key(s).ok())
+                    .ok_or_else(invalid)?;
+                if kind == MutationKind::RevokeKey {
+                    Some(AuthorizationMutation::RevokeKey { public_key })
+                } else {
+                    let source = body
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .filter(|s| valid_grant_source(s))
+                        .ok_or_else(invalid)?;
+                    Some(AuthorizationMutation::RemoveSource {
+                        public_key,
+                        source: source.to_owned(),
+                    })
+                }
+            }
             MutationKind::Delete => Some(AuthorizationMutation::Delete),
             MutationKind::PromoteKey => Some(AuthorizationMutation::PromoteKey),
             MutationKind::CancelKey => Some(AuthorizationMutation::CancelKey),
@@ -1003,13 +1180,16 @@ impl AuthorizationControlDispatcher {
         ingress_id: &IngressId,
         result: AuthorizationMutationResult,
     ) -> ResponseEnvelope {
-        let state = result.state.map(state_name);
+        let mut resource = json!({"id":ingress_id.as_str(),"state":result.state.map(state_name)});
+        if let Some(authorized) = result.key_authorized {
+            resource["key_authorized"] = json!(authorized);
+        }
         ResponseEnvelope::success(
             request_id,
             generation(result.applied_generation),
             json!({
                 "applied_generation": generation(result.applied_generation),
-                "resource": {"id": ingress_id.as_str(), "state": state},
+                "resource": resource,
                 "cleanup": {
                     "paths": result.cleanup.paths,
                     "sessions": result.cleanup.sessions,
@@ -1147,6 +1327,8 @@ enum MutationKind {
     Enable,
     Disable,
     Revoke,
+    RevokeKey,
+    RemoveSource,
     Delete,
 }
 
@@ -1194,6 +1376,8 @@ fn is_authorization_mutation(operation: &str) -> bool {
             | "authorizations.enable"
             | "authorizations.disable"
             | "authorizations.revoke"
+            | "authorizations.revoke_key"
+            | "authorizations.remove_source"
             | "authorizations.delete"
     )
 }
@@ -1297,6 +1481,18 @@ fn labels(body: &Value) -> Result<BTreeMap<String, String>, &'static str> {
                 .ok_or("administrator_labels must be an object of string values")
         })
         .collect()
+}
+
+fn valid_grant_source(value: &str) -> bool {
+    value == "Local"
+        || value.len() == 36
+            && value.bytes().enumerate().all(|(index, b)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+                }
+            })
 }
 
 fn decode_public_key(value: &str) -> Result<[u8; 32], &'static str> {
@@ -1905,6 +2101,197 @@ mod tests {
             assert!(response.ok);
         }
         dispatcher
+    }
+
+    #[tokio::test]
+    async fn targeted_key_operations_check_ownership_replay_and_precise_cleanup() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let observe = Arc::clone(&count);
+        let dispatcher = staged_dispatcher().await.with_cleanup_hook(move |_| {
+            observe.fetch_add(1, Ordering::Relaxed);
+            async {
+                Ok(AuthorizationCleanup {
+                    sessions: 1,
+                    ..Default::default()
+                })
+            }
+        });
+        let primary = URL_SAFE_NO_PAD.encode([7; 32]);
+        let staged = URL_SAFE_NO_PAD.encode([8; 32]);
+        let body = json!({"ingress_id":"ingress-a","public_key":primary});
+        let preview = dispatcher
+            .dispatch(request(
+                "authorizations.get",
+                "preview",
+                None,
+                json!({"ingress_id":"ingress-a"}),
+            ))
+            .await;
+        assert_eq!(preview.observed_generation, generation(2));
+        let details = preview.result.unwrap();
+        assert_eq!(details["grant_sources"], json!(["Local"]));
+        assert_eq!(details["staged_grant_sources"], json!(["Local"]));
+        for (request_id, operation, expected, body) in [
+            (
+                "other-key",
+                "authorizations.revoke_key",
+                Some(2),
+                json!({"ingress_id":"ingress-a","public_key":URL_SAFE_NO_PAD.encode([6;32])}),
+            ),
+            (
+                "other-source",
+                "authorizations.remove_source",
+                Some(2),
+                json!({"ingress_id":"ingress-a","public_key":staged,"source":"*"}),
+            ),
+            (
+                "wrong-operation",
+                "authorizations.revoke",
+                Some(2),
+                body.clone(),
+            ),
+            ("old", "authorizations.revoke_key", Some(1), body.clone()),
+            ("force", "authorizations.revoke_key", None, body.clone()),
+        ] {
+            let mut r = request(operation, request_id, expected, body);
+            r.actor.capabilities.push("force".into());
+            assert!(!dispatcher.dispatch(r).await.ok);
+        }
+        let mut r = request("authorizations.revoke_key", "denied", Some(2), body.clone());
+        r.actor.capabilities = vec!["sync:trust".into()];
+        assert_eq!(
+            dispatcher.dispatch(r).await.error.unwrap().code,
+            ErrorCode::CapabilityDenied
+        );
+        assert_eq!(dispatcher.observed_generation(), generation(2));
+        let change = request("authorizations.revoke_key", "revoke-primary", Some(2), body);
+        let result = dispatcher.dispatch(change.clone()).await;
+        assert!(result.ok);
+        assert_eq!(
+            result.result.as_ref().unwrap()["resource"]["key_authorized"],
+            false
+        );
+        let snapshot = dispatcher.store.snapshot().unwrap();
+        let ingress = IngressId::new("ingress-a");
+        assert!(matches!(
+            snapshot.authorize(&ingress, &[8; 32]),
+            crate::AuthorizationDecision::Authorized { .. }
+        ));
+        assert!(matches!(
+            snapshot.authorize(&ingress, &[7; 32]),
+            crate::AuthorizationDecision::Denied(_)
+        ));
+        let remove = request(
+            "authorizations.remove_source",
+            "remove-staged",
+            Some(3),
+            json!({"ingress_id":"ingress-a","public_key":staged,"source":"Local"}),
+        );
+        let removed = dispatcher.dispatch(remove.clone()).await;
+        assert!(removed.ok);
+        assert_eq!(
+            removed.result.as_ref().unwrap()["resource"]["key_authorized"],
+            false
+        );
+        assert_eq!(removed, dispatcher.dispatch(remove).await);
+        assert_eq!(result, dispatcher.dispatch(change).await);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert_eq!(dispatcher.observed_generation(), generation(4));
+    }
+
+    #[tokio::test]
+    async fn device_revoke_binds_reviewed_keys_and_generation_before_commit() {
+        let dispatcher = staged_dispatcher().await;
+        let primary = URL_SAFE_NO_PAD.encode([7; 32]);
+        let staged = URL_SAFE_NO_PAD.encode([8; 32]);
+        let action = |rid: &str, keys: Value| {
+            request(
+                "authorizations.revoke",
+                rid,
+                Some(2),
+                json!({"ingress_id":"ingress-a","reviewed_public_keys":keys}),
+            )
+        };
+        assert!(
+            !dispatcher
+                .dispatch(action("incomplete", json!([primary])))
+                .await
+                .ok
+        );
+        assert!(
+            !dispatcher
+                .dispatch(action("mismatch", json!([staged, primary])))
+                .await
+                .ok
+        );
+        assert_eq!(dispatcher.observed_generation(), generation(2));
+        let approved = action("confirmed", json!([primary, staged]));
+        let result = dispatcher.dispatch(approved.clone()).await;
+        assert!(result.ok);
+        assert_eq!(result, dispatcher.dispatch(approved).await);
+        assert_eq!(
+            dispatcher
+                .dispatch(action("confirmed", json!([primary])))
+                .await
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::IdempotencyConflict
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_delegate_receives_the_authenticated_actor_and_transport_only_after_validation() {
+        struct Handler;
+        #[async_trait::async_trait]
+        impl SyncDispatcher for Handler {
+            async fn dispatch_sync(
+                &self,
+                r: RequestEnvelope,
+                origin: ManagementSource,
+            ) -> ResponseEnvelope {
+                assert_eq!(r.operation, "sync.status");
+                ResponseEnvelope::success(
+                    r.request_id,
+                    GenerationExpectation {
+                        scope: "sync".into(),
+                        value: 5,
+                    },
+                    json!({"actor":r.actor.id,"origin":origin.as_str()}),
+                )
+            }
+        }
+        let dispatcher = dispatcher().with_sync_dispatcher(Arc::new(Handler));
+        let mut status = request("sync.status", "read", None, json!({}));
+        assert_eq!(
+            dispatcher
+                .dispatch(status.clone())
+                .await
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::CapabilityDenied
+        );
+        status.actor.capabilities.push("sync:read".into());
+        let result = dispatcher
+            .dispatch_with_source(status, ManagementSource::Web)
+            .await;
+        assert_eq!(
+            result.result.unwrap(),
+            json!({"actor":"local-admin","origin":"web"})
+        );
+        for cap in ["sync:trust", "sync:admin"] {
+            let mut init = request("sync.initialize_signing", "init", None, json!({}));
+            init.actor.capabilities.push(cap.to_owned());
+            init.expected_generation = Some(GenerationExpectation {
+                scope: "sync".into(),
+                value: 5,
+            });
+            assert_eq!(
+                dispatcher.dispatch(init).await.error.unwrap().code,
+                ErrorCode::CapabilityDenied
+            );
+        }
     }
 
     #[tokio::test]

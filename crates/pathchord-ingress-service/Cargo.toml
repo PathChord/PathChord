@@ -22,6 +22,7 @@ standalone = [
 ]
 
 [dependencies]
+pathchord-sync-client = { path = "../pathchord-sync-client" }
 base64 = { workspace = true, optional = true }
 async-trait.workspace = true
 getifaddrs = { workspace = true, optional = true }

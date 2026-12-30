@@ -1,4 +1,6 @@
 //! Transport-independent local management envelopes and framing.
+mod sync;
+pub use sync::{SyncDispatcher, SyncOperation, SyncRole};
 
 use std::{cell::Cell, fmt, future::Future, time::Instant};
 

@@ -1,4 +1,8 @@
 const zh = {
+  "Configuration sync":"配置同步","Review each Namespace separately. Use a trusted client for invitations and signing.":"请分别审核各个 Namespace。邀请和签名需要使用可信客户端。",
+  "Pending changes":"待处理变更","History":"历史记录","Fetch":"获取更新","Pull":"拉取","Review group":"审核变更组","Merge edits":"合并修改","Restore locally":"在本地恢复","Keep locally":"转为本地资源","Rebind group":"重新绑定变更组","Detach source":"解除同步来源","Push":"推送","Cancel commit":"取消提交","Commit local edit":"提交本地修改",
+  "The source changed. Review again.":"来源已更改，请重新审核。","This group includes an explicit deletion.":"此变更组包含明确删除操作。","Keep exclusive configuration locally and remove grants from this source.":"将此来源独有的配置保留在本地，并移除此来源的授权。","Stop synchronization for this resource. Existing trust decisions remain.":"停止同步此资源。保留现有信任决定。","Send only this commit to the selected Namespace.":"仅将此提交发送到所选 Namespace。","Create an unsigned local commit.":"创建未签名的本地提交。","Local edits":"本地修改","Shared":"共享资源","No changes":"暂无变更","Revision":"修订版本","Incomplete group. Review the source filters.":"变更组不完整，请检查来源筛选条件。","No sources. Add a Namespace with pathchordctl sync.":"暂无同步来源，请使用 pathchordctl sync 添加 Namespace。","Uploads paused":"上传已暂停","Staged":"已暂存",
+
   "Local listener draft":"本地监听器草稿","Listener ID":"监听器 ID","New loopback listener":"新建回环监听器",
   "Configuration":"配置","Download YAML":"下载 YAML","Port":"端口","Listener ID already in use":"监听器 ID 已被占用",
   "Downloads stay on this device. Review the YAML in your Ingress configuration and validate before restarting. The console cannot apply listener changes.":"仅下载到本机。请将 YAML 合并到 Ingress 配置，核对并校验后重启。控制台无法直接应用监听器修改。",

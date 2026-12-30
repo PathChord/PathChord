@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS authorization_requests (
     applied_generation INTEGER NOT NULL CHECK (applied_generation >= 0),
     state TEXT,
     cleanup_complete INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_complete IN (0, 1)),
+    key_authorized INTEGER CHECK (key_authorized IN (0, 1)),
     cleanup_paths INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_paths >= 0),
     cleanup_sessions INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_sessions >= 0),
     cleanup_streams INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_streams >= 0),
@@ -203,6 +204,8 @@ pub struct AuthorizationMutationResult {
     pub replayed: bool,
     pub cleanup: AuthorizationCleanup,
     pub cleanup_complete: bool,
+    /// Effective admission for the selected key at this mutation's generation.
+    pub key_authorized: Option<bool>,
 }
 
 #[derive(Debug, Error)]
@@ -497,7 +500,7 @@ impl AuthorizationStore {
         request: AuthorizationMutationRequest,
         source: &str,
     ) -> Result<AuthorizationMutationResult, AuthorizationStoreError> {
-        self.mutate_reviewed(request, source, None)
+        self.mutate_reviewed(request, source, None, None)
     }
 
     pub(crate) fn mutate_reviewed(
@@ -505,6 +508,7 @@ impl AuthorizationStore {
         request: AuthorizationMutationRequest,
         source: &str,
         review: Option<RotationReview>,
+        reviewed_keys: Option<&[[u8; 32]]>,
     ) -> Result<AuthorizationMutationResult, AuthorizationStoreError> {
         validate_request(&request)?;
         let source = match &request.mutation {
@@ -522,6 +526,13 @@ impl AuthorizationStore {
         if scoped {
             fingerprint =
                 fingerprint_digest(&format!("{fingerprint}:{}", request.expected_generation));
+        }
+        if let Some(keys) = reviewed_keys {
+            fingerprint = fingerprint_digest(&serde_json::to_string(&(
+                fingerprint,
+                request.expected_generation,
+                keys,
+            ))?);
         }
         if let Some(review) = &review {
             // Runtime observations may have changed by the time a lost reply is replayed.
@@ -563,6 +574,21 @@ impl AuthorizationStore {
         }
 
         let current_state = record_state(&transaction, &request.ingress_id)?;
+        if let Some(keys) = reviewed_keys {
+            let id = request.ingress_id.as_str();
+            let current = transaction
+                .prepare(
+                    "SELECT ingress_public_key FROM authorizations WHERE ingress_id=?1
+                 UNION ALL SELECT public_key FROM authorization_staged_keys WHERE ingress_id=?1",
+                )?
+                .query_map([id], |r| r.get::<_, [u8; 32]>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            if current != keys {
+                return Err(AuthorizationStoreError::InvalidField {
+                    field: "reviewed_public_keys",
+                });
+            }
+        }
         if let Some(review) = review {
             if current_state == Some(AuthorizationState::Revoked) {
                 return Err(AuthorizationStoreError::RevokedIsTerminal);
@@ -611,8 +637,16 @@ impl AuthorizationStore {
             }
         }
 
+        let mut key_authorized = None;
         let cleanup_complete = if let Some(before) = prior {
-            before.is_subset(&grants::effective(&transaction)?)
+            let after = grants::effective(&transaction)?;
+            if let AuthorizationMutation::RevokeKey { public_key }
+            | AuthorizationMutation::RemoveSource { public_key, .. } = &request.mutation
+            {
+                key_authorized =
+                    Some(after.contains(&(request.ingress_id.as_str().to_owned(), *public_key)));
+            }
+            before.is_subset(&after)
         } else {
             !matches!(
                 &request.mutation,
@@ -624,7 +658,7 @@ impl AuthorizationStore {
             )
         };
         transaction.execute(
-            "INSERT INTO authorization_requests(actor_id, request_id, fingerprint, applied_generation, state, cleanup_complete) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO authorization_requests(actor_id, request_id, fingerprint, applied_generation, state, cleanup_complete, key_authorized) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 request.actor_id,
                 request.request_id,
@@ -632,6 +666,7 @@ impl AuthorizationStore {
                 to_sql_i64(applied_generation, "generation")?,
                 state.map(encode_state),
                 i64::from(cleanup_complete),
+                key_authorized,
             ],
         )?;
         transaction.execute(
@@ -662,6 +697,7 @@ impl AuthorizationStore {
             replayed: false,
             cleanup: AuthorizationCleanup::default(),
             cleanup_complete,
+            key_authorized,
         })
     }
 
@@ -811,6 +847,7 @@ fn migrate_request_cleanup_columns(connection: &Connection) -> Result<(), rusqli
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<std::collections::HashSet<_>, _>>()?;
     for (name, definition) in [
+        ("key_authorized", "INTEGER CHECK (key_authorized IN (0, 1))"),
         (
             "cleanup_complete",
             "INTEGER NOT NULL DEFAULT 0 CHECK (cleanup_complete IN (0, 1))",
@@ -890,7 +927,7 @@ fn replay(
 ) -> Result<Option<AuthorizationMutationResult>, AuthorizationStoreError> {
     let cached = transaction
         .query_row(
-            "SELECT fingerprint, applied_generation, state, cleanup_complete, cleanup_paths, cleanup_sessions, cleanup_streams, cleanup_target_connections FROM authorization_requests WHERE actor_id = ?1 AND request_id = ?2",
+            "SELECT fingerprint, applied_generation, state, cleanup_complete, cleanup_paths, cleanup_sessions, cleanup_streams, cleanup_target_connections, key_authorized FROM authorization_requests WHERE actor_id = ?1 AND request_id = ?2",
             params![request.actor_id, request.request_id],
             |row| {
                 Ok((
@@ -902,6 +939,7 @@ fn replay(
                     row.get::<_, i64>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
+                    row.get::<_, Option<bool>>(8)?,
                 ))
             },
         )
@@ -915,6 +953,7 @@ fn replay(
         cleanup_sessions,
         cleanup_streams,
         cleanup_target_connections,
+        key_authorized,
     )) = cached
     else {
         return Ok(None);
@@ -926,6 +965,7 @@ fn replay(
         applied_generation: from_sql_u64(applied_generation, "generation")?,
         state: state.as_deref().map(decode_state).transpose()?,
         replayed: true,
+        key_authorized,
         cleanup: AuthorizationCleanup {
             paths: from_sql_u64(cleanup_paths, "cleanup.paths")?,
             sessions: from_sql_u64(cleanup_sessions, "cleanup.sessions")?,

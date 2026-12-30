@@ -306,3 +306,124 @@ pub(super) async fn review_rotation(
     }
     Ok((Value::String(key.into()), promote && !fresh))
 }
+
+async fn key_set(
+    socket: &Path,
+    actor: &str,
+    args: &EnrollmentMutationArgs,
+) -> Result<(u64, Vec<String>), CliError> {
+    let response = call_local(
+        socket,
+        request(
+            "authorizations.get",
+            actor,
+            serde_json::json!({"ingress_id":args.ingress_id}),
+            vec!["status:read"],
+        ),
+    )
+    .await?;
+    if !response.ok {
+        print_response(&response, Output::Human, false)?;
+    }
+    let generation = response.observed_generation.value;
+    if response.observed_generation.scope != "authorization"
+        || args.expected_generation.is_some_and(|g| g != generation)
+    {
+        return Err(invalid(
+            "authorization changed. Review again before retrying",
+        ));
+    }
+    let mut keys = Vec::new();
+    for field_name in ["public_key", "staged_public_key"] {
+        let value = field(&response, field_name);
+        if field_name == "staged_public_key" && value.is_none_or(Value::is_null) {
+            continue;
+        }
+        let key = value
+            .and_then(Value::as_str)
+            .filter(|k| URL_SAFE_NO_PAD.decode(k).is_ok_and(|v| v.len() == 32))
+            .ok_or(CliError::InvalidResponse)?;
+        keys.push(key.to_owned());
+    }
+    Ok((generation, keys))
+}
+
+pub(super) async fn review_device(
+    socket: &Path,
+    actor: &str,
+    args: &EnrollmentMutationArgs,
+) -> Result<Value, CliError> {
+    let (_, keys) = key_set(socket, actor, args).await?;
+    eprintln!("Permanently deny all current fingerprints across local sources:");
+    for key in &keys {
+        eprintln!("  {key}");
+    }
+    Ok(serde_json::json!(keys))
+}
+
+pub(super) async fn targeted(
+    socket: &Path,
+    actor: String,
+    command: EnrollmentCommand,
+    retry: Option<RetryRequest>,
+    output: Output,
+) -> Result<(), CliError> {
+    let (operation, key, source) = match command {
+        EnrollmentCommand::RevokeKey(key) => ("authorizations.revoke_key", key, None),
+        EnrollmentCommand::RemoveSource { key, source } => {
+            if source != "Local" && !sync::uuid(&source) {
+                return Err(invalid("source must be Local or a Namespace UUID"));
+            }
+            ("authorizations.remove_source", key, Some(source))
+        }
+        _ => unreachable!(),
+    };
+    if !URL_SAFE_NO_PAD
+        .decode(&key.public_key)
+        .is_ok_and(|v| v.len() == 32)
+    {
+        return Err(invalid("expected an unpadded base64url fingerprint"));
+    }
+    let args = &key.mutation;
+    // A successful mutation may already have removed the selected key.
+    // A retry must use the original exact generation and arguments.
+    let generation = if let Some(replay) = &retry {
+        if args
+            .expected_generation
+            .is_some_and(|g| g != replay.generation)
+        {
+            return Err(invalid("retry generation mismatch"));
+        }
+        replay.generation
+    } else {
+        let (generation, keys) = key_set(socket, &actor, args).await?;
+        if !keys.contains(&key.public_key) {
+            return Err(invalid("fingerprint does not belong to this device"));
+        }
+        generation
+    };
+    let mut body = serde_json::json!({"ingress_id":args.ingress_id,"public_key":key.public_key});
+    if let Some(source) = source {
+        if !args.yes {
+            eprintln!("Remove source {source} for fingerprint {}", key.public_key);
+        }
+        confirm("Remove grant for", args)?;
+        body["source"] = Value::String(source);
+    } else {
+        if !args.yes {
+            eprintln!(
+                "Permanently deny fingerprint {} across local sources",
+                key.public_key
+            );
+        }
+        confirm("Revoke key for", args)?;
+    }
+    let req = request_with_generation(
+        operation,
+        actor,
+        body,
+        vec!["authorization:write"],
+        generation,
+    );
+    print_response(&mutate(socket, req, retry).await?, output, false)
+}

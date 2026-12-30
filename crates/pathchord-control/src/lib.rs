@@ -1,4 +1,5 @@
 //! Shared local control transport and service adapters.
+pub use pathchord_core::management::{ManagementSource, SyncDispatcher, SyncOperation, SyncRole};
 
 pub mod client;
 mod local_protocol;

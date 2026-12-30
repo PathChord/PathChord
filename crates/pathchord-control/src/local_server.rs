@@ -590,6 +590,13 @@ fn trusted_local_actor() -> Actor {
         id: "local-os-owner".to_owned(),
         capabilities: [
             "authorization:write",
+            "enrollment:write",
+            "sync:read",
+            "sync:write",
+            "sync:admin",
+            "sync:trust",
+            "config:read",
+            "config:apply",
             "listeners:read",
             "metrics:read",
             "nodes:read",

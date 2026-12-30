@@ -8,13 +8,18 @@ publish.workspace = true
 description = "Source routing, projection and reconciliation for PathChord configuration sync"
 
 [dependencies]
+pathchord-core = { path = "../pathchord-core" }
+base64.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+zeroize.workspace = true
 pathchord-peer-trust = { path = "../pathchord-peer-trust" }
 getrandom.workspace = true
 pathchord-config = { path = "../pathchord-config" }
 pathchord-policy = { path = "../pathchord-policy" }
 pathchord-sync-protocol = { path = "../pathchord-sync-protocol" }
 reqwest = { workspace = true, features = ["socks"] }
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 semver = "1.0.28"
 serde.workspace = true
 serde_json.workspace = true

@@ -2226,6 +2226,7 @@ dependencies = [
  "pathchord-egress",
  "pathchord-path",
  "pathchord-policy",
+ "pathchord-sync-client",
  "serde_json",
  "thiserror",
  "tokio",
@@ -2288,6 +2289,7 @@ dependencies = [
  "pathchord-ingress",
  "pathchord-path",
  "pathchord-policy",
+ "pathchord-sync-client",
  "pathchord-transit",
  "rusqlite",
  "serde",
@@ -2362,9 +2364,12 @@ dependencies = [
 name = "pathchord-sync-client"
 version = "0.4.2"
 dependencies = [
+ "async-trait",
+ "base64",
  "getrandom 0.4.4",
  "noyalib-serde-yaml",
  "pathchord-config",
+ "pathchord-core",
  "pathchord-peer-trust",
  "pathchord-policy",
  "pathchord-sync-protocol",
@@ -2378,6 +2383,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -2465,6 +2471,8 @@ dependencies = [
  "pathchord-control",
  "pathchord-path",
  "pathchord-policy",
+ "pathchord-sync-client",
+ "pathchord-sync-protocol",
  "qrcodegen",
  "quircs",
  "rcgen",
@@ -2475,6 +2483,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-width",
+ "url",
  "zeroize",
 ]
 

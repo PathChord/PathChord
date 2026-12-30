@@ -151,6 +151,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
         .map_err(ServiceError::DiagnosticLogging)?;
     let args = resolve(args).await?;
     let restart_required = Arc::new(AtomicBool::new(false));
+    let sync_config = args.source.0.clone();
     let (watcher_stop, watcher_task) =
         start_restart_watcher(args.source, Arc::clone(&restart_required));
     let identity = load_identity(&args.identity)?;
@@ -209,7 +210,27 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
     let status_node = Arc::clone(&node);
     let resources_node = Arc::clone(&node);
     let pairing_exchange_url = args.pairing_exchange_url.clone();
+    let sync_store = Arc::downgrade(&authorizations);
+    let sync_restart = Arc::clone(&restart_required);
+    let sync_grants = sync_store.clone();
+    let sync = pathchord_sync_client::control::Controller::new(
+        Role::Egress,
+        args.authorization_db.with_added_extension("sync"),
+        sync_config,
+        move || {
+            Some((
+                u64::from(sync_restart.load(Ordering::Acquire)),
+                sync_store.upgrade()?.snapshot().ok()?.generation(),
+            ))
+        },
+    )
+    .with_grant_check(move |ns| {
+        sync_grants
+            .upgrade()
+            .is_some_and(|db| matches!(db.has_source_grants(ns), Ok(false)))
+    });
     let dispatcher = AuthorizationControlDispatcher::new(authorizations)
+        .with_sync_dispatcher(Arc::new(sync))
         .with_invitation_exchange(pairing_exchange_url.is_some())
         .with_cleanup_hook(move |_| {
             let node = Arc::clone(&cleanup_node);
@@ -319,6 +340,13 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                 WebGatewayConfig {
                     bind,
                     authorizations_enabled: true,
+                    actor_capabilities: {
+                        let mut caps = WebGatewayConfig::default().actor_capabilities;
+                        if args.web_token_file.is_some() {
+                            caps.insert("sync:read".into());
+                        }
+                        caps
+                    },
                     bearer_token: args
                         .web_token_file
                         .as_deref()

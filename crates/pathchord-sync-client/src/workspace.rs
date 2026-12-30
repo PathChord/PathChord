@@ -422,13 +422,27 @@ impl Workspace<'_> {
         expected: i64,
         operations: &[Change],
         policy: &Policy,
+        render: impl FnMut(&Key, &crate::ownership::Entry) -> Option<Value>,
+    ) -> Result<Validated> {
+        self.apply_fenced(expected, operations, policy, render, |_| true)
+            .await
+    }
+    pub(crate) async fn apply_fenced(
+        &mut self,
+        expected: i64,
+        operations: &[Change],
+        policy: &Policy,
         mut render: impl FnMut(&Key, &crate::ownership::Entry) -> Option<Value>,
+        check: impl Fn(&Files) -> bool,
     ) -> Result<Validated> {
         let guard = self.lock().await?;
         let live = Self::live(self.source, &guard).await?;
         let state = snapshot(self.db)?;
         if state.previous.is_some() || state.generation != expected {
             return Err(Error::Recovery);
+        }
+        if !check(&live) {
+            return Err(Error::Edited);
         }
         let generation = expected.checked_add(1).ok_or(Error::Recovery)?;
         let tx = self.db.transaction()?;
@@ -454,7 +468,7 @@ impl Workspace<'_> {
             }
         }
         let (combined, changes) = combine(self.role, self.mode, &live, &state.files, &next)?;
-        if Self::live(self.source, &guard).await? != live {
+        if Self::live(self.source, &guard).await? != live || !check(&live) {
             return Err(Error::Edited);
         }
         let bytes = serde_json::to_vec(&next).map_err(|_| Error::Graph)?;

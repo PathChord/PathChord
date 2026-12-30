@@ -26,6 +26,7 @@
   <div class="workspace">
     <nav class="tabs" id="tabs" aria-label="Console sections">
       <button class="tab active" data-view="overview" type="button">Overview</button>
+      <button class="tab" hidden data-view="sync" type="button">Configuration sync</button>
       <button class="tab" hidden data-view="devices" type="button">Devices</button>
       <button class="tab" hidden data-view="egresses" type="button">Egress</button>
       <button class="tab" hidden data-view="rules" type="button">Rules</button>
@@ -76,6 +77,27 @@
           <h2>Recent events</h2>
           <div class="table-wrap"><table><thead><tr><th>ID</th><th>Type</th><th>Resource</th><th>Generation</th></tr></thead><tbody id="events-body"></tbody></table></div>
         </div>
+      </section>
+
+      <section id="view-sync" class="view" aria-labelledby="sync-title">
+        <div class="section-head">
+          <div>
+            <h1 id="sync-title">Configuration sync</h1>
+            <p>Review each Namespace separately. Use a trusted client for invitations and signing.</p>
+          </div>
+          <div id="sync-health" class="freshness" role="status"></div>
+        </div>
+        <div id="sync-sources"></div>
+        <div id="sync-changes" class="section-block"></div>
+        <dialog id="sync-review" aria-labelledby="sync-review-title">
+          <h2 id="sync-review-title"></h2>
+          <div id="sync-detail"></div>
+          <p id="sync-error" class="state bad" role="alert"></p>
+          <div class="row-actions">
+            <button class="button secondary" id="sync-back" type="button">Cancel</button>
+            <button class="button primary" id="sync-confirm" type="button">Confirm</button>
+          </div>
+        </dialog>
       </section>
 
       <section id="view-devices" class="view" aria-labelledby="devices-title">

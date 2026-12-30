@@ -1,0 +1,492 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+const NS: &str = "00000000-0000-4000-8000-000000000001";
+const EPOCH: &str = "00000000-0000-4000-8000-000000000002";
+const ID: &str = "00000000-0000-4000-8000-000000000003";
+const SECRET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+pub(super) fn invitation() -> Value {
+    json!({"kind":"pathchord-sync-invitation","version":1,"origin":"https://sync.invalid",
+    "namespaceId":NS,"epoch":EPOCH,"invitationId":ID,"expiresAt":"2099-01-01T00:00:00Z",
+    "grant":{"name":"sample","permission":"read","expiresAt":null},
+    "baseline":null,"verification":"unverified","secret":SECRET})
+}
+pub(super) fn private(f: &Fixture, name: &str, bytes: impl AsRef<[u8]>) {
+    let path = f.0.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+async fn serve(
+    f: &Fixture,
+    args: &[&str],
+    responses: &[(&str, &str, Value)],
+) -> (Output, Vec<RequestEnvelope>) {
+    let socket = f.0.join(format!(
+        "ctl-{}.sock",
+        std::fs::read_dir(&f.0).unwrap().count()
+    ));
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut command = f.command();
+    command.arg("--socket").arg(socket).args(args);
+    let child = tokio::task::spawn_blocking(move || command.output().unwrap());
+    let mut requests = vec![];
+    for (operation, scope, data) in responses {
+        let (mut stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(12), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let request: RequestEnvelope = read_object(&mut stream).await.unwrap();
+        assert_eq!(request.operation, *operation);
+        write_object(
+            &mut stream,
+            &ResponseEnvelope::success(
+                request.request_id.clone(),
+                GenerationExpectation {
+                    scope: (*scope).to_string(),
+                    value: 3,
+                },
+                data.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+        requests.push(request);
+    }
+    (child.await.unwrap(), requests)
+}
+fn redacted(o: &Output) {
+    for text in [&o.stdout, &o.stderr] {
+        assert!(!String::from_utf8_lossy(text).contains(SECRET));
+    }
+}
+
+#[test]
+fn rejects_wrong_kind_credentials_in_locators_redirected_qr_and_invalid_files_before_discovery() {
+    let f = Fixture::new();
+    let key = f.0.join("peer.sock");
+    let pending = std::os::unix::net::UnixListener::bind(&key).unwrap();
+    pending.set_nonblocking(true).unwrap();
+    let mut other = invitation();
+    other["kind"] = json!("pathchord-pairing-invitation");
+    private(&f, "other", other.to_string());
+    private(&f, "secret", SECRET);
+    private(&f, "body", r#"{"source":"one","source":"two"}"#);
+    private(&f, "readable", invitation().to_string());
+    std::fs::set_permissions(f.0.join("readable"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let leaked = format!(
+        "pathchord://sync/join?origin=https%3A%2F%2Fsync.invalid&namespace={NS}&epoch={EPOCH}&id={ID}&secret={SECRET}"
+    );
+    for args in [
+        vec!["join", "--invitation", "other", "--yes"],
+        vec!["join", "--invitation", "readable", "--yes"],
+        vec![
+            "join",
+            "--link",
+            &leaked,
+            "--secret-file",
+            "secret",
+            "--yes",
+        ],
+        vec!["invite", "--source", NS, "--qr"],
+        vec!["status", "--file", "body"],
+        vec![
+            "sign",
+            "--source",
+            NS,
+            "--commit-id",
+            ID,
+            "--key",
+            "not-read",
+        ],
+    ] {
+        let out = f
+            .command()
+            .arg("--socket")
+            .arg(&key)
+            .arg("sync")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        redacted(&out);
+        assert!(out.stdout.is_empty());
+        assert!(matches!(pending.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    }
+}
+
+#[tokio::test]
+async fn joins_versioned_files_and_locator_secrets_without_sending_secrets_to_output() {
+    let f = Fixture::new();
+    private(&f, "secret", SECRET);
+    private(&f, "invite", invitation().to_string());
+    let link = format!(
+        "pathchord://sync/join?origin=https%3A%2F%2Fsync.invalid&namespace={NS}&epoch={EPOCH}&id={ID}"
+    );
+    for flags in [
+        vec!["--link", &link, "--secret-file", "secret"],
+        vec!["--invitation", "invite"],
+    ] {
+        let mut args = vec![
+            "sync",
+            "join",
+            "--yes",
+            "--expected-generation",
+            "3",
+            "-o",
+            "json",
+        ];
+        args.extend(flags);
+        let (out, requests) = serve(
+            &f,
+            &args,
+            &[(
+                "sync.join",
+                "sync",
+                json!({"token":SECRET,"nested":{"proxy_password":SECRET},"source":NS}),
+            )],
+        )
+        .await;
+        success(&out);
+        redacted(&out);
+        let req = &requests[0];
+        assert_eq!(req.body["invitation"]["secret"], SECRET);
+        assert_eq!(req.body["invitation"]["origin"], "https://sync.invalid");
+        assert_eq!(req.expected_generation.as_ref().unwrap().scope, "sync");
+        assert_eq!(req.actor.capabilities, ["sync:admin"]);
+    }
+}
+
+#[tokio::test]
+async fn manual_configuration_uses_current_sync_generation_and_redacts_private_inputs() {
+    let f = Fixture::new();
+    private(&f, "token", SECRET);
+    let (o, requests) = serve(
+        &f,
+        &[
+            "sync",
+            "configure",
+            "--source",
+            NS,
+            "--origin",
+            "https://sync.invalid",
+            "--token-file",
+            "token",
+            "-o",
+            "json",
+        ],
+        &[
+            ("sync.status", "sync", json!({})),
+            (
+                "sync.configure",
+                "sync",
+                json!({"source":NS,"token":SECRET}),
+            ),
+        ],
+    )
+    .await;
+    success(&o);
+    redacted(&o);
+    let request = &requests[1];
+    assert_eq!(request.expected_generation.as_ref().unwrap().value, 3);
+    assert_eq!(
+        request.body["settings"],
+        json!({"origin":"https://sync.invalid","direction":"manual","namespaceId":NS})
+    );
+    assert_eq!(request.body["token"], SECRET);
+}
+
+#[tokio::test]
+async fn invitation_file_is_private_single_use_output_and_only_redacted_status_is_printed() {
+    let f = Fixture::new();
+    let input = json!({"grant":invitation()["grant"],"expires_at":"2099-01-01T00:00:00Z"});
+    private(&f, "request.json", input.to_string());
+    let (o, _) = serve(
+        &f,
+        &[
+            "sync",
+            "invite",
+            "--source",
+            NS,
+            "--file",
+            "request.json",
+            "--out",
+            "invite.json",
+            "--expected-generation",
+            "3",
+            "-o",
+            "json",
+        ],
+        &[("sync.invite", "sync", json!({"invitation":invitation()}))],
+    )
+    .await;
+    success(&o);
+    redacted(&o);
+    let path = f.0.join("invite.json");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
+        invitation()
+    );
+}
+
+#[tokio::test]
+async fn preview_and_execution_use_the_same_role_and_actor_with_distinct_scopes() {
+    let f = Fixture::new();
+    private(
+        &f,
+        "move",
+        json!({"destination":"https://target.invalid"}).to_string(),
+    );
+    let (o, requests) = serve(
+        &f,
+        &[
+            "sync",
+            "preview",
+            "--operation",
+            "migrate",
+            "--source",
+            NS,
+            "--file",
+            "move",
+        ],
+        &[("sync.preview", "sync", json!({"preview_id":ID}))],
+    )
+    .await;
+    success(&o);
+    let req = &requests[0];
+    assert_eq!(req.actor.capabilities, ["sync:read", "sync:admin"]);
+    assert_eq!(
+        req.body,
+        json!({"operation":"sync.migrate","body":{"source":NS,"destination":"https://target.invalid"}})
+    );
+    assert!(req.expected_generation.is_none());
+    let (o, requests) = serve(
+        &f,
+        &[
+            "sync",
+            "migrate",
+            "--preview-id",
+            ID,
+            "--expected-generation",
+            "3",
+            "--source",
+            NS,
+            "--file",
+            "move",
+        ],
+        &[("sync.migrate", "sync", json!({"ok":true}))],
+    )
+    .await;
+    success(&o);
+    assert_eq!(requests[0].body["preview_id"], ID);
+    assert_eq!(
+        requests[0].expected_generation.as_ref().unwrap().scope,
+        "sync"
+    );
+}
+
+#[tokio::test]
+async fn terminal_status_for_partial_delivery_is_nonzero_and_preserves_each_result() {
+    let f = Fixture::new();
+    let (o,_)=serve(&f,&["sync","push","--source",NS,"--commit-id",ID,"--expected-generation","3","-o","json"],
+    &[("sync.push","sync",json!({"targets":[{"status":"accepted"},{"status":"refused"},{"status":"unconfirmed"}]}))]).await;
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()["result"]["targets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn targeted_key_mutations_check_exact_fingerprints_before_submitting() {
+    let f = Fixture::new();
+    for action in ["revoke-key", "remove-source"] {
+        let operation = if action == "revoke-key" {
+            "authorizations.revoke_key"
+        } else {
+            "authorizations.remove_source"
+        };
+        let mut args = vec![
+            "enroll",
+            action,
+            "--ingress-id",
+            "device",
+            "--public-key",
+            SECRET,
+            "--yes",
+        ];
+        if action == "remove-source" {
+            args.extend(["--source", NS])
+        }
+        let (o, requests) = serve(
+            &f,
+            &args,
+            &[
+                (
+                    "status.get",
+                    "authorization",
+                    json!({"egress_id":"exit","authorization_generation":3}),
+                ),
+                (
+                    "authorizations.get",
+                    "authorization",
+                    json!({"public_key":SECRET,"staged_public_key":null}),
+                ),
+                (operation, "authorization", json!({"cleanup_complete":true})),
+            ],
+        )
+        .await;
+        success(&o);
+        assert_eq!(requests[2].expected_generation.as_ref().unwrap().value, 3);
+        assert_eq!(requests[2].body["public_key"], SECRET);
+        assert_eq!(
+            requests[2].body.get("source").is_some(),
+            action == "remove-source"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sign_requires_terminal_approval_and_transmits_only_signed_public_evidence() {
+    use nix::pty::{Winsize, openpty};
+    use pathchord_sync_protocol::{
+        merkle::commit_statement,
+        ssh::{PublicKey, Purpose},
+    };
+    use std::io::{Read, Write};
+    let f = Fixture::new();
+    let out = f.run(&[
+        "sync",
+        "keygen",
+        "--unencrypted",
+        "--out",
+        "owner",
+        "-o",
+        "json",
+    ]);
+    success(&out);
+    let owner = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    let key = PublicKey::parse(owner["public_key"].as_str().unwrap()).unwrap();
+    let checked = f.run(&["sync", "key-info", "--key", "owner", "-o", "json"]);
+    success(&checked);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&checked.stdout).unwrap(),
+        owner
+    );
+    let socket = f.0.join("sign.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let pty = openpty(
+        &Winsize {
+            ws_col: 220,
+            ws_row: 70,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+        None,
+    )
+    .unwrap();
+    let terminal = std::fs::File::from(pty.slave);
+    let child = f
+        .command()
+        .arg("--socket")
+        .arg(socket)
+        .args([
+            "sync",
+            "sign",
+            "--source",
+            NS,
+            "--commit-id",
+            ID,
+            "--key",
+            "owner",
+            "--out",
+            "signed.json",
+            "-o",
+            "json",
+        ])
+        .stdin(terminal.try_clone().unwrap())
+        .stderr(terminal)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut tty = std::fs::File::from(pty.master);
+        let mut output = Vec::new();
+        let mut data = [0u8; 2048];
+        let mut approved = false;
+        loop {
+            match tty.read(&mut data) {
+                Ok(0) => break,
+                Ok(n) => {
+                    output.extend_from_slice(&data[..n]);
+                    if !approved && String::from_utf8_lossy(&output).contains("[y/N]") {
+                        tty.write_all(b"yes\n").unwrap();
+                        approved = true;
+                    }
+                }
+                Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        output
+    });
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../../../sync/fixtures/publications.json")).unwrap();
+    let mut commit = fixtures["legacy"]["body"]["commit"].clone();
+    commit["namespaceId"] = json!(NS);
+    commit["epoch"] = json!(EPOCH);
+    commit["commitId"] = json!(ID);
+    let statement = commit_statement(&commit).unwrap();
+    for op in ["sync.preview", "sync.sign"] {
+        let (mut stream, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(12), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let req: RequestEnvelope = read_object(&mut stream).await.unwrap();
+        assert_eq!(req.operation, op);
+        let result = if op == "sync.preview" {
+            assert_eq!(
+                req.body,
+                json!({"operation":"sync.sign","body":{"source":NS,"commit_id":ID}})
+            );
+            json!({"source":NS,"preview_id":ID,"statement":statement})
+        } else {
+            assert_eq!(req.expected_generation.unwrap().value, 3);
+            assert_eq!(req.body["preview_id"], ID);
+            assert_eq!(req.body["keys"], json!([key.as_str()]));
+            assert_eq!(
+                req.body,
+                serde_json::from_slice::<Value>(&std::fs::read(f.0.join("signed.json")).unwrap())
+                    .unwrap()
+            );
+            assert!(!req.body.to_string().contains("PRIVATE KEY"));
+            key.verify(Purpose::Commit, &statement, &req.body["signatures"][0])
+                .unwrap();
+            json!({"signed":true})
+        };
+        write_object(
+            &mut stream,
+            &ResponseEnvelope::success(
+                req.request_id,
+                GenerationExpectation {
+                    scope: "sync".into(),
+                    value: 3,
+                },
+                result,
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    success(&child.wait_with_output().unwrap());
+    let prompt = reader.await.unwrap();
+    let text = String::from_utf8_lossy(&prompt);
+    assert!(text.contains(&key.key_id()) && text.contains(NS) && text.contains("Review digest"));
+}

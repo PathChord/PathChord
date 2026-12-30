@@ -19,7 +19,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, options, patch, post};
 use axum::{Json, Router};
 use getrandom::fill;
-use pathchord_core::management::{ManagementDispatcher, ManagementSource};
+use pathchord_core::management::{ManagementDispatcher, ManagementSource, SyncOperation, SyncRole};
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
@@ -34,6 +34,7 @@ use crate::{
 mod enrollment;
 mod invitations;
 mod rules;
+mod sync;
 pub use rules::{WebRuleRequest, WebRuleStore};
 
 const INDEX_HTML: &str = include_str!("../web-assets/index.html");
@@ -44,6 +45,8 @@ const APP_JS: &str = concat!(
     include_str!("../web-assets/observations.js"),
     "\n",
     include_str!("../web-assets/devices.js"),
+    "\n",
+    include_str!("../web-assets/sync.js"),
     "\n",
     include_str!("../web-assets/app.js")
 );
@@ -410,6 +413,9 @@ where
             .route("/api/v1/rules", get(rules::get::<D>).put(rules::put::<D>))
             .route("/api/v1/rules/preview", post(rules::preview::<D>));
     }
+    if state.config.bearer_token.is_some() {
+        api = sync::routes(api);
+    }
     if state.config.authorizations_enabled {
         api = enrollment::routes(api, state.config.bearer_token.is_some())
             .route(
@@ -688,6 +694,13 @@ async fn console_capabilities<D>(State(state): State<WebState<D>>, headers: Head
             }
         }
     }
+    let sync_operations = sync::discovery(config);
+    if sync_operations.contains(&SyncOperation::Status) {
+        reads.push("sync");
+        if sync_operations.iter().any(|op| op.is_mutation()) {
+            writes.push("sync");
+        }
+    }
     let mut response = management_response(
         ResponseEnvelope::success(
             request_id(&headers),
@@ -696,6 +709,7 @@ async fn console_capabilities<D>(State(state): State<WebState<D>>, headers: Head
                 "role": if egress { "egress" } else { "ingress" },
                 "context": state.context_id.as_ref(),
                 "reads": reads,
+                "sync_operations": sync_operations,
                 "writes": writes,
             }),
         ),
@@ -1432,6 +1446,8 @@ fn expected_generation(
     Ok(Some(GenerationExpectation {
         scope: if operation.starts_with("authorizations.") || operation.starts_with("invite.") {
             "authorization"
+        } else if operation.starts_with("sync.") {
+            "sync"
         } else {
             "configuration"
         }
@@ -1850,6 +1866,107 @@ mod tests {
             request: WebRuleRequest,
         ) -> Result<Value, (ErrorCode, &'static str)> {
             Ok(json!({"editable": true, "saved": matches!(request, WebRuleRequest::Replace(_))}))
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_web_only_delegates_reviewed_actions_with_bearer_and_current_grants() {
+        let client = Client::new();
+        let token = "0123456789abcdef";
+        for egress in [false, true] {
+            let dispatcher = Arc::new(Mutex::new(|request: RequestEnvelope| {
+                assert_eq!(request.actor.id, "web-admin");
+                assert_eq!(request.operation, "sync.initialize_signing");
+                let generation = request.expected_generation.unwrap();
+                assert_eq!(
+                    generation,
+                    GenerationExpectation {
+                        scope: "sync".into(),
+                        value: 42
+                    }
+                );
+                ResponseEnvelope::success(request.request_id, generation, json!({"ok":true}))
+            }));
+            let gateway = start_with(
+                WebGatewayConfig {
+                    authorizations_enabled: egress,
+                    bearer_token: Some(WebBearerToken::new(token)),
+                    actor_capabilities: BTreeSet::from([
+                        "sync:admin".into(),
+                        "sync:read".into(),
+                        "sync:trust".into(),
+                        "sync:write".into(),
+                    ]),
+                    ..WebGatewayConfig::default()
+                },
+                dispatcher,
+            )
+            .await;
+            let api = |name: &str| gateway.url(&format!("/api/v1/sync/{name}"));
+            let reported = client
+                .get(gateway.url("/api/v1/capabilities"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            let ops = reported["result"]["sync_operations"].as_array().unwrap();
+            assert!(ops.contains(&json!("sync.initialize_signing")));
+            assert!(!ops.contains(&json!("sync.sign")));
+            assert!(!ops.contains(&json!("sync.invite")));
+            let url = api("initialize-signing");
+            assert_eq!(
+                client
+                    .post(&url)
+                    .json(&json!({}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            for (action, body) in [
+                ("sign", json!({"agent":true})),
+                ("invite", json!({})),
+                ("preview", json!({"operation":"sync.join","body":{}})),
+                (
+                    "initialize-signing",
+                    json!({"keys":[{"private_key":"private-marker"}]}),
+                ),
+            ] {
+                let res = client
+                    .post(api(action))
+                    .bearer_auth(token)
+                    .header("x-pathchord-generation", "42")
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(res.status().is_client_error());
+                assert!(!res.text().await.unwrap().contains("private-marker"));
+            }
+            let body = json!({"preview_id":"reviewed","publication":{"signatures":[]}});
+            let res = client
+                .post(&url)
+                .bearer_auth(token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let res = client
+                .post(url)
+                .bearer_auth(token)
+                .header("x-pathchord-generation", "42")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
+            gateway.stop().await;
         }
     }
 

@@ -1,0 +1,444 @@
+use super::*;
+use crate::{
+    ownership::{Change, Choice, Definition, GrantSnapshot, Incoming, Pair, Policy},
+    projection::{self, Origin, PrivateStore},
+    publication::{self, Publisher},
+    workspace::Workspace,
+};
+use pathchord_sync_protocol::ssh::PublicKey;
+use std::collections::BTreeSet;
+
+pub(super) fn metadata(change: &Value) -> Value {
+    json!({"group_id":change["groupId"],"resource_id":change["resourceId"],"kind":change["kind"],"name":change["metadata"]["name"],
+        "namespace":change["metadata"]["namespace"],"operation":change["operation"],"digest":change["digest"]})
+}
+
+pub(super) fn read(db: &Connection, op: Op, body: &Value) -> Result<Value> {
+    if op == Op::Status {
+        let filter = body.get("source").map(|_| id(body, "source")).transpose()?;
+        let mut stmt = db.prepare(
+            "SELECT ns,epoch,mode FROM sync_bindings WHERE (?1 IS NULL OR ns=?1) ORDER BY ns",
+        )?;
+        let mut sources = vec![];
+        for row in stmt.query_map([filter], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (ns, epoch, mode) = row?;
+            let b = Binding::load(db, &ns)?;
+            let outbox = b.outbox(db)?;
+            let queue = outbox.queue();
+            let deliveries:Vec<_>=queue.ids().map(|commit|json!({"commit_id":commit,
+                "status":if outbox.lookup(commit).is_some(){"receipt_only".to_owned()}else{format!("{:?}",queue.status(commit).unwrap()).to_ascii_lowercase()}})).collect();
+            let count: i64 =
+                db.query_row("SELECT count(*) FROM sync_inbox WHERE ns=?", [&ns], |r| {
+                    r.get(0)
+                })?;
+            sources.push(json!({"source":ns,"origin":b.settings.origin,"direction":b.settings.direction,
+                "epoch":epoch,"mode":mode,"staged":count,"deliveries":deliveries,"head":queue.head().revision,
+                "uploads_paused":b.allow(db,Transfer::Payload).is_err()}));
+        }
+        return Ok(json!({"sources":sources}));
+    }
+    let ns = id(body, "source")?;
+    let b = Binding::load(db, ns)?;
+    let catalog = Catalog::load(db)?;
+    let mut stmt=db.prepare("SELECT record FROM sync_inbox WHERE ns=? AND epoch=? ORDER BY revision DESC,resource LIMIT 100")?;
+    let mut changes = vec![];
+    for row in stmt.query_map(params![ns, b.epoch], |r| r.get::<_, String>(0))? {
+        let item: Value = serde_json::from_str(&row?)?;
+        let change = &item["change"];
+        let pair = Pair {
+            namespace_id: ns.into(),
+            resource_id: id(change, "resourceId")?.into(),
+        };
+        if body
+            .get("resource_id")
+            .is_some_and(|s| s != &pair.resource_id)
+        {
+            continue;
+        }
+        let link = catalog.association(&pair);
+        let applied = link
+            .and_then(|a| a.version.as_ref())
+            .filter(|v| v.epoch == b.epoch)
+            .map_or(0, |v| v.revision);
+        if op == Op::Diff && item["revision"].as_u64().is_some_and(|rev| rev <= applied) {
+            continue;
+        }
+        changes.push(json!({"change":metadata(change),"revision":item["revision"],"commit_id":item["commitId"],
+            "applied":applied,"unlinked":catalog.is_unlinked(&pair),"truncated":item["truncated"]}));
+    }
+    Ok(json!({"source":ns,"items":changes}))
+}
+struct NoSecrets;
+impl PrivateStore for NoSecrets {
+    fn resolve(&self, _: &str) -> Option<projection::Credential> {
+        None
+    }
+    fn stage(&mut self, _: projection::Credential) -> Option<String> {
+        None
+    }
+}
+fn resource(body: &Value) -> Result<Key> {
+    Ok(serde_json::from_value(body["resource"].clone())?)
+}
+pub(super) fn approved_group(db: &Connection, b: &Binding, body: &Value) -> Result<Vec<Value>> {
+    let commit = id(body, "commit_id")?;
+    let group = id(body, "group_id")?;
+    let mut stmt=db.prepare("SELECT record FROM sync_inbox WHERE ns=? AND epoch=? AND json_extract(record,'$.commitId')=?
+        AND json_extract(record,'$.change.groupId')=? ORDER BY rowid")?;
+    let rows = stmt.query_map(
+        params![b.settings.namespace_id, b.epoch, commit, group],
+        |r| r.get::<_, String>(0),
+    )?;
+    let mut items = vec![];
+    for row in rows {
+        items.push(serde_json::from_str::<Value>(&row?)?)
+    }
+    if items.is_empty()
+        || items.iter().any(|i| i["truncated"] != false)
+        || items.last().is_none_or(|i| i["groupEnd"] != true)
+    {
+        return Err(REVIEW);
+    }
+    Ok(items)
+}
+fn incoming(b: &Binding, item: &Value) -> Result<Incoming> {
+    let ns = &b.settings.namespace_id;
+    Ok(Incoming {
+        pair: Pair {
+            namespace_id: ns.clone(),
+            resource_id: id(&item["change"], "resourceId")?.into(),
+        },
+        version: Version {
+            namespace_id: ns.clone(),
+            epoch: b.epoch.clone(),
+            revision: item["revision"].as_u64().ok_or(INVALID)?,
+        },
+        verified: None,
+    })
+}
+
+impl Controller {
+    pub(super) async fn local_action(
+        &self,
+        db: &mut Connection,
+        source: &ConfigurationSource,
+        op: Op,
+        b: &Binding,
+        body: &Value,
+        review: Option<&Review>,
+    ) -> Result<Value> {
+        let ns = &b.settings.namespace_id;
+        match op {
+            Op::Sign => {
+                b.allow(db, Transfer::Payload)?;
+                let mut outbox = b.outbox(db)?;
+                let cid = id(body, "commit_id")?;
+                let mut signed = outbox.queue().commit(cid).ok_or(MISSING)?.clone();
+                if pathchord_sync_protocol::merkle::commit_statement(&signed).as_ref()
+                    != Some(&review.ok_or(STALE)?.detail["statement"])
+                {
+                    return Err(STALE);
+                }
+                let keys = body["keys"]
+                    .as_array()
+                    .filter(|k| !k.is_empty() && k.len() <= 32)
+                    .ok_or(INVALID)?
+                    .iter()
+                    .map(|line| {
+                        PublicKey::parse(line.as_str().ok_or(INVALID)?).map_err(|_| INVALID)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let extra = body["signatures"]
+                    .as_array()
+                    .filter(|s| !s.is_empty())
+                    .ok_or(INVALID)?;
+                signed["signatures"]
+                    .as_array_mut()
+                    .ok_or(INVALID)?
+                    .extend_from_slice(extra);
+                outbox.attach(db, signed, &keys, &Default::default())?;
+                return Ok(json!({"commit_id":cid,"attached":extra.len()}));
+            }
+            Op::Cancel => {
+                let cid = id(body, "commit_id")?;
+                b.outbox(db)?.cancel(db, cid)?;
+                return Ok(json!({"commit_id":cid,"cancelled":true}));
+            }
+            Op::Export => {
+                let key = resource(body)?;
+                let catalog = Catalog::load(db)?;
+                if !catalog.sources(&key).any(|p| p.namespace_id == *ns) {
+                    return Err(MISSING);
+                }
+                let yaml = catalog.export_yaml(&key, |e| Some(e.definition.resource().clone()))?;
+                return Ok(json!({"yaml":yaml}));
+            }
+            Op::Trust => {
+                let settings = field(body, "owner")?;
+                let owner = PublicKey::parse(settings).map_err(|_| INVALID)?;
+                if body["owner_fingerprint"] != owner.key_id() {
+                    return Err(REVIEW);
+                }
+                db.execute(
+                    "UPDATE sync_bindings SET owner=? WHERE ns=?",
+                    params![owner.as_str(), ns],
+                )?;
+                return Ok(
+                    json!({"source":ns,"owner_fingerprint":owner.key_id(),"verified":false}),
+                );
+            }
+            Op::Commit => return self.commit_yaml(db, b, source, body).await,
+            _ => (),
+        }
+        let review = review.ok_or(STALE)?;
+        let catalog = Catalog::load(db)?;
+        let mut changes = vec![];
+        match op {
+            Op::Localize => {
+                let key = resource(body)?;
+                if !catalog.sources(&key).any(|p| p.namespace_id == *ns) {
+                    return Err(MISSING);
+                }
+                changes.push(Change::Localize(key))
+            }
+            Op::Detach => {
+                if !(self.grants_clear)(ns) {
+                    return Err(REVIEW);
+                }
+                let generation = review.detail["authorization_generation"]
+                    .as_u64()
+                    .ok_or(STALE)?;
+                let grants = GrantSnapshot {
+                    namespace_id: ns.clone(),
+                    generation,
+                    relations: BTreeSet::new(),
+                };
+                let preview = catalog.preview_detach(grants.clone(), Default::default())?;
+                changes.push(preview.confirm(&grants)?)
+            }
+            Op::Review | Op::Link | Op::Restore | Op::Merge => {
+                let items = approved_group(db, b, body)?;
+                if review.detail["group_digest"] != hash(&json!(items))? {
+                    return Err(STALE);
+                }
+                for item in items {
+                    let change = &item["change"];
+                    let incoming = incoming(b, &item)?;
+                    let key = Key::from_resource(change)?;
+                    if change["operation"] == "delete" {
+                        if op != Op::Review || body["confirm_delete"] != true {
+                            return Err(REVIEW);
+                        }
+                        changes.push(Change::Delete {
+                            incoming,
+                            key,
+                            confirmed: true,
+                        });
+                        continue;
+                    }
+                    if !projection::plain_update(self.role, &change["content"]) {
+                        return Err(REVIEW);
+                    }
+                    let definition = Definition::projected(&change["content"], None)?;
+                    if definition.key()? != key {
+                        return Err(INVALID);
+                    }
+                    changes.push(match op {
+                        Op::Link => Change::Link {
+                            incoming,
+                            definition,
+                        },
+                        Op::Merge => {
+                            let merged = catalog.merge(&incoming, Some(&definition), |_| true)?;
+                            Change::Edit {
+                                key,
+                                definition: merged.definition,
+                            }
+                        }
+                        Op::Restore => Change::Edit { key, definition },
+                        _ => Change::Apply {
+                            incoming,
+                            definition,
+                            choice: Choice::Automatic,
+                            restore: change["operation"] == "restore",
+                        },
+                    })
+                }
+            }
+            _ => return Err(INVALID),
+        }
+        let affected = changes.len();
+        let version = self
+            .apply_changes(db, source, &changes, &review.stamp)
+            .await?;
+        if op == Op::Detach {
+            let catalog = Catalog::load(db)?;
+            let pending = catalog.pending_detach(ns).ok_or(STALE)?;
+            let request_id = pending.request_id.clone();
+            Catalog::finish_detach(db, ns, &request_id, |decision| {
+                if (self.grants_clear)(ns)
+                    && (self.owners)().map(|v| v.1) == Some(decision.expected.generation)
+                {
+                    Ok(())
+                } else {
+                    Err(crate::ownership::Error::Stale)
+                }
+            })?;
+            db.execute("DELETE FROM sync_bindings WHERE ns=?", [ns])?;
+        }
+        Ok(
+            json!({"workspace_generation":version,"affected":affected,"activation":"pending_reload"}),
+        )
+    }
+}
+
+impl Controller {
+    async fn apply_changes(
+        &self,
+        db: &mut Connection,
+        source: &ConfigurationSource,
+        changes: &[Change],
+        stamp: &str,
+    ) -> Result<i64> {
+        let current = generation(db)?;
+        let mut w = Workspace::open(db, source, self.role, None)?;
+        let generation = w.generations()?.persisted;
+        let published = w
+            .apply_fenced(
+                generation,
+                changes,
+                &Policy::default(),
+                |_, e| {
+                    // Reprojection cannot drop an existing private binding.
+                    if e.definition.binding().is_some() {
+                        return None;
+                    }
+                    Some(e.definition.resource().clone())
+                },
+                |files| {
+                    (self.owners)()
+                        .and_then(|owners| persisted_stamp(files, owners, current).ok())
+                        .as_deref()
+                        == Some(stamp)
+                },
+            )
+            .await?;
+        Ok(published.generation)
+    }
+
+    pub(super) async fn apply_reviewed(
+        &self,
+        db: &mut Connection,
+        b: &Binding,
+        source: &ConfigurationSource,
+        items: &[Value],
+    ) -> Result<usize> {
+        // Never infer approval from a server mode or the presence of a
+        // signature. Replay only exact previously approved groups.
+        let mut ops = vec![];
+        let catalog = Catalog::load(db)?;
+        for item in items {
+            let change = &item["change"];
+            if change["operation"] == "delete" || item["truncated"] != false {
+                continue;
+            }
+            let incoming = incoming(b, item)?;
+            let Some(link) = catalog.association(&incoming.pair) else {
+                continue;
+            };
+            if catalog.is_unlinked(&incoming.pair)
+                || link.version.as_ref() != Some(&incoming.version)
+            {
+                continue;
+            }
+            if let Some(base) = &link.base
+                && base.resource() == &change["content"]["resource"]
+            {
+                ops.push(Change::Apply {
+                    incoming,
+                    definition: base.clone(),
+                    choice: Choice::Automatic,
+                    restore: false,
+                });
+            }
+        }
+        if !ops.is_empty() {
+            let stamp = self.stamp(source, generation(db)?).await?;
+            self.apply_changes(db, source, &ops, &stamp).await?;
+        }
+        Ok(ops.len())
+    }
+
+    async fn commit_yaml(
+        &self,
+        db: &mut Connection,
+        b: &Binding,
+        source: &ConfigurationSource,
+        body: &Value,
+    ) -> Result<Value> {
+        b.allow(db, Transfer::Payload)?;
+        let src = Source::new(b.settings.clone())?;
+        let projection = projection::Policy::new(self.role, &src);
+        let keys: Vec<Key> = serde_json::from_value(body["resources"].clone())?;
+        let current = Workspace::open(db, source, self.role, None)?.load().await?;
+        let _guard = if source.is_directory() {
+            Some(SourceTransaction::begin(source.path().to_owned()).await?)
+        } else {
+            None
+        };
+        let live = source.load_unlocked().await?;
+        if source.is_directory() && !live.documents.iter().all(|s| current.documents.contains(s)) {
+            return Err(STALE);
+        }
+        let mut users = vec![];
+        let catalog = Catalog::load(db)?;
+        for text in &current.documents {
+            for doc in pathchord_policy::resource_objects(text).map_err(|_| INVALID)? {
+                let value = serde_json::to_value(doc)?;
+                let key = Key::from_resource(&value)?;
+                if keys.contains(&key) && catalog.entry(&key).is_none() {
+                    let projected = projection
+                        .project(Origin::Declaration, &value, &NoSecrets)
+                        .map_err(|_| REVIEW)?;
+                    users.push(Change::User(Definition::projected(
+                        projected.content(&projection).map_err(|_| REVIEW)?,
+                        None,
+                    )?));
+                }
+            }
+        }
+        let tx = db.transaction()?;
+        if !users.is_empty() {
+            Catalog::apply_in(&tx, &users, &Policy::default(), |_| true)?;
+        }
+        let scan =
+            publication::Scan::observe(&tx, self.role, &current.documents).map_err(|_| INVALID)?;
+        tx.commit()?;
+        let items: Vec<_> = keys
+            .iter()
+            .map(|key| publication::Item {
+                key,
+                release: publication::Release::Commit,
+                parent: None,
+            })
+            .collect();
+        let group = publication::Group {
+            scan: &scan,
+            live: &current.documents,
+            epoch: &b.epoch,
+            items: &items,
+        };
+        let draft = Publisher::new(self.role, &src)
+            .commit(db, group, &NoSecrets)
+            .map_err(|_| REVIEW)?;
+        Ok(
+            json!({"commit_id":draft.commit["commitId"],"schedule_push":draft.schedule_push,"signed":false}),
+        )
+    }
+}

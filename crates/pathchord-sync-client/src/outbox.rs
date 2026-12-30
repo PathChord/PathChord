@@ -164,6 +164,12 @@ pub struct Outbox {
 impl Outbox {
     /// Use the same private connection as Catalog and Workspace.
     pub fn create(db: &mut Connection, base: Snapshot) -> Result<Self> {
+        let tx = db.transaction()?;
+        let result = Self::create_in(&tx, base)?;
+        tx.commit()?;
+        Ok(result)
+    }
+    pub(crate) fn create_in(tx: &Transaction<'_>, base: Snapshot) -> Result<Self> {
         let queue = OfflineQueue::new(base.head, base.checkpoint, base.resources)?;
         let state = State {
             queue,
@@ -172,8 +178,7 @@ impl Outbox {
             published: BTreeMap::new(),
             refused: vec![],
         };
-        let tx = db.transaction()?;
-        Catalog::load(&tx).map_err(|_| Error::Store)?;
+        Catalog::load(tx).map_err(|_| Error::Store)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS sync_outbox (
           namespace TEXT NOT NULL,epoch TEXT NOT NULL,generation INTEGER NOT NULL,
@@ -190,7 +195,6 @@ impl Outbox {
                 Sha256::digest(&bytes).as_slice()
             ],
         )?;
-        tx.commit()?;
         Ok(Self {
             state,
             generation: 0,
@@ -227,10 +231,18 @@ impl Outbox {
         db: &mut Connection,
         update: impl FnOnce(&mut State, &Catalog) -> Result<T>,
     ) -> Result<T> {
+        self.apply_checked(db, |s, catalog, _| update(s, catalog))
+    }
+
+    fn apply_checked<T>(
+        &mut self,
+        db: &mut Connection,
+        update: impl FnOnce(&mut State, &Catalog, &Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let tx = db.transaction()?;
         let catalog = Catalog::load(&tx).map_err(|_| Error::Store)?;
         let mut next = self.state.clone();
-        let result = update(&mut next, &catalog)?;
+        let result = update(&mut next, &catalog, &tx)?;
         let generation = self.save(&tx, &next)?;
         tx.commit()?;
         self.generation = generation;
@@ -324,6 +336,8 @@ impl Outbox {
         let commit = self.state.queue.commit(id).ok_or(offline::Error::Invalid)?;
         self.state
             .linked(&Catalog::load(db).map_err(|_| Error::Store)?, commit)?;
+        let revision = crate::recovery::check_queue(db, self.state.queue.head(), commit)
+            .map_err(|_| Error::Denied)?;
         let (remote, submission) = reconcile(self.state.queue.head(), commit)?;
         // Commit holds before reporting a stale candidate. A failed send
         // must not discard evidence that invalidated the previous ancestry.
@@ -332,12 +346,18 @@ impl Outbox {
                 .refresh(remote.head, remote.checkpoint, remote.resources)?;
             Ok(())
         })?;
-        self.apply(db, |s, catalog| {
+        self.apply_checked(db, |s, catalog, tx| {
             if s.queue.status(id) != Some(Status::Ready) {
                 return Err(offline::Error::Stale.into());
             }
             let commit = s.queue.commit(id).ok_or(offline::Error::Invalid)?;
             s.linked(catalog, commit)?;
+            if crate::recovery::check_queue(tx, s.queue.head(), commit)
+                .map_err(|_| Error::Denied)?
+                != revision
+            {
+                return Err(Error::Denied);
+            }
             let (operation, body, if_match, hash) = match submission {
                 Submission::Proposal => {
                     if s.proposals.contains_key(id) {

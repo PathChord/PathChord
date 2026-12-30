@@ -428,3 +428,6 @@ mod terminal;
 
 #[path = "interaction/terminal_qr.rs"]
 mod terminal_qr;
+
+#[path = "interaction/sync.rs"]
+mod sync;

@@ -731,6 +731,30 @@ async fn run(
     let traffic = management.as_ref().map(|_| runtime.monitor_tun());
     let startup_generation = control_service.current_snapshot().generation;
     let mut dispatcher = LocalControlDispatcher::with_service(platform, control_service);
+    let sync_reload = reload_handle.clone();
+    let sync_plane = Arc::downgrade(&data_plane);
+    let sync_grants = sync_plane.clone();
+    dispatcher.set_sync_dispatcher(Arc::new(
+        pathchord_sync_client::control::Controller::new(
+            pathchord_config::Role::Ingress,
+            data_dir.join("sync"),
+            source.path().to_owned(),
+            move || {
+                Some((
+                    sync_reload.snapshot().ok()?.generation,
+                    sync_plane
+                        .upgrade()?
+                        .egress_trust_generation()
+                        .unwrap_or_default(),
+                ))
+            },
+        )
+        .with_grant_check(move |ns| {
+            sync_grants.upgrade().is_some_and(|plane| {
+                plane.egress_trust_generation().is_some() && !plane.has_source_grants(ns)
+            })
+        }),
+    ));
     dispatcher.set_subscription_data_plane(Arc::clone(&data_plane));
     dispatcher.set_protected_endpoints(protected_endpoints.clone());
     for listener in &policy_config.listeners {
@@ -793,6 +817,7 @@ async fn run(
             let bearer_token = token_path.as_deref().map(load_web_token).transpose()?;
             let mut gateway_config = WebGatewayConfig::default();
             if bearer_token.is_some() && management.is_none() {
+                gateway_config.actor_capabilities.insert("sync:read".into());
                 if web.is_some_and(|settings| settings.edit_rules) {
                     gateway_config
                         .actor_capabilities

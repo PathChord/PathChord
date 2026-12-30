@@ -32,7 +32,7 @@ For automatic sources, check at startup, after network recovery and every five m
 
 ## Proposed CLI vocabulary
 
-Group new operations under `pathchordctl sync` while preserving existing role selection, control endpoints and manual enrollment commands. Freeze exact arguments and machine-readable output with the local control contract before implementation.
+Group new operations under `pathchordctl sync` while preserving existing role selection, control endpoints and manual enrollment commands. Use the [local v1 control contract](local-control-v1.md) for arguments and response shapes.
 
 | Action | Observable result |
 | --- | --- |

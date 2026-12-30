@@ -17,6 +17,8 @@ pub(super) fn routes<D: ManagementDispatcher>(
             ("stage-key", "authorizations.stage_key"),
             ("promote-key", "authorizations.promote_key"),
             ("cancel-key", "authorizations.cancel_key"),
+            ("remove-source", "authorizations.remove_source"),
+            ("revoke-key", "authorizations.revoke_key"),
         ] {
             api = api.route(
                 &format!("/api/v1/authorizations/{{ingress_id}}/{suffix}"),

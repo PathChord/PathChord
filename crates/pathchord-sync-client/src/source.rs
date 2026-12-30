@@ -16,6 +16,8 @@ use url::{Host, Url};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum Error {
+    #[error("remote precondition changed")]
+    Conflict,
     #[error("invalid source or proxy endpoint")]
     Endpoint,
     #[error("a server is already bound to this Namespace")]
@@ -627,19 +629,35 @@ impl Transport<'_> {
             }
             url.query_pairs_mut().append_pair("filter", &filter);
         }
-        let mut response = self
-            .client
-            .get(url)
-            .bearer_auth(token)
+        let Document { body: value, etag } =
+            Self::response(self.client.get(url).bearer_auth(token)).await?;
+        let bound = match view {
+            Read::Access => true,
+            Read::Candidate => {
+                value["candidate"]["namespaceId"] == config.namespace_id && etag.is_some()
+            }
+            _ => value["namespaceId"] == config.namespace_id,
+        };
+        if !bound {
+            return Err(Error::Response);
+        }
+        Ok(Document { body: value, etag })
+    }
+}
+
+impl Transport<'_> {
+    async fn response(request: reqwest::RequestBuilder) -> Result<Document, Error> {
+        let mut response = request
             .header(header::CACHE_CONTROL, "no-store")
             .send()
             .await
             .map_err(|_| Error::Transient(None))?;
         match response.status() {
-            StatusCode::OK => (),
+            StatusCode::OK | StatusCode::CREATED => (),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
                 return Err(Error::Access);
             }
+            StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED => return Err(Error::Conflict),
             StatusCode::INSUFFICIENT_STORAGE => return Err(Error::Rejected),
             code if code.is_server_error() || code == StatusCode::TOO_MANY_REQUESTS => {
                 let delay = response
@@ -669,16 +687,72 @@ impl Transport<'_> {
         if !value.is_object() {
             return Err(Error::Response);
         }
-        let bound = match view {
-            Read::Access => true,
-            Read::Candidate => {
-                value["candidate"]["namespaceId"] == config.namespace_id && etag.is_some()
-            }
-            _ => value["namespaceId"] == config.namespace_id,
-        };
-        if !bound {
-            return Err(Error::Response);
-        }
+
         Ok(Document { body: value, etag })
+    }
+
+    pub(crate) async fn submit(
+        &self,
+        token: Option<&str>,
+        endpoint: &str,
+        payload: &Value,
+        id: &str,
+        tag: Option<&str>,
+    ) -> Result<Document, Error> {
+        let ns = &self.source.settings.namespace_id;
+        let mut url = self.source.origin.clone();
+        match endpoint {
+            "redeem" if token.is_none() && payload["namespaceId"] == *ns => {
+                url.set_path("/api/v1/invitations/redeem")
+            }
+            "invitations" if token.is_some() => {
+                url.set_path(&format!("/api/v1/namespaces/{ns}/invitations"))
+            }
+            "publications"
+                if token.is_some() && tag.is_some() && payload["commit"]["namespaceId"] == *ns =>
+            {
+                url.set_path(&format!("/api/v1/namespaces/{ns}/publications"))
+            }
+            "commits" if self.push && token.is_some() && payload["namespaceId"] == *ns => {
+                url.set_path(&format!("/api/v1/namespaces/{ns}/commits"))
+            }
+            _ => return Err(Error::Direction),
+        }
+        let body =
+            pathchord_sync_protocol::jcs::canonicalize(payload).map_err(|_| Error::Rejected)?;
+        if body.len() > 1024 * 1024 {
+            return Err(Error::Rejected);
+        }
+        let mut request = self
+            .client
+            .post(url)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("Idempotency-Key", id)
+            .body(body);
+        if let Some(value) = token {
+            request = request.bearer_auth(value)
+        }
+        if let Some(value) = tag {
+            request = request.header(header::IF_MATCH, value)
+        }
+        Self::response(request).await
+    }
+    pub(crate) async fn receipt(
+        &self,
+        token: &str,
+        lookup: &crate::outbox::Lookup,
+    ) -> Result<Document, Error> {
+        if lookup.namespace_id != self.source.settings.namespace_id {
+            return Err(Error::Endpoint);
+        }
+        let url = self
+            .source
+            .origin
+            .join(&lookup.path())
+            .map_err(|_| Error::Endpoint)?;
+        if url.origin() != self.source.origin.origin() {
+            return Err(Error::Endpoint);
+        }
+        Self::response(self.client.get(url).bearer_auth(token)).await
     }
 }

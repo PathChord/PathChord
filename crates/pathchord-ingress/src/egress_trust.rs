@@ -527,6 +527,16 @@ impl IngressDataPlane {
         self.egress_trust = Some(Store::open(path, &self, generated)?);
         Ok(self)
     }
+    pub fn has_source_grants(&self, source: &str) -> bool {
+        self.egress_trust.as_ref().is_some_and(|store| {
+            store
+                .state
+                .borrow()
+                .grants
+                .iter()
+                .any(|g| g.source == source && g.active)
+        })
+    }
     pub fn egress_trust_generation(&self) -> Option<u64> {
         self.egress_trust
             .as_ref()

@@ -417,6 +417,14 @@ impl AuthorizationStore {
             "incomplete",
         )
     }
+    pub fn has_source_grants(&self, source: &str) -> Result<bool> {
+        let db = self.connection.lock().map_err(|_| Error::Lock)?;
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM authorization_grants WHERE source=? AND active=1)",
+            [source],
+            |r| r.get(0),
+        )?)
+    }
     pub fn grant_sources(&self, id: &IngressId, key: &Key) -> Result<Vec<String>> {
         let db = self.connection.lock().map_err(|_| Error::Lock)?;
         let mut query=db.prepare("SELECT source FROM authorization_grants g

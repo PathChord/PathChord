@@ -12,6 +12,9 @@ name = "pathchordctl"
 path = "src/main.rs"
 
 [dependencies]
+pathchord-sync-client = { path = "../pathchord-sync-client" }
+pathchord-sync-protocol = { path = "../pathchord-sync-protocol" }
+url.workspace = true
 base64.workspace = true
 clap.workspace = true
 getrandom.workspace = true
@@ -42,3 +45,6 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 nix = { workspace = true, features = ["term"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs"] }

@@ -8,7 +8,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use pathchord_core::management::{ManagementDispatcher, ManagementSource, compare_resource_values};
+use pathchord_core::management::{
+    ManagementDispatcher, ManagementSource, SyncDispatcher, SyncOperation, SyncRole,
+    compare_resource_values,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -20,11 +23,19 @@ use pathchord_control::{RUNTIME_RESOURCES, RuntimeResource};
 use pathchord_core::RequestId;
 use pathchord_policy::ListenerId;
 
+struct SyncHook(Arc<dyn SyncDispatcher>);
+impl std::fmt::Debug for SyncHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SyncHook")
+    }
+}
+
 /// Synchronous, transport-neutral dispatcher for local management operations.
 #[derive(Debug)]
 pub struct LocalControlDispatcher {
     service: IngressControlService,
     platform: SystemProxyPlatform,
+    sync: Option<SyncHook>,
     subscription_data_plane: Option<Arc<crate::IngressDataPlane>>,
     protected_endpoints: crate::ProtectedEndpointSet,
 }
@@ -35,6 +46,7 @@ impl LocalControlDispatcher {
         Self {
             service: IngressControlService::with_platform_proxy(default_platform_adapter(platform)),
             platform,
+            sync: None,
             subscription_data_plane: None,
             protected_endpoints: crate::ProtectedEndpointSet::default(),
         }
@@ -48,6 +60,7 @@ impl LocalControlDispatcher {
         Self {
             service: IngressControlService::with_platform_proxy(adapter),
             platform,
+            sync: None,
             subscription_data_plane: None,
             protected_endpoints: crate::ProtectedEndpointSet::default(),
         }
@@ -58,9 +71,14 @@ impl LocalControlDispatcher {
         Self {
             service,
             platform,
+            sync: None,
             subscription_data_plane: None,
             protected_endpoints: crate::ProtectedEndpointSet::default(),
         }
+    }
+
+    pub fn set_sync_dispatcher(&mut self, dispatcher: Arc<dyn SyncDispatcher>) {
+        self.sync = Some(SyncHook(dispatcher));
     }
 
     pub fn set_protected_endpoints(&mut self, endpoints: crate::ProtectedEndpointSet) {
@@ -103,6 +121,25 @@ impl LocalControlDispatcher {
         request: RequestEnvelope,
         source: ManagementSource,
     ) -> ResponseEnvelope {
+        if let Some(op) = SyncOperation::parse(&request.operation) {
+            let observed = GenerationExpectation {
+                scope: "sync".into(),
+                value: 0,
+            };
+            if let Err(error) = op.authorize_from(&request, SyncRole::Ingress, source) {
+                return ResponseEnvelope::failure(request.request_id, observed, error);
+            }
+            return match &self.sync {
+                Some(hook) => hook.0.dispatch_sync(request, source).await,
+                None => self.failure(
+                    request.request_id,
+                    observed,
+                    ErrorCode::PersistenceUnavailable,
+                    "sync storage unavailable",
+                    None,
+                ),
+            };
+        }
         let Some(data_plane) = self.subscription_data_plane.clone() else {
             return self.dispatch_with_source(request, source);
         };

@@ -399,3 +399,15 @@ td code { user-select:all; }
 .enrollment-help code { user-select: all; white-space: pre-wrap; overflow-wrap: anywhere; }
 .public-field { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-block: 8px; }
 .public-field code { flex: 1 1 260px; min-width: 0; }
+
+#view-sync { overflow-wrap: anywhere; }
+#sync-sources { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,390px),1fr)); gap: 14px; }
+.sync-card { border: 1px solid var(--border); background: var(--surface); padding: 16px; min-width: 0; }
+.sync-card h2 { margin-bottom: 4px; }
+.sync-card .row-actions, #sync-review .row-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+.sync-record { border-top: 1px solid var(--border); margin-top:12px; padding-top:12px; }
+.sync-card .mono, #sync-review .mono { display:block; margin:6px 0; user-select:all; }
+#sync-review { width: min(540px,92vw); padding:20px; max-height:85vh; overflow:auto; color:var(--ink); background:var(--surface); border:1px solid var(--border); }
+#sync-review::backdrop { background: rgb(0 0 0 / 42%); }
+#sync-error:empty { display:none; }
+#sync-detail ul { padding-left: 20px; }

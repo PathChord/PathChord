@@ -277,3 +277,80 @@ async fn invitation_displays_only_on_terminal_and_sends_only_digest() {
     let hash = Sha256::digest(&token);
     assert_eq!(digest, URL_SAFE_NO_PAD.encode(hash));
 }
+
+#[tokio::test]
+async fn sync_invitation_round_trips_from_interactive_stdout_without_enrollment_fallback() {
+    use nix::pty::{Winsize, openpty};
+    use std::io::Read;
+    let f = Fixture::new();
+    let invitation = super::sync::invitation();
+    let input = json!({"grant":invitation["grant"],"expires_at":invitation["expiresAt"]});
+    super::sync::private(&f, "request.json", input.to_string());
+    let socket = f.0.join("sync.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let pty = openpty(
+        &Winsize {
+            ws_col: 360,
+            ws_row: 200,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+        None,
+    )
+    .unwrap();
+    let child = f
+        .command()
+        .arg("--socket")
+        .arg(socket)
+        .args([
+            "sync",
+            "invite",
+            "--source",
+            invitation["namespaceId"].as_str().unwrap(),
+            "--file",
+            "request.json",
+            "--expected-generation",
+            "3",
+            "--qr",
+        ])
+        .stdout(pty.slave)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        if let Err(e) = std::fs::File::from(pty.master).read_to_end(&mut bytes) {
+            assert_eq!(e.raw_os_error(), Some(nix::libc::EIO));
+        }
+        bytes
+    });
+    let (mut stream, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(12), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+    let req: RequestEnvelope = read_object(&mut stream).await.unwrap();
+    assert_eq!(req.operation, "sync.invite");
+    assert_eq!(req.body["source"], invitation["namespaceId"]);
+    assert_eq!(req.body["grant"], invitation["grant"]);
+    write_object(
+        &mut stream,
+        &ResponseEnvelope::success(
+            req.request_id,
+            GenerationExpectation {
+                scope: "sync".into(),
+                value: 4,
+            },
+            json!({"invitation":invitation}),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut out = child.wait_with_output().unwrap();
+    out.stdout = reader.await.unwrap();
+    let decoded = decode(&out, false, false);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&decoded).unwrap(),
+        invitation
+    );
+}

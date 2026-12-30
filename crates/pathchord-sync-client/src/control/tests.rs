@@ -1,0 +1,309 @@
+use super::remote::Call;
+use super::*;
+use crate::source::{Document, Read};
+use pathchord_core::management::{Actor, LOCAL_API_VERSION};
+use std::sync::atomic::{AtomicUsize, Ordering};
+const NS: &str = "11111111-1111-4111-8111-111111111111";
+const EPOCH: &str = "22222222-2222-4222-8222-222222222222";
+const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const SECRET: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+#[derive(Default)]
+struct Host(AtomicUsize);
+#[async_trait::async_trait]
+impl Remote for Host {
+    async fn call(&self, b: &Binding, call: Call<'_>) -> Result<Document> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(b.settings.namespace_id, NS);
+        let body = match call {
+            Call::Get(Read::Manifest, None) => {
+                json!({"namespaceId":NS,"epoch":EPOCH,"mode":"unsigned","frozen":false,"cursor":"opaque"})
+            }
+            Call::Get(Read::Access, None) => {
+                json!({"fullAdmin":true,"grant":{"permission":"admin"}})
+            }
+            Call::Get(Read::Candidate, None) => {
+                json!({"mode":"unsigned","candidate":{"namespaceId":NS,"epoch":EPOCH,"revision":1},"head":null})
+            }
+            Call::Get(Read::Revocations, None) => {
+                json!({"namespaceId":NS,"epoch":EPOCH,"items":[],"directoryVersion":0,"directoryDigest":hash(&json!([]))?,"nextCursor":null})
+            }
+            Call::Get(Read::Changes, None) => {
+                let mut items = Vec::new();
+                for (kind, rid, last) in
+                    [("Subscription", NS, false), ("TrafficPolicy", EPOCH, true)]
+                {
+                    let content = json!({"resource":{"kind":kind}});
+                    items.push(json!({"revision":1,"commitId":NS,"groupEnd":last,"truncated":false,
+                        "change":{"groupId":EPOCH,"resourceId":rid,"kind":kind,"operation":"create",
+                            "metadata":{"name":"sample","namespace":"default"},"digest":hash(&content)?,"content":content}}));
+                }
+                json!({"namespaceId":NS,"epoch":EPOCH,"items":items,"nextCursor":null})
+            }
+            Call::Post("redeem", data, _, None) => {
+                assert_eq!(data["secret"], SECRET);
+                json!({"token":TOKEN})
+            }
+            Call::Post("invitations", data, _, None) => {
+                json!({"info":{"invitationId":NS,"request":data},"secret":SECRET})
+            }
+            Call::Post("publications", data, _, Some("etag")) => {
+                json!({"namespaceId":NS,"epoch":EPOCH,"revision":1,"commitId":data["commit"]["commitId"],"digest":hash(data)?})
+            }
+            _ => return Err(INVALID),
+        };
+        Ok(Document {
+            body,
+            etag: Some("etag".into()),
+        })
+    }
+}
+fn setup() -> (tempfile::TempDir, Controller, Arc<Host>) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("manual.yaml"),
+        include_str!("../../../../examples/ingress-direct.yaml"),
+    )
+    .unwrap();
+    let mut controller = Controller::new(Role::Ingress, dir.path().join("private"), config, || {
+        Some((1, 2))
+    });
+    let host = Arc::new(Host::default());
+    controller.remote = host.clone();
+    (dir, controller, host)
+}
+fn request(op: Op, body: Value, n: u64) -> RequestEnvelope {
+    RequestEnvelope {
+        api_version: LOCAL_API_VERSION.into(),
+        actor: Actor {
+            id: "local".into(),
+            capabilities: [
+                "sync:read",
+                "sync:write",
+                "sync:admin",
+                "sync:trust",
+                "config:read",
+                "config:apply",
+                "enrollment:write",
+            ]
+            .map(String::from)
+            .into(),
+        },
+        operation: op.as_str().into(),
+        body,
+        request_id: uuid().unwrap(),
+        expected_generation: op.is_mutation().then_some(scope(n)),
+    }
+}
+async fn send(controller: &Controller, r: RequestEnvelope) -> ResponseEnvelope {
+    let reply = controller.dispatch_sync(r, ManagementSource::Local).await;
+    assert!(!serde_json::to_string(&reply).unwrap().contains(TOKEN));
+    reply
+}
+async fn configure(controller: &Controller) {
+    let settings = json!({"namespaceId":NS,"origin":"https://sync.invalid","direction":"manual"});
+    let req = request(Op::Configure, json!({"settings":settings,"token":TOKEN}), 0);
+    let first = send(controller, req.clone()).await;
+    assert!(first.ok, "{first:?}");
+    assert_eq!(send(controller, req).await, first);
+    assert_eq!(first.observed_generation.value, 1);
+}
+
+#[tokio::test]
+async fn invite_is_one_shot_and_replay_must_still_be_authorized() {
+    let (_dir, c, host) = setup();
+    configure(&c).await;
+    let r = request(
+        Op::Invite,
+        json!({"source":NS,"grant":{"name":"tablet","permission":"read","expiresAt":null},"expires_at":"2099-01-01T00:00:00Z"}),
+        1,
+    );
+    let result = send(&c, r.clone()).await.result.unwrap();
+    assert_eq!(result["invitation"]["secret"], SECRET);
+    let replay = send(&c, r.clone()).await;
+    assert!(replay.ok);
+    assert!(!serde_json::to_string(&replay).unwrap().contains(SECRET));
+    let mut denied = r.clone();
+    denied.actor.capabilities.clear();
+    assert_eq!(
+        send(&c, denied).await.error.unwrap().code,
+        Code::CapabilityDenied
+    );
+    let mut changed = r;
+    changed.body["grant"]["name"] = json!("other");
+    assert_eq!(
+        send(&c, changed).await.error.unwrap().code,
+        Code::IdempotencyConflict
+    );
+    assert_eq!(host.0.load(Ordering::Relaxed), 2);
+    let status = send(&c, request(Op::Status, json!({}), 0)).await;
+    assert_eq!(status.observed_generation.value, 2);
+    assert_eq!(status.result.unwrap()["sources"][0]["source"], NS);
+}
+
+#[tokio::test]
+async fn invalid_invitation_and_wrong_scope_fail_before_redemption() {
+    let (_dir, c, host) = setup();
+    let mut inv = json!({"kind":"pathchord-pairing-invitation","version":1,"origin":"https://sync.invalid","namespaceId":NS,"epoch":EPOCH,"invitationId":NS,"secret":SECRET});
+    assert!(
+        !send(&c, request(Op::Join, json!({"invitation":inv}), 0))
+            .await
+            .ok
+    );
+    inv["kind"] = json!("pathchord-sync-invitation");
+    assert!(
+        !send(
+            &c,
+            request(Op::Join, json!({"source":EPOCH,"invitation":inv}), 0)
+        )
+        .await
+        .ok
+    );
+    assert_eq!(host.0.load(Ordering::Relaxed), 0);
+    assert!(
+        send(&c, request(Op::Join, json!({"invitation":inv}), 0))
+            .await
+            .ok
+    );
+    assert_eq!(host.0.load(Ordering::Relaxed), 2);
+    assert!(
+        send(&c, request(Op::Fetch, json!({"source":NS}), 1))
+            .await
+            .ok
+    );
+}
+
+#[tokio::test]
+async fn previews_bind_actor_body_owners_and_disk_even_without_reload() {
+    let (_dir, c, _) = setup();
+    configure(&c).await;
+    let key = pathchord_sync_protocol::ssh::PublicKey::parse(
+        serde_json::from_str::<Value>(include_str!("../../../../sync/fixtures/publications.json"))
+            .unwrap()["owner"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let input = json!({"source":NS,"owner":key.as_str(),"owner_fingerprint":key.key_id()});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.trust","body":input}),
+        1,
+    );
+    let mut body = input.clone();
+    body["preview_id"] = send(&c, preview.clone()).await.result.unwrap()["preview_id"].clone();
+    let execute = request(Op::Trust, body.clone(), 1);
+    let mut other = execute.clone();
+    other.actor.id = "different".into();
+    let mut changed = execute.clone();
+    changed.body["change"] = json!(true);
+    for stale in [other, changed] {
+        assert_eq!(
+            send(&c, stale).await.error.unwrap().code,
+            Code::GenerationConflict
+        )
+    }
+    let mut moved = c.clone();
+    moved.owners = Arc::new(|| Some((1, 3)));
+    assert_eq!(
+        send(&moved, execute.clone()).await.error.unwrap().code,
+        Code::GenerationConflict
+    );
+    std::fs::write(c.config.join("added.yaml"), "# before reload").unwrap();
+    assert_eq!(
+        send(&c, execute.clone()).await.error.unwrap().code,
+        Code::GenerationConflict
+    );
+    body["preview_id"] = send(&c, preview).await.result.unwrap()["preview_id"].clone();
+    let execution = request(Op::Trust, body, 1);
+    let done = send(&c, execution.clone()).await;
+    assert!(done.ok);
+    std::fs::write(c.config.join("manual.yaml"), "# changed").unwrap();
+    assert_eq!(send(&c, execution).await, done);
+}
+
+#[tokio::test]
+async fn withholding_one_sensitive_member_prevents_partial_application() {
+    let (_dir, c, _) = setup();
+    configure(&c).await;
+    let fetched = send(&c, request(Op::Fetch, json!({"source":NS}), 1)).await;
+    assert_eq!(fetched.result.unwrap()["staged"], 1);
+    let history = send(&c, request(Op::History, json!({"source":NS}), 2))
+        .await
+        .result
+        .unwrap();
+    assert_eq!(history["items"][0]["truncated"], true);
+    assert!(!history.to_string().contains("Subscription"));
+    let preview = send(
+        &c,
+        request(
+            Op::Preview,
+            json!({"operation":"sync.review","body":{"source":NS,"commit_id":NS,"group_id":EPOCH}}),
+            2,
+        ),
+    )
+    .await;
+    assert!(!preview.ok);
+    assert_eq!(generation(&c.open().unwrap()).unwrap(), 2);
+}
+
+#[tokio::test]
+async fn original_genesis_needs_both_local_capabilities_and_both_owner_approvals() {
+    use pathchord_sync_protocol::{
+        approval::{Policy, sign_checkpoint, sign_commit},
+        ssh::{KeyType, Protection, Signer},
+    };
+    let (dir, c, host) = setup();
+    configure(&c).await;
+    let owner = Signer::generate(
+        dir.path().join("owner"),
+        KeyType::Ed25519,
+        Protection::Unencrypted,
+    )
+    .unwrap();
+    let mut input = json!({"source":NS,"owner":owner.public_key().as_str(),"recovery_key":null});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.initialize_signing","body":input}),
+        1,
+    );
+    for cap in ["sync:trust", "sync:admin"] {
+        let mut denied = preview.clone();
+        denied.actor.capabilities.retain(|s| s != cap);
+        assert_eq!(
+            send(&c, denied).await.error.unwrap().code,
+            Code::CapabilityDenied
+        );
+    }
+    assert_eq!(host.0.load(Ordering::Relaxed), 1);
+    let detail = send(&c, preview).await.result.unwrap();
+    input["preview_id"] = detail["preview_id"].clone();
+    let mut publication = detail["publication"].clone();
+    let policy = Policy::default();
+    publication["commit"]["signatures"] =
+        json!([sign_commit(&owner, &publication["commit"], &policy).unwrap()]);
+    input["publication"] = publication.clone();
+    assert!(
+        !send(&c, request(Op::InitializeSigning, input.clone(), 1))
+            .await
+            .ok
+    );
+    publication["checkpoint"]["signatures"] =
+        json!([sign_checkpoint(&owner, &publication["checkpoint"], &policy).unwrap()]);
+    input["publication"] = publication;
+    let execution = request(Op::InitializeSigning, input, 1);
+    for cap in ["sync:trust", "sync:admin"] {
+        let mut denied = execution.clone();
+        denied.actor.capabilities.retain(|s| s != cap);
+        assert_eq!(
+            send(&c, denied).await.error.unwrap().code,
+            Code::CapabilityDenied
+        );
+    }
+    let done = send(&c, execution.clone()).await;
+    assert!(done.ok, "{done:?}");
+    let calls = host.0.load(Ordering::Relaxed);
+    assert_eq!(send(&c, execution).await, done);
+    assert_eq!(host.0.load(Ordering::Relaxed), calls);
+}

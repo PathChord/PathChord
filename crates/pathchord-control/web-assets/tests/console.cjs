@@ -5,10 +5,11 @@ const fs = require("node:fs");
 const http = require("node:http");
 const { chromium } = require("playwright");
 const read = name => fs.readFileSync(__dirname + "/../" + name,"utf8");
-const script = ["locale","observations","devices","app"].map(name => read(name+".js")).join("\n");
+const script = ["locale","observations","devices","sync","app"].map(name => read(name+".js")).join("\n");
 let suggest = true, denial = false, role = "ingress", failure = 503, delayed, eof, sessions = 3;
 const requests = [];
-let savedCard;
+let savedCard, syncMutation;
+const syncSource = "00000000-0000-4000-8000-000000000001";
 const server = http.createServer((req,res) => {
   const path = req.url.split("?")[0];
   if (path === "/") return res.end(read("index.html"));
@@ -21,7 +22,26 @@ const server = http.createServer((req,res) => {
     if (denial) return fail(401);
     if (role === "old") return fail(404);
     const common = ["status","sessions","metrics","events","paths"];
-    return ok({role,context:"1",reads:common.concat(role === "egress" ? ["devices"] : ["nodes","subscriptions","proxy","listeners","rules","egresses"]),writes:role === "ingress" ? ["egresses"] : []});
+    return ok({role,context:"1",sync_operations:["sync.status","sync.diff","sync.history","sync.preview","sync.review","sync.fetch"],reads:common.concat("sync",role === "egress" ? ["devices"] : ["nodes","subscriptions","proxy","listeners","rules","egresses"]),writes:role === "ingress" ? ["egresses"] : []});
+  }
+  if (path.startsWith("/api/v1/sync/")) {
+    let data = "";
+    req.on("data", part => data += part);
+    return req.on("end", () => {
+      const body = JSON.parse(data);
+      const send = result => res.end(JSON.stringify({ok:true,result,observed_generation:{scope:"sync",value:18}}));
+      if(path.endsWith("/status")) return send({sources:[{source:syncSource,origin:"https://sync.invalid",head:2,epoch:"epoch-1",staged:1,deliveries:[],mode:"unsigned",direction:"pull"}]});
+      if(path.endsWith("/diff")) return send({items:[{commit_id:"first",revision:2,group_id:"unit",applied:0,change:{name:"<img onerror=alert()>",kind:"Rule",namespace:"default",operation:"create",digest:"digest"}}]});
+      if(path.endsWith("/preview")) {
+        assert.equal(body.operation,"sync.review");
+        assert.equal(body.body.group_id,"unit");
+        return send({source:syncSource,preview_id:"preview",group_digest:"group-digest"});
+      }
+      assert.equal(path,"/api/v1/sync/review");
+      assert.equal(req.headers["x-pathchord-generation"],"18");
+      syncMutation = body;
+      send({affected:1,activation:"pending_reload"});
+    });
   }
   if (path === "/api/v1/status") {
     if (role === "egress") return ok({egress_id:"exit",egress_public_key:"server-key",device_permissions:{write:true},authorization_generation:4,runtime:{running:true,active_paths:1,active_sessions:1,freshness:"fresh"}});
@@ -116,6 +136,23 @@ const server = http.createServer((req,res) => {
     await wait("#stream-health","interrupted");
     await wait("#stream-health","Live events");
     await wait("#capacity","12");
+    await view("sync");
+    await wait("#sync-sources","https://sync.invalid");
+    assert.equal(await page.locator("#sync-sources button").count(),3);
+    await page.getByRole("button",{name:"Pending changes"}).click();
+    await wait("#sync-changes","<img onerror=alert()>");
+    assert.equal(await page.locator("#sync-changes img").count(),0);
+    await page.getByRole("button",{name:"Review group"}).click();
+    await wait("#sync-detail","group-digest");
+    await click("sync-back");
+    assert.equal(syncMutation,undefined);
+    await page.getByRole("button",{name:"Review group"}).click();
+    await click("sync-confirm");
+    await page.waitForFunction(()=>!document.getElementById("sync-review").open);
+    await wait("#sync-health","Last refresh");
+    await page.waitForFunction(()=>!document.getElementById("sync-sources").inert);
+    assert.equal(syncMutation.preview_id,"preview");
+    assert.equal(syncMutation.source,syncSource);
     await view("listeners");
     await page.selectOption("#listener-source", "office");
     await page.fill("#listener-port", "9090");

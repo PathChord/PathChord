@@ -42,7 +42,7 @@ async function api(path, options = {}, includeEnvelope = false) {
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";
     headers["X-Request-ID"] = requestId();
-    if (state.generation !== null) headers["X-PathChord-Generation"] ??= String(state.generation);
+    if (state.generation !== null && !path.startsWith("/api/v1/sync/")) headers["X-PathChord-Generation"] ??= String(state.generation);
   }
   const scope = context;
   const controller = new AbortController();
@@ -63,7 +63,7 @@ async function api(path, options = {}, includeEnvelope = false) {
     throw Object.assign(new Error(error.message || error.code || `HTTP ${response.status}`), { status: response.status, reason: error.details?.reason });
   }
   const applied = envelope.result?.applied_generation?.value;
-  if (Number.isInteger(applied) && grants?.role === "ingress") state.generation = applied;
+  if (!path.startsWith("/api/v1/sync/") && Number.isInteger(applied) && grants?.role === "ingress") state.generation = applied;
   return includeEnvelope ? envelope : (envelope.result ?? envelope);
 }
 

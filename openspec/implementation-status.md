@@ -72,8 +72,27 @@ Local tests covered unlink holds on whole Commits, cancellation, restart,
 receipt-only resolution, localization and edits without adoption. A simulated
 three-target delivery exercised the library's nonzero partial exit status
 and independent retry decisions. A host callback supplies transport results,
-graph inputs and credential storage. The CLI does not expose these operations
-yet. These library calls do not start synchronization in either daemon.
+graph inputs and credential storage. The role-local [sync controls](changes/add-config-sync/design/local-control-v1.md)
+now use the same request envelope as the CLI. The daemons expose manual
+operations through their dispatchers. The CLI accepts protected invitation
+files, public deep-link locators with separate secrets and interactive QR
+output. Signing happens on the CLI host. Source settings and bearer Tokens
+belong in the role's private data directory. Back up this directory securely.
+
+The control path has partial coverage. Pull stages unreviewed changes.
+The host has no private credential adapter for automatic application.
+A detach request fails closed if the role cannot establish that its source
+grants have been removed. Migration pauses uploads for independent review
+and reconciliation. The recovery library stages private SQLite copies with
+independent seals and verifies archived records through caller-supplied
+history checks. It has no automated cross-host activation path.
+
+Local checks exercised `sync status` over both role sockets, CLI invitation
+redaction and terminal QR decoding, stale file and actor previews, dual
+Genesis permissions and signed initialization against an in-process service
+fixture. Recovery tests used temporary SQLite stores and simulated archive
+transfer. The role Web console ran in Chromium against a fixture. These checks
+do not demonstrate a complete deployed synchronization cycle.
 
 [Peer review](../crates/pathchord-peer-trust/) binds the source, target,
 role, identity, action and TLS fingerprint. The sync client checks detached
@@ -89,9 +108,12 @@ generated declarations under `synced/` from user configuration. SQLite tests
 exercised both keys across restart, forced disable, grant expiry, withdrawal
 and deletion. A two-role loopback test verified that one surviving source
 keeps a Session alive and final withdrawal prevents reconnection. The
-test supplied reviewed entries directly to each role. The new management
-commands and automatic directory polling are not wired into the running
-services. Embedded profiles still use explicit local import.
+test supplied reviewed entries directly to each role. The CLI exposes
+source removal and individual fingerprint revocation for Egress enrollment.
+Authenticated role Web views include redacted sync inspection. Private key
+and Agent access stay outside the Web gateway. Automatic directory polling
+and dedicated desktop and Android synchronization interfaces are absent.
+Embedded profiles still use explicit local import.
 
 The shared console manages quotas, retention, pins, scoped delegation,
 invitation files and QR codes, revocation previews, unsigned restore drafts

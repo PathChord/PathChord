@@ -5,6 +5,7 @@ mod pairing;
 mod qr;
 mod reads;
 mod runtime;
+mod sync;
 mod view;
 use clap::{CommandFactory, FromArgMatches};
 use health::{CheckArgs, ShowArgs, WaitArgs};
@@ -125,6 +126,9 @@ enum Command {
     /// Manage the Windows system-proxy switch.
     #[command(subcommand)]
     SystemProxy(SystemProxyCommand),
+    /// Manage configuration synchronization, review and local signing.
+    #[command(subcommand)]
+    Sync(sync::Command),
     /// Manage Egress authorization records.
     Enroll(EnrollmentArgs),
     /// Create a public Ingress pairing request.
@@ -211,6 +215,16 @@ enum EnrollmentCommand {
     Disable(EnrollmentMutationArgs),
     /// Revoke an authorization with confirmation.
     Revoke(EnrollmentMutationArgs),
+    /// Permanently revoke one exact primary or staged fingerprint.
+    RevokeKey(EnrollmentKeyArgs),
+    /// Remove one source grant without declaring key compromise.
+    RemoveSource {
+        #[command(flatten)]
+        key: EnrollmentKeyArgs,
+        /// Exact Namespace UUID or Local.
+        #[arg(long)]
+        source: String,
+    },
     /// Delete a record with confirmation.
     Delete(EnrollmentMutationArgs),
 }
@@ -275,6 +289,15 @@ struct EnrollmentMutationArgs {
     /// Authorization generation. Defaults to the current generation.
     #[arg(long)]
     expected_generation: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+struct EnrollmentKeyArgs {
+    #[command(flatten)]
+    mutation: EnrollmentMutationArgs,
+    /// Exact unpadded base64url fingerprint.
+    #[arg(long, visible_alias = "fingerprint", allow_hyphen_values = true)]
+    public_key: String,
 }
 
 #[derive(Debug, Args)]
@@ -422,6 +445,7 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
     let selected = role.map(Role::from);
     let is_mutation = match &command {
         Command::SystemProxy(_) => true,
+        Command::Sync(cmd) => cmd.mutation(),
         Command::Enroll(args) => !matches!(
             args.command,
             EnrollmentCommand::List
@@ -434,6 +458,19 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
     if retry_request.is_some() && !is_mutation {
         return Err(CliError::Config(
             "--retry-request requires a management mutation".into(),
+        ));
+    }
+    let replay_revocation = retry_request.as_ref().and_then(|r| r.revocation.as_ref());
+    if replay_revocation.is_some()
+        && !matches!(
+            &command,
+            Command::Enroll(EnrollmentArgs {
+                command: EnrollmentCommand::Revoke(_)
+            })
+        )
+    {
+        return Err(CliError::Config(
+            "device revocation receipt requires enroll revoke".into(),
         ));
     }
     let replay_review = retry_request.as_ref().and_then(|r| r.review.as_ref());
@@ -495,6 +532,7 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
         ));
     }
     match command {
+        Command::Sync(cmd) => return sync::run(cmd, target, output, retry_request).await,
         Command::McpGrant { directory, scopes } => return mcp::grant(&directory, scopes),
         Command::McpStdio { endpoint } => return mcp::run(&endpoint).await,
         Command::Identity(args) => return args.run(output),
@@ -624,6 +662,12 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                 }
                 return export.run(&status, output);
             }
+            if matches!(
+                command,
+                EnrollmentCommand::RevokeKey(_) | EnrollmentCommand::RemoveSource { .. }
+            ) {
+                return pairing::targeted(&socket, actor, command, retry_request, output).await;
+            }
             let needed = match &command {
                 EnrollmentCommand::Add(args) => {
                     args.egress_id.is_none() || args.expected_generation.is_none()
@@ -638,6 +682,9 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                 | EnrollmentCommand::Disable(args)
                 | EnrollmentCommand::Revoke(args)
                 | EnrollmentCommand::Delete(args) => args.expected_generation.is_none(),
+                EnrollmentCommand::RevokeKey(_) | EnrollmentCommand::RemoveSource { .. } => {
+                    unreachable!()
+                }
                 EnrollmentCommand::List
                 | EnrollmentCommand::Get(_)
                 | EnrollmentCommand::Invite(_)
@@ -682,6 +729,7 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                 }
             }
             let mut reviewed = None;
+            let mut revoked = None;
             match &mut command {
                 EnrollmentCommand::Add(args) => {
                     if let Some(path) = args.request_file.take() {
@@ -700,11 +748,26 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
                             .await?,
                     );
                 }
-                EnrollmentCommand::Revoke(args) => confirm("Revoke", args)?,
+                EnrollmentCommand::Revoke(args) => {
+                    if let Some(keys) = replay_revocation {
+                        if !args.yes {
+                            for key in keys {
+                                eprintln!("Originally reviewed fingerprint {key}");
+                            }
+                        }
+                        revoked = Some(serde_json::json!(keys));
+                    } else if !args.yes && retry_request.is_none() {
+                        revoked = Some(pairing::review_device(&socket, &actor, args).await?);
+                    }
+                    confirm("Revoke", args)?;
+                }
                 EnrollmentCommand::Delete(args) => confirm("Delete", args)?,
                 _ => {}
             }
             let mut request = run_enrollment_request(actor, command)?;
+            if let Some(keys) = revoked {
+                request.body["reviewed_public_keys"] = keys;
+            }
             if let Some((key, ack)) = reviewed {
                 request.body["staged_public_key"] = key;
                 if request.operation == "authorizations.promote_key" {
@@ -844,6 +907,7 @@ async fn configured_socket(
 #[derive(Clone, Debug)]
 struct RetryRequest {
     review: Option<(String, bool)>,
+    revocation: Option<Vec<String>>,
     request_id: String,
     generation: u64,
 }
@@ -857,6 +921,21 @@ fn parse_retry(input: &str) -> Result<RetryRequest, String> {
             "expected the 32-digit hexadecimal request ID from the original command".into(),
         );
     }
+    let mut revocation = None;
+    let generation = if let Some((n, keys)) = generation.split_once(":revoke:") {
+        let values: Vec<_> = keys.split(',').map(str::to_owned).collect();
+        if !(1..=2).contains(&values.len())
+            || values
+                .iter()
+                .any(|key| URL_SAFE_NO_PAD.decode(key).map(|v| v.len()).ok() != Some(32))
+        {
+            return Err("invalid revocation receipt".into());
+        }
+        revocation = Some(values);
+        n
+    } else {
+        generation
+    };
     let (generation, review) = if let Some((generation, review)) = generation.split_once(':') {
         let (key, ack) = review.split_once(':').ok_or("missing rotation review")?;
         if URL_SAFE_NO_PAD.decode(key).map(|v| v.len()).ok() != Some(32) {
@@ -871,6 +950,7 @@ fn parse_retry(input: &str) -> Result<RetryRequest, String> {
     };
     Ok(RetryRequest {
         review,
+        revocation,
         request_id: id.to_owned(),
         generation: generation.parse().map_err(|_| "invalid generation")?,
     })
@@ -893,12 +973,22 @@ async fn mutate(
             "no unique mutation ID available".into(),
         ));
     }
-    let rotation = request
+    let mut rotation = request
         .body
         .get("staged_public_key")
         .and_then(Value::as_str)
         .map(|key| format!(":{key}:{}", request.body["offline_acknowledged"] == true))
         .unwrap_or_default();
+    if request.operation == "authorizations.revoke"
+        && let Some(keys) = request.body["reviewed_public_keys"].as_array()
+    {
+        let text = keys
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        rotation = format!(":revoke:{text}");
+    }
     let generation = expected.value;
     let request_id = request.request_id.clone();
     call_local(socket, request)
@@ -924,6 +1014,7 @@ fn run_enrollment_request(
     command: EnrollmentCommand,
 ) -> Result<RequestEnvelope, CliError> {
     Ok(match command {
+        EnrollmentCommand::RevokeKey(_) | EnrollmentCommand::RemoveSource { .. } => unreachable!(),
         EnrollmentCommand::Invite(_) | EnrollmentCommand::Export(_) => {
             unreachable!("export handled locally")
         }

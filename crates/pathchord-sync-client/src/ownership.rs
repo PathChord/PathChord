@@ -339,6 +339,36 @@ impl Catalog {
         }
         Ok(catalog)
     }
+    /// Salvage conveys only an exclusion, never the earlier Epoch, evidence,
+    /// activation, private binding or a working association.
+    pub(crate) fn copy_exclusion(tx: &Transaction<'_>, old: &Pair, new: &Pair) -> Result<()> {
+        let mut catalog = Self::load(tx)?;
+        if !old.valid()
+            || !new.valid()
+            || old.namespace_id == new.namespace_id
+            || catalog.links.contains_key(new)
+        {
+            return Err(Error::Conflict);
+        }
+        let prior = catalog.association(old).ok_or(Error::Invalid)?;
+        if prior.status == Status::Unlinked {
+            let marker = Association {
+                key: prior.key.clone(),
+                status: Status::Unlinked,
+                version: None,
+                base: None,
+                evidence: None,
+            };
+            catalog.links.insert(new.clone(), marker);
+            tx.execute(
+                "UPDATE sync_ownership SET links=? WHERE singleton=1",
+                params![serde_json::to_vec(
+                    &catalog.links.iter().collect::<Vec<_>>()
+                )?],
+            )?;
+        }
+        Ok(())
+    }
     pub fn entry(&self, key: &Key) -> Option<&Entry> {
         self.entries.get(key)
     }
