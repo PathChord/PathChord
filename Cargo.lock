@@ -2347,12 +2347,14 @@ dependencies = [
 name = "pathchord-sync-protocol"
 version = "0.4.2"
 dependencies = [
+ "base64",
  "noyalib-serde-yaml",
  "regex",
  "ryu-js",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
 ]
 

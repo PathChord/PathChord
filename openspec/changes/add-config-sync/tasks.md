@@ -37,7 +37,7 @@ Depends on the versioned envelopes and conditional write fixtures in phase 1.
 Depends on phase 1. Use server fixtures until phase 2 is available.
 
 - [x] 3.1 Implement independent local anchors and unsigned operation. Verify initial fingerprint checks, Owner succession, optional Recovery Key supremacy and recovery with retained or removed Admins.
-- [ ] 3.2 Integrate supported OpenSSH and encrypted key formats, generation, SSHSIG and Agent operations. Test accepted algorithms, RSA size floors, rejected algorithms and Agent refusal with no silent fallback.
+- [x] 3.2 Integrate supported OpenSSH and encrypted key formats, generation, SSHSIG and Agent operations. Test accepted algorithms, RSA size floors, rejected algorithms and Agent refusal with no silent fallback.
 - [ ] 3.3 Implement batch signing and scoped proof verification, including multiple signatures and separate historical policy. Test wrong purpose, issuer, scope, modified order, invalid proofs and authority escalation.
 - [ ] 3.4 Persist verified checkpoint floors independently. Verify invitation baselines, parent conflicts, re-signing, rollback rejection and freeze on observed divergence across restarts.
 - [ ] 3.5 Implement signer removal and compromise impact reports. Verify trusted history preservation, outstanding review blocks and batch reapproval or withdrawal after Owner recovery.

@@ -7,6 +7,8 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+tempfile = "3.27.0"
 regex.workspace = true
 ryu-js = "1.0.4"
 serde.workspace = true
