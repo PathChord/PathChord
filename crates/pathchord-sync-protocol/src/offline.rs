@@ -42,7 +42,7 @@ pub struct ResourceHead {
     pub deleted: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Waiting,
     Ready,
@@ -87,6 +87,8 @@ fn digest(value: &Value) -> Result<String, Error> {
     Ok(result)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     commit: Value,
     status: Status,
@@ -98,6 +100,7 @@ struct Entry {
 
 /// A queue owns its immutable inputs, including offline signatures and held
 /// ancestors. Only one formal delivery can be in flight for this linear head.
+#[derive(Clone)]
 pub struct OfflineQueue {
     head: Version,
     checkpoint: Option<String>,
@@ -404,6 +407,134 @@ impl OfflineQueue {
         }
     }
 
+    /// Local order, including held and accepted entries, for delivery
+    /// reconciliation and retained evidence.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.order.iter().map(String::as_str)
+    }
+
+    /// Append locally approved signatures to the exact immutable Commit.
+    /// Existing approvals cannot be replaced or attached to changed input.
+    pub fn attach(&mut self, mut signed: Value) -> Result<(), Error> {
+        let id = signed["commitId"]
+            .as_str()
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        if !matches!(self.status(&id), Some(Status::Ready | Status::Waiting)) {
+            return Err(Error::State);
+        }
+        let entry = self.entries.get_mut(&id).ok_or(Error::State)?;
+        let signatures = signed.get_mut("signatures").ok_or(Error::Invalid)?.take();
+        let new = signatures.as_array().ok_or(Error::Invalid)?;
+        let old = entry.commit["signatures"]
+            .as_array()
+            .ok_or(Error::Invalid)?;
+        if new.len() <= old.len()
+            || new.len() > 32
+            || !new.starts_with(old)
+            || new[old.len()..].iter().any(|s| s["purpose"] != "commit")
+        {
+            return Err(Error::Invalid);
+        }
+        signed["signatures"] = entry.commit["signatures"].clone();
+        if signed != entry.commit {
+            return Err(Error::Invalid);
+        }
+        entry.commit["signatures"] = signatures;
+        Ok(())
+    }
+
+    /// Pause a whole Commit and its dependent chain. An in-flight entry
+    /// remains uncertain until a matching receipt or authoritative refusal.
+    pub fn hold(&mut self, id: &str) -> Result<(), Error> {
+        match self.status(id) {
+            Some(Status::Ready | Status::Waiting) => self.hold_chain(id, Status::Held),
+            Some(Status::Uncertain) => {
+                let children: Vec<_> = self
+                    .order
+                    .iter()
+                    .filter(|key| {
+                        let entry = &self.entries[*key];
+                        entry.status == Status::Waiting && entry.parents.contains(id)
+                    })
+                    .cloned()
+                    .collect();
+                for child in children {
+                    self.hold_chain(&child, Status::Held);
+                }
+            }
+            Some(Status::Held | Status::Cancelled | Status::Published) => (),
+            None => return Err(Error::Invalid),
+        }
+        Ok(())
+    }
+
+    /// Reconcile an independently validated formal snapshot. The caller
+    /// supplies current base evidence for every affected resource. Missing
+    /// evidence holds dependent work and never implies remote deletion.
+    pub fn refresh(
+        &mut self,
+        head: Version,
+        checkpoint: Option<String>,
+        resources: HashMap<String, ResourceHead>,
+    ) -> Result<(), Error> {
+        if head.namespace_id != self.head.namespace_id || head.epoch != self.head.epoch {
+            return Err(Error::WrongScope);
+        }
+        if self.sending.is_some() {
+            return Err(Error::State);
+        }
+        if head.revision < self.head.revision
+            || (self.checkpoint.is_some() && checkpoint.is_none())
+            || (head.revision == self.head.revision && checkpoint != self.checkpoint)
+        {
+            return Err(Error::Stale);
+        }
+        let current = Self::new(head, checkpoint, resources)?;
+        for (id, new) in &current.resources {
+            if self.resources.get(id).is_some_and(|old| {
+                new.revision < old.revision || (new.revision == old.revision && new != old)
+            }) {
+                return Err(Error::Stale);
+            }
+        }
+        for id in self.order.clone() {
+            let entry = &self.entries[&id];
+            if entry.status != Status::Waiting {
+                continue;
+            }
+            let stale = entry.commit["changes"]
+                .as_array()
+                .ok_or(Error::Invalid)?
+                .iter()
+                .any(|change| {
+                    let resource = change["resourceId"].as_str().expect("validated at enqueue");
+                    let base = &change["base"];
+                    if base.is_null() {
+                        return current.resources.contains_key(resource);
+                    }
+                    if let Some(parent) = base["commitId"].as_str()
+                        && entry.parents.contains(parent)
+                        && self.entries[parent].status == Status::Waiting
+                    {
+                        return false;
+                    }
+                    current.resources.get(resource).is_none_or(|record| {
+                        (base["revision"] != record.revision
+                            && base["commitId"] != record.commit_id)
+                            || (change["operation"] == "restore") != record.deleted
+                    })
+                });
+            if stale {
+                self.hold_chain(&id, Status::Held);
+            }
+        }
+        self.head = current.head;
+        self.checkpoint = current.checkpoint;
+        self.resources.extend(current.resources);
+        Ok(())
+    }
+
     pub fn replacement(&self, id: &str) -> Option<&str> {
         self.entries.get(id)?.replacement.as_deref()
     }
@@ -447,4 +578,97 @@ fn has_signature(statement: &Value, purpose: &str) -> bool {
     statement["signatures"]
         .as_array()
         .is_some_and(|sigs| sigs.iter().any(|s| s["purpose"] == purpose))
+}
+
+/// Local-only persistence codec. Keep derived parent, tip and payload maps
+/// out of wire DTOs. Replay active work against its formal predecessors when
+/// loading so inconsistency fails closed before any transfer.
+pub mod snapshot {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Saved {
+        head: Version,
+        checkpoint: Option<String>,
+        resources: HashMap<String, ResourceHead>,
+        ordered: Vec<Entry>,
+        sending: Option<(Receipt, Option<String>)>,
+    }
+    pub fn serialize<S: serde::Serializer>(
+        queue: &OfflineQueue,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Saved {
+            head: queue.head.clone(),
+            checkpoint: queue.checkpoint.clone(),
+            resources: queue.resources.clone(),
+            ordered: queue
+                .order
+                .iter()
+                .map(|id| queue.entries[id].clone())
+                .collect(),
+            sending: queue.sending.clone(),
+        }
+        .serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OfflineQueue, D::Error> {
+        use serde::de::Error as _;
+        let saved = Saved::deserialize(deserializer)?;
+        let invalid = || D::Error::custom("inconsistent offline queue");
+        let mut queue = OfflineQueue::new(saved.head, saved.checkpoint, saved.resources)
+            .map_err(|_| invalid())?;
+        let mut sending = saved.sending;
+        for entry in saved.ordered {
+            let id = entry.commit["commitId"]
+                .as_str()
+                .filter(|s| is_uuid(s))
+                .ok_or_else(invalid)?
+                .to_owned();
+            if entry.commit["namespaceId"] != queue.head.namespace_id
+                || entry.commit["epoch"] != queue.head.epoch
+                || queue.entries.contains_key(&id)
+            {
+                return Err(invalid());
+            }
+            match entry.status {
+                Status::Waiting | Status::Uncertain => {
+                    queue.enqueue(entry.commit).map_err(|_| invalid())?;
+                    if entry.status == Status::Uncertain {
+                        let expected = sending.take().ok_or_else(invalid)?;
+                        if expected.0.commit_id != id
+                            || expected.0.version.namespace_id != queue.head.namespace_id
+                            || expected.0.version.epoch != queue.head.epoch
+                            || expected.0.version.revision != queue.head.revision + 1
+                            || queue.status(&id) != Some(Status::Ready)
+                        {
+                            return Err(invalid());
+                        }
+                        queue.sending = Some(expected);
+                        queue.entries.get_mut(&id).ok_or_else(invalid)?.status = Status::Uncertain;
+                    }
+                }
+                Status::Ready => return Err(invalid()),
+                Status::Cancelled | Status::Published | Status::Held => {
+                    if (entry.status == Status::Published) != entry.receipt.is_some()
+                        || entry.receipt.as_ref().is_some_and(|r| {
+                            r.commit_id != id
+                                || r.version.namespace_id != queue.head.namespace_id
+                                || r.version.epoch != queue.head.epoch
+                                || r.version.revision > queue.head.revision
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    queue.order.push(id.clone());
+                    queue.entries.insert(id, entry);
+                }
+            }
+        }
+        if sending.is_some() {
+            return Err(invalid());
+        }
+        Ok(queue)
+    }
 }

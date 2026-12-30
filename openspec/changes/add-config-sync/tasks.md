@@ -61,18 +61,18 @@ Depends on phases 1 and 3. Exercise integration against phase 2.
 - [x] 4.3 Implement compatibility selection and local-first dependency resolution. Test old clients, upgrades, explicit exclusions, restricted views and all three dependency policies. Forbid mixed A2/B1 fallback, respect every floor and let independent groups advance.
 - [x] 4.4 Implement ownership sharing, remembered bindings, UUID moves, three-way merge and tombstones. Exercise ambiguous renames, ordered changes, missing bases, removal versus editing and re-creation.
 - [x] 4.5 Integrate directory publication and managed persistence into normal validation. Verify one file per effective key including the default directory, shared UUID mappings and dirty-group isolation. Inject crashes and file races and distinguish staged changes from activation.
-- [ ] 4.6 Implement one-way local YAML publishing and protected external workspace edits. Verify no echo, implicit signing, automatic deletion or dirty-file overwrite.
-- [ ] 4.7 Persist offline commits and per-target queues. Verify cancellation, restart, fetch before push, destination choices, lost acknowledgements and re-signing after changed content.
-- [ ] 4.8 Exercise Token loss, permission recovery, detachment defaults and independent YAML export. Verify retained local credentials, permanent denials and no implicit forwarding to another source.
-- [ ] 4.9 Verify Subscription consent covers the entire definition, including authentication. With sharing off, assert no placeholder, metadata or tombstone. With sharing on, check local credential handling and exclusion of cached nodes.
-- [ ] 4.10 Simulate three destinations with success, refusal and lost reply. Verify nonzero partial CLI status, independent review state, safe retry and no rollback of accepted work.
-- [ ] 4.11 Test identical user and remote YAML, divergence and removal of the local carrier. Require a single declaration, explicit transfer or unlink and no implicit file recreation or trust.
-- [ ] 4.12 Preflight projected file count, bytes and depth with existing user files. Verify boundary values, overflow diagnostics, unchanged live files and restartability.
-- [ ] 4.13 Apply a pending proposal locally, publish its competitor and reconcile without advancing the formal floor. Remove an offline parent, rebuild the chain locally and verify retained evidence, graph validation and renewed signatures.
-- [ ] 4.14 Localize one member of an unsent multi-resource Commit and repeat with a lost acknowledgement. Assert whole-Commit holds, receipt-only lookup and no automatic release after manual link. Verify unrelated targets progress.
-- [ ] 4.15 Exercise refresh, rename, local deletion, migration and Epoch transition with an explicit unlink. Test a new UUID collision and verify only a reviewed link clears the selected marker.
-- [ ] 4.16 Patch and delete localized database-owned resources in managed and directory modes, including interruption during materialization. Require no adoption, user-file changes, synchronization submissions or loss of unlink decisions.
-- [ ] 4.17 Edit localized YAML externally, restart and verify its local database transaction, sole materialization, unlink decisions and absence of uncommitted sync changes, signatures or delivery.
+- [x] 4.6 Implement one-way local YAML publishing and protected external workspace edits. Verify no echo, implicit signing, automatic deletion or dirty-file overwrite.
+- [x] 4.7 Persist offline commits and per-target queues. Verify cancellation, restart, fetch before push, destination choices, lost acknowledgements and re-signing after changed content.
+- [x] 4.8 Exercise Token loss, permission recovery, detachment defaults and independent YAML export. Verify retained local credentials, permanent denials and no implicit forwarding to another source.
+- [x] 4.9 Verify Subscription consent covers the entire definition, including authentication. With sharing off, assert no placeholder, metadata or tombstone. With sharing on, check local credential handling and exclusion of cached nodes.
+- [x] 4.10 Simulate three destinations with success, refusal and lost reply. Verify nonzero partial CLI status, independent review state, safe retry and no rollback of accepted work.
+- [x] 4.11 Test identical user and remote YAML, divergence and removal of the local carrier. Require a single declaration, explicit transfer or unlink and no implicit file recreation or trust.
+- [x] 4.12 Preflight projected file count, bytes and depth with existing user files. Verify boundary values, overflow diagnostics, unchanged live files and restartability.
+- [x] 4.13 Apply a pending proposal locally, publish its competitor and reconcile without advancing the formal floor. Remove an offline parent, rebuild the chain locally and verify retained evidence, graph validation and renewed signatures.
+- [x] 4.14 Localize one member of an unsent multi-resource Commit and repeat with a lost acknowledgement. Assert whole-Commit holds, receipt-only lookup and no automatic release after manual link. Verify unrelated targets progress.
+- [x] 4.15 Exercise refresh, rename, local deletion, migration and Epoch transition with an explicit unlink. Test a new UUID collision and verify only a reviewed link clears the selected marker.
+- [x] 4.16 Patch and delete localized database-owned resources in managed and directory modes, including interruption during materialization. Require no adoption, user-file changes, synchronization submissions or loss of unlink decisions.
+- [x] 4.17 Edit localized YAML externally, restart and verify its local database transaction, sole materialization, unlink decisions and absence of uncommitted sync changes, signatures or delivery.
 
 ## 5. Identity and client management
 

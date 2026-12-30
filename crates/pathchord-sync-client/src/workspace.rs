@@ -158,7 +158,7 @@ impl<'a> Workspace<'a> {
         if mode == Some(Mode::Directory) && !source.is_directory() {
             return Err(Error::Path);
         }
-        Catalog::initialize(db)?;
+        crate::publication::initialize(db).map_err(|_| Error::Recovery)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS workspace(
       id INTEGER PRIMARY KEY CHECK(id=1),root TEXT NOT NULL,role TEXT NOT NULL,
@@ -433,6 +433,7 @@ impl Workspace<'_> {
         let generation = expected.checked_add(1).ok_or(Error::Recovery)?;
         let tx = self.db.transaction()?;
         let catalog = Catalog::apply_in(&tx, operations, policy, |_| true)?;
+        crate::outbox::hold_unlinked(&tx, &catalog).map_err(|_| Error::Recovery)?;
         let mut next = Files::new();
         for (key, entry) in catalog.materialized() {
             let value = render(key, entry).ok_or(Error::Graph)?;
@@ -440,7 +441,15 @@ impl Workspace<'_> {
                 return Err(Error::Path);
             }
             let yaml = serde_yaml::to_string(&value).map_err(|_| Error::Graph)?;
-            if next.insert(relative(key)?, yaml).is_some() {
+            let path = relative(key)?;
+            if self.mode == Mode::Directory
+                && !entry.dirty
+                && entry.carrier == crate::ownership::Carrier::Synced
+                && state.files.get(&path) != Some(&yaml)
+            {
+                crate::publication::record_export(&tx, key, &yaml).map_err(|_| Error::Graph)?;
+            }
+            if next.insert(path, yaml).is_some() {
                 return Err(Error::Path);
             }
         }
@@ -470,5 +479,132 @@ impl Workspace<'_> {
             generation,
             documents: combined.into_values().collect(),
         })
+    }
+}
+
+impl Workspace<'_> {
+    /// Incorporate external edits to *localized* declarations in place. The
+    /// caller projects private bindings locally. No remote grant, queue write,
+    /// signature or filesystem replacement is part of this transaction.
+    pub async fn ingest_localized(
+        &mut self,
+        expected: i64,
+        mut project: impl FnMut(
+            &Value,
+            &crate::ownership::Entry,
+        ) -> Option<crate::ownership::Definition>,
+    ) -> Result<i64> {
+        if self.mode != Mode::Directory {
+            return Err(Error::Path);
+        }
+        let guard = self.lock().await?;
+        let live = Self::live(self.source, &guard).await?;
+        let mut state = snapshot(self.db)?;
+        if state.previous.is_some() || state.generation != expected {
+            return Err(Error::Recovery);
+        }
+        validate(self.role, &live)?;
+        let tx = self.db.transaction()?;
+        let catalog = Catalog::load(&tx)?;
+        let mut changes = vec![];
+        for (key, entry) in catalog.materialized() {
+            if entry.carrier != crate::ownership::Carrier::Localized {
+                continue;
+            }
+            let path = relative(key)?;
+            let content = live.get(&path).ok_or(Error::Edited)?;
+            let saved = state.files.get_mut(&path).ok_or(Error::Recovery)?;
+            if saved == content {
+                continue;
+            }
+            let value: Value = serde_yaml::from_str(content).map_err(|_| Error::Graph)?;
+            if Key::from_resource(&value)? != *key {
+                return Err(Error::Edited);
+            }
+            let definition = project(&value, entry).ok_or(Error::Graph)?;
+            changes.push(Change::Edit {
+                key: key.clone(),
+                definition,
+            });
+            saved.clone_from(content);
+        }
+        if changes.is_empty() {
+            return Ok(expected);
+        }
+        Catalog::apply_in(&tx, &changes, &Policy::default(), |_| true)?;
+        if Self::live(self.source, &guard).await? != live {
+            return Err(Error::Edited);
+        }
+        let bytes = serde_json::to_vec(&state.files).map_err(|_| Error::Recovery)?;
+        let generation = expected.checked_add(1).ok_or(Error::Recovery)?;
+        let updated=tx.execute("UPDATE workspace SET generation=?,files=?,restart=NULL WHERE generation=? AND id=1 AND previous IS NULL",
+            params![generation,bytes,expected])?;
+        if updated != 1 {
+            return Err(Error::Recovery);
+        }
+        tx.commit()?;
+        Ok(generation)
+    }
+}
+
+impl Workspace<'_> {
+    /// Apply a manually reviewed pending update at the working copy only.
+    /// Require an exact per-resource formal base. A pending parent, rename,
+    /// missing binding or dirty edit requires explicit reconciliation first.
+    pub async fn apply_proposal(
+        &mut self,
+        expected: i64,
+        commit: &Value,
+        approved: [u8; 32],
+        render: impl FnMut(&Key, &crate::ownership::Entry) -> Option<Value>,
+    ) -> Result<Validated> {
+        use crate::ownership::{Carrier, Definition, Pair, Status};
+        use pathchord_sync_protocol::{jcs::canonicalize, merkle::commit_statement};
+        use sha2::{Digest, Sha256};
+        let statement = commit_statement(commit).ok_or(Error::Graph)?;
+        if Sha256::digest(canonicalize(&statement).map_err(|_| Error::Graph)?).as_slice()
+            != approved
+            || !commit["signatures"].as_array().is_some_and(Vec::is_empty)
+            || statement["count"] == 0
+        {
+            return Err(Error::Graph);
+        }
+        let namespace_id = commit["namespaceId"].as_str().ok_or(Error::Graph)?;
+        let catalog = Catalog::load(self.db)?;
+        let mut edits = vec![];
+        let mut seen = std::collections::BTreeSet::new();
+        for change in commit["changes"].as_array().ok_or(Error::Graph)? {
+            let pair = Pair {
+                namespace_id: namespace_id.into(),
+                resource_id: change["resourceId"].as_str().ok_or(Error::Graph)?.into(),
+            };
+            let assoc = catalog.association(&pair).ok_or(Error::Edited)?;
+            let version = assoc.version.as_ref().ok_or(Error::Edited)?;
+            let entry = catalog.entry(&assoc.key).ok_or(Error::Edited)?;
+            if assoc.status != Status::Active
+                || entry.carrier != Carrier::Synced
+                || entry.dirty
+                || version.epoch != commit["epoch"]
+                || version.revision != change["base"]["revision"]
+                || change["operation"] != "update"
+                || !seen.insert(assoc.key.clone())
+                || entry.definition.binding().is_some()
+            {
+                return Err(Error::Edited);
+            }
+            if !crate::projection::plain_update(self.role, &change["content"]) {
+                return Err(Error::Graph);
+            }
+            let definition = Definition::projected(&change["content"], None)?;
+            if definition.key()? != assoc.key || Key::from_resource(change)? != assoc.key {
+                return Err(Error::Graph);
+            }
+            edits.push(Change::Edit {
+                key: assoc.key.clone(),
+                definition,
+            });
+        }
+        self.apply(expected, &edits, &Policy::default(), render)
+            .await
     }
 }

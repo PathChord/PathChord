@@ -534,3 +534,459 @@ fn remote_move_and_dependent_updates_commit_together_and_user_declarations_never
     assert!(moved.entry(&proxy("old").key().unwrap()).is_none());
     assert_eq!(moved.materialized().count(), 2);
 }
+
+fn grant_snapshot(ns: &str) -> pathchord_sync_client::ownership::GrantSnapshot {
+    pathchord_sync_client::ownership::GrantSnapshot {
+        namespace_id: ns.into(),
+        generation: 7,
+        relations: ["peer-A".to_owned()].into(),
+    }
+}
+
+#[test]
+fn loss_of_access_and_reduced_scope_preserve_data_and_gate_retries_on_fresh_versions() {
+    use pathchord_sync_client::source::{
+        Access, Error as TransportError, Origin, Settings, Source, Status as SourceStatus, Trigger,
+    };
+    use std::time::Duration;
+    let mut db = store();
+    let r = incoming(A, 9);
+    let catalog = edit(&mut db, &[remote(A, 9), remote(B, 12)]).unwrap();
+    let settings: Settings = serde_json::from_value(
+        json!({"origin":"https://sync.example.test","namespaceId":A,"direction":"bidirectional"}),
+    )
+    .unwrap();
+    let mut source = Source::new(settings).unwrap();
+    let mut login = source.begin(Trigger::Scheduled, Duration::ZERO).unwrap();
+    let grant = || Access::from_api(&json!({"grant":{"permission":"write"}})).unwrap();
+    let doc = base();
+    login.reconciled(
+        catalog
+            .recheck_access(A, grant(), |id| {
+                assert_eq!(id, &r.pair);
+                Some(r.version.clone())
+            })
+            .unwrap(),
+    );
+    assert!(login.can_import(doc.resource()));
+    login.finish(Duration::ZERO, Err(TransportError::Access));
+    assert_eq!(source.status(), SourceStatus::AccessLost);
+    assert!(source.next_check().is_none());
+    let catalog = load(&db);
+    assert_eq!(catalog.sources(&key()).count(), 2);
+    assert!(catalog.pending_detach(A).is_none());
+    let mut retry = source.begin(Trigger::Push, Duration::from_secs(1)).unwrap();
+    assert!(!retry.can_publish(None, doc.resource(), Origin::LocalEdit));
+    assert!(matches!(
+        catalog.recheck_access(A, grant(), |_| None),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        catalog.recheck_access(A, grant(), |_| Some(incoming(A, 10).version)),
+        Err(Error::Stale)
+    ));
+    let restricted =
+        Access::from_api(&json!({"grant":{"permission":"read","scope":null}})).unwrap();
+    retry.reconciled(
+        catalog
+            .recheck_access(A, restricted, |_| panic!("inaccessible resource"))
+            .unwrap(),
+    );
+    assert!(!retry.can_publish(None, doc.resource(), Origin::LocalEdit));
+    retry.reconciled(
+        catalog
+            .recheck_access(A, grant(), |_| Some(r.version.clone()))
+            .unwrap(),
+    );
+    assert!(retry.can_publish(None, doc.resource(), Origin::LocalEdit));
+    assert!(!retry.can_publish(None, doc.resource(), Origin::ImportedOrLocalized));
+    retry.finish(Duration::from_secs(1), Ok(()));
+    assert_eq!(source.status(), SourceStatus::Ready);
+}
+
+#[test]
+fn default_detachment_keeps_bindings_and_local_denials_but_removes_only_departing_grants() {
+    use pathchord_sync_client::ownership::{Disposition, GrantDisposition};
+    use pathchord_sync_protocol::{
+        recovery::{Denial, DirectoryHead, Invitation, TrustStore},
+        trust::Fingerprint,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("catalog");
+    let mut db = Connection::open(&path).unwrap();
+    Catalog::initialize(&db).unwrap();
+    let trust_path = temp.path().join("trust");
+    let mut trust =
+        TrustStore::enroll(&trust_path, "local", A, EPOCH, Invitation::Unverified).unwrap();
+    let denied = Denial::Global(Fingerprint([7; 32]));
+    trust
+        .record_revocation(
+            A,
+            trust.directory(),
+            DirectoryHead {
+                version: 1,
+                digest: [2; 32],
+            },
+            denied,
+        )
+        .unwrap();
+    drop(trust);
+    let grant_db = Connection::open_in_memory().unwrap();
+    grant_db
+        .execute_batch("CREATE TABLE grants(ns TEXT,grant_id TEXT);")
+        .unwrap();
+    for ns in [A, B, "local"] {
+        grant_db
+            .execute("INSERT INTO grants VALUES(?,?)", [ns, "peer-A"])
+            .unwrap();
+    }
+    let doc = Definition::projected(
+        &json!({"resource":base().resource(),"requires":["spec.credentialsRef"]}),
+        Some([99; 32]),
+    )
+    .unwrap();
+    let catalog = edit(&mut db, &[apply(incoming(A, 4), doc)]).unwrap();
+    let before = grant_snapshot(A);
+    let preview = catalog
+        .preview_detach(before.clone(), Disposition::default())
+        .unwrap();
+    assert!(preview.exclusive.contains(&key()));
+    let request = preview.grants().request_id.clone();
+    let decision = preview.confirm(&before).unwrap();
+    edit(&mut db, &[decision]).unwrap();
+    drop(db);
+    let mut db = Connection::open(&path).unwrap();
+    let local = load(&db);
+    assert_eq!(local.pending_detach(A).unwrap().request_id, request);
+    assert!(local.is_unlinked(&incoming(A, 1).pair));
+    assert_eq!(local.entry(&key()).unwrap().carrier, Carrier::Localized);
+    assert_eq!(
+        local.entry(&key()).unwrap().definition.binding(),
+        Some([99; 32])
+    );
+    assert_eq!(local.materialized().count(), 1);
+    assert!(matches!(
+        Catalog::finish_detach(&mut db, A, &request, |_| Err(Error::Stale)),
+        Err(Error::Stale)
+    ));
+    assert!(matches!(
+        edit(&mut db, &[Change::Reattach(A.into())]),
+        Err(Error::Detached)
+    ));
+    Catalog::finish_detach(&mut db, A, &request, |decision| {
+        assert_eq!(decision.disposition, GrantDisposition::RemoveSource);
+        assert_eq!(decision.expected, before);
+        for id in &decision.expected.relations {
+            grant_db
+                .execute("DELETE FROM grants WHERE ns=? AND grant_id=?", [A, id])
+                .unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    Catalog::finish_detach(&mut db, A, &request, |_| panic!("duplicate delivery")).unwrap();
+    assert_eq!(
+        grant_db
+            .query_row(
+                "SELECT count(*) FROM grants WHERE ns IN (?,?)",
+                [B, "local"],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        grant_db
+            .query_row("SELECT count(*) FROM grants WHERE ns=?", [A], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(
+        TrustStore::open(&trust_path, "local", A)
+            .unwrap()
+            .denials()
+            .contains(&denied)
+    );
+    let yaml = load(&db)
+        .export_yaml(&key(), |entry| Some(entry.definition.resource().clone()))
+        .unwrap();
+    assert!(!yaml.contains(A) && !yaml.contains(RESOURCE) && !yaml.contains("binding"));
+    assert_eq!(
+        serde_yaml::from_str::<Value>(&yaml).unwrap(),
+        *base().resource()
+    );
+    assert!(matches!(
+        edit(
+            &mut db,
+            &[Change::Allocate {
+                namespace_id: B.into(),
+                key: key()
+            }]
+        ),
+        Err(Error::Conflict)
+    ));
+    assert!(load(&db).pending_detach(A).is_none());
+}
+
+#[test]
+fn scoped_detach_validates_every_generation_and_never_deletes_another_owner() {
+    use pathchord_sync_client::ownership::{
+        ConfigurationDisposition, Disposition, GrantDisposition,
+    };
+    let mut db = store();
+    let mut sole = incoming(A, 4);
+    sole.pair.resource_id = B.into();
+    let mut user = incoming(A, 5);
+    user.pair.resource_id = EPOCH.into();
+    let user_doc = dns("user", 5, 512);
+    let user_key = user_doc.key().unwrap();
+    let exclusive = dns("sole", 5, 512);
+    let exclusive_key = exclusive.key().unwrap();
+    let shared = edit(
+        &mut db,
+        &[
+            Change::User(user_doc.clone()),
+            apply(user, user_doc),
+            remote(A, 1),
+            remote(B, 2),
+            apply(sole, exclusive),
+        ],
+    )
+    .unwrap();
+    let options = Disposition {
+        configuration: ConfigurationDisposition::RemoveExclusive,
+        grants: GrantDisposition::ConvertToLocal,
+    };
+    let snapshot = grant_snapshot(A);
+    let mut changed = snapshot.clone();
+    changed.generation += 1;
+    assert!(matches!(
+        shared
+            .preview_detach(snapshot.clone(), options)
+            .unwrap()
+            .confirm(&changed),
+        Err(Error::Stale)
+    ));
+    let old = shared
+        .preview_detach(snapshot.clone(), options)
+        .unwrap()
+        .confirm(&snapshot)
+        .unwrap();
+    edit(&mut db, &[remote(A, 6)]).unwrap();
+    assert!(matches!(edit(&mut db, &[old]), Err(Error::Stale)));
+    let preview = load(&db).preview_detach(snapshot.clone(), options).unwrap();
+    assert!(preview.shared.contains(&key()));
+    assert!(preview.user.contains(&user_key));
+    assert!(preview.exclusive.contains(&exclusive_key));
+    assert_eq!(
+        preview.grants().disposition,
+        GrantDisposition::ConvertToLocal
+    );
+    let detach = preview.confirm(&snapshot).unwrap();
+    assert!(matches!(
+        Catalog::reconcile(
+            &mut db,
+            std::slice::from_ref(&detach),
+            &Policy::default(),
+            |graph| graph.entry(&exclusive_key).is_some()
+        ),
+        Err(Error::Validation)
+    ));
+    assert!(load(&db).pending_detach(A).is_none());
+    let after = edit(&mut db, &[detach]).unwrap();
+    assert!(after.entry(&exclusive_key).is_none());
+    assert_eq!(after.entry(&user_key).unwrap().carrier, Carrier::User);
+    assert_eq!(after.entry(&key()).unwrap().carrier, Carrier::Synced);
+    assert_eq!(after.sources(&key()).next().unwrap().namespace_id, B);
+    assert_eq!(
+        after.pending_detach(A).unwrap().disposition,
+        GrantDisposition::ConvertToLocal
+    );
+    assert!(after.pending_detach(B).is_none());
+}
+
+#[test]
+fn unlink_outlives_local_edits_deletion_migration_remote_rename_and_recreation() {
+    use pathchord_sync_client::ownership::Disposition;
+    let path = tempfile::tempdir().unwrap();
+    let open = || Connection::open(path.path().join("sync.db")).unwrap();
+    let mut db = open();
+    Catalog::initialize(&db).unwrap();
+    edit(&mut db, &[remote(A, 1), remote(B, 1)]).unwrap();
+    assert!(matches!(
+        edit(&mut db, &[Change::DeleteLocal(key())]),
+        Err(Error::Conflict)
+    ));
+    edit(&mut db, &[Change::Localize(key())]).unwrap();
+    let local = dns("main", 13, 100);
+    let hash = local.digest();
+    let catalog = edit(
+        &mut db,
+        &[Change::Edit {
+            key: key(),
+            definition: local,
+        }],
+    )
+    .unwrap();
+    let entry = catalog.entry(&key()).unwrap();
+    assert_eq!(entry.carrier, Carrier::Localized);
+    assert_eq!(entry.definition.digest(), hash);
+    assert!(!entry.dirty);
+    assert!(matches!(
+        edit(
+            &mut db,
+            &[Change::Commit {
+                key: key(),
+                expected: hash
+            }]
+        ),
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        Catalog::reconcile(
+            &mut db,
+            &[Change::DeleteLocal(key())],
+            &Policy::default(),
+            |_| false
+        ),
+        Err(Error::Validation)
+    ));
+    assert_eq!(load(&db).entry(&key()).unwrap().definition.digest(), hash);
+    edit(&mut db, &[Change::DeleteLocal(key())]).unwrap();
+    drop(db);
+    let mut db = open();
+    let baseline = load(&db);
+    assert!(baseline.entry(&key()).is_none());
+    for ns in [A, B] {
+        assert!(baseline.is_unlinked(&incoming(ns, 1).pair));
+    }
+    let snapshot = grant_snapshot(A);
+    let preview = baseline
+        .preview_detach(snapshot.clone(), Disposition::default())
+        .unwrap();
+    assert!(preview.exclusive.is_empty());
+    let id = preview.grants().request_id.clone();
+    edit(&mut db, &[preview.confirm(&snapshot).unwrap()]).unwrap();
+    Catalog::finish_detach(&mut db, A, &id, |_| Ok(())).unwrap();
+    // A new address and credentials for the same Namespace never clear a marker.
+    edit(&mut db, &[Change::Reattach(A.into())]).unwrap();
+    assert!(matches!(
+        edit(&mut db, &[remote(A, 2)]),
+        Err(Error::Unlinked)
+    ));
+    let newer = "00000000-0000-4000-8000-000000000099".to_owned();
+    edit(
+        &mut db,
+        &[Change::SwitchEpoch {
+            namespace_id: A.into(),
+            previous: EPOCH.into(),
+            next: newer.clone(),
+        }],
+    )
+    .unwrap();
+    let mut moved = incoming(A, 1);
+    moved.version.epoch = newer;
+    let renamed = dns("renamed", 9, 256);
+    assert!(matches!(
+        edit(&mut db, &[apply(moved.clone(), renamed.clone())]),
+        Err(Error::Unlinked)
+    ));
+    let mut fresh = moved.clone();
+    fresh.pair.resource_id = EPOCH.into();
+    edit(&mut db, &[Change::User(base())]).unwrap();
+    assert!(matches!(
+        edit(&mut db, &[apply(fresh.clone(), base())]),
+        Err(Error::Conflict)
+    ));
+    edit(
+        &mut db,
+        &[Change::Apply {
+            incoming: fresh,
+            definition: base(),
+            choice: Choice::SelectOnce,
+            restore: false,
+        }],
+    )
+    .unwrap();
+    assert!(load(&db).is_unlinked(&moved.pair));
+    assert!(matches!(
+        Catalog::reconcile(
+            &mut db,
+            &[Change::Link {
+                incoming: moved.clone(),
+                definition: renamed.clone()
+            }],
+            &Policy::default(),
+            |_| false
+        ),
+        Err(Error::Validation)
+    ));
+    assert!(load(&db).is_unlinked(&moved.pair));
+    let after = edit(
+        &mut db,
+        &[Change::Link {
+            incoming: moved.clone(),
+            definition: renamed,
+        }],
+    )
+    .unwrap();
+    assert!(!after.is_unlinked(&moved.pair));
+    assert!(after.is_unlinked(&incoming(B, 1).pair));
+    assert_eq!(after.association(&moved.pair).unwrap().key.name, "renamed");
+}
+
+#[test]
+fn committing_an_exact_dirty_draft_does_not_claim_remote_acceptance() {
+    let mut db = store();
+    let updated = dns("main", 42, 512);
+    let expected = updated.digest();
+    edit(
+        &mut db,
+        &[
+            remote(A, 1),
+            Change::Edit {
+                key: key(),
+                definition: updated,
+            },
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        edit(
+            &mut db,
+            &[Change::Commit {
+                key: key(),
+                expected: base().digest()
+            }]
+        ),
+        Err(Error::Stale)
+    ));
+    assert!(load(&db).entry(&key()).unwrap().dirty);
+    let done = edit(
+        &mut db,
+        &[Change::Commit {
+            key: key(),
+            expected,
+        }],
+    )
+    .unwrap();
+    assert!(!done.entry(&key()).unwrap().dirty);
+    let v = incoming(A, 1);
+    let prior = done.association(&v.pair).unwrap();
+    assert_eq!(prior.version, Some(v.version));
+    assert_eq!(prior.base.as_ref().unwrap().digest(), base().digest());
+    assert_eq!(prior.evidence, v.verified);
+}
+
+#[test]
+fn upgrading_existing_ownership_keeps_explicit_exclusions() {
+    let mut db = store();
+    edit(&mut db, &[remote(A, 1), Change::Localize(key())]).unwrap();
+    db.execute_batch("ALTER TABLE sync_ownership DROP COLUMN detached")
+        .unwrap();
+    Catalog::initialize(&db).unwrap();
+    Catalog::initialize(&db).unwrap();
+    assert!(load(&db).is_unlinked(&incoming(A, 1).pair));
+    assert_eq!(load(&db).entry(&key()).unwrap().carrier, Carrier::Localized);
+}

@@ -67,7 +67,13 @@ Directory and managed workspace tests use the existing role graph validators,
 an independent catalog and the configuration source lock for directory writes.
 Local checks exercised a shared DNS declaration, concurrent edits, interrupted
 publication, restart-only acknowledgement and combined discovery limits.
-These library calls do not start background synchronization in either daemon.
+The client records reviewed YAML digests and pending submissions in SQLite.
+Local tests covered unlink holds on whole Commits, cancellation, restart,
+receipt-only resolution, localization and edits without adoption. A simulated
+three-target delivery exercised the library's nonzero partial exit status
+and independent retry decisions. A host callback supplies transport results,
+graph inputs and credential storage. The CLI does not expose these operations
+yet. These library calls do not start synchronization in either daemon.
 
 The shared console manages quotas, retention, pins, scoped delegation,
 invitation files and QR codes, revocation previews, unsigned restore drafts

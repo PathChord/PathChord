@@ -784,3 +784,16 @@ impl Staged {
         Ok(self.document)
     }
 }
+
+/// A raw proposal has no authority to authorize private bindings or local
+/// fields. Anything requiring those must go through Policy::receive.
+pub(crate) fn plain_update(role: Role, content: &Value) -> bool {
+    content.as_object().is_some_and(|o| o.len() == 1)
+        && Inventory::inspect(role, &content["resource"]).is_ok_and(|inventory| {
+            inventory.kind != SUB
+                && inventory
+                    .fields
+                    .iter()
+                    .all(|field| field.class == Class::Portable)
+        })
+}

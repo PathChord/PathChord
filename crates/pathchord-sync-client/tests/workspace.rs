@@ -256,3 +256,197 @@ async fn editor_races_are_detected_and_unrelated_valid_edits_survive_publication
     assert!(matches!(held, Err(Error::Edited)));
     assert_eq!(fs::read_to_string(&dns).unwrap(), dirty);
 }
+
+#[tokio::test]
+async fn localized_edits_are_local_transactions_even_across_interrupted_materialization() {
+    use pathchord_sync_client::ownership::{Carrier, Catalog, Entry};
+    for mode in [Mode::Managed, Mode::Directory] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("config");
+        fs::create_dir(&root).unwrap();
+        let user = root.join("main.yaml");
+        let original = include_str!("../../../examples/ingress-direct.yaml");
+        fs::write(&user, original).unwrap();
+        let source = ConfigurationSource::bind(root.clone()).await.unwrap();
+        let database = dir.path().join("sync.db");
+        let mut db = Connection::open(&database).unwrap();
+        let proxy = apply(A, 3, "TransitProxy", "direct", json!({"protocol":"direct"}));
+        let Change::Apply {
+            ref definition,
+            ref incoming,
+            ..
+        } = proxy
+        else {
+            unreachable!()
+        };
+        let key = definition.key().unwrap();
+        let pair = incoming.pair.clone();
+        let file = root.join(relative(&key).unwrap());
+        let mut patched = definition.resource().clone();
+        patched["spec"]["weight"] = json!(3);
+        let edit = Change::Edit {
+            key: key.clone(),
+            definition: Definition::projected(&json!({"resource":patched}), None).unwrap(),
+        };
+        let render = |_: &Key, e: &Entry| Some(e.definition.resource().clone());
+        let policy = Policy::default();
+        let mut workspace = Workspace::open(&mut db, &source, Role::Ingress, Some(mode)).unwrap();
+        workspace.apply(0, &[proxy], &policy, render).await.unwrap();
+        workspace
+            .apply(1, &[Change::Localize(key.clone())], &policy, render)
+            .await
+            .unwrap();
+        workspace.apply(2, &[edit], &policy, render).await.unwrap();
+        let mut generation = 3;
+        if mode == Mode::Directory {
+            let mut external = patched.clone();
+            external["spec"]["weight"] = json!(11);
+            fs::write(&file, serde_yaml::to_string(&external).unwrap()).unwrap();
+            generation = workspace
+                .ingest_localized(3, |v, _| {
+                    Definition::projected(&json!({"resource":v}), None).ok()
+                })
+                .await
+                .unwrap();
+            assert_eq!(generation, 4);
+        } else {
+            assert!(!file.exists());
+        }
+        drop(db);
+        let mut db = Connection::open(&database).unwrap();
+        let catalog = Catalog::load(&db).unwrap();
+        let entry = catalog.entry(&key).unwrap();
+        assert_eq!(entry.carrier, Carrier::Localized);
+        assert!(!entry.dirty && catalog.is_unlinked(&pair));
+        assert_eq!(
+            entry.definition.resource()["spec"]["weight"],
+            if mode == Mode::Directory { 11 } else { 3 }
+        );
+        let mut workspace = Workspace::open(&mut db, &source, Role::Ingress, None).unwrap();
+        let active = workspace.load().await.unwrap();
+        assert_eq!(active.documents.len(), 2);
+        let previous = if file.exists() {
+            fs::read_to_string(&file).ok()
+        } else {
+            None
+        };
+        workspace
+            .apply(
+                generation,
+                &[Change::DeleteLocal(key.clone())],
+                &policy,
+                render,
+            )
+            .await
+            .unwrap();
+        if let Some(old) = previous {
+            fs::write(&file, &old).unwrap();
+            let before = serde_json::to_vec(&std::collections::BTreeMap::from([(
+                relative(&key).unwrap(),
+                old,
+            )]))
+            .unwrap();
+            db.execute("UPDATE workspace SET previous=?", [before])
+                .unwrap();
+            let workspace = Workspace::open(&mut db, &source, Role::Ingress, None).unwrap();
+            assert_eq!(workspace.load().await.unwrap().documents.len(), 1);
+        }
+        assert!(!file.exists());
+        assert!(Catalog::load(&db).unwrap().is_unlinked(&pair));
+        assert!(Catalog::load(&db).unwrap().entry(&key).is_none());
+        assert_eq!(fs::read_to_string(&user).unwrap(), original);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='sync_outbox'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn applying_an_unsigned_alternative_keeps_its_floor_when_another_candidate_wins() {
+    use pathchord_sync_client::ownership::{Catalog, Entry};
+    use pathchord_sync_protocol::{jcs::canonicalize, merkle::commit_statement};
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("user.yaml"),
+        include_str!("../../../examples/ingress-direct.yaml"),
+    )
+    .unwrap();
+    let source = ConfigurationSource::bind(dir.path().into()).await.unwrap();
+    let mut db = Connection::open_in_memory().unwrap();
+    let mut w = Workspace::open(&mut db, &source, Role::Ingress, Some(Mode::Managed)).unwrap();
+    let render = |_: &Key, e: &Entry| Some(e.definition.resource().clone());
+    let base = apply(
+        A,
+        5,
+        "TrafficPolicy",
+        "weight",
+        json!({"scheduler":"effectiveCapacityWeighted","sessionReplicationBudgetBps":10}),
+    );
+    let Change::Apply {
+        ref incoming,
+        ref definition,
+        ..
+    } = base
+    else {
+        unreachable!()
+    };
+    let mut rival = incoming.clone();
+    rival.version.revision = 2;
+    let mut working = definition.resource().clone();
+    let mut remote = working.clone();
+    remote["spec"]["sessionReplicationBudgetBps"] = json!(25);
+    working["metadata"]["labels"] = json!({"review":"yes"});
+    let content = json!({"resource":working});
+    let digest =
+        Sha256::digest(canonicalize(&content).unwrap())
+            .iter()
+            .fold(String::new(), |mut s, b| {
+                write!(s, "{b:02x}").unwrap();
+                s
+            });
+    let draft = json!({"namespaceId":A,"epoch":rival.version.epoch,"commitId":"00000000-0000-4000-8000-000000000010","signatures":[],"changes":[{
+      "resourceId":rival.pair.resource_id,"kind":"TrafficPolicy","metadata":working["metadata"],"content":content,"digest":digest,
+      "operation":"update","base":{"revision":1},"groupId":"00000000-0000-4000-8000-000000000011","nonce":"00".repeat(16)
+    }]});
+    let approval = Sha256::digest(canonicalize(&commit_statement(&draft).unwrap()).unwrap()).into();
+    w.apply(0, &[base], &Policy::default(), render)
+        .await
+        .unwrap();
+    assert!(w.apply_proposal(1, &draft, [0; 32], render).await.is_err());
+    w.apply_proposal(1, &draft, approval, render).await.unwrap();
+    let catalog = Catalog::load(&db).unwrap();
+    let link = catalog.association(&rival.pair).unwrap();
+    assert!(catalog.entry(&link.key).unwrap().dirty);
+    assert_eq!(link.version.as_ref().unwrap().revision, 1);
+    let competitor = Definition::projected(&json!({"resource":remote}), None).unwrap();
+    assert!(catalog.merge(&rival, Some(&competitor), |_| false).is_err());
+    let candidate = catalog.merge(&rival, Some(&competitor), |_| true).unwrap();
+    assert_eq!(candidate.base.revision, 2);
+    assert_eq!(
+        candidate.definition.resource()["metadata"]["labels"]["review"],
+        "yes"
+    );
+    assert_eq!(
+        candidate.definition.resource()["spec"]["sessionReplicationBudgetBps"],
+        25
+    );
+    assert_eq!(
+        Catalog::load(&db)
+            .unwrap()
+            .association(&rival.pair)
+            .unwrap()
+            .version
+            .as_ref()
+            .unwrap()
+            .revision,
+        1
+    );
+}

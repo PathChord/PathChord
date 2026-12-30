@@ -31,6 +31,8 @@ pub enum Error {
     Deleted,
     #[error("shared base unavailable")]
     MissingBase,
+    #[error("source detached or awaiting an independent grant decision")]
+    Detached,
     #[error("combined graph or authorization check failed")]
     Validation,
 }
@@ -212,6 +214,9 @@ pub enum Change {
     Transfer(Key),
     UnlinkMissing(Key),
     Localize(Key),
+    Detach(DetachRequest),
+    /// A new source binding never clears earlier per-resource exclusions.
+    Reattach(String),
     /// After explicit local deletion confirmation. Never a remote tombstone.
     DeleteLocal(Key),
     /// The outbox captures this exact locally validated draft in the same
@@ -263,6 +268,7 @@ pub struct Catalog {
     entries: BTreeMap<Key, Entry>,
     links: BTreeMap<Pair, Association>,
     epochs: BTreeMap<String, String>,
+    detached: BTreeMap<String, DetachRecord>,
 }
 
 impl Catalog {
@@ -273,24 +279,36 @@ impl Catalog {
             |row| row.get(0),
         )?;
         if exists {
-            Self::load(db)?;
+            let tx = db.unchecked_transaction()?;
+            let upgraded:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sync_ownership') WHERE name='detached')",
+                [],
+                |r|r.get(0),
+            )?;
+            if !upgraded {
+                tx.execute_batch(
+                    "ALTER TABLE sync_ownership ADD COLUMN detached BLOB NOT NULL DEFAULT X'7b7d'",
+                )?;
+            }
+            Self::load(&tx)?;
+            tx.commit()?;
             return Ok(());
         }
         let tx = db.unchecked_transaction()?;
         tx.execute_batch(
             "CREATE TABLE sync_ownership(
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-            entries BLOB NOT NULL, links BLOB NOT NULL, epochs BLOB NOT NULL);
-            INSERT INTO sync_ownership VALUES(1,X'5b5d',X'5b5d',X'7b7d');",
+            entries BLOB NOT NULL, links BLOB NOT NULL, epochs BLOB NOT NULL, detached BLOB NOT NULL);
+            INSERT INTO sync_ownership VALUES(1,X'5b5d',X'5b5d',X'7b7d',X'7b7d');",
         )?;
         tx.commit()?;
         Ok(())
     }
     pub fn load(db: &Connection) -> Result<Self> {
-        let (entries, links, epochs): (Vec<u8>, Vec<u8>, Vec<u8>) = db.query_row(
-            "SELECT entries,links,epochs FROM sync_ownership WHERE singleton=1",
+        let [entries, links, epochs, detached]: [Vec<u8>; 4] = db.query_row(
+            "SELECT entries,links,epochs,detached FROM sync_ownership WHERE singleton=1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
         )?;
         let entries: Vec<(Key, Entry)> = serde_json::from_slice(&entries)?;
         let links: Vec<(Pair, Association)> = serde_json::from_slice(&links)?;
@@ -299,15 +317,22 @@ impl Catalog {
             entries: entries.into_iter().collect(),
             links: links.into_iter().collect(),
             epochs: serde_json::from_slice(&epochs)?,
+            detached: serde_json::from_slice(&detached)?,
         };
         if count != (catalog.entries.len(), catalog.links.len())
+            || catalog
+                .detached
+                .iter()
+                .any(|(ns, receipt)| !uuid(ns) || receipt.decision.expected.namespace_id != *ns)
             || catalog
                 .entries
                 .iter()
                 .any(|(key, entry)| entry.definition.key().as_ref() != Ok(key))
             || catalog.links.iter().any(|(pair, link)| {
                 !pair.valid()
-                    || link.status == Status::Active && !catalog.entries.contains_key(&link.key)
+                    || link.status == Status::Active
+                        && (!catalog.entries.contains_key(&link.key)
+                            || catalog.detached.contains_key(&pair.namespace_id))
             })
         {
             return Err(Error::Store);
@@ -373,8 +398,8 @@ impl Catalog {
         let links = serde_json::to_vec(&next.links.iter().collect::<Vec<_>>())?;
         let epochs = serde_json::to_vec(&next.epochs)?;
         if tx.execute(
-            "UPDATE sync_ownership SET entries=?,links=?,epochs=? WHERE singleton=1",
-            params![entries, links, epochs],
+            "UPDATE sync_ownership SET entries=?,links=?,epochs=?,detached=? WHERE singleton=1",
+            params![entries, links, epochs, serde_json::to_vec(&next.detached)?],
         )? != 1
         {
             return Err(Error::Store);
@@ -390,12 +415,23 @@ impl Catalog {
     ) -> Result<Self> {
         let tx = db.transaction()?;
         let next = Self::apply_in(&tx, changes, policy, validate)?;
+        if changes.iter().any(|op| {
+            matches!(
+                op,
+                Change::Detach(_) | Change::Localize(_) | Change::UnlinkMissing(_)
+            )
+        }) {
+            crate::outbox::hold_unlinked(&tx, &next).map_err(|_| Error::Store)?;
+        }
         tx.commit()?;
         Ok(next)
     }
 
     fn check_version(&self, incoming: &Incoming) -> Result<()> {
         let Incoming { pair, version, .. } = incoming;
+        if self.detached.contains_key(&pair.namespace_id) {
+            return Err(Error::Detached);
+        }
         if !pair.valid()
             || !uuid(&version.epoch)
             || pair.namespace_id != version.namespace_id
@@ -532,6 +568,17 @@ impl Catalog {
                 }
                 entry.dirty = false;
             }
+            Change::Detach(request) => self.detach(request)?,
+            Change::Reattach(ns) => {
+                if !self
+                    .detached
+                    .get(ns)
+                    .is_some_and(|decision| decision.completed)
+                {
+                    return Err(Error::Detached);
+                }
+                self.detached.remove(ns);
+            }
             Change::Edit { key, definition } => {
                 let entry = self.entries.get_mut(key).ok_or(Error::Invalid)?;
                 if !matches!(entry.carrier, Carrier::Synced | Carrier::Localized)
@@ -544,6 +591,9 @@ impl Catalog {
                 entry.dirty = entry.carrier == Carrier::Synced;
             }
             Change::Allocate { namespace_id, key } => {
+                if self.detached.contains_key(namespace_id) {
+                    return Err(Error::Detached);
+                }
                 if !uuid(namespace_id)
                     || self.entry(key).is_none_or(|entry| {
                         matches!(entry.carrier, Carrier::MissingUser | Carrier::Localized)
@@ -654,6 +704,9 @@ impl Catalog {
                 previous,
                 next,
             } => {
+                if self.detached.contains_key(namespace_id) {
+                    return Err(Error::Detached);
+                }
                 if !uuid(next)
                     || next == previous
                     || self.epochs.get(namespace_id) != Some(previous)
@@ -847,6 +900,7 @@ impl Catalog {
             entries: self.entries.clone(),
             links: self.links.clone(),
             epochs: self.epochs.clone(),
+            detached: self.detached.clone(),
         };
         preview
             .entries
@@ -907,15 +961,15 @@ fn merge(
     if !container {
         return Err(Error::Conflict);
     }
-    let (Some(Value::Object(a)), Some(Value::Object(b))) = (local, remote) else {
-        return Err(Error::Conflict);
-    };
+    // Optional labels and annotations default to an empty map on all
+    // three sides. Preserve strict presence checks for policy objects.
     let empty = serde_json::Map::new();
-    let original = match base {
-        Some(Value::Object(map)) => map,
-        None if matches!(path, ["metadata", "annotations" | "labels"]) => &empty,
-        _ => return Err(Error::Conflict),
-    };
+    let [original, a, b] = [base, local, remote].map(|value| match value {
+        Some(Value::Object(map)) => Ok(map),
+        None if matches!(path, ["metadata", "annotations" | "labels"]) => Ok(&empty),
+        _ => Err(Error::Conflict),
+    });
+    let (original, a, b) = (original?, a?, b?);
     let mut result = serde_json::Map::new();
     for key in original
         .keys()
@@ -930,4 +984,279 @@ fn merge(
         }
     }
     Ok(Some(Value::Object(result)))
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigurationDisposition {
+    /// Keep the sole declaration, localizing only resources without other owners.
+    #[default]
+    Localize,
+    /// Remove only unmodified, exclusively sync-owned declarations.
+    RemoveExclusive,
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrantDisposition {
+    #[default]
+    RemoveSource,
+    /// Requires the role's explicit authorization to retain reviewed grants.
+    ConvertToLocal,
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disposition {
+    pub configuration: ConfigurationDisposition,
+    pub grants: GrantDisposition,
+}
+
+/// Supplied by the role's independent grant owner under its generation guard.
+/// IDs are local references to exact grant relations, never bearer credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantSnapshot {
+    pub namespace_id: String,
+    pub generation: u64,
+    pub relations: BTreeSet<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GrantDecision {
+    pub request_id: String,
+    pub expected: GrantSnapshot,
+    pub disposition: GrantDisposition,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct DetachRecord {
+    decision: GrantDecision,
+    completed: bool,
+}
+
+pub struct DetachRequest {
+    snapshot: Digest,
+    grant: GrantDecision,
+    configuration: ConfigurationDisposition,
+}
+
+pub struct DetachPreview {
+    pub exclusive: BTreeSet<Key>,
+    pub shared: BTreeSet<Key>,
+    pub user: BTreeSet<Key>,
+    request: DetachRequest,
+}
+impl DetachPreview {
+    pub fn grants(&self) -> &GrantDecision {
+        &self.request.grant
+    }
+    pub fn configuration(&self) -> ConfigurationDisposition {
+        self.request.configuration
+    }
+    /// Re-read the grant snapshot after the user confirms the exact plan.
+    /// The role serializes this check with the start of the detach transaction.
+    pub fn confirm(self, current: &GrantSnapshot) -> Result<Change> {
+        if &self.request.grant.expected != current {
+            return Err(Error::Stale);
+        }
+        Ok(Change::Detach(self.request))
+    }
+}
+
+impl Catalog {
+    fn snapshot(&self) -> Result<Digest> {
+        let wire = serde_json::to_vec(&(
+            self.entries.iter().collect::<Vec<_>>(),
+            self.links.iter().collect::<Vec<_>>(),
+            &self.epochs,
+            &self.detached,
+        ))?;
+        Ok(Sha256::digest(wire).into())
+    }
+
+    pub fn preview_detach(
+        &self,
+        grants: GrantSnapshot,
+        options: Disposition,
+    ) -> Result<DetachPreview> {
+        let namespace = &grants.namespace_id;
+        if !uuid(namespace) || self.detached.contains_key(namespace) {
+            return Err(Error::Detached);
+        }
+        let mut exclusive = BTreeSet::new();
+        let mut shared = BTreeSet::new();
+        let mut user = BTreeSet::new();
+        for (id, link) in &self.links {
+            if id.namespace_id != *namespace || link.status != Status::Active {
+                continue;
+            }
+            let entry = self.entry(&link.key).ok_or(Error::Store)?;
+            if matches!(entry.carrier, Carrier::User | Carrier::MissingUser) {
+                user.insert(link.key.clone());
+            } else if self.sources(&link.key).any(|p| p != id) {
+                shared.insert(link.key.clone());
+            } else {
+                exclusive.insert(link.key.clone());
+            }
+        }
+        Ok(DetachPreview {
+            exclusive,
+            shared,
+            user,
+            request: DetachRequest {
+                snapshot: self.snapshot()?,
+                grant: GrantDecision {
+                    request_id: allocate_uuid()?,
+                    expected: grants,
+                    disposition: options.grants,
+                },
+                configuration: options.configuration,
+            },
+        })
+    }
+
+    fn detach(&mut self, request: &DetachRequest) -> Result<()> {
+        if self.snapshot()? != request.snapshot {
+            return Err(Error::Stale);
+        }
+        let namespace = &request.grant.expected.namespace_id;
+        let departing = self
+            .links
+            .iter()
+            .filter(|(id, link)| id.namespace_id == *namespace && link.status == Status::Active)
+            .map(|(id, link)| (id.clone(), link.key.clone()))
+            .collect::<Vec<_>>();
+        for (id, key) in departing {
+            let shared = {
+                let mut remaining = self.sources(&key).filter(|p| *p != &id).peekable();
+                let shared = remaining.peek().is_some();
+                let entry = self.entry(&key).ok_or(Error::Store)?;
+                // Never silently substitute an older, divergent definition.
+                if entry.carrier == Carrier::Synced
+                    && shared
+                    && !remaining.any(|p| {
+                        self.links[p]
+                            .base
+                            .as_ref()
+                            .is_some_and(|d| d.identical(&entry.definition))
+                    })
+                {
+                    return Err(Error::Conflict);
+                }
+
+                shared
+            };
+            let entry = self.entries.get_mut(&key).ok_or(Error::Store)?;
+            if entry.preferred.as_ref() == Some(&id) {
+                entry.preferred = None;
+            }
+            if !shared {
+                match entry.carrier {
+                    Carrier::Synced
+                        if request.configuration == ConfigurationDisposition::Localize =>
+                    {
+                        entry.carrier = Carrier::Localized;
+                        entry.dirty = false;
+                    }
+                    Carrier::Synced if entry.dirty => return Err(Error::Conflict),
+                    Carrier::Synced | Carrier::MissingUser => {
+                        self.entries.remove(&key);
+                    }
+                    Carrier::User => (),
+                    Carrier::Localized => return Err(Error::Store),
+                }
+            }
+            self.links.get_mut(&id).ok_or(Error::Store)?.status = Status::Unlinked;
+        }
+        self.detached.insert(
+            namespace.clone(),
+            DetachRecord {
+                decision: request.grant.clone(),
+                completed: false,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn pending_detach(&self, namespace: &str) -> Option<&GrantDecision> {
+        self.detached
+            .get(namespace)
+            .filter(|r| !r.completed)
+            .map(|r| &r.decision)
+    }
+
+    /// Recover an interrupted decision without clearing denial records or
+    /// assuming configuration retention authorizes traffic. The grant owner
+    /// must recheck the snapshot, enforce newer denials and record its receipt
+    /// by request ID before returning success. A failed attempt stays isolated.
+    pub fn finish_detach(
+        db: &mut Connection,
+        namespace: &str,
+        request_id: &str,
+        apply: impl FnOnce(&GrantDecision) -> Result<()>,
+    ) -> Result<()> {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut catalog = Self::load(&tx)?;
+        let receipt = catalog.detached.get_mut(namespace).ok_or(Error::Stale)?;
+        if receipt.decision.request_id != request_id {
+            return Err(Error::Stale);
+        }
+        if !receipt.completed {
+            apply(&receipt.decision)?;
+            receipt.completed = true;
+            tx.execute(
+                "UPDATE sync_ownership SET detached=? WHERE singleton=1",
+                params![serde_json::to_vec(&catalog.detached)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A fresh access check alone cannot restore upload rights. Compare the
+    /// permitted versions first. Omission does not remove any local resource.
+    pub fn recheck_access(
+        &self,
+        namespace: &str,
+        grant: crate::source::Access,
+        mut current: impl FnMut(&Pair) -> Option<Version>,
+    ) -> Result<crate::source::Access> {
+        if self.detached.contains_key(namespace) {
+            return Err(Error::Detached);
+        }
+        for (pair, assoc) in &self.links {
+            if pair.namespace_id != namespace || assoc.status != Status::Active {
+                continue;
+            }
+            if let Some(base) = &assoc.base
+                && grant
+                    .scope
+                    .as_ref()
+                    .is_some_and(|filter| filter.matches(base.resource()))
+                && current(pair) != assoc.version
+            {
+                return Err(Error::Stale);
+            }
+        }
+        Ok(grant)
+    }
+
+    /// An explicit, independent local export. Only role-rendered YAML leaves
+    /// the store. The external writer is responsible for destination consent.
+    pub fn export_yaml(
+        &self,
+        key: &Key,
+        render: impl FnOnce(&Entry) -> Option<Value>,
+    ) -> Result<String> {
+        let entry = self.entry(key).ok_or(Error::Invalid)?;
+        if entry.carrier == Carrier::MissingUser {
+            return Err(Error::MissingCarrier);
+        }
+        let document = render(entry).ok_or(Error::Validation)?;
+        if &Key::from_resource(&document)? != key
+            || document["apiVersion"] != "pathchord.io/v1"
+            || !document["spec"].is_object()
+            || document.as_object().is_none_or(|o| {
+                o.keys()
+                    .any(|k| !matches!(k.as_str(), "apiVersion" | "kind" | "metadata" | "spec"))
+            })
+        {
+            return Err(Error::Validation);
+        }
+        serde_yaml::to_string(&document).map_err(|_| Error::Validation)
+    }
 }
