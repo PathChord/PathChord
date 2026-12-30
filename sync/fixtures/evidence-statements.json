@@ -54,5 +54,33 @@
         "parentRevision": 42
       }
     }
+  },
+  {
+    "commit": {
+      "namespaceId": "bd206005-a36e-462d-92f8-a6bc167ef975",
+      "epoch": "ebaa595e-bbbd-4d6e-a84f-a2ae6c69e584",
+      "commitId": "3f447a25-00a2-4866-85c4-6747b47f20ca",
+      "changes": [],
+      "signatures": [],
+      "authority": {
+        "type": "grant",
+        "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+        "scope": "device"
+      }
+    },
+    "statement": {
+      "version": 1,
+      "hash": "sha256",
+      "namespaceId": "bd206005-a36e-462d-92f8-a6bc167ef975",
+      "epoch": "ebaa595e-bbbd-4d6e-a84f-a2ae6c69e584",
+      "commitId": "3f447a25-00a2-4866-85c4-6747b47f20ca",
+      "count": 0,
+      "root": "6e3862f6c8e0950484b4c05bf9776ca5c7c34c8a7d6f26717212c25445e4ddb7",
+      "authority": {
+        "type": "grant",
+        "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+        "scope": "device"
+      }
+    }
   }
 ]

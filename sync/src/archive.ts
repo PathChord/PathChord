@@ -35,7 +35,12 @@ const sections = [
   ],
   [
     "receipts",
-    "SELECT epoch,actor,operation,request,fingerprint,result FROM receipts WHERE ns=? AND operation IN ('proposal','review','publish','genesis','recover') ORDER BY epoch,actor,operation,request",
+    "SELECT epoch,actor,operation,request,fingerprint,result FROM receipts WHERE ns=? AND operation IN ('proposal','review','publish','genesis','recover','restore-genesis') ORDER BY epoch,actor,operation,request",
+    4,
+  ],
+  [
+    "genesis_repairs",
+    "SELECT epoch,revision,actor,request,observed,body FROM genesis_repairs WHERE ns=? ORDER BY epoch,revision,actor,request",
     4,
   ],
   [
@@ -52,7 +57,7 @@ const sections = [
   ],
   [
     "audit",
-    "SELECT seq,actor,operation,target,recorded FROM audit WHERE ns=? AND operation IN ('proposal','review','publish','genesis','recover','freeze','repair') ORDER BY seq",
+    "SELECT seq,actor,operation,target,recorded FROM audit WHERE ns=? AND operation IN ('proposal','review','publish','genesis','recover','freeze','repair','restore-genesis') ORDER BY seq",
     256,
   ],
 ] as const;

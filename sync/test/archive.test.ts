@@ -11,6 +11,7 @@ import {
   initial,
   initialize,
   upgrade,
+  recovery,
   checkSchema,
 } from "../src/storage/db.ts";
 import { hosts } from "./hosts.ts";
@@ -32,6 +33,32 @@ test("v1 explicit upgrade preserves data and failed migration is retryable", asy
     ]);
     await initialize(db);
     await checkSchema(db);
+    const response = await createApp(db, secret()).request(
+      "/api/v1/namespaces/" + namespace.namespaceId,
+      { headers: { Authorization: "Bearer " + admin.token } },
+    );
+    assert.deepEqual(await response.json(), namespace);
+  }
+});
+
+test("v2 Genesis audit upgrade rolls back failed DDL and retains existing access", async (t) => {
+  for (const db of await hosts(t, false)) {
+    await db.batch([...initial, ...upgrade].map((sql) => ({ sql })));
+    const { namespace, admin } = await createNamespace(
+      db,
+      { name: "v2" },
+      crypto.randomUUID(),
+    );
+    await assert.rejects(checkSchema(db));
+    await assert.rejects(
+      db.batch([...recovery, recovery[1]].map((sql) => ({ sql }))),
+    );
+    assert.deepEqual(await db.read("SELECT version FROM sync_schema"), [
+      { version: 2 },
+    ]);
+    await initialize(db);
+    await checkSchema(db);
+    assert.deepEqual(await db.read("SELECT * FROM genesis_repairs"), []);
     const response = await createApp(db, secret()).request(
       "/api/v1/namespaces/" + namespace.namespaceId,
       { headers: { Authorization: "Bearer " + admin.token } },

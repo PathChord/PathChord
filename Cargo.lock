@@ -2350,6 +2350,7 @@ dependencies = [
  "base64",
  "noyalib-serde-yaml",
  "regex",
+ "rusqlite",
  "ryu-js",
  "serde",
  "serde_json",

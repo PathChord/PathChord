@@ -53,7 +53,10 @@ export function revocationName(fingerprint: string) {
 }
 
 export function requireEvidenceAccess(actor: TokenInfo, commit: Commit) {
-  if ((commit.genesis || commit.repair) && !fullAdmin(actor))
+  if (
+    (commit.genesis || commit.repair || commit.authority) &&
+    !fullAdmin(actor)
+  )
     throw new Conflict("full Admin required", 403);
   if (
     commit.revocation &&
@@ -285,7 +288,11 @@ export async function publish(
   if (result.replay) throw new Error("unexpected replay without a receipt");
   const receipt = canonicalize(result.receipt);
   const revision = result.receipt.revision;
-  const emergency = !!(commit.revocation || commit.repair);
+  const emergency = !!(
+    commit.revocation ||
+    commit.repair ||
+    commit.authority?.type === "recoverOwner"
+  );
   const useReserve = emergency && row.used + bytes > row.quota;
   try {
     const writes = await evidenceWrites(db, body);

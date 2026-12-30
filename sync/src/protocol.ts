@@ -41,7 +41,15 @@ export type Repair = {
   parentRevision: number;
   parentDigest: string;
 };
+// These records are public to every reader. Never add administrative notes,
+// key comments or other fields unrelated to signature verification.
+export type Authority =
+  | { type: "grant"; key: string; scope: "configuration" | "device" | "both" }
+  | { type: "withdraw" | "rotate"; key: string }
+  | { type: "recoverOwner"; key: string; clearAdmins: boolean }
+  | { type: "setRecovery"; key: string | null };
 export type Commit = Scope & {
+  authority?: Authority;
   revocation?: Revocation;
   repair?: Repair;
   commitId: string;

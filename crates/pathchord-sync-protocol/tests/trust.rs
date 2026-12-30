@@ -413,3 +413,109 @@ fn unsigned_conflict_cannot_replace_a_local_decision() {
     assert_eq!(trust.head().unwrap().digest, [1; 32]);
     assert!(trust.suspended());
 }
+
+#[test]
+fn removal_needs_local_history_and_owner_compromise_preserves_applied_items_for_review() {
+    use pathchord_sync_protocol::impact::{Decision, ReviewIndex, Subject};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut trust = signed();
+    let ns = trust.namespace_id().to_owned();
+    let open = || {
+        ReviewIndex::open(
+            rusqlite::Connection::open(tmp.path().join("index")).unwrap(),
+            &ns,
+        )
+        .unwrap()
+    };
+    let mut db = open();
+    grant(&mut trust);
+    let config = Subject {
+        resource: "config".into(),
+        digest: [1; 32],
+        device: None,
+    };
+    let peer = Subject {
+        resource: "peer".into(),
+        digest: [2; 32],
+        device: Some("device".into()),
+    };
+    advance(&mut trust, Operation::Approve(Scope::Configuration), ADMIN).unwrap();
+    let earlier = trust.head().unwrap().digest;
+    db.record(&trust, &config, ADMIN, true).unwrap();
+    advance(&mut trust, Operation::RemoveAdmin(ADMIN), OWNER).unwrap();
+    assert!(db.accepted_before_removal(&config, ADMIN, earlier).unwrap());
+    assert!(
+        !db.accepted_before_removal(&config, ADMIN, [77; 32])
+            .unwrap()
+    );
+    assert!(db.record(&trust, &config, ADMIN, true).is_err());
+    assert!(!db.report(ADMIN).unwrap().records[0].pending_review);
+    advance(&mut trust, Operation::Approve(Scope::Both), OWNER).unwrap();
+    db.record(&trust, &config, OWNER, true).unwrap();
+    db.record(&trust, &peer, OWNER, true).unwrap();
+    db.record(
+        &trust,
+        &Subject {
+            resource: "outstanding".into(),
+            ..config.clone()
+        },
+        OWNER,
+        false,
+    )
+    .unwrap();
+    let before = trust.clone();
+    db.compromise(&mut trust, OWNER).unwrap();
+    drop(db);
+    let mut db = open();
+    let mut trust = before;
+    db.restore_denials(&mut trust).unwrap();
+    assert!(!trust.permits(OWNER, Operation::Approve(Scope::Both)));
+    advance(
+        &mut trust,
+        Operation::RecoverOwner {
+            owner: NEXT,
+            clear_admins: true,
+        },
+        RECOVERY,
+    )
+    .unwrap();
+    let report = db.report(OWNER).unwrap();
+    assert!(!report.complete);
+    assert_eq!(report.records.len(), 3);
+    assert!(
+        report
+            .records
+            .iter()
+            .all(|r| r.pending_review && !r.withdrawn)
+    );
+    let [a, b, c] = &report.records[..] else {
+        panic!("incomplete report")
+    };
+    assert_eq!(b.subject, peer);
+    assert!(a.applied && b.applied && !c.applied);
+    assert!(db.review(&trust, &[a, c], Decision::Keep).is_err());
+    assert!(db.report(OWNER).unwrap().records[0].pending_review);
+    let head = trust.head().unwrap().digest;
+    assert!(
+        db.review(
+            &trust,
+            &[a, b],
+            Decision::Reapprove {
+                signer: OWNER,
+                head
+            }
+        )
+        .is_err()
+    );
+    db.review(&trust, &[a, b], Decision::Reapprove { signer: NEXT, head })
+        .unwrap();
+    db.review(&trust, &[c], Decision::Withdraw).unwrap();
+    db.compromise(&mut trust, OWNER).unwrap();
+    db.set_history_coverage(true).unwrap();
+    assert!(db.report(NEXT).unwrap().complete);
+    assert_eq!(db.report(NEXT).unwrap().records.len(), 2);
+    let report = db.report(OWNER).unwrap();
+    assert!(report.records.iter().all(|i| !i.pending_review));
+    assert!(report.records[2].withdrawn);
+    assert!(db.review(&trust, &[a], Decision::Keep).is_err());
+}

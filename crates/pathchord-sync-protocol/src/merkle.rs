@@ -114,7 +114,7 @@ pub fn commit_statement(commit: &Value) -> Option<Value> {
         "epoch":commit.get("epoch")?.as_str()?, "commitId":commit.get("commitId")?.as_str()?,
         "count":changes.len()
     });
-    let mut evidence = ["genesis", "revocation", "repair"]
+    let mut evidence = ["genesis", "revocation", "repair", "authority"]
         .into_iter()
         .filter_map(|key| commit.get(key).map(|value| (key, value)));
     let root = if let Some((key, value)) = evidence.next() {

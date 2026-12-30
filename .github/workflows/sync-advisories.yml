@@ -1,0 +1,45 @@
+---
+name: Sync dependency advisories
+"on":
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/sync-advisories.yml
+      - sync/tools/check-signing-host.mjs
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2.1.5
+        with:
+          command: check advisories
+          arguments: --all-features --locked
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - name: Audit server and build dependencies including transitive packages
+        working-directory: sync
+        run: npm audit --package-lock-only --audit-level=low --include=dev
+  signing-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+      - name: Check available distribution updates for OpenSSH and linked crypto packages
+        run: |
+          sudo apt-get -o APT::Update::Error-Mode=any update
+          node sync/tools/check-signing-host.mjs
+      - name: Exercise the installed OpenSSH implementation
+        if: always()
+        run: cargo test --locked -p pathchord-sync-protocol --test ssh --test approval

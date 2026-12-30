@@ -40,11 +40,19 @@ Use prefix `/api/v1`. The table uses `N` for `/namespaces/{namespaceId}`. Accept
 
 ## Dedicated evidence and archives
 
-A dedicated Commit carries exactly one of `genesis`, `revocation` or `repair`
+A dedicated Commit carries exactly one of `genesis`, `authority`, `revocation` or `repair`
 and an empty change list. Hash the canonical single-property object with that
 key and value as the statement root. Include the same property in the Commit
 statement. A repair binds the observed publication digest and the selected
 parent Checkpoint digest and Revision. It appends above the observed tip.
+
+Use comment-free OpenSSH public keys for authority evidence. Hash the
+post-transition authority as a canonical object with `owner`, `recoveryKey`
+(null when absent) and, when nonempty, `admins` mapping each public key to
+`configuration`, `device` or `both`. Validate the transition against the
+preceding authority before adopting this digest. Across an undisclosed
+ordinary batch, verify Checkpoint continuity and unchanged authority without
+inferring approval of hidden resources. Verify each revealed leaf separately.
 
 A compromise fingerprint encodes 32 bytes as unpadded base64url. Match write
 selectors against kind `PermanentRevocation`, namespace `default`, no labels and
@@ -143,10 +151,10 @@ Use lowercase hex SHA-256 digests. The SSHSIG message is the UTF-8 JCS serializa
 
 | Purpose | Statement |
 | --- | --- |
-| `pathchord-sync-commit-v1` | Object with `version` 1, `hash` sha256, `namespaceId`, `epoch`, `commitId`, leaf `count`, `root` and, only for initialization, `genesis` |
+| `pathchord-sync-commit-v1` | Object with `version` 1, `hash` sha256, `namespaceId`, `epoch`, `commitId`, leaf `count`, `root` and the dedicated evidence property when present |
 | `pathchord-sync-checkpoint-v1` | Complete Checkpoint object omitting only `signatures`. Its digest identifies the trusted parent for a successor |
 
-For an ordinary Commit, keep the authored change array order. Hash each entire canonical change including the content digest, base, operation, metadata, group and fresh 16-byte nonce encoded in lowercase hex. Prefix the canonical bytes with one zero byte. For a pair, hash one byte of value 1 followed by the two raw 32-byte digests in left-to-right order. Promote a final unpaired node unchanged. A single leaf is its own root. Genesis has zero ordinary leaves and uses the SHA-256 digest of the canonical single-member object wrapping the Genesis data under `genesis`.
+For an ordinary Commit, keep the authored change array order. Hash each entire canonical change including the content digest, base, operation, metadata, group and fresh 16-byte nonce encoded in lowercase hex. Prefix the canonical bytes with one zero byte. For a pair, hash one byte of value 1 followed by the two raw 32-byte digests in left-to-right order. Promote a final unpaired node unchanged. A single leaf is its own root. Dedicated evidence has zero ordinary leaves and uses the SHA-256 digest of its canonical single-property object.
 
 A proof contains only zero-based `index`, signed `count` and bottom-up `siblings`. Determine direction by index parity and skip unpaired levels without consuming a sibling. Require exactly the path for that index and count, at most ten siblings for 1–1024 leaves. Ordinary payload digests cover JCS content, including null for a tombstone. An authored reference remains visible. No supplementary manifest or hidden metadata is permitted.
 

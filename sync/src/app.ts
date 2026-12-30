@@ -1,4 +1,5 @@
 import { archives } from "./archive.ts";
+import { genesisRecovery } from "./genesis.ts";
 import { evidence } from "./evidence.ts";
 import { retention } from "./retention.ts";
 import { limits, account } from "./limits.ts";
@@ -165,6 +166,7 @@ export function createApp(db: Database, root: string) {
   account(app, db);
   retention(app, db, rootDigest);
   evidence(app, db);
+  genesisRecovery(app, db);
   archives(app, db);
   management(app, db);
   proposals(app, db);

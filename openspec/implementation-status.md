@@ -32,13 +32,29 @@ and [deferred work](#deferred-work) for limits on those capabilities.
 The [active change](changes/add-config-sync/) has a standalone
 [TypeScript service](../sync/) and a
 [Rust protocol crate](../crates/pathchord-sync-protocol/). The service builds
-a Node.js loopback upstream, a Worker bundle and two ordered SQL migrations.
+a Node.js loopback upstream, a Worker bundle and three ordered SQL migrations.
 The shared handlers cover explicit Namespace creation, scoped credentials and
 invitations, proposals and reviews, conditional publication, receipts,
 manifests, change pages, scoped history, comparisons and exports. Both hosts
 serve separate permanent revocations, Checkpoints and Genesis or repair
 evidence. Signed repair binds the observed storage tip and earlier parent.
-Service acceptance makes no assertion about signer trust.
+Minimum authority evidence includes key rotation and withdrawal. Full Admin
+repair of damaged Genesis storage requires the original publication identity
+and retains the damaged copy. Service acceptance makes no assertion about
+signer trust.
+
+The Rust verifier checks independent Commit and Checkpoint approvals, local
+signing authority, scoped proofs and minimum evidence after rotation. SQLite
+holds per-binding trust floors and signer impact records. Recovery tests cover
+concurrent writers, incomplete histories, unsigned review, Epoch changes and
+independent device confirmation. The disaster recovery planner uses locally
+verified inputs. Its decisions have no server cutover endpoint yet.
+
+Local OpenSSH checks covered Ed25519, RSA size limits, ECDSA P-256/384/521,
+encrypted keys and acceptance or refusal by an isolated SSH Agent. The
+[scheduled advisory workflow](../.github/workflows/sync-advisories.yml)
+checks Cargo, npm and Ubuntu signing-host updates. Its schedule and package
+reporting have local fixture coverage only.
 
 The shared console manages quotas, retention, pins, scoped delegation,
 invitation files and QR codes, revocation previews, unsigned restore drafts

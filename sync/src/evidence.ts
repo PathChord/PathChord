@@ -1,6 +1,7 @@
 // These views have a different authorization boundary from ordinary resources.
 // Keep each response to the minimum public material needed to verify a chain.
 import type { Hono } from "hono";
+import validators from "../dist/validate.js";
 import { commitStatement, digest } from "./merkle.ts";
 import { maxChangePageBytes, type Publication } from "./protocol.ts";
 import { Conflict } from "./publication.ts";
@@ -12,26 +13,33 @@ import { verifySnapshot } from "./storage/publish.ts";
 type Env = { Variables: { access: Access } };
 type View = "revocations" | "checkpoints" | "trust-evidence";
 
-async function project(
-  view: View,
-  { commit, candidate: version, checkpoint }: Publication,
-) {
+async function project(view: View, body: Publication) {
+  // Older or damaged storage can carry fields that must never be disclosed
+  // through the public projections, even if the full Admin can inspect them.
+  if (!validators.Publication(body)) throw new Error("invalid evidence");
+  const { commit, candidate: version, checkpoint } = body;
   if (view === "checkpoints") {
     if (!checkpoint) throw new Error("missing checkpoint");
     return checkpoint;
   }
-  const { commitId, signatures, genesis, revocation, repair } = commit;
+  const { commitId, signatures, genesis, revocation, repair, authority } =
+    commit;
   const common = { commitId, version, signatures };
   if (view === "revocations") {
     if (!revocation) throw new Error("missing revocation");
     const { type, fingerprint, scope } = revocation;
     return { ...common, type, fingerprint, scope };
   }
-  if (!genesis && !repair) throw new Error("missing trust evidence");
+  if (!genesis && !repair && !authority)
+    throw new Error("missing trust evidence");
   return {
     ...common,
     digest: await digest(await commitStatement(commit)),
-    ...(genesis ? { type: "genesis", genesis } : { type: "recovery", repair }),
+    ...(genesis
+      ? { type: "genesis", genesis }
+      : authority
+        ? { type: authority.type, authority }
+        : { type: "recovery", repair }),
   };
 }
 
@@ -60,6 +68,18 @@ export function evidence<P extends string>(
         throw new Conflict("invalid query", 400);
       const directory =
         view === "revocations" ? await directoryHead(db, namespaceId) : null;
+      // Restoring the original signed bytes deliberately keeps the same head.
+      // Expire old verification pages without coupling the separate directory
+      // to unrelated administration, policy or ordinary resource changes.
+      const revision = directory
+        ? null
+        : (
+            await db.read<{ repairs: number }>(
+              "SELECT count(*) AS repairs FROM genesis_repairs WHERE ns=? AND epoch=?",
+              namespaceId,
+              epoch,
+            )
+          )[0].repairs;
       const cursorFor = async (position: number) =>
         position +
         "." +
@@ -69,7 +89,7 @@ export function evidence<P extends string>(
           epoch,
           actor,
           position,
-          snapshot: directory ?? row.head,
+          snapshot: directory ?? { head: row.head, repairs: revision },
         }));
       const cursor = c.req.query("cursor");
       const after = cursor === undefined ? 0 : Number(cursor.split(".")[0]);
@@ -90,7 +110,7 @@ export function evidence<P extends string>(
           WHERE ns=? AND epoch=? AND revision>? AND ${
             view === "checkpoints"
               ? "json_type(body,'$.checkpoint')='object'"
-              : "(json_type(body,'$.commit.genesis')='object' OR json_type(body,'$.commit.repair')='object')"
+              : "(json_type(body,'$.commit.genesis')='object' OR json_type(body,'$.commit.repair')='object' OR json_type(body,'$.commit.authority')='object')"
           }`;
       const entries = await db.read<{
         position: number;

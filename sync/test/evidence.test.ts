@@ -77,6 +77,7 @@ async function setup(db: Database) {
     repair?: Repair;
     changes?: Change[];
     genesis?: Commit["genesis"];
+    authority?: Commit["authority"];
   }) {
     const current = await head();
     const version = candidate(current);
@@ -125,7 +126,19 @@ async function setup(db: Database) {
     }
     return body;
   }
-  return { namespaceId, reader, load, get, write, send, record, head };
+  return {
+    namespaceId,
+    reader,
+    load,
+    get,
+    write,
+    send,
+    record,
+    head,
+    admin,
+    app,
+    url,
+  };
 }
 
 async function ordinary(): Promise<Change> {
@@ -311,6 +324,29 @@ test("ordinary writes cannot spend the reserve and emergency writes fail closed 
     assert.equal((await send(repair)).status, 201);
     assert.ok((await balance()) > used);
     assert.equal((await load()).row.used, row.used);
+    const owner = initial.commit.genesis!.owner;
+    assert.equal(
+      (
+        await send(
+          await record({
+            authority: { type: "grant", key: owner, scope: "both" },
+          }),
+        )
+      ).status,
+      507,
+    );
+    const beforeRecovery = await balance();
+    assert.equal(
+      (
+        await send(
+          await record({
+            authority: { type: "recoverOwner", key: owner, clearAdmins: true },
+          }),
+        )
+      ).status,
+      201,
+    );
+    assert.ok((await balance()) > beforeRecovery);
     await db.batch([
       {
         sql: "UPDATE emergency SET capacity=used WHERE ns=?",
@@ -443,6 +479,295 @@ test("competing signed repairs append one atomic decision with separate storage 
     assert.doesNotMatch(
       JSON.stringify([checkpoints, evidence]),
       /private-device|secret-zone|hidden-identity/,
+    );
+  }
+});
+
+test("Genesis needs both first Owner claims and leaves pending, hidden and revoked records untouched", async (t) => {
+  for (const db of await hosts(t)) {
+    const { record, write, send, app, admin, url, head, load } =
+      await setup(db);
+    const draft = (await record({ changes: [await ordinary()] })).commit;
+    const proposal = await app.request(url + "/commits", {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + admin.token,
+        "Idempotency-Key": id(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(draft),
+    });
+    assert.equal(proposal.status, 201);
+    await write(await record({ changes: [await ordinary()] }));
+    await write(await record({ revocation: compromise() }));
+    const before = await head();
+    const genesis = await record({
+      genesis: {
+        ...initial.commit.genesis!,
+        previous: { revision: before.revision, digest: before.digest! },
+      },
+    });
+    const scoped = await issueDevice(db, await load(), id(), {
+      name: "restricted",
+      permission: "admin",
+      scope: { kinds: ["DeviceGrant"] },
+      expiresAt: null,
+    });
+    assert.equal((await send(genesis, scoped.token)).status, 403);
+    for (const field of ["commit", "checkpoint"] as const) {
+      const bad = structuredClone(genesis);
+      bad[field]!.signatures[0].keyId = "SHA256:" + "A".repeat(43);
+      assert.equal((await send(bad)).status, 400);
+      genesis[field]!.signatures = [
+        bad[field]!.signatures[0],
+        ...genesis[field]!.signatures,
+      ];
+    }
+    for (const field of ["commit", "checkpoint"] as const) {
+      const list = genesis[field]!.signatures;
+      list.unshift(
+        { ...list[1], algorithm: "future-key@sync.invalid" },
+        { ...list[1], purpose: field === "commit" ? "checkpoint" : "commit" },
+      );
+      const unapproved = structuredClone(genesis);
+      unapproved[field]!.signatures = list.slice(0, 2);
+      assert.equal((await send(unapproved)).status, 400);
+    }
+    const duplicate = structuredClone(genesis);
+    duplicate.commit.genesis!.recoveryKey = duplicate.commit.genesis!.owner;
+    duplicate.checkpoint!.genesis = duplicate.commit.genesis;
+    duplicate.checkpoint!.root = (await commitStatement(duplicate.commit)).root;
+    assert.equal((await send(duplicate)).status, 400);
+    assert.deepEqual(await head(), before);
+    const retained = () =>
+      Promise.all(
+        ["proposals", "resources", "denials", "tokens"].map((table) =>
+          db.read("SELECT * FROM " + table + " ORDER BY rowid"),
+        ),
+      );
+    const previous = await retained();
+    assert.equal((await send(genesis)).status, 201);
+    assert.deepEqual(await retained(), previous);
+    assert.equal((await head()).revision, before.revision + 1);
+  }
+});
+
+test("empty projections retain paged public succession evidence without hidden Commit counts or notes", async (t) => {
+  for (const db of await hosts(t)) {
+    const { write, record, send, get, reader, load, namespaceId } =
+      await setup(db);
+    const key = initial.commit.genesis!.owner;
+    const successor = Buffer.from(key.split(" ")[1], "base64");
+    successor[successor.length - 1] ^= 1;
+    const rotate = {
+      type: "rotate" as const,
+      key: "ssh-ed25519 " + successor.toString("base64"),
+    };
+    await assert.rejects(
+      write(await record({ authority: rotate })),
+      denied(409),
+    );
+    await write(await record({ genesis: initial.commit.genesis }));
+    const hidden = await record({ changes: [await ordinary()] });
+    await write(hidden);
+    const scoped = await issueDevice(db, await load(), id(), {
+      name: "not-public",
+      permission: "admin",
+      scope: { kinds: ["DeviceGrant"] },
+      expiresAt: null,
+    });
+    const attempt = await record({ authority: rotate });
+    assert.equal((await send(attempt, scoped.token)).status, 403);
+    const note = structuredClone(attempt);
+    note.commit.authority!.key += " not-public";
+    assert.equal((await send(note)).status, 400);
+    const unknown = structuredClone(attempt);
+    Object.assign(unknown.commit.authority!, {
+      labels: { note: "not-public" },
+    });
+    assert.equal((await send(unknown)).status, 400);
+    const first = await (await get("/trust-evidence?limit=1")).json();
+    assert.equal(first.nextCursor, null);
+    const transitions: NonNullable<Commit["authority"]>[] = [
+      rotate,
+      { type: "grant", key, scope: "configuration" },
+      { type: "withdraw", key },
+      { type: "setRecovery", key },
+      { type: "recoverOwner", key: rotate.key, clearAdmins: true },
+      { type: "setRecovery", key: null },
+    ];
+    const expected = [];
+    for (const authority of transitions) {
+      const body = await record({ authority });
+      assert.equal((await send(body)).status, 201);
+      expected.push({
+        authority,
+        version: body.candidate,
+        commitId: body.commit.commitId,
+        signatures: body.commit.signatures,
+        type: authority.type,
+        digest: await digest(await commitStatement(body.commit)),
+      });
+    }
+    await write(await record({ revocation: compromise() }));
+    const view = await (await get("/changes")).json();
+    assert.deepEqual(view.items, []);
+    const next = (cursor: string) =>
+      get("/trust-evidence?limit=2&cursor=" + cursor);
+    const page = await (await get("/trust-evidence?limit=1")).json();
+    const items = [];
+    let cursor = page.nextCursor;
+    while (cursor) {
+      const result = await (await next(cursor)).json();
+      items.push(...result.items);
+      cursor = result.nextCursor;
+    }
+    assert.deepEqual(items, expected);
+    const checkpoints = await (await get("/checkpoints")).json();
+    assert.equal(checkpoints.items.length, 9);
+    assert.equal(
+      (await (await get("/revocations")).json()).directoryVersion,
+      1,
+    );
+    assert.doesNotMatch(
+      JSON.stringify({ items, checkpoints, page }),
+      /hidden-identity|private-device|secret-zone|not-public|"count"|resourceId|labels|"content"|issuerId/,
+    );
+    const renew = await (await get("/trust-evidence?limit=1")).json();
+    await write(await record({ authority: rotate }));
+    assert.equal((await next(renew.nextCursor)).status, 410);
+    await db.batch([
+      {
+        sql: "UPDATE tokens SET info=json_set(info,'$.state','revoked') WHERE ns=? AND id=?",
+        args: [namespaceId, reader.info.tokenId],
+      },
+    ]);
+    assert.equal((await next(page.nextCursor)).status, 401);
+  }
+});
+
+test("Genesis repair preserves damaged evidence atomically and cannot replace the initial signatures", async (t) => {
+  const alerts = t.mock.method(console, "error", () => {});
+  for (const db of await hosts(t)) {
+    const { write, record, admin, app, url, load, head, get, namespaceId } =
+      await setup(db);
+    const endpoint = url + "/genesis";
+    const observe = () =>
+      app.request(endpoint, {
+        headers: { Authorization: "Bearer " + admin.token },
+      });
+    assert.equal((await observe()).status, 404);
+    const original = await record({ genesis: initial.commit.genesis });
+    const accepted = await write(original);
+    await write(await record({ revocation: compromise() }));
+    const current = await head();
+    const verificationPage = await (await get("/checkpoints?limit=1")).json();
+    const retained = await db.read("SELECT * FROM denials");
+    const key = id();
+    const repair = (
+      tag: string,
+      body = original,
+      client = app,
+      token = admin.token,
+      request = key,
+    ) =>
+      client.request(endpoint, {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer " + token,
+          "Content-Type": "application/json",
+          "Idempotency-Key": request,
+          "If-Match": tag,
+        },
+        body: JSON.stringify(body),
+      });
+    const intact = await observe();
+    assert.equal(intact.status, 200);
+    assert.equal((await repair(intact.headers.get("ETag")!)).status, 409);
+    assert.equal((await get("/genesis")).status, 403);
+    const scoped = await issueDevice(db, await load(), id(), {
+      permission: "admin",
+      scope: { kinds: ["DeviceGrant"] },
+      name: "restricted",
+      expiresAt: null,
+    });
+    const damaged = '{"bad":"invalid stored JSON"';
+    await db.batch([
+      {
+        sql: "UPDATE publications SET body=? WHERE ns=? AND revision=1",
+        args: [damaged, namespaceId],
+      },
+      {
+        sql: "UPDATE namespaces SET quota=used WHERE id=?",
+        args: [namespaceId],
+      },
+    ]);
+    const observed = await observe();
+    assert.equal(observed.status, 200);
+    assert.deepEqual((await observed.json()).receipt, accepted);
+    const tag = observed.headers.get("ETag")!;
+    assert.equal((await repair(tag, original, app, scoped.token)).status, 403);
+    assert.equal((await repair(intact.headers.get("ETag")!)).status, 412);
+    const regenerated = structuredClone(original);
+    regenerated.commit.signatures.push(regenerated.commit.signatures[0]);
+    assert.equal((await repair(tag, regenerated)).status, 409);
+    const interrupted = createApp(
+      {
+        read: db.read.bind(db),
+        batch: (statements) =>
+          db.batch([
+            ...statements,
+            { sql: "INSERT INTO sync_schema VALUES(0),(0)" },
+          ]),
+      },
+      secret(),
+    );
+    const alertCount = alerts.mock.callCount();
+    assert.equal((await repair(tag, original, interrupted)).status, 409);
+    assert.equal(alerts.mock.callCount(), alertCount + 1);
+    assert.deepEqual(
+      await db.read("SELECT body FROM publications WHERE revision=1"),
+      [{ body: damaged }],
+    );
+    assert.deepEqual(await db.read("SELECT * FROM genesis_repairs"), []);
+    assert.deepEqual(
+      await db.read("SELECT * FROM audit WHERE operation='restore-genesis'"),
+      [],
+    );
+    assert.deepEqual(
+      await db.read("SELECT * FROM receipts WHERE request=?", key),
+      [],
+    );
+    assert.deepEqual(await db.read("SELECT * FROM emergency"), []);
+    assert.equal((await repair(tag)).status, 204);
+    assert.equal((await repair(tag)).status, 204);
+    assert.equal((await repair(tag, regenerated)).status, 409);
+    assert.equal(
+      (await repair(tag, original, app, admin.token, id())).status,
+      412,
+    );
+    assert.deepEqual(await db.read("SELECT body FROM genesis_repairs"), [
+      { body: damaged },
+    ]);
+    assert.deepEqual(
+      await db.read(
+        "SELECT actor,target FROM audit WHERE operation='restore-genesis'",
+      ),
+      [{ actor: admin.info.tokenId, target: accepted.commitId }],
+    );
+    assert.deepEqual(await db.read("SELECT * FROM denials"), retained);
+    assert.deepEqual(await head(), current);
+    assert.equal(
+      (await get("/checkpoints?cursor=" + verificationPage.nextCursor)).status,
+      410,
+    );
+    assert.equal(
+      (await (await observe()).json()).observedDigest,
+      accepted.digest,
+    );
+    assert.deepEqual(
+      (await (await get("/checkpoints")).json()).items[0],
+      original.checkpoint,
     );
   }
 });

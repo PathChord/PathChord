@@ -425,8 +425,22 @@ test("Genesis races an unsigned publish or second initialization, never splits t
       if (other.commit.genesis) {
         const { commitStatement } = await import("../src/merkle.ts");
         other.commit.commitId = crypto.randomUUID();
+        const alternate = Buffer.from(
+          other.commit.genesis.owner.split(" ")[1],
+          "base64",
+        );
+        alternate[alternate.length - 1] ^= 1;
         other.commit.genesis.owner =
-          other.commit.genesis.owner + " second-owner";
+          "ssh-ed25519 " + alternate.toString("base64");
+        const { createHash } = await import("node:crypto");
+        const keyId =
+          "SHA256:" +
+          createHash("sha256")
+            .update(alternate)
+            .digest("base64")
+            .replace(/=+$/, "");
+        other.commit.signatures[0].keyId = keyId;
+        other.checkpoint!.signatures[0].keyId = keyId;
         other.checkpoint!.genesis = other.commit.genesis;
         other.checkpoint!.commitId = other.commit.commitId;
         other.checkpoint!.root = (await commitStatement(other.commit)).root;

@@ -7,7 +7,6 @@ export interface Database {
 }
 
 // Migrations are explicit. Never create an empty service on a missing binding.
-export const schemaVersion = 2;
 export const initial = [
   "CREATE TABLE sync_schema (version INTEGER PRIMARY KEY)",
   "CREATE TABLE namespaces (id TEXT PRIMARY KEY, epoch TEXT NOT NULL, name TEXT NOT NULL, head TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0, quota INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)",
@@ -33,7 +32,14 @@ export const upgrade = [
   "CREATE TABLE exports(ns TEXT NOT NULL,actor TEXT NOT NULL,request TEXT NOT NULL,generation INTEGER NOT NULL,digest TEXT NOT NULL,bookmarks TEXT NOT NULL,PRIMARY KEY(ns,actor,request))",
   "UPDATE sync_schema SET version=2 WHERE version=1",
 ];
-export const schema = [...initial, ...upgrade];
+export const recovery = [
+  "INSERT INTO sync_guard SELECT 0 WHERE (SELECT count(*) FROM sync_schema)<>1 OR NOT EXISTS(SELECT 1 FROM sync_schema WHERE version=2)",
+  "CREATE TABLE genesis_repairs(ns TEXT NOT NULL,epoch TEXT NOT NULL,revision INTEGER NOT NULL,actor TEXT NOT NULL,request TEXT NOT NULL,observed TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(ns,epoch,actor,request),FOREIGN KEY(ns,epoch,revision) REFERENCES publications(ns,epoch,revision))",
+  "UPDATE sync_schema SET version=3 WHERE version=2",
+];
+export const migrations = [initial, upgrade, recovery];
+export const schema = migrations.flat();
+export const schemaVersion = migrations.length;
 export async function checkSchema(db: Database) {
   const rows = await db.read<{ version: number }>(
     "SELECT version FROM sync_schema LIMIT 2",
@@ -50,8 +56,17 @@ export async function initialize(db: Database) {
     const versions = await db.read<{ version: number }>(
       "SELECT version FROM sync_schema LIMIT 2",
     );
-    if (versions.length === 1 && versions[0].version === 1)
-      await db.batch(upgrade.map((sql) => ({ sql })));
+    if (
+      versions.length === 1 &&
+      versions[0].version >= 1 &&
+      versions[0].version < schemaVersion
+    )
+      await db.batch(
+        migrations
+          .slice(versions[0].version)
+          .flat()
+          .map((sql) => ({ sql })),
+      );
     await checkSchema(db);
     return;
   }

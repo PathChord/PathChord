@@ -82,6 +82,33 @@ export function genesisBaseline(head: Head): Genesis["previous"] {
   return { revision: head.revision, digest: head.digest };
 }
 
+// Only match the declared SSH public blob to its claimed SSHSIG key ID.
+// The server cannot verify a signer's identity or approve its signatures.
+async function keyId(key: string) {
+  const [algorithm, blob, comment] = key.split(" ");
+  try {
+    const raw = atob(blob);
+    if (
+      comment !== undefined ||
+      btoa(raw) !== blob ||
+      !raw.startsWith(
+        String.fromCharCode(0, 0, 0, algorithm.length) + algorithm,
+      )
+    )
+      throw new Error();
+    const hash = await crypto.subtle.digest(
+      "SHA-256",
+      Uint8Array.from(raw, (ch) => ch.charCodeAt(0)),
+    );
+    return (
+      "SHA256:" +
+      btoa(String.fromCharCode(...new Uint8Array(hash))).replace(/=+$/, "")
+    );
+  } catch {
+    throw new Conflict("invalid public key", 400);
+  }
+}
+
 // Call after validating schema, grant scope and request size. The storage host
 // does not attest to signer trust. Recovery has different preconditions.
 export async function planPublication(
@@ -95,7 +122,10 @@ export async function planPublication(
     throw new Conflict("destination changed");
   if ((operation === "recover") !== !!commit.repair)
     throw new Conflict("recovery requires explicit evidence", 409);
-  if ((operation === "genesis" || operation === "recover") && !fullAdmin)
+  if (
+    (operation === "genesis" || operation === "recover" || commit.authority) &&
+    !fullAdmin
+  )
     throw new Conflict("full Admin required", 403);
   const fingerprint = await digest(body);
   if (receipt) {
@@ -120,10 +150,34 @@ export async function planPublication(
         canonicalize(genesisBaseline(head))
     )
       throw new Conflict("invalid initialization baseline");
+    const owner = await keyId(commit.genesis.owner);
+    const algorithm = commit.genesis.owner.split(" ")[0];
+    const claimsOwner = (s: Commit["signatures"][number]) =>
+      s.keyId === owner &&
+      (algorithm === "ssh-rsa"
+        ? ["rsa-sha2-256", "rsa-sha2-512"].includes(s.algorithm)
+        : s.algorithm === algorithm);
+    if (
+      commit.genesis.recoveryKey !== null &&
+      (await keyId(commit.genesis.recoveryKey)) === owner
+    )
+      throw new Conflict("duplicate root", 400);
+    if (
+      !commit.signatures.some(
+        (s) => s.purpose === "commit" && claimsOwner(s),
+      ) ||
+      !checkpoint.signatures.some(
+        (s) => s.purpose === "checkpoint" && claimsOwner(s),
+      )
+    )
+      throw new Conflict("missing first Owner claim", 400);
   } else if (
     commit.genesis !== undefined ||
     checkpoint?.genesis !== undefined ||
-    (!commit.changes.length && !commit.revocation && !commit.repair)
+    (!commit.changes.length &&
+      !commit.revocation &&
+      !commit.repair &&
+      !commit.authority)
   ) {
     throw new Conflict("unexpected initialization", 400);
   }
@@ -137,6 +191,8 @@ export async function planPublication(
   )
     throw new Conflict("invalid recovery basis");
   const signed = operation === "genesis" || head.checkpoint !== null;
+  if (commit.authority?.key) await keyId(commit.authority.key);
+  if (commit.authority && !signed) throw new Conflict("Genesis required", 409);
   if (signed !== Boolean(checkpoint)) throw new Conflict("mode mismatch");
   checkBases(commit, resources);
   const statement = await commitStatement(commit);

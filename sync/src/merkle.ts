@@ -110,14 +110,23 @@ export async function verifyInclusion(
 }
 
 export async function commitStatement(commit: Commit) {
-  const { namespaceId, epoch, commitId, changes, genesis, revocation, repair } =
-    commit;
+  const {
+    namespaceId,
+    epoch,
+    commitId,
+    changes,
+    genesis,
+    revocation,
+    repair,
+    authority,
+  } = commit;
   if (genesis && changes.length)
     throw new Error("Genesis cannot contain edits");
   const special = {
     ...(genesis ? { genesis } : {}),
     ...(revocation ? { revocation } : {}),
     ...(repair ? { repair } : {}),
+    ...(authority ? { authority } : {}),
   };
   const countSpecial = Object.keys(special).length;
   if (countSpecial > 1 || (countSpecial && changes.length))

@@ -7,7 +7,8 @@
 //! Publication acceptance never grants a traffic peer, activates a configuration
 //! or bypasses the device's independent review and revocation policy.
 
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
@@ -16,23 +17,23 @@ use crate::offline::Version;
 pub type Digest = [u8; 32];
 
 /// A fingerprint derived locally from a validated management public key.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialOrd, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, Ord, PartialOrd, PartialEq)]
 pub struct Fingerprint(pub [u8; 32]);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Roots {
     pub owner: Fingerprint,
     pub recovery: Option<Fingerprint>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Scope {
     Configuration,
     Device,
     Both,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
     Genesis(Roots),
     Approve(Scope),
@@ -51,7 +52,7 @@ pub enum Operation {
 
 /// A digest of the checkpoint statement, or the exact publication body for
 /// an unsigned predecessor. The revision is scoped by the containing source.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Head {
     pub revision: u64,
     pub digest: Digest,
@@ -105,6 +106,7 @@ pub enum Error {
     Suspended,
 }
 
+#[derive(Clone)]
 struct Authority {
     roots: Roots,
     admins: BTreeMap<Fingerprint, Scope>,
@@ -175,6 +177,7 @@ impl Authority {
 
 /// One device's local trust. Never initialize an existing device from a fresh
 /// instance on missing local evidence. Persistence and recovery are separate.
+#[derive(Clone)]
 pub struct LocalTrust {
     namespace_id: String,
     epoch: String,
@@ -182,6 +185,7 @@ pub struct LocalTrust {
     authority: Option<Authority>,
     pending_genesis: Option<Head>,
     suspended: bool,
+    compromised: BTreeSet<Fingerprint>,
 }
 
 impl LocalTrust {
@@ -193,7 +197,34 @@ impl LocalTrust {
             authority: None,
             pending_genesis: None,
             suspended: false,
+            compromised: BTreeSet::new(),
         }
+    }
+
+    pub fn namespace_id(&self) -> &str {
+        &self.namespace_id
+    }
+    pub fn epoch(&self) -> &str {
+        &self.epoch
+    }
+
+    /// Mark a signer permanently ineligible without changing any historical
+    /// receipt, removing active grants or transferring their authority.
+    pub fn compromise(&mut self, key: Fingerprint) {
+        self.compromised.insert(key);
+    }
+    pub fn compromised(&self, key: Fingerprint) -> bool {
+        self.compromised.contains(&key)
+    }
+
+    /// Return the rights in the current predecessor. Initial Owner confirmation
+    /// is checked separately by accept and cannot derive from these rights.
+    pub fn permits(&self, signer: Fingerprint, action: Operation) -> bool {
+        !self.compromised(signer)
+            && self
+                .authority
+                .as_ref()
+                .is_some_and(|a| a.permits(signer, action))
     }
 
     pub fn head(&self) -> Option<Head> {
@@ -204,8 +235,16 @@ impl LocalTrust {
         self.authority.as_ref().map(|authority| authority.roots)
     }
 
+    pub(crate) fn suspend_invalid(&mut self) {
+        self.suspended = true;
+    }
+
     pub fn suspended(&self) -> bool {
         self.suspended
+    }
+
+    pub(crate) fn admins(&self) -> impl Iterator<Item = (&Fingerprint, &Scope)> {
+        self.authority.iter().flat_map(|a| a.admins.iter())
     }
 
     pub fn admin_scope(&self, key: Fingerprint) -> Option<Scope> {
@@ -315,6 +354,54 @@ impl LocalTrust {
         result
     }
 
+    /// Transition from the locally verified selected history. The caller
+    /// verifies branch coverage, original Genesis identity and device consent.
+    pub(crate) fn recovered(
+        &self,
+        selected: &Self,
+        target: &Version,
+        digest: Digest,
+        evidence: Option<&Evidence<'_>>,
+    ) -> Result<Self, Error> {
+        if selected.namespace_id != self.namespace_id
+            || target.namespace_id != self.namespace_id
+            || target.epoch.is_empty()
+        {
+            return Err(Error::WrongScope);
+        }
+        if self.pending_genesis.is_some() || selected.pending_genesis.is_some() {
+            return Err(Error::MissingHistory);
+        }
+        let mut next = selected.clone();
+        next.compromised.extend(self.compromised.iter().copied());
+        next.epoch = target.epoch.clone();
+        match (&self.authority, &selected.authority, evidence) {
+            (Some(_), Some(_), Some(e)) if e.version == target => {
+                next = next.repair(e)?;
+            }
+            (None, None, None) => {
+                next.suspended = false;
+                next.review_unsigned(target, digest, Some(digest))?;
+            }
+            _ => return Err(Error::Downgrade),
+        }
+        Ok(next)
+    }
+
+    /// Called only after the durable recovery coordinator has checked the
+    /// observed failure and selected parent. A failed review changes nothing.
+    pub(crate) fn repair(&self, evidence: &Evidence<'_>) -> Result<Self, Error> {
+        if self.authority.is_none() || !matches!(evidence.operation, Operation::Approve(_)) {
+            return Err(Error::Unauthorized);
+        }
+        let mut candidate = self.clone();
+        candidate.suspended = false;
+        if candidate.accept(evidence, None)? != Acceptance::SignedPublication {
+            return Err(Error::Revision);
+        }
+        Ok(candidate)
+    }
+
     fn advance(&mut self, e: &Evidence<'_>, confirmed: Option<Roots>) -> Result<Acceptance, Error> {
         let candidate = Head {
             revision: e.version.revision,
@@ -326,6 +413,23 @@ impl LocalTrust {
             } else {
                 Err(Error::Fork)
             };
+        }
+        match e.operation {
+            Operation::Genesis(roots)
+                if self.compromised(roots.owner)
+                    || roots.recovery.is_some_and(|k| self.compromised(k)) =>
+            {
+                return Err(Error::Unauthorized);
+            }
+            Operation::GrantAdmin { key, .. }
+            | Operation::RotateOwner(key)
+            | Operation::RecoverOwner { owner: key, .. }
+            | Operation::SetRecovery(Some(key))
+                if self.compromised(key) =>
+            {
+                return Err(Error::InvalidRole);
+            }
+            _ => (),
         }
         let both = [e.commit_signers, e.checkpoint_signers];
         let accepted = if let Operation::Genesis(roots) = e.operation {
@@ -395,9 +499,9 @@ impl LocalTrust {
             };
             if !both.into_iter().all(|signers| {
                 operations.iter().all(|action| {
-                    signers
-                        .iter()
-                        .any(|signer| authority.permits(*signer, *action))
+                    signers.iter().any(|signer| {
+                        !self.compromised.contains(signer) && authority.permits(*signer, *action)
+                    })
                 })
             }) {
                 return Err(Error::Unauthorized);
@@ -407,5 +511,95 @@ impl LocalTrust {
         };
         self.head = Some(candidate);
         Ok(accepted)
+    }
+}
+
+// This codec is deliberately private. A wire payload cannot be deserialized
+// directly as a trusted LocalTrust. SQLite stores verified local decisions.
+pub(crate) mod snapshot {
+    use super::*;
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Saved {
+        namespace_id: String,
+        epoch: String,
+        head: Option<Head>,
+        authority: Option<(Roots, Vec<(Fingerprint, Scope)>)>,
+        pending_genesis: Option<Head>,
+        suspended: bool,
+        #[serde(default)]
+        compromised: BTreeSet<Fingerprint>,
+    }
+
+    pub(crate) fn serialize<S: serde::Serializer>(
+        trust: &LocalTrust,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Saved {
+            namespace_id: trust.namespace_id.clone(),
+            epoch: trust.epoch.clone(),
+            head: trust.head,
+            authority: trust.authority.as_ref().map(|a| {
+                (
+                    a.roots,
+                    a.admins.iter().map(|(&key, &scope)| (key, scope)).collect(),
+                )
+            }),
+            pending_genesis: trust.pending_genesis,
+            suspended: trust.suspended,
+            compromised: trust.compromised.clone(),
+        }
+        .serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<LocalTrust, D::Error> {
+        let saved = Saved::deserialize(deserializer)?;
+        Ok(LocalTrust {
+            namespace_id: saved.namespace_id,
+            epoch: saved.epoch,
+            head: saved.head,
+            authority: saved.authority.map(|(roots, admins)| Authority {
+                roots,
+                admins: admins.into_iter().collect(),
+            }),
+            pending_genesis: saved.pending_genesis,
+            suspended: saved.suspended,
+            compromised: saved.compromised,
+        })
+    }
+}
+
+impl LocalTrust {
+    /// For temporary verification of public succession across a filtered gap
+    /// only. This creates no approvals for the hidden Commit.
+    pub(crate) fn link_opaque(
+        &mut self,
+        version: &Version,
+        digest: Digest,
+        parent: Option<Digest>,
+        signers: &[Fingerprint],
+    ) -> Result<(), Error> {
+        self.check_scope(&version.namespace_id, &version.epoch)?;
+        let head = self.head.ok_or(Error::MissingHistory)?;
+        if version.revision != head.revision + 1
+            || version.revision >= 1 << 53
+            || parent != Some(head.digest)
+        {
+            return Err(Error::MissingHistory);
+        }
+        if !signers.iter().any(|s| {
+            [Scope::Configuration, Scope::Device]
+                .iter()
+                .any(|scope| self.permits(*s, Operation::Approve(*scope)))
+        }) {
+            return Err(Error::Unauthorized);
+        }
+        self.head = Some(Head {
+            revision: version.revision,
+            digest,
+        });
+        Ok(())
     }
 }

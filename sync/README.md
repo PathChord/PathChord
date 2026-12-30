@@ -10,9 +10,11 @@ npm test
 ```
 
 The test command builds `dist/node.mjs`, `dist/worker.mjs` and
-the ordered migrations `dist/0001.sql` and `dist/0002.sql`. Tests use temporary SQLite files and local Miniflare D1.
-The Worker expects a `DB` binding and a `SYNC_ROOT_TOKEN` secret. Apply both
-migrations in order on a new D1 database. Apply only the second to version 1.
+the ordered migrations `dist/0001.sql` through `dist/0003.sql`.
+Tests use temporary SQLite files and local Miniflare D1.
+The Worker expects a `DB` binding and a `SYNC_ROOT_TOKEN` secret. Apply all
+migrations in order on a new D1 database. For an existing database apply each
+migration above its current version in order.
 Back up an existing SQLite database before running `npm run init` to upgrade it.
 Normal startup refuses a missing or outdated store.
 
