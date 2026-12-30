@@ -1,0 +1,70 @@
+// Compile the same OpenAPI request schemas for Node and Workers. Workers do
+// not need eval, a YAML parser, or dynamic compilation on a request path.
+import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { fullFormats } from "ajv-formats/dist/formats.js";
+import standalone from "ajv/dist/standalone/index.js";
+import { parse } from "yaml";
+import { build } from "esbuild";
+
+const api = parse(readFileSync("openapi.yaml", "utf8"));
+const ajv = new Ajv2020({
+  code: { source: true },
+  strict: true,
+  strictRequired: false,
+});
+for (const name of ["uuid", "date-time"])
+  ajv.addFormat(name, fullFormats[name]);
+const id = "https://sync.example.invalid/api/v1/schema";
+const defs = JSON.parse(
+  JSON.stringify(api.components.schemas).replaceAll(
+    "#/components/schemas/",
+    "#/$defs/",
+  ),
+);
+ajv.addSchema({ $defs: defs }, id);
+const schemaNames = [
+  "NewNamespace",
+  "Grant",
+  "NewInvitation",
+  "Redemption",
+  "Commit",
+  "Review",
+  "Publication",
+  "Selector",
+  "Freeze",
+];
+const formats = await import("ajv/dist/compile/codegen/index.js");
+ajv.opts.code.formats = formats._`require("ajv-formats/dist/formats").fullFormats`;
+const source = standalone(
+  ajv,
+  Object.fromEntries(schemaNames.map((n) => [n, id + "#/$defs/" + n])),
+);
+mkdirSync("dist", { recursive: true });
+await build({
+  stdin: { contents: source, resolveDir: process.cwd() },
+  format: "esm",
+  bundle: true,
+  outfile: "dist/validate.js",
+});
+writeFileSync(
+  "dist/validate.d.ts",
+  "declare const validators: Record<" +
+    schemaNames.map((n) => JSON.stringify(n)).join("|") +
+    ", (value:unknown)=>boolean>;\nexport default validators;\n",
+);
+
+const assets = Object.fromEntries(
+  ["index.html", "console.css", "console.js"].map((name) => [
+    name,
+    readFileSync("web/" + name, "utf8"),
+  ]),
+);
+writeFileSync(
+  "dist/assets.js",
+  "export default " + JSON.stringify(assets) + ";\n",
+);
+writeFileSync(
+  "dist/assets.d.ts",
+  "declare const assets: Record<string,string>;\nexport default assets;\n",
+);

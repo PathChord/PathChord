@@ -1,0 +1,1454 @@
+openapi: 3.1.0
+info:
+  title: PathChord Sync
+  version: 1.0.0-draft
+  description: |
+    Portable storage protocol for Docker and Workers. Verify HTTPS origins.
+    Never place credentials in URLs, logs or shared caches. Send Cache-Control:
+    no-store on private responses. This service cannot confer local trust.
+    Reject duplicate keys, invalid Unicode and lossy number conversions before
+    schema validation. Hash structured values using RFC 8785 JCS. Scope IDs in
+    bodies must match their authenticated path and Epoch.
+    Draft bounds apply to both hosts. Reject oversized wire or expanded bodies
+    before mutation. Never split an atomic group merely to fit a transfer limit.
+    Idempotency-Key is scoped to actor, operation, Namespace and Epoch when
+    applicable. Reauthorize before replay. Return the original durable result
+    before checking a newly stale precondition. Different input under the same
+    key returns 409. Credential secrets are returned only once. Resolve their
+    lost replies by checking issuance and revoking before replacement.
+    Retry only connection failures, 429 and transient 5xx responses, excluding
+    quota exhaustion. Honor Retry-After and use capped exponential backoff with
+    jitter. Exhausting a retry cycle leaves queued work intact. Resolve uncertain
+    writes by receipt first. Never resend payloads when delivery is on hold.
+    Every cursor binds a stable view, Epoch, permission scope and filters.
+    Reauthorize each page. On cursor expiry perform a new authorized comparison,
+    without inferring deletion. Hide unauthorized identifiers like missing ones.
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+servers:
+  - url: https://sync.example.invalid/api/v1
+security:
+  - NamespaceToken: []
+x-draft-limits:
+  maxWireBytes: 1048576
+  maxExpandedBytes: 1048576
+  maxChangePageBytes: 2105344
+  maxJsonDepth: 127
+  maxChangesPerCommit: 1024
+  maxProofSteps: 10
+  maxPageItems: 100
+  maxRetryAttempts: 5
+  initialBackoffMs: 1000
+  maxBackoffMs: 60000
+paths:
+  /namespaces:
+    post:
+      operationId: createNamespace
+      summary: Provision a Namespace and initial full-scope Admin Token
+      security: [{RootToken: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NewNamespace'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Bootstrap'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: getNamespace
+      summary: Read current binding and limits
+      responses:
+        '200':
+          description: Success
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Namespace'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: deleteNamespace
+      summary: Remove a Namespace with instance authority
+      security: [{RootToken: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '204': {description: Mutation committed}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/admin-reset:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    post:
+      operationId: resetAdmin
+      summary: Reset administrator access without restoring trust or downgrading signing
+      security: [{RootToken: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IssuedToken'}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/quota:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    put:
+      operationId: setQuota
+      summary: Set Namespace quota without pruning protected records
+      security: [{RootToken: []}]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Quota'}
+      responses:
+        '204': {description: Mutation committed}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/retention:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    put:
+      operationId: setRetention
+      summary: Override retention defaults with full-scope Admin authority
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Retention'}
+      responses:
+        '204': {description: Mutation committed}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/manifest:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: getManifest
+      summary: Compare the authorized projection independently of revocation progress
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/Filter'
+      responses:
+        '200':
+          description: Success
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Manifest'}
+        '304':
+          description: Authorized view unchanged. Check revocations independently.
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/changes:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: getChanges
+      summary: Page through visible group members and inclusion proofs
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Filter'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChangePage'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/resources/{resourceId}/revisions:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/ResourceId'
+    get:
+      operationId: getResourceHistory
+      summary: Read history subject to current and revision-time visibility
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChangePage'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/resources/{resourceId}/pins:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/ResourceId'
+    put:
+      operationId: setRevisionPin
+      summary: Protect or release a revision and its evidence
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/RevisionPin'}
+      responses:
+        '204': {description: Mutation committed}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/commits:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    post:
+      operationId: submitProposal
+      summary: Store an immutable proposal without advancing the formal Revision
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Proposal'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ProposalReceipt'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '507': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    get:
+      operationId: listProposals
+      summary: Review pending alternatives using only authorized content
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Filter'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ChangePage'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/commits/{commitId}/reviews:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/CommitId'
+    post:
+      operationId: reviewProposal
+      summary: Record a decision on exact proposed content without publishing
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Review'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReviewReceipt'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/publications/candidate:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: getCandidate
+      summary: Read the non-reserving next Revision and current preconditions
+      responses:
+        '200':
+          description: Success
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Candidate'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/publications:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    post:
+      operationId: publish
+      summary: Append one conditional publication with its required evidence atomically
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Publication'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicationReceipt'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Error'}
+        '403': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        '429': {$ref: '#/components/responses/Retry'}
+        '503': {$ref: '#/components/responses/Retry'}
+        '507': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/receipts/{commitId}:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/CommitId'
+    get:
+      operationId: getReceipt
+      summary: Reconcile delivery by identity without resending content
+      parameters:
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/ReceiptOperation'
+        - $ref: '#/components/parameters/RequestId'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Receipt'}
+        '404': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/checkpoints:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: listCheckpoints
+      summary: Read published Checkpoints and continuity evidence
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CheckpointPage'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/trust-evidence:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: getTrustEvidence
+      summary: Fetch minimal public evidence independently of resource filters
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TrustPage'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/revocations:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: listRevocations
+      summary: Read permanent fingerprint denials before granting new automatic trust
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RevocationPage'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/tokens:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: listTokens
+      summary: List permitted delegation metadata without bearer secrets
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TokenPage'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: issueToken
+      summary: Issue an independent or dependent Token within current authority
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Grant'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IssuedToken'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/tokens/{tokenId}/impact:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/TokenId'
+    get:
+      operationId: previewTokenRevocation
+      summary: Preview affected Tokens and invitations before revocation
+      parameters:
+        - $ref: '#/components/parameters/Cascade'
+      responses:
+        '200':
+          description: Success
+          headers:
+            ETag: {$ref: '#/components/headers/ETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Impact'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/tokens/{tokenId}:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/TokenId'
+    delete:
+      operationId: revokeToken
+      summary: Recheck the preview and atomically enforce dependent or explicit cascade
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/Cascade'
+      responses:
+        '204': {description: Mutation committed}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    patch:
+      operationId: changeGrant
+      summary: Recheck and apply new effective restrictions to the delegated subtree
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Grant'}
+      responses:
+        '204': {description: Mutation committed}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/invitations:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: listInvitations
+      summary: List permitted invitations without redemption secrets
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InvitationPage'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: createInvitation
+      summary: Create a short-lived single-use invitation within issuer scope
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/NewInvitation'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IssuedInvitation'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/invitations/{invitationId}:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/InvitationId'
+    delete:
+      operationId: cancelInvitation
+      summary: Cancel an unconsumed invitation
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': {description: Mutation committed}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /invitations/redeem:
+    post:
+      operationId: redeemInvitation
+      summary: Recheck issuer and consume the invitation exactly once
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Redemption'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/IssuedToken'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/exports:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    post:
+      operationId: exportNamespace
+      summary: Prepare a complete protected archive after full-scope Admin confirmation
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ExportRequest'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Archive'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /imports:
+    post:
+      operationId: importNamespace
+      summary: Stage a complete archive on the confirmed destination
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ImportRequest'}
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Namespace'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/exports/{archiveDigest}/chunks/{index}:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/ArchiveDigest'
+      - $ref: '#/components/parameters/ChunkIndex'
+    get:
+      operationId: readExportChunk
+      summary: Read a confirmed export under current full-scope Admin authority
+      responses:
+        '200':
+          description: Verify SHA-256 against the indexed manifest digest before importing
+          content:
+            application/octet-stream: {}
+        '404': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/imports/{archiveDigest}/chunks/{index}:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/ArchiveDigest'
+      - $ref: '#/components/parameters/ChunkIndex'
+    put:
+      operationId: stageImportChunk
+      summary: Stage a verified chunk for a previously confirmed full archive import
+      description: |
+        Recheck destination authority. Chunks cannot take effect separately. Validate
+        every digest and all history in isolated storage before explicit activation.
+        Never grant access or replace local migration decisions by staging data.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream: {}
+      responses:
+        '204': {description: Staged without activation}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '507': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/imports/{archiveDigest}/activate:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/ArchiveDigest'
+    post:
+      operationId: activateImport
+      summary: Commit a fully verified staged archive conditional on unchanged destination state
+      description: |
+        Full-scope Admin only. Reject missing chunks, conflicting history,
+        frozen targets, identity changes and any downgrade of signed mode.
+        Device approval to resume uploads is outside this operation.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '204': {description: Complete archive activated}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/freeze:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    post:
+      operationId: freezeNamespace
+      summary: Freeze an unrecoverable Namespace after explicit administrator review
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Freeze'}
+      responses:
+        '204': {description: Mutation committed}
+        '409': {$ref: '#/components/responses/Error'}
+        '412': {$ref: '#/components/responses/Error'}
+        '428': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+
+components:
+  securitySchemes:
+    RootToken:
+      type: http
+      scheme: bearer
+      description: Instance lifecycle and limits only. Grants no signing authority.
+    NamespaceToken:
+      type: http
+      scheme: bearer
+      description: Recheck expiry, delegation and effective scope on every call, including retries.
+  parameters:
+    ArchiveDigest: {in: path, name: archiveDigest, required: true, schema: {$ref: '#/components/schemas/Digest'}}
+    ChunkIndex: {in: path, name: index, required: true, schema: {$ref: '#/components/schemas/Counter'}}
+    NamespaceId: {in: path, name: namespaceId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    ResourceId: {in: path, name: resourceId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    CommitId: {in: path, name: commitId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    TokenId: {in: path, name: tokenId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    InvitationId: {in: path, name: invitationId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    Epoch: {in: query, name: epoch, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    ReceiptOperation: {in: query, name: operation, required: true, schema: {$ref: '#/components/schemas/ReceiptOperation'}}
+    RequestId: {in: query, name: requestId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    Cascade:
+      in: query
+      name: cascade
+      description: Mandatory dependent chain or explicitly confirmed full-scope historical cascade.
+      schema: {type: string, enum: [dependent, historical], default: dependent}
+    Cursor:
+      in: query
+      name: cursor
+      schema: {$ref: '#/components/schemas/Cursor'}
+    Limit:
+      in: query
+      name: limit
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+    Filter:
+      in: query
+      name: filter
+      description: Narrow the authorized view. An omitted selector adds no restriction.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Selector'}
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: true
+      description: Client-generated request ID. Preserve only for retries of identical operations.
+      schema: {$ref: '#/components/schemas/UUID'}
+    IfMatch:
+      in: header
+      name: If-Match
+      required: true
+      description: Exact strong validator from the candidate, preview or current settings.
+      schema: {$ref: '#/components/schemas/ETag'}
+    IfNoneMatch:
+      in: header
+      name: If-None-Match
+      schema: {$ref: '#/components/schemas/ETag'}
+  headers:
+    ETag:
+      required: true
+      description: Strong validator scoped to the authorized view and Epoch.
+      schema: {$ref: '#/components/schemas/ETag'}
+    RetryAfter:
+      required: true
+      description: Minimum delay in seconds before another attempt.
+      schema: {type: integer, minimum: 1}
+  responses:
+    Error:
+      description: |
+        400 invalid request, 401 invalid credential, 403 denied scope, 404 unavailable
+        object, 409 reused request identity or frozen state, 410 expired view,
+        412 stale precondition, 413 oversized body, 428 missing precondition,
+        429 throttled, 503 unavailable storage, 507 quota exhausted.
+        No partial publication or secret-bearing diagnostics.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: stale_precondition, message: Refresh the candidate and reconcile locally.}
+    Retry:
+      description: Rate limit or transient storage failure
+      headers:
+        Retry-After: {$ref: '#/components/headers/RetryAfter'}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    UUID:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+    Digest:
+      type: string
+      description: SHA-256 in lowercase hexadecimal
+      pattern: '^[a-f0-9]{64}$'
+    ETag: {type: string, pattern: '^"[A-Za-z0-9_.:-]{1,256}"$'}
+    Cursor: {type: string, minLength: 1, maxLength: 2048, pattern: '^[A-Za-z0-9._~-]+$'}
+    PositiveCounter: {type: integer, minimum: 1, maximum: 9007199254740991}
+    Revision: {$ref: '#/components/schemas/PositiveCounter'}
+    Counter: {type: integer, minimum: 0, maximum: 9007199254740991}
+    Timestamp: {type: string, format: date-time}
+    Expiry:
+      oneOf:
+        - {$ref: '#/components/schemas/Timestamp'}
+        - {type: 'null'}
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [invalid_request, unauthorized, forbidden, not_found, conflict, frozen,
+                 cursor_expired, stale_precondition, body_too_large, precondition_required,
+                 rate_limited, unavailable, quota_exceeded]
+        message: {type: string, minLength: 1, maxLength: 512}
+    Version:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, revision]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        revision: {$ref: '#/components/schemas/Revision'}
+    Head:
+      description: Null denotes the explicit empty baseline.
+      oneOf:
+        - {type: 'null'}
+        - type: object
+          additionalProperties: false
+          required: [revision, digest]
+          properties:
+            revision: {$ref: '#/components/schemas/Revision'}
+            digest: {$ref: '#/components/schemas/Digest'}
+    Candidate:
+      type: object
+      additionalProperties: false
+      required: [mode, candidate, head, checkpointDigest]
+      properties:
+        mode: {enum: [unsigned, signed]}
+        candidate: {$ref: '#/components/schemas/Version'}
+        head: {$ref: '#/components/schemas/Head'}
+        checkpointDigest:
+          oneOf:
+            - {$ref: '#/components/schemas/Digest'}
+            - {type: 'null'}
+      if: {properties: {mode: {const: signed}}}
+      then:
+        properties:
+          head: {type: object}
+          checkpointDigest: {$ref: '#/components/schemas/Digest'}
+      else:
+        properties:
+          checkpointDigest: {type: 'null'}
+    ResourceName: {type: string, maxLength: 63, pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?$'}
+    Kind: {type: string, minLength: 1, maxLength: 128}
+    Labels:
+      type: object
+      maxProperties: 128
+      propertyNames: {minLength: 1, maxLength: 128}
+      additionalProperties: {type: string, maxLength: 1024}
+    Selector:
+      type: object
+      description: Match any listed value per field and all given label pairs. Combine fields by intersection.
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        kinds:
+          type: array
+          minItems: 1
+          maxItems: 128
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/Kind'}
+        names:
+          type: array
+          minItems: 1
+          maxItems: 1024
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ResourceName'}
+        namespaces:
+          type: array
+          minItems: 1
+          maxItems: 128
+          uniqueItems: true
+          items: {$ref: '#/components/schemas/ResourceName'}
+        labels:
+          type: object
+          $ref: '#/components/schemas/Labels'
+          minProperties: 1
+    Metadata:
+      type: object
+      additionalProperties: false
+      required: [name, namespace]
+      properties:
+        name: {$ref: '#/components/schemas/ResourceName'}
+        namespace: {$ref: '#/components/schemas/ResourceName'}
+        labels: {$ref: '#/components/schemas/Labels'}
+        compatibility:
+          type: object
+          additionalProperties: false
+          minProperties: 1
+          properties:
+            ingress: {type: string, minLength: 1, maxLength: 256}
+            egress: {type: string, minLength: 1, maxLength: 256}
+    Base:
+      description: Predecessor in this Namespace, Epoch and resource. Resolve pending ancestry by Commit ID.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [revision]
+          properties:
+            revision: {$ref: '#/components/schemas/Revision'}
+        - type: object
+          additionalProperties: false
+          required: [commitId]
+          properties:
+            commitId: {$ref: '#/components/schemas/UUID'}
+    Change:
+      type: object
+      additionalProperties: false
+      required: [resourceId, kind, metadata, operation, base, groupId, content, digest, nonce]
+      properties:
+        resourceId: {$ref: '#/components/schemas/UUID'}
+        kind: {$ref: '#/components/schemas/Kind'}
+        metadata: {$ref: '#/components/schemas/Metadata'}
+        operation: {enum: [create, update, restore, delete]}
+        base:
+          oneOf:
+            - {type: 'null'}
+            - {$ref: '#/components/schemas/Base'}
+        groupId: {$ref: '#/components/schemas/UUID'}
+        content: {type: [object, 'null']}
+        digest: {$ref: '#/components/schemas/Digest'}
+        nonce: {type: string, pattern: '^[0-9a-f]{32}$'}
+      allOf:
+        - if: {properties: {operation: {const: create}}}
+          then: {properties: {base: {type: 'null'}}}
+          else: {properties: {base: {$ref: '#/components/schemas/Base'}}}
+        - if: {properties: {operation: {const: delete}}}
+          then: {properties: {content: {type: 'null'}}}
+          else: {properties: {content: {type: object}}}
+    Proof:
+      type: object
+      description: Ordered SHA-256 siblings only. Index and path length must match tree shape.
+      additionalProperties: false
+      required: [index, count, siblings]
+      properties:
+        index: {type: integer, minimum: 0, maximum: 1023}
+        count: {type: integer, minimum: 1, maximum: 1024}
+        siblings:
+          type: array
+          maxItems: 10
+          items: {$ref: '#/components/schemas/Digest'}
+    PublicKey:
+      type: string
+      maxLength: 16384
+      pattern: '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/]+=*( [^\r\n]+)?$'
+    Signature:
+      type: object
+      additionalProperties: false
+      required: [keyId, format, version, purpose, algorithm, hash, signature]
+      properties:
+        keyId: {type: string, pattern: '^SHA256:[A-Za-z0-9+/]{43}$'}
+        format: {const: sshsig}
+        version: {const: 1}
+        purpose: {enum: [commit, checkpoint]}
+        algorithm: {enum: [ssh-ed25519, rsa-sha2-256, rsa-sha2-512, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521]}
+        hash: {const: sha256}
+        signature:
+          type: string
+          maxLength: 32768
+          pattern: '^-----BEGIN SSH SIGNATURE-----\r?\n[A-Za-z0-9+/][A-Za-z0-9+/=\r\n]*\n-----END SSH SIGNATURE-----\r?\n?$'
+    CommitSignatures:
+      type: array
+      maxItems: 32
+      items:
+        allOf:
+          - {$ref: '#/components/schemas/Signature'}
+          - type: object
+            properties: {purpose: {const: commit}}
+    Genesis:
+      type: object
+      additionalProperties: false
+      required: [owner, recoveryKey, previous]
+      properties:
+        owner: {$ref: '#/components/schemas/PublicKey'}
+        recoveryKey:
+          oneOf:
+            - {$ref: '#/components/schemas/PublicKey'}
+            - {type: 'null'}
+        previous: {$ref: '#/components/schemas/Head'}
+    Commit:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, commitId, changes, signatures]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        commitId: {$ref: '#/components/schemas/UUID'}
+        changes:
+          type: array
+          maxItems: 1024
+          items: {$ref: '#/components/schemas/Change'}
+        signatures: {$ref: '#/components/schemas/CommitSignatures'}
+        genesis: {$ref: '#/components/schemas/Genesis'}
+      if: {required: [genesis]}
+      then:
+        properties:
+          changes: {type: array, maxItems: 0}
+          signatures: {type: array, minItems: 1}
+      else:
+        properties:
+          changes: {type: array, minItems: 1}
+    Checkpoint:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, revision, commitId, root, parentDigest, stateDigest, authorityDigest, revocationVersion, revocationDigest, signatures]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        revision: {$ref: '#/components/schemas/Revision'}
+        commitId: {$ref: '#/components/schemas/UUID'}
+        root: {$ref: '#/components/schemas/Digest'}
+        parentDigest:
+          oneOf:
+            - {$ref: '#/components/schemas/Digest'}
+            - {type: 'null'}
+        stateDigest: {$ref: '#/components/schemas/Digest'}
+        authorityDigest: {$ref: '#/components/schemas/Digest'}
+        revocationVersion: {$ref: '#/components/schemas/Counter'}
+        revocationDigest: {$ref: '#/components/schemas/Digest'}
+        genesis: {$ref: '#/components/schemas/Genesis'}
+        signatures:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            allOf:
+              - {$ref: '#/components/schemas/Signature'}
+              - type: object
+                properties: {purpose: {const: checkpoint}}
+      if: {required: [genesis]}
+      then: {properties: {parentDigest: {type: 'null'}}}
+      else: {properties: {parentDigest: {$ref: '#/components/schemas/Digest'}}}
+    Publication:
+      description: |
+        All statements must share the same Namespace, Epoch, Commit ID and candidate
+        identity. In signed mode require both purposes and validate the trusted
+        parent reference. Only Genesis may omit that parent. Proof, digest and
+        identity checks beyond schema validation are mandatory before commit.
+      type: object
+      additionalProperties: false
+      required: [operation, candidate, commit, checkpoint]
+      properties:
+        operation: {enum: [publish, genesis, recover]}
+        candidate: {$ref: '#/components/schemas/Version'}
+        commit: {$ref: '#/components/schemas/Commit'}
+        checkpoint:
+          oneOf:
+            - {type: 'null'}
+            - {$ref: '#/components/schemas/Checkpoint'}
+      allOf:
+        - if: {properties: {operation: {const: genesis}}}
+          then:
+            properties:
+              commit: {type: object, required: [genesis]}
+              checkpoint: {type: object, required: [genesis]}
+          else:
+            properties:
+              commit: {type: object, not: {required: [genesis]}}
+              checkpoint: {not: {type: object, required: [genesis]}}
+        - if: {properties: {checkpoint: {type: object}}}
+          then:
+            properties:
+              commit:
+                type: object
+                properties: {signatures: {type: array, minItems: 1}}
+    ReceiptOperation:
+      type: string
+      enum: [proposal, review, publish, genesis, recover]
+    Receipt:
+      type: object
+      description: Publication and draft receipts use different digests and never share a revision.
+      additionalProperties: false
+      required: [namespaceId, epoch, commitId, digest]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        revision: {$ref: '#/components/schemas/Revision'}
+        commitId: {$ref: '#/components/schemas/UUID'}
+        digest: {$ref: '#/components/schemas/Digest'}
+    Proposal:
+      description: Genesis can be submitted only as an atomic publication.
+      allOf:
+        - {$ref: '#/components/schemas/Commit'}
+        - type: object
+          not: {required: [genesis]}
+    ProposalReceipt:
+      description: SHA-256 of the canonical Commit statement.
+      allOf:
+        - {$ref: '#/components/schemas/Receipt'}
+        - type: object
+          not: {required: [revision]}
+    PublicationReceipt:
+      description: SHA-256 of the canonical full publication body and its assigned Revision.
+      allOf:
+        - {$ref: '#/components/schemas/Receipt'}
+        - type: object
+          required: [revision]
+    ReviewReceipt:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, commitId, digest, decision, signatures]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        commitId: {$ref: '#/components/schemas/UUID'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        decision: {enum: [approve, reject]}
+        signatures: {$ref: '#/components/schemas/CommitSignatures'}
+    Review:
+      type: object
+      additionalProperties: false
+      required: [epoch, digest, decision]
+      properties:
+        epoch: {$ref: '#/components/schemas/UUID'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        decision: {enum: [approve, reject]}
+        signatures: {$ref: '#/components/schemas/CommitSignatures'}
+      if: {properties: {decision: {const: reject}}}
+      then: {not: {required: [signatures]}}
+    RevisionPin:
+      type: object
+      additionalProperties: false
+      required: [version, pinned]
+      properties:
+        version: {$ref: '#/components/schemas/Version'}
+        pinned: {type: boolean}
+    Manifest:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, mode, frozen, cursor]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        mode: {enum: [signed, unsigned]}
+        frozen: {type: boolean}
+        cursor: {$ref: '#/components/schemas/Cursor'}
+    VisibleChange:
+      type: object
+      description: |
+        Group by Commit ID and groupId. groupEnd is independent of page end.
+        A locally truncated authorized group blocks activation. Token restrictions
+        alone never set truncated or disclose excluded object metadata.
+      additionalProperties: false
+      required: [commitId, change, groupEnd, truncated, signatures]
+      properties:
+        revision: {$ref: '#/components/schemas/Revision'}
+        commitId: {$ref: '#/components/schemas/UUID'}
+        change: {$ref: '#/components/schemas/Change'}
+        groupEnd: {type: boolean}
+        truncated: {type: boolean}
+        signatures: {$ref: '#/components/schemas/CommitSignatures'}
+        root: {$ref: '#/components/schemas/Digest'}
+        proof: {$ref: '#/components/schemas/Proof'}
+      if: {properties: {signatures: {type: array, minItems: 1}}}
+      then: {required: [root, proof]}
+      dependentRequired: {root: [proof], proof: [root]}
+    Revocation:
+      type: object
+      description: Only the fingerprint and evidence needed to verify a permanent compromise decision.
+      additionalProperties: false
+      required: [fingerprint, type, scope, version, signatures]
+      properties:
+        fingerprint: {type: string, pattern: '^[A-Za-z0-9_-]{43}$'}
+        type: {const: compromise}
+        scope: {enum: [namespace, global]}
+        version: {$ref: '#/components/schemas/Version'}
+        signatures: {$ref: '#/components/schemas/CommitSignatures'}
+        proof: {$ref: '#/components/schemas/Proof'}
+    TrustEvidence:
+      type: object
+      additionalProperties: false
+      required: [type, version, digest, signatures]
+      properties:
+        type: {enum: [genesis, grant, withdraw, rotate, recovery, epoch]}
+        version: {$ref: '#/components/schemas/Version'}
+        digest: {$ref: '#/components/schemas/Digest'}
+        signatures: {$ref: '#/components/schemas/CommitSignatures'}
+        key: {$ref: '#/components/schemas/PublicKey'}
+        genesis: {$ref: '#/components/schemas/Genesis'}
+        proof: {$ref: '#/components/schemas/Proof'}
+    NewNamespace:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+        namespaceId:
+          description: Only for provisioning a migration destination.
+          $ref: '#/components/schemas/UUID'
+        quotaBytes: {$ref: '#/components/schemas/PositiveCounter'}
+      examples:
+        - {name: personal, quotaBytes: 104857600}
+    Quota:
+      type: object
+      description: Ordinary capacity excludes a separate bounded emergency reserve.
+      additionalProperties: false
+      required: [quotaBytes, reserveBytes]
+      properties:
+        quotaBytes: {$ref: '#/components/schemas/PositiveCounter'}
+        reserveBytes: {$ref: '#/components/schemas/PositiveCounter'}
+    Retention:
+      type: object
+      description: Keep the union of configured windows and protected records.
+      additionalProperties: false
+      required: [keepLatest, keepDays, rejectedDays]
+      properties:
+        keepLatest: {$ref: '#/components/schemas/Counter'}
+        keepDays: {$ref: '#/components/schemas/Counter'}
+        rejectedDays: {$ref: '#/components/schemas/Counter'}
+    Namespace:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, name, epoch, mode, frozen]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        name: {type: string, minLength: 1, maxLength: 128}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        mode: {enum: [signed, unsigned]}
+        frozen: {type: boolean}
+        quota: {$ref: '#/components/schemas/Quota'}
+        retention: {$ref: '#/components/schemas/Retention'}
+        usedBytes: {$ref: '#/components/schemas/Counter'}
+    Bootstrap:
+      type: object
+      additionalProperties: false
+      required: [namespace, admin]
+      properties:
+        namespace: {$ref: '#/components/schemas/Namespace'}
+        admin: {$ref: '#/components/schemas/IssuedToken'}
+    Grant:
+      type: object
+      description: |
+        Null expiry requests unbounded duration. Reject scope or lifetime beyond
+        effective delegation, including at redemption. Missing scope inherits all
+        issuer restrictions. Only an unfiltered Admin has Namespace-wide authority.
+      additionalProperties: false
+      required: [name, permission, expiresAt]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 128}
+        permission: {enum: [read, write, admin]}
+        expiresAt: {$ref: '#/components/schemas/Expiry'}
+        scope: {$ref: '#/components/schemas/Selector'}
+    TokenInfo:
+      type: object
+      additionalProperties: false
+      required: [tokenId, grant, state]
+      properties:
+        tokenId: {$ref: '#/components/schemas/UUID'}
+        issuerId: {$ref: '#/components/schemas/UUID'}
+        grant: {$ref: '#/components/schemas/Grant'}
+        state: {enum: [active, revoked, expired]}
+        dependency: {enum: [independent, dependent]}
+        emptyScope:
+          type: boolean
+          description: When true the returned selector is historical. No ordinary resources are accessible.
+    Secret:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{43,128}$'
+    IssuedToken:
+      type: object
+      additionalProperties: false
+      required: [token, info]
+      properties:
+        token: {$ref: '#/components/schemas/Secret'}
+        info: {$ref: '#/components/schemas/TokenInfo'}
+    Impact:
+      type: object
+      additionalProperties: false
+      required: [tokenId, cascade, affectedTokens, affectedInvitations]
+      properties:
+        tokenId: {$ref: '#/components/schemas/UUID'}
+        cascade: {enum: [dependent, historical]}
+        affectedTokens: {$ref: '#/components/schemas/Counter'}
+        affectedInvitations: {$ref: '#/components/schemas/Counter'}
+    NewInvitation:
+      type: object
+      additionalProperties: false
+      required: [grant, expiresAt]
+      properties:
+        grant: {$ref: '#/components/schemas/Grant'}
+        expiresAt:
+          description: Single-use redemption deadline, separate from device Token expiry.
+          $ref: '#/components/schemas/Timestamp'
+    InvitationInfo:
+      type: object
+      additionalProperties: false
+      required: [invitationId, issuerId, request, state]
+      properties:
+        invitationId: {$ref: '#/components/schemas/UUID'}
+        issuerId: {$ref: '#/components/schemas/UUID'}
+        request: {$ref: '#/components/schemas/NewInvitation'}
+        state: {enum: [pending, redeemed, cancelled, expired]}
+    IssuedInvitation:
+      type: object
+      additionalProperties: false
+      required: [info, secret, baseline]
+      properties:
+        baseline: {const: unverified}
+        info: {$ref: '#/components/schemas/InvitationInfo'}
+        secret: {$ref: '#/components/schemas/Secret'}
+    Redemption:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, invitationId, secret]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        invitationId: {$ref: '#/components/schemas/UUID'}
+        secret: {$ref: '#/components/schemas/Secret'}
+    Freeze:
+      type: object
+      additionalProperties: false
+      required: [epoch, reason, confirmed]
+      properties:
+        epoch: {$ref: '#/components/schemas/UUID'}
+        reason: {const: unrecoverable_genesis}
+        confirmed: {const: true}
+    ExportRequest:
+      type: object
+      additionalProperties: false
+      required: [epoch, confirmed]
+      properties:
+        epoch: {$ref: '#/components/schemas/UUID'}
+        confirmed: {const: true}
+    Archive:
+      type: object
+      description: |
+        Complete retained Namespace manifest and immutable evidence in a portable
+        archive. The transfer limit applies to each chunk, not total archive size.
+        Exclude API credentials, invitation material, private keys and local policy.
+      additionalProperties: false
+      required: [namespaceId, epoch, complete, digest, chunks]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        complete: {const: true}
+        digest: {$ref: '#/components/schemas/Digest'}
+        chunks:
+          type: array
+          minItems: 1
+          items: {$ref: '#/components/schemas/Digest'}
+    ImportRequest:
+      type: object
+      additionalProperties: false
+      required: [archive, confirmed]
+      properties:
+        archive: {$ref: '#/components/schemas/Archive'}
+        confirmed: {const: true}
+    ChangePage:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, items, nextCursor]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/VisibleChange'}
+        nextCursor:
+          oneOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - {type: 'null'}
+    CheckpointPage:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, items, nextCursor]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/Checkpoint'}
+        nextCursor:
+          oneOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - {type: 'null'}
+    TrustPage:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, items, nextCursor]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/TrustEvidence'}
+        nextCursor:
+          oneOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - {type: 'null'}
+    RevocationPage:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, items, nextCursor]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/Revocation'}
+        nextCursor:
+          oneOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - {type: 'null'}
+    TokenPage:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, items, nextCursor]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/TokenInfo'}
+        nextCursor:
+          oneOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - {type: 'null'}
+    InvitationPage:
+      type: object
+      additionalProperties: false
+      required: [namespaceId, epoch, items, nextCursor]
+      properties:
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        items:
+          type: array
+          maxItems: 100
+          items: {$ref: '#/components/schemas/InvitationInfo'}
+        nextCursor:
+          oneOf:
+            - {$ref: '#/components/schemas/Cursor'}
+            - {type: 'null'}

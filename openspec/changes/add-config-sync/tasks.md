@@ -2,41 +2,41 @@
 
 ## 1. Shared contracts and fixtures
 
-- [ ] 1.1 Define versioned OpenAPI schemas, status codes, idempotency, paging, quotas and retry limits. Validate positive and negative fixtures against the draft schema. Defer final bounds to both host adapters in phase 2.
-- [ ] 1.2 Specify UUID allocation, commit references, Epoch-scoped Revision ordering, atomic groups and checkpoint ancestry. Exercise offline creation and two signed descendants through receipt assignment, retry, rename and recovery. Reject invalid parents and hold descendants of cancelled work.
-- [ ] 1.3 Publish Rust and TypeScript JCS fixtures covering ordering, numbers, Unicode, YAML formatting and malformed inputs. Require identical canonical bytes and digests.
-- [ ] 1.4 Define SSHSIG purposes, Merkle leaf and tree encoding, proof limits, checkpoint commitments and historical verification rules. Verify a filtered object with authored cross-scope references and necessary proof structure intact. Reject supplementary hidden manifests, labels or statistics.
-- [ ] 1.5 Inventory role fields and minimum compatible versions. Add a CI completeness check that fails for an unclassified field, variant or feature.
-- [ ] 1.6 Freeze distinct Commit, Epoch-scoped Revision and Checkpoint fixtures. Verify that draft creation, local review, signatures and rejection allocate no formal number and that an explicit unsigned publication still requires recipient review.
-- [ ] 1.7 Define Genesis fixtures for empty and populated unsigned heads. Verify separate first Owner statements bind the Epoch, baseline, candidate and proposed keys without a parent Checkpoint or retroactive endorsement.
+- [x] 1.1 Define versioned OpenAPI schemas, status codes, idempotency, paging, quotas and retry limits. Validate positive and negative fixtures against the draft schema. Defer final bounds to both host adapters in phase 2.
+- [x] 1.2 Specify UUID allocation, commit references, Epoch-scoped Revision ordering, atomic groups and checkpoint ancestry. Exercise offline creation and two signed descendants through receipt assignment, retry, rename and recovery. Reject invalid parents and hold descendants of cancelled work.
+- [x] 1.3 Publish Rust and TypeScript JCS fixtures covering ordering, numbers, Unicode, YAML formatting and malformed inputs. Require identical canonical bytes and digests.
+- [x] 1.4 Define SSHSIG purposes, Merkle leaf and tree encoding, proof limits, checkpoint commitments and historical verification rules. Verify a filtered object with authored cross-scope references and necessary proof structure intact. Reject supplementary hidden manifests, labels or statistics.
+- [x] 1.5 Inventory role fields and minimum compatible versions. Add a CI completeness check that fails for an unclassified field, variant or feature.
+- [x] 1.6 Freeze distinct Commit, Epoch-scoped Revision and Checkpoint fixtures. Verify that draft creation, local review, signatures and rejection allocate no formal number and that an explicit unsigned publication still requires recipient review.
+- [x] 1.7 Define Genesis fixtures for empty and populated unsigned heads. Verify separate first Owner statements bind the Epoch, baseline, candidate and proposed keys without a parent Checkpoint or retroactive endorsement.
 
 ## 2. Server storage and API
 
 Depends on the versioned envelopes and conditional write fixtures in phase 1.
 
-- [ ] 2.1 Isolate shared Hono handlers, SQLite and D1 adapters, Web assets and schema migrations. Verify clean initialization, incompatible schema rejection and persistence after restart. Exercise phase 1 fixtures on both adapters before freezing shared limits.
-- [ ] 2.2 Implement Root bootstrap and optional default Namespace, scoped device Tokens and Admin-only invitation exchange. Test expiry, cancellation, parallel redemption, privilege escalation, credential redaction and known versus unverified invitation baselines.
+- [x] 2.1 Isolate shared Hono handlers, SQLite and D1 adapters, Web assets and schema migrations. Verify clean initialization, incompatible schema rejection and persistence after restart. Exercise phase 1 fixtures on both adapters before freezing shared limits.
+- [x] 2.2 Implement Root bootstrap and optional default Namespace, scoped device Tokens and Admin-only invitation exchange. Test expiry, cancellation, parallel redemption, privilege escalation, credential redaction and known versus unverified invitation baselines.
 - [ ] 2.3 Enforce selectors on old and new metadata, history, diffs, proof delivery, exports and retries. Test hidden IDs, stale cursors, relabeling and revoked access.
-- [ ] 2.4 Implement manifests, incremental views, pending alternatives, review outcomes and conditional commits. Inject partial writes and competing publication requests on both stores and verify all-or-none results.
+- [x] 2.4 Implement manifests, incremental views, pending alternatives, review outcomes and conditional commits. Inject partial writes and competing publication requests on both stores and verify all-or-none results.
 - [ ] 2.5 Implement retention overrides, quota accounting, pinning and forward-only restore. Exercise interrupted cleanup, pinned ancestry, missing bases, tombstones and signed versus unsigned restoration.
 - [ ] 2.6 Build the shared administration UI. Verify Root and scoped Token views, permission checks, invitations, quotas, history and backup actions without client-side trust authority.
 - [ ] 2.7 Serve a separate minimal permanent revocation directory to every valid reader. Test relabeling, empty resource scopes, unchanged manifests, expired Tokens and ordinary grant removals.
 - [ ] 2.8 Reserve capacity for permanent revocations and trust recovery on both hosts. Fill ordinary storage, then exhaust the reserve and verify atomic rejection, alerts and no false acknowledgement.
 - [ ] 2.9 Commit each signed Revision with its matching Checkpoint, receipt and evidence, including explicit signed repair against the observed storage tip. Race competing recoveries and verify preserved anomalies, audit evidence and no server trust decision.
-- [ ] 2.10 Race formal publications against the same head on both hosts. Verify a single winner, stable retry receipts, strictly increasing allocation after pruning and no force or rewrite path.
-- [ ] 2.11 Compare the same visible object when a second member is hidden by the Token or by a client filter. Verify the authorized-group truncation indicator across page boundaries and no extra disclosure.
-- [ ] 2.12 Race non-reserving candidates on both adapters. Interrupt before and after commit, reject missing or late Checkpoints, verify no allocation on failure, and recover the complete durable result by receipt without resending content.
-- [ ] 2.13 Test restricted and full-scope Admin boundaries on both adapters. Deny global actions even for an all-matching selector. Verify narrower direct and invited delegation, revocation of issued Tokens, unrelated Token isolation and enforcement on redemption.
-- [ ] 2.14 Race initialization against another Owner and an unsigned publication. Inject failure before commit and lose a successful reply. Verify mode and evidence atomicity, unchanged allocation on failure, stable retries and rejection of stale unsigned writes and downgrade attempts.
-- [ ] 2.15 Exercise full-scope independent issuance and restricted multi-level delegation on both stores. Verify expiry ceilings, unbounded chains, narrowing without automatic restoration, reclassification and invitation rechecks after expiry, reset or scope changes.
-- [ ] 2.16 Race redemption and issuance against revocation. Verify dependent cascades, independent children surviving routine resets, explicit historical subtree revocation, scoped previews and redacted audit across restart.
+- [x] 2.10 Race formal publications against the same head on both hosts. Verify a single winner, stable retry receipts, strictly increasing allocation after pruning and no force or rewrite path.
+- [x] 2.11 Compare the same visible object when a second member is hidden by the Token or by a client filter. Verify the authorized-group truncation indicator across page boundaries and no extra disclosure.
+- [x] 2.12 Race non-reserving candidates on both adapters. Interrupt before and after commit, reject missing or late Checkpoints, verify no allocation on failure, and recover the complete durable result by receipt without resending content.
+- [x] 2.13 Test restricted and full-scope Admin boundaries on both adapters. Deny global actions even for an all-matching selector. Verify narrower direct and invited delegation, revocation of issued Tokens, unrelated Token isolation and enforcement on redemption.
+- [x] 2.14 Race initialization against another Owner and an unsigned publication. Inject failure before commit and lose a successful reply. Verify mode and evidence atomicity, unchanged allocation on failure, stable retries and rejection of stale unsigned writes and downgrade attempts.
+- [x] 2.15 Exercise full-scope independent issuance and restricted multi-level delegation on both stores. Verify expiry ceilings, unbounded chains, narrowing without automatic restoration, reclassification and invitation rechecks after expiry, reset or scope changes.
+- [x] 2.16 Race redemption and issuance against revocation. Verify dependent cascades, independent children surviving routine resets, explicit historical subtree revocation, scoped previews and redacted audit across restart.
 - [ ] 2.17 Verify the Web console distinguishes mandatory and optional cascade effects and shows only permitted lineage. Check that loss of API access preserves already valid local configuration and grants.
 
 ## 3. Client trust and signing
 
 Depends on phase 1. Use server fixtures until phase 2 is available.
 
-- [ ] 3.1 Implement independent local anchors and unsigned operation. Verify initial fingerprint checks, Owner succession, optional Recovery Key supremacy and recovery with retained or removed Admins.
+- [x] 3.1 Implement independent local anchors and unsigned operation. Verify initial fingerprint checks, Owner succession, optional Recovery Key supremacy and recovery with retained or removed Admins.
 - [ ] 3.2 Integrate supported OpenSSH and encrypted key formats, generation, SSHSIG and Agent operations. Test accepted algorithms, RSA size floors, rejected algorithms and Agent refusal with no silent fallback.
 - [ ] 3.3 Implement batch signing and scoped proof verification, including multiple signatures and separate historical policy. Test wrong purpose, issuer, scope, modified order, invalid proofs and authority escalation.
 - [ ] 3.4 Persist verified checkpoint floors independently. Verify invitation baselines, parent conflicts, re-signing, rollback rejection and freeze on observed divergence across restarts.

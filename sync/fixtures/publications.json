@@ -1,0 +1,585 @@
+{
+  "owner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+  "empty": {
+    "body": {
+      "operation": "genesis",
+      "candidate": {
+        "namespaceId": "673b8b39-c5a4-4e90-8175-9e3ab6b4e560",
+        "epoch": "dfcfa7ba-d0a3-45d7-bf27-5b76355b969d",
+        "revision": 1
+      },
+      "commit": {
+        "namespaceId": "673b8b39-c5a4-4e90-8175-9e3ab6b4e560",
+        "epoch": "dfcfa7ba-d0a3-45d7-bf27-5b76355b969d",
+        "commitId": "a2c9a0cf-c195-404a-a12a-848821495dc6",
+        "changes": [],
+        "signatures": [
+          {
+            "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+            "algorithm": "ssh-ed25519",
+            "hash": "sha256",
+            "format": "sshsig",
+            "version": 1,
+            "purpose": "commit",
+            "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAYcGF0aGNob3JkLXN5bmMtY29tbWl0LXYxAAAAAAAAAAZzaGEy\nNTYAAABTAAAAC3NzaC1lZDI1NTE5AAAAQMkxv/0pHRCTxMuSmH3DIqGG3bdODs6XCrjrgn\nsZ2C6W6H8D5n5YDNoNKhgT8VDXX7/s4WfsXU7rfVUTWGjkMgE=\n-----END SSH SIGNATURE-----\n"
+          }
+        ],
+        "genesis": {
+          "owner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+          "recoveryKey": null,
+          "previous": null
+        }
+      },
+      "checkpoint": {
+        "namespaceId": "673b8b39-c5a4-4e90-8175-9e3ab6b4e560",
+        "epoch": "dfcfa7ba-d0a3-45d7-bf27-5b76355b969d",
+        "revision": 1,
+        "root": "f2a225648f1bf81b8478c0d20663ab0f08e7dfbae140db5797842bde426d6561",
+        "commitId": "a2c9a0cf-c195-404a-a12a-848821495dc6",
+        "stateDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "revocationDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "revocationVersion": 0,
+        "authorityDigest": "8217f3c0b6ce161485c7969c4c47ea7d4243a13901d0d8abca784f96f21db71a",
+        "parentDigest": null,
+        "signatures": [
+          {
+            "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+            "algorithm": "ssh-ed25519",
+            "hash": "sha256",
+            "format": "sshsig",
+            "version": 1,
+            "purpose": "checkpoint",
+            "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAccGF0aGNob3JkLXN5bmMtY2hlY2twb2ludC12MQAAAAAAAAAG\nc2hhMjU2AAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAi9KUEk/qo713QxNKLjRLVG09JB1EwiX\n6ZZu6tYutDUYWOVBjgV2cvehxhMaaZwjc0AhcyTOPksXLdc1FByaUL\n-----END SSH SIGNATURE-----\n"
+          }
+        ],
+        "genesis": {
+          "owner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+          "recoveryKey": null,
+          "previous": null
+        }
+      }
+    },
+    "statement": {
+      "version": 1,
+      "hash": "sha256",
+      "namespaceId": "673b8b39-c5a4-4e90-8175-9e3ab6b4e560",
+      "epoch": "dfcfa7ba-d0a3-45d7-bf27-5b76355b969d",
+      "commitId": "a2c9a0cf-c195-404a-a12a-848821495dc6",
+      "count": 0,
+      "root": "f2a225648f1bf81b8478c0d20663ab0f08e7dfbae140db5797842bde426d6561",
+      "genesis": {
+        "owner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+        "recoveryKey": null,
+        "previous": null
+      }
+    },
+    "receipt": {
+      "namespaceId": "673b8b39-c5a4-4e90-8175-9e3ab6b4e560",
+      "epoch": "dfcfa7ba-d0a3-45d7-bf27-5b76355b969d",
+      "revision": 1,
+      "commitId": "a2c9a0cf-c195-404a-a12a-848821495dc6",
+      "digest": "edadf18739cc193239d7275633ea36e57d72ba706e132bb637fc611325db8765"
+    },
+    "head": {
+      "namespaceId": "673b8b39-c5a4-4e90-8175-9e3ab6b4e560",
+      "epoch": "dfcfa7ba-d0a3-45d7-bf27-5b76355b969d",
+      "revision": 1,
+      "frozen": false,
+      "digest": "edadf18739cc193239d7275633ea36e57d72ba706e132bb637fc611325db8765",
+      "checkpoint": "50c8da7bfe971a2d3a6951f350d276a39a7347bf74316fd416ba2d23c42d4736"
+    }
+  },
+  "legacy": {
+    "body": {
+      "operation": "publish",
+      "candidate": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 1
+      },
+      "commit": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "commitId": "5f4d9b9c-cb43-4a98-871a-85f61e359e93",
+        "changes": [
+          {
+            "kind": "Example",
+            "resourceId": "c33284cc-5724-49e0-be2f-5dbc28b45ee0",
+            "groupId": "5fbac6cd-ba03-44bc-a670-130a4011af43",
+            "metadata": {
+              "namespace": "default",
+              "name": "legacy"
+            },
+            "content": {
+              "approved": false
+            },
+            "nonce": "f777de0fce14e554e4859a9df04705dc",
+            "operation": "create",
+            "base": null,
+            "digest": "2cd29ef83c924138134bcfedff798f2490e8fcac372d6f8db1cd1deeed884854"
+          }
+        ],
+        "signatures": []
+      },
+      "checkpoint": null
+    },
+    "statement": {
+      "version": 1,
+      "hash": "sha256",
+      "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+      "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+      "commitId": "5f4d9b9c-cb43-4a98-871a-85f61e359e93",
+      "count": 1,
+      "root": "da76cebb56d7bf1a339bd0c904d8bef7644e70e3a48c04a4c3a22b6570ceeca8"
+    },
+    "receipt": {
+      "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+      "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+      "revision": 1,
+      "commitId": "5f4d9b9c-cb43-4a98-871a-85f61e359e93",
+      "digest": "8571e0b9bd6d9a4d635aa4a5f7fe90dd2337788d77cdaeb4b42dd8efb23db82c"
+    },
+    "head": {
+      "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+      "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+      "revision": 1,
+      "frozen": false,
+      "digest": "8571e0b9bd6d9a4d635aa4a5f7fe90dd2337788d77cdaeb4b42dd8efb23db82c",
+      "checkpoint": null
+    }
+  },
+  "populated": {
+    "body": {
+      "operation": "genesis",
+      "candidate": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 2
+      },
+      "commit": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "commitId": "123d1bcd-28dc-499f-86ca-9156510c794d",
+        "changes": [],
+        "signatures": [
+          {
+            "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+            "algorithm": "ssh-ed25519",
+            "hash": "sha256",
+            "format": "sshsig",
+            "version": 1,
+            "purpose": "commit",
+            "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAYcGF0aGNob3JkLXN5bmMtY29tbWl0LXYxAAAAAAAAAAZzaGEy\nNTYAAABTAAAAC3NzaC1lZDI1NTE5AAAAQKfftAfSjAcIRuRi15BxTERtor4hcf+jFNzAvt\nTvDi5430McmmBgPsRCY1KRhiz39RjqiRPLXioITYZzZvRNJQA=\n-----END SSH SIGNATURE-----\n"
+          }
+        ],
+        "genesis": {
+          "owner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+          "recoveryKey": null,
+          "previous": {
+            "revision": 1,
+            "digest": "8571e0b9bd6d9a4d635aa4a5f7fe90dd2337788d77cdaeb4b42dd8efb23db82c"
+          }
+        }
+      },
+      "checkpoint": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 2,
+        "root": "fbff905f6d3d4458691186a125b07424a40c8e7704716b586e84f43231ef6451",
+        "commitId": "123d1bcd-28dc-499f-86ca-9156510c794d",
+        "stateDigest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+        "revocationDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "revocationVersion": 0,
+        "authorityDigest": "8217f3c0b6ce161485c7969c4c47ea7d4243a13901d0d8abca784f96f21db71a",
+        "parentDigest": null,
+        "signatures": [
+          {
+            "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+            "algorithm": "ssh-ed25519",
+            "hash": "sha256",
+            "format": "sshsig",
+            "version": 1,
+            "purpose": "checkpoint",
+            "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAccGF0aGNob3JkLXN5bmMtY2hlY2twb2ludC12MQAAAAAAAAAG\nc2hhMjU2AAAAUwAAAAtzc2gtZWQyNTUxOQAAAECSGQxmEaAALdBTv3TAdJBOYPJfaUPcl7\nHo9EFIG2vxwyVS8wKkRISd67Khq41USC9D6PkN9uAkp4YzNrxhCkMI\n-----END SSH SIGNATURE-----\n"
+          }
+        ],
+        "genesis": {
+          "owner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+          "recoveryKey": null,
+          "previous": {
+            "revision": 1,
+            "digest": "8571e0b9bd6d9a4d635aa4a5f7fe90dd2337788d77cdaeb4b42dd8efb23db82c"
+          }
+        }
+      }
+    },
+    "statement": {
+      "version": 1,
+      "hash": "sha256",
+      "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+      "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+      "commitId": "123d1bcd-28dc-499f-86ca-9156510c794d",
+      "count": 0,
+      "root": "fbff905f6d3d4458691186a125b07424a40c8e7704716b586e84f43231ef6451",
+      "genesis": {
+        "owner": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDpYaUBpLQbW8vmMjBjsEcrr3SgfgCPWXd5aYXxbfZqu",
+        "recoveryKey": null,
+        "previous": {
+          "revision": 1,
+          "digest": "8571e0b9bd6d9a4d635aa4a5f7fe90dd2337788d77cdaeb4b42dd8efb23db82c"
+        }
+      }
+    },
+    "receipt": {
+      "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+      "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+      "revision": 2,
+      "commitId": "123d1bcd-28dc-499f-86ca-9156510c794d",
+      "digest": "74bf5fa75b60e51c17fcecc3c46056f2c3e0dab6e2b4a6c53e38df0c751dd1e8"
+    },
+    "head": {
+      "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+      "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+      "revision": 2,
+      "frozen": false,
+      "digest": "74bf5fa75b60e51c17fcecc3c46056f2c3e0dab6e2b4a6c53e38df0c751dd1e8",
+      "checkpoint": "29419bf6b9a6d6b56b351991537339748a437ea7df64989ae555c96d45ff14f8"
+    }
+  },
+  "history": [
+    {
+      "body": {
+        "operation": "publish",
+        "candidate": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "revision": 3
+        },
+        "commit": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "commitId": "b5e8f611-1a6c-4e9d-ba6a-2567addc2092",
+          "changes": [
+            {
+              "kind": "ExampleRule",
+              "resourceId": "74af6550-46b1-474e-beb3-74cb5cac632b",
+              "groupId": "987d0c12-36f1-4235-b21e-0ec656248c54",
+              "metadata": {
+                "namespace": "default",
+                "name": "visible"
+              },
+              "content": {
+                "egressRef": "private-hongkong"
+              },
+              "nonce": "966fc76e93c3f3a66a73cf9798428a67",
+              "operation": "create",
+              "base": null,
+              "digest": "34b68d48e75ca801ff650e658f4e87be62109d85b5c498d4d1a35706e7678539"
+            },
+            {
+              "kind": "ExampleExit",
+              "resourceId": "556ab55d-a811-48fa-832b-82aeb8514f01",
+              "groupId": "987d0c12-36f1-4235-b21e-0ec656248c54",
+              "metadata": {
+                "namespace": "default",
+                "name": "private-hongkong"
+              },
+              "content": {
+                "host": "hidden.example.invalid"
+              },
+              "nonce": "8c0b9ce91dbee2608d87961ff0f6a7b9",
+              "operation": "create",
+              "base": null,
+              "digest": "dec1155093a776f460b8c44f6e8c4049eb06020ef05d78e9034bdfb7b9ce48cf"
+            },
+            {
+              "kind": "Example",
+              "resourceId": "b289247a-30c9-42f5-853c-b795c755a1ec",
+              "groupId": "a0f43658-3873-4ef2-a724-2dca69bea2e8",
+              "metadata": {
+                "namespace": "default",
+                "name": "separate"
+              },
+              "content": {
+                "priority": 1
+              },
+              "nonce": "0ca1bd5081ae8d6f68be84d55a67fbd4",
+              "operation": "create",
+              "base": null,
+              "digest": "d5916aa4b7f0e556985cf4416e921736f1c03c604518dfdc2c497e2c0739596e"
+            }
+          ],
+          "signatures": [
+            {
+              "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+              "algorithm": "ssh-ed25519",
+              "hash": "sha256",
+              "format": "sshsig",
+              "version": 1,
+              "purpose": "commit",
+              "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAYcGF0aGNob3JkLXN5bmMtY29tbWl0LXYxAAAAAAAAAAZzaGEy\nNTYAAABTAAAAC3NzaC1lZDI1NTE5AAAAQBhVmeE1rqHWBJLrljhry0a1kuZ6rKdlfDDK1c\nKe2B8xtodgyP6UIm59h6eugSRo/VeNDPM55qP6td8RzFUQjAo=\n-----END SSH SIGNATURE-----\n"
+            }
+          ]
+        },
+        "checkpoint": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "revision": 3,
+          "root": "1556905d282c698c688381eb9ac4c36105ca315ec3ca37912d65225bda57cb1a",
+          "commitId": "b5e8f611-1a6c-4e9d-ba6a-2567addc2092",
+          "stateDigest": "05bd96024fd9935278b41294320ebb8332937855bfd24e90902bee7c3e81ae60",
+          "revocationDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "revocationVersion": 0,
+          "authorityDigest": "8217f3c0b6ce161485c7969c4c47ea7d4243a13901d0d8abca784f96f21db71a",
+          "parentDigest": "29419bf6b9a6d6b56b351991537339748a437ea7df64989ae555c96d45ff14f8",
+          "signatures": [
+            {
+              "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+              "algorithm": "ssh-ed25519",
+              "hash": "sha256",
+              "format": "sshsig",
+              "version": 1,
+              "purpose": "checkpoint",
+              "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAccGF0aGNob3JkLXN5bmMtY2hlY2twb2ludC12MQAAAAAAAAAG\nc2hhMjU2AAAAUwAAAAtzc2gtZWQyNTUxOQAAAEB0J561RQKR/fYZuAxE223B+hQUn2svS4\nwRwUK1Fmqwi1EmZa1Jt4gshasjrRnrazvQNMf6HbAmt+XIJaRC6ewI\n-----END SSH SIGNATURE-----\n"
+            }
+          ]
+        }
+      },
+      "statement": {
+        "version": 1,
+        "hash": "sha256",
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "commitId": "b5e8f611-1a6c-4e9d-ba6a-2567addc2092",
+        "count": 3,
+        "root": "1556905d282c698c688381eb9ac4c36105ca315ec3ca37912d65225bda57cb1a"
+      },
+      "receipt": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 3,
+        "commitId": "b5e8f611-1a6c-4e9d-ba6a-2567addc2092",
+        "digest": "f69709571e34bff159b810798bd87fc20dcbd44172155ad9f6adf097988829cf"
+      },
+      "head": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 3,
+        "frozen": false,
+        "digest": "f69709571e34bff159b810798bd87fc20dcbd44172155ad9f6adf097988829cf",
+        "checkpoint": "aff6505263ca3922a5cd3def6fe09f8c683b02665cc042496b1980b15b2b9895"
+      }
+    },
+    {
+      "body": {
+        "operation": "publish",
+        "candidate": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "revision": 4
+        },
+        "commit": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "commitId": "be684a62-4d00-4b61-a570-552a13e1c209",
+          "changes": [
+            {
+              "kind": "ExampleRule",
+              "resourceId": "74af6550-46b1-474e-beb3-74cb5cac632b",
+              "groupId": "987d0c12-36f1-4235-b21e-0ec656248c54",
+              "metadata": {
+                "namespace": "default",
+                "name": "renamed"
+              },
+              "content": {
+                "egressRef": "private-hongkong"
+              },
+              "nonce": "33c1674e816794d0c56a08647669988e",
+              "operation": "update",
+              "base": {
+                "commitId": "b5e8f611-1a6c-4e9d-ba6a-2567addc2092"
+              },
+              "digest": "34b68d48e75ca801ff650e658f4e87be62109d85b5c498d4d1a35706e7678539"
+            }
+          ],
+          "signatures": [
+            {
+              "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+              "algorithm": "ssh-ed25519",
+              "hash": "sha256",
+              "format": "sshsig",
+              "version": 1,
+              "purpose": "commit",
+              "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAYcGF0aGNob3JkLXN5bmMtY29tbWl0LXYxAAAAAAAAAAZzaGEy\nNTYAAABTAAAAC3NzaC1lZDI1NTE5AAAAQAQhSfUh5QWCS7mt2P1vAnoOtge3MJW4gywZx+\nYn2+mHgbRHcjZwti9ULVrV5cpK9TPuDZArY7xOe5pHW5QnsQc=\n-----END SSH SIGNATURE-----\n"
+            }
+          ]
+        },
+        "checkpoint": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "revision": 4,
+          "root": "d8dfa0d4e9071fda6cd9ad66b7fdecba4ddb2e1a10029decb30975685d1d4a72",
+          "commitId": "be684a62-4d00-4b61-a570-552a13e1c209",
+          "stateDigest": "a6096211de95fc61bb841c28150676027075a0a88e16e34f742aa4169a4820f0",
+          "revocationDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "revocationVersion": 0,
+          "authorityDigest": "8217f3c0b6ce161485c7969c4c47ea7d4243a13901d0d8abca784f96f21db71a",
+          "parentDigest": "aff6505263ca3922a5cd3def6fe09f8c683b02665cc042496b1980b15b2b9895",
+          "signatures": [
+            {
+              "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+              "algorithm": "ssh-ed25519",
+              "hash": "sha256",
+              "format": "sshsig",
+              "version": 1,
+              "purpose": "checkpoint",
+              "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAccGF0aGNob3JkLXN5bmMtY2hlY2twb2ludC12MQAAAAAAAAAG\nc2hhMjU2AAAAUwAAAAtzc2gtZWQyNTUxOQAAAECquM4rPRWzrbN+GxbTlZAjPIrfuzOvpT\npRUNpyvtYrdY+VGVS6LPl/ObB7O337OXih3fUL6SOGhfOT172LkYAM\n-----END SSH SIGNATURE-----\n"
+            }
+          ]
+        }
+      },
+      "statement": {
+        "version": 1,
+        "hash": "sha256",
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "commitId": "be684a62-4d00-4b61-a570-552a13e1c209",
+        "count": 1,
+        "root": "d8dfa0d4e9071fda6cd9ad66b7fdecba4ddb2e1a10029decb30975685d1d4a72"
+      },
+      "receipt": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 4,
+        "commitId": "be684a62-4d00-4b61-a570-552a13e1c209",
+        "digest": "b319c551c5a41b453d1ac48c78e09dd05bc5f8cc74a0c47fb1d5a50389df2672"
+      },
+      "head": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 4,
+        "frozen": false,
+        "digest": "b319c551c5a41b453d1ac48c78e09dd05bc5f8cc74a0c47fb1d5a50389df2672",
+        "checkpoint": "7036ee6c2e9110e9fbdab54a09f9e4db1b5e3ba82657fc4fbbfb05317e7bb6e9"
+      }
+    },
+    {
+      "body": {
+        "operation": "publish",
+        "candidate": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "revision": 5
+        },
+        "commit": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "commitId": "64f8251b-90df-435f-b2d5-d8da7ab665fd",
+          "changes": [
+            {
+              "kind": "ExampleRule",
+              "resourceId": "74af6550-46b1-474e-beb3-74cb5cac632b",
+              "groupId": "987d0c12-36f1-4235-b21e-0ec656248c54",
+              "metadata": {
+                "namespace": "default",
+                "name": "final"
+              },
+              "content": {
+                "egressRef": "private-hongkong"
+              },
+              "nonce": "b4f8334f18f297da230fe6fc10628a75",
+              "operation": "update",
+              "base": {
+                "commitId": "be684a62-4d00-4b61-a570-552a13e1c209"
+              },
+              "digest": "34b68d48e75ca801ff650e658f4e87be62109d85b5c498d4d1a35706e7678539"
+            }
+          ],
+          "signatures": [
+            {
+              "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+              "algorithm": "ssh-ed25519",
+              "hash": "sha256",
+              "format": "sshsig",
+              "version": 1,
+              "purpose": "commit",
+              "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAYcGF0aGNob3JkLXN5bmMtY29tbWl0LXYxAAAAAAAAAAZzaGEy\nNTYAAABTAAAAC3NzaC1lZDI1NTE5AAAAQKTmdgCRppxGb5K6I/Cjv8A+UsCZkgfLgMoh+n\n+ZnvRvDwlu7BttLpUWf7NGi+B98UAB/duHZxq4vOS72UG+QgE=\n-----END SSH SIGNATURE-----\n"
+            }
+          ]
+        },
+        "checkpoint": {
+          "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+          "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+          "revision": 5,
+          "root": "08e516c467fb787136fbe9d05198d4d9e5ab14ef2a204f4cb6afb93b10ca0057",
+          "commitId": "64f8251b-90df-435f-b2d5-d8da7ab665fd",
+          "stateDigest": "d6e8831e26fa79ad3603579370020fc61bcc9d0581f01e85c614cdf09d19cb7f",
+          "revocationDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "revocationVersion": 0,
+          "authorityDigest": "8217f3c0b6ce161485c7969c4c47ea7d4243a13901d0d8abca784f96f21db71a",
+          "parentDigest": "7036ee6c2e9110e9fbdab54a09f9e4db1b5e3ba82657fc4fbbfb05317e7bb6e9",
+          "signatures": [
+            {
+              "keyId": "SHA256:BxwDmUBoEF77hhXsmCJUuWAckclPkIar9yFVPm9vDX0",
+              "algorithm": "ssh-ed25519",
+              "hash": "sha256",
+              "format": "sshsig",
+              "version": 1,
+              "purpose": "checkpoint",
+              "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgOlhpQGktBtby+YyMGOwRyuvdKB\n+AI9Zd3lphfFt9mq4AAAAccGF0aGNob3JkLXN5bmMtY2hlY2twb2ludC12MQAAAAAAAAAG\nc2hhMjU2AAAAUwAAAAtzc2gtZWQyNTUxOQAAAED7jHTf38P4/1YQ5ALNhlNat27U3F7dwB\nRQ2AXzN+Zopdw3qA69rZXp1zTCFgxjVI5gwhR4QIts2PBx18/dLEcB\n-----END SSH SIGNATURE-----\n"
+            }
+          ]
+        }
+      },
+      "statement": {
+        "version": 1,
+        "hash": "sha256",
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "commitId": "64f8251b-90df-435f-b2d5-d8da7ab665fd",
+        "count": 1,
+        "root": "08e516c467fb787136fbe9d05198d4d9e5ab14ef2a204f4cb6afb93b10ca0057"
+      },
+      "receipt": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 5,
+        "commitId": "64f8251b-90df-435f-b2d5-d8da7ab665fd",
+        "digest": "d77374a58a2292f754ca2c5d6564ca4b7441eb46ec75beacc78355ee02f02749"
+      },
+      "head": {
+        "namespaceId": "1c6da4f9-6cca-4992-a652-7b52403396d9",
+        "epoch": "063978e5-2d9b-4f7d-9357-8b5e9acb257b",
+        "revision": 5,
+        "frozen": false,
+        "digest": "d77374a58a2292f754ca2c5d6564ca4b7441eb46ec75beacc78355ee02f02749",
+        "checkpoint": "70eb5a0b93d3cda518223d21e2016eaa4ac22729f7062f44fb4200963a41cfdd"
+      }
+    }
+  ],
+  "proofs": [
+    {
+      "index": 0,
+      "count": 3,
+      "siblings": [
+        "fa1f301bc746bf229857547aa40f6e8095fdb602339dab864ada1b9cff9e1cd7",
+        "7b17fd881a320731a504d8a98ac5385f173a53fe878de8914e5eaabd8fd0ee81"
+      ]
+    },
+    {
+      "index": 1,
+      "count": 3,
+      "siblings": [
+        "c009dde7454ef1c5eb8dcfd72feb319753796306f49afd88a52d9755c70eb099",
+        "7b17fd881a320731a504d8a98ac5385f173a53fe878de8914e5eaabd8fd0ee81"
+      ]
+    },
+    {
+      "index": 2,
+      "count": 3,
+      "siblings": [
+        "23596098df7d36a431265e69e07522637c248727c1ea3d0e5258841d0a6879ed"
+      ]
+    }
+  ]
+}

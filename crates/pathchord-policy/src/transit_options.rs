@@ -270,6 +270,21 @@ pub struct TransitMultiplex {
 }
 
 impl TransitOptions {
+    pub const TRANSPORTS: &'static [&'static str] = &[
+        "tcp",
+        "ws",
+        "grpc",
+        "http",
+        "http1",
+        "h2",
+        "httpupgrade",
+        "quic",
+        "xhttp",
+    ];
+    pub const PACKET_ENCODINGS: &'static [&'static str] = &["xudp", "packetaddr"];
+    pub const MULTIPLEX_PROTOCOLS: &'static [&'static str] = &["smux", "yamux", "h2mux"];
+    pub const UDP_OVER_TCP_VERSIONS: &'static [u8] = &[1, 2];
+
     pub fn validate(&self) -> Result<(), &'static str> {
         fn bounded(value: &str, maximum: usize) -> bool {
             value.len() <= maximum && !value.chars().any(char::is_control)
@@ -346,10 +361,8 @@ impl TransitOptions {
             }
         }
         if let Some(transport) = &self.transport
-            && (!matches!(
-                transport.kind.as_str(),
-                "tcp" | "ws" | "grpc" | "http" | "http1" | "h2" | "httpupgrade" | "quic" | "xhttp"
-            ) || !headers(&transport.headers)
+            && (!Self::TRANSPORTS.contains(&transport.kind.as_str())
+                || !headers(&transport.headers)
                 || transport.http_request.as_ref().is_some_and(|request| {
                     !matches!(transport.kind.as_str(), "http" | "http1")
                         || request
@@ -401,13 +414,13 @@ impl TransitOptions {
             || self
                 .packet_encoding
                 .as_ref()
-                .is_some_and(|value| !matches!(value.as_str(), "xudp" | "packetaddr"))
+                .is_some_and(|value| !Self::PACKET_ENCODINGS.contains(&value.as_str()))
         {
             return Err("options contains invalid dialer or packet settings");
         }
         if self
             .udp_over_tcp
-            .is_some_and(|version| !matches!(version, 1 | 2))
+            .is_some_and(|version| !Self::UDP_OVER_TCP_VERSIONS.contains(&version))
             || self.udp_over_tcp.is_some() && self.udp == Some(false)
         {
             return Err("options.udpOverTcpVersion contains an invalid or conflicting version");
@@ -416,7 +429,7 @@ impl TransitOptions {
             && (mux
                 .protocol
                 .as_ref()
-                .is_some_and(|value| !matches!(value.as_str(), "smux" | "yamux" | "h2mux"))
+                .is_some_and(|value| !Self::MULTIPLEX_PROTOCOLS.contains(&value.as_str()))
                 || [mux.max_connections, mux.min_streams, mux.max_streams]
                     .into_iter()
                     .flatten()

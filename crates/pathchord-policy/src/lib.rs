@@ -32,6 +32,9 @@ pub use compiled::{
     EgressRoutePlan, EgressRuntimeStatus, Evaluation, PacketRule, ProxyRoutePlan, RejectReason,
     RoutePlan, RuntimeCatalog, RuntimeNodeState, TransitCandidate, TransitProxyRuntimeStatus,
 };
+#[cfg(feature = "schema")]
+pub use config::{DnsPolicySpec, ListenerSpec, TransitProxySpec};
+
 pub use config::{
     ConfigError, KubeConfig, KubeResource, ObjectMeta, decode_resource_yaml, resource_objects,
 };
@@ -282,19 +285,29 @@ pub enum SubscriptionSourceType {
 }
 
 impl SubscriptionSourceType {
+    pub const NAMES: &'static [(&'static str, Self)] = &[
+        ("static", Self::Static),
+        ("clash", Self::Clash),
+        ("mihomo", Self::Clash),
+        ("sip008", Self::Sip008),
+        ("auto", Self::Auto),
+        ("uri", Self::Uri),
+        ("base64", Self::Uri),
+        ("v2ray", Self::Uri),
+        ("sing_box", Self::SingBox),
+        ("sing-box", Self::SingBox),
+        ("singbox", Self::SingBox),
+        ("surge", Self::Surge),
+        ("quantumult", Self::Quantumult),
+        ("quantumult_x", Self::Quantumult),
+        ("quantumult-x", Self::Quantumult),
+        ("loon", Self::Loon),
+    ];
+
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "static" => Self::Static,
-            "clash" | "mihomo" => Self::Clash,
-            "sip008" => Self::Sip008,
-            "auto" => Self::Auto,
-            "uri" | "base64" | "v2ray" => Self::Uri,
-            "sing_box" | "sing-box" | "singbox" => Self::SingBox,
-            "surge" => Self::Surge,
-            "quantumult" | "quantumult_x" | "quantumult-x" => Self::Quantumult,
-            "loon" => Self::Loon,
-            _ => return None,
-        })
+        Self::NAMES
+            .iter()
+            .find_map(|&(alias, format)| (alias == name).then_some(format))
     }
 
     pub const fn as_str(self) -> &'static str {

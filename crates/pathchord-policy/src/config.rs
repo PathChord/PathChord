@@ -2324,15 +2324,8 @@ pub(super) fn normalize_endpoint_host(host: &str) -> String {
     }
 }
 
-fn validate_transit_proxy_spec(value: &Resource<TransitProxySpec>) -> Result<(), ConfigError> {
-    let kind = value.kind.as_str();
-    let name = value.metadata.name.as_str();
-    value
-        .spec
-        .options
-        .validate()
-        .map_err(|reason| invalid_spec(kind, name, reason))?;
-    const PROTOCOLS: &[&str] = &[
+impl TransitProxySpec {
+    pub const PROTOCOLS: &'static [&'static str] = &[
         "direct",
         "http",
         "https",
@@ -2353,7 +2346,26 @@ fn validate_transit_proxy_spec(value: &Resource<TransitProxySpec>) -> Result<(),
         "anytls",
         "snell",
     ];
-    if !PROTOCOLS.contains(&value.spec.protocol.as_str()) {
+}
+
+impl DnsPolicySpec {
+    pub const ROUTES: &'static [&'static str] = &["local", "transit", "egress", "blocked"];
+    pub const BLOCKED_RESPONSES: &'static [&'static str] = &["nxdomain", "refused", "servfail"];
+}
+
+impl ListenerSpec {
+    pub const PLATFORMS: &'static [&'static str] = &["any", "linux", "windows", "freebsd"];
+}
+
+fn validate_transit_proxy_spec(value: &Resource<TransitProxySpec>) -> Result<(), ConfigError> {
+    let kind = value.kind.as_str();
+    let name = value.metadata.name.as_str();
+    value
+        .spec
+        .options
+        .validate()
+        .map_err(|reason| invalid_spec(kind, name, reason))?;
+    if !TransitProxySpec::PROTOCOLS.contains(&value.spec.protocol.as_str()) {
         return Err(invalid_spec(
             kind,
             name,
@@ -2568,10 +2580,7 @@ fn collect_capture_ranges<'a>(
 fn validate_listener_spec(value: &Resource<ListenerSpec>) -> Result<(), ConfigError> {
     let kind = value.kind.as_str();
     let name = value.metadata.name.as_str();
-    if !matches!(
-        value.spec.platform.as_str(),
-        "any" | "linux" | "windows" | "freebsd"
-    ) {
+    if !ListenerSpec::PLATFORMS.contains(&value.spec.platform.as_str()) {
         return Err(invalid_spec(
             kind,
             name,
@@ -2927,10 +2936,7 @@ fn validate_dns_policy_spec(value: &Resource<DnsPolicySpec>) -> Result<(), Confi
                 .map_err(|reason| invalid_spec(kind, name, format!("{field}: {reason}")))?;
         }
     }
-    if !matches!(
-        value.spec.default_route.as_str(),
-        "local" | "transit" | "egress" | "blocked"
-    ) {
+    if !DnsPolicySpec::ROUTES.contains(&value.spec.default_route.as_str()) {
         return Err(invalid_spec(
             kind,
             name,
@@ -3033,7 +3039,7 @@ fn validate_dns_policy_spec(value: &Resource<DnsPolicySpec>) -> Result<(), Confi
         .spec
         .blocked_response
         .as_deref()
-        .is_some_and(|response| !matches!(response, "nxdomain" | "refused" | "servfail"))
+        .is_some_and(|response| !DnsPolicySpec::BLOCKED_RESPONSES.contains(&response))
     {
         return Err(invalid_spec(
             kind,

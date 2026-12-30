@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-23 (UTC).
+Status snapshot: 2026-12-29 (UTC).
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -16,6 +16,7 @@ and [deferred work](#deferred-work) for limits on those capabilities.
 
 | Area | Implementation and evidence |
 | --- | --- |
+| Sync | [Protocol and local server](#configuration-sync) |
 | Desktop | [Client features and TUN tests](#client-feature-alignment) · [Profile editing](#desktop-profile-editing) · [Desktop MCP](#desktop-mcp) · [Cross-platform client experience](#cross-platform-client-experience) |
 | Android | [Ingress client](#android-ingress-client) · [Builds and emulators](#android-builds-and-emulators) · [Physical devices](#physical-android-phone-and-tablet-evidence) · [Deployed network modes](#android-network-modes-and-deployed-evidence) |
 | Service setup | [Role configuration and endpoints](#role-configuration-and-endpoints) · [Egress device enrollment](#egress-device-enrollment) · [Remote enrollment checks](#remote-enrollment-checks) |
@@ -25,6 +26,36 @@ and [deferred work](#deferred-work) for limits on those capabilities.
 | Distribution | [Docker](#docker-distribution) · [Container upgrades and releases](#container-upgrade-and-release-evidence) · [Alpine packages](#alpine-package-verification) |
 | Runtime | [Contract follow-up](#runtime-contract-follow-up) · [Conformance repairs](#capability-conformance-repairs) · [State publication and role isolation](#runtime-state-publication-and-role-isolation) · [Data-flow fixes](#runtime-data-flow-fixes) |
 | Validation | [Platforms and explicit listeners](#platform-and-explicit-listener-validation) · [Validation evidence](#validation-evidence) |
+
+## Configuration sync
+
+The [active change](changes/add-config-sync/) has a standalone
+[TypeScript service](../sync/) and a
+[Rust protocol crate](../crates/pathchord-sync-protocol/). The service builds
+a Node.js loopback upstream, a Worker bundle and an initial SQL migration.
+The shared handlers cover explicit Namespace creation, scoped credentials and
+invitations, proposals and reviews, conditional publication, receipts,
+manifests, change pages and history. The Web console supports creation,
+connection and inspection of publications and permitted Token inventories.
+
+Rust and TypeScript share canonical JSON, publication and selective proof
+vectors. Local checks exercised the Rust queue and authority models, OpenSSH
+verification of separate signed statements, the role field inventory and its
+schema drift checks. SQLite and local Miniflare D1 tests covered restarts,
+competing writers, rollback, scoped reads and invitation redemption. A Chromium
+loopback check exercised creation, disconnect and reconnection at 390 px.
+A 1 MiB publication and rejection of an extra byte were checked on both local
+adapters. The request cap leaves room below the documented
+[D1 row limit](https://developers.cloudflare.com/d1/platform/limits/).
+
+This is partial implementation evidence. The [OpenAPI draft](../sync/openapi.yaml)
+includes operations beyond the mounted routes. In particular full recovery,
+retention, trust and revocation distribution and the complete administration UI
+remain unverified or absent. Reads currently scan retained history to recompute
+visibility. Local policy tests use verified signer identities as inputs.
+The role daemons and product clients have no automatic synchronization or
+signing integration yet. No live Cloudflare deployment, Docker release,
+hardware or external password manager evidence is claimed.
 
 ## Desktop MCP
 

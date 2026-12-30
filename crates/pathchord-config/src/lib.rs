@@ -2,6 +2,7 @@
 
 mod layout;
 mod private_file;
+pub mod sync_fields;
 mod transaction;
 pub use private_file::{
     IDENTITY_FILE_HEADER, PrivateFileError, read_path_identity, read_web_token,

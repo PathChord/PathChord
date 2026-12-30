@@ -1,0 +1,67 @@
+{
+  "valid": [
+    {
+      "name": "utf16-key-order",
+      "source": "{\"\\ue000\":1,\"\\ud83d\\ude00\":2,\"€\":3,\"\\r\":4,\"ö\":5,\"e\\u0301\":6,\"é\":7}",
+      "canonical": "{\"\\r\":4,\"é\":6,\"é\":7,\"ö\":5,\"€\":3,\"😀\":2,\"\":1}",
+      "sha256": "f34c6e50e8431f3c347fd050f7250576d9790b0c908938b2b1ba507452860dcb"
+    },
+    {
+      "name": "numeric-keys-and-array-order",
+      "source": "{\"z\":[{\"2\":2,\"10\":10},3,null,false,true],\"a\":0}",
+      "canonical": "{\"a\":0,\"z\":[{\"10\":10,\"2\":2},3,null,false,true]}",
+      "sha256": "46dda47b524677dc21bc10c2dc56f382c1f7b929a954d2283cdc23fa43492bb5"
+    },
+    {
+      "name": "binary64",
+      "source": "[333333333.33333329,1E30,4.50,2e-3,0.000000000000000000000000001,-0,-0.00e3,1e-7,1e-6,1e20,1e21,5e-324,1.7976931348623157e308]",
+      "canonical": "[333333333.3333333,1e+30,4.5,0.002,1e-27,0,0,1e-7,0.000001,100000000000000000000,1e+21,5e-324,1.7976931348623157e+308]",
+      "sha256": "3b74b0517ae7ba84afde5205bf4153fb20f0011109ea6f48e0c3fca8e048c476"
+    },
+    {
+      "name": "escaped-text",
+      "source": "{\"text\":\"\\u000f\\u0000\\b\\t\\n\\f\\r\\\"\\\\\\/\",\"url\":\"{ \\\"x\\\": 123 }\"}",
+      "canonical": "{\"text\":\"\\u000f\\u0000\\b\\t\\n\\f\\r\\\"\\\\/\",\"url\":\"{ \\\"x\\\": 123 }\"}",
+      "sha256": "42646c40a8fceb51311fdda17e366349ce8842c55b9078e05a961f4eb422a9d2"
+    },
+    {
+      "name": "proto-and-independent-scopes",
+      "source": "{\"x\":{\"x\":2},\"__proto__\":{\"x\":3}}",
+      "canonical": "{\"__proto__\":{\"x\":3},\"x\":{\"x\":2}}",
+      "sha256": "830bc4b8deab70c9d9a7d9023a14269ca44f9792b38c865cc2b3fe388eba3fd6"
+    },
+    {
+      "name": "exact-counter-as-string",
+      "source": "{\"revision\":\"18446744073709551615\",\"limit\":9007199254740991}",
+      "canonical": "{\"limit\":9007199254740991,\"revision\":\"18446744073709551615\"}",
+      "sha256": "7089f406a9705ddde669913c6be649dd87e09382845bd789aa67f608bad66e17"
+    },
+    {
+      "name": "yaml-formatting",
+      "source": "{\"spec\":{\"order\":[\"東京\",\"hk\"],\"active\":true},\"kind\":\"Example\",\"metadata\":{\"name\":\"sample\"}}",
+      "canonical": "{\"kind\":\"Example\",\"metadata\":{\"name\":\"sample\"},\"spec\":{\"active\":true,\"order\":[\"東京\",\"hk\"]}}",
+      "sha256": "920a5bc6157ef24cf8be44f943f13d9df8e2cdbf84ee8282caa441d399d44273",
+      "yaml": [
+        "kind: Example\nmetadata: {name: sample}\nspec:\n  active: true # presentation only\n  order: [東京, hk]\n",
+        "# reordered keys\nspec:\n    order:\n      - '東京'\n      - hk\n    active: true\nmetadata:\n  name: \"sample\"\nkind: Example\n"
+      ]
+    }
+  ],
+  "invalid": [
+    "{\"x\":1,\"x\":2}",
+    "{\"array\":[{\"x\":null,\"\\u0078\" : 1}]}",
+    "{\"\\ud800\": 1}",
+    "\"\\udfff\"",
+    "\"\\ufdd0\"",
+    "\"\\udbff\\udfff\"",
+    "NaN",
+    "1e999",
+    "1e-999",
+    "9007199254740993",
+    "9.007199254740993e15",
+    "18446744073709551615",
+    "{\"a\":1,}",
+    "[null] {}",
+    "01"
+  ]
+}

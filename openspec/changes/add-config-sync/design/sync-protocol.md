@@ -100,3 +100,30 @@ Use `If-Match` against the observed publication state. A signed recovery operati
 Reauthorize before replaying an idempotent result. Reusing an ID with different content produces a conflict (409). Invalid credentials (401), denied scope (403 or indistinguishable 404), invalid input (400), oversized payload (413) and exhausted quota expose no partial writes. Stop affected operations until their cause changes. For transient failures and throttling honor retry hints and use bounded exponential backoff with jitter. Never split an atomic group merely to fit a limit.
 
 Choose payload, proof, nesting, batch and paging bounds using fixtures on both hosts before freezing OpenAPI. V1 needs no persistent connection. Future notifications may trigger a fetch without carrying authority to apply a change.
+
+## V1 interoperability profile
+
+The [OpenAPI draft](../../../../sync/openapi.yaml) describes exchange shapes. The [publication vectors](../../../../sync/fixtures/publications.json) carry public test evidence for two independent Namespaces. One initializes without a predecessor. The other publishes unsigned content, initializes signing, creates three resources and renames one through two offline descendants. Use the [JCS vectors](../../../../sync/fixtures/jcs.json) to check byte-level equivalence before comparing commitments.
+
+### Identifiers and ordering
+
+Use lowercase random UUIDv4 identifiers for new Namespaces, Epochs, resources, groups and Commits. Allocate a resource UUID locally per destination before signing and keep it across moves. Allocate a fresh Commit ID for changed signed inputs. Group IDs partition one Commit into activation units. A change names either a creation with a null base, an earlier formal resource Revision in the same Epoch or the immediate predecessor Commit ID for that same resource. Publication requires a matching current resource head. A local parent reference survives server numbering unchanged.
+
+V1 uses positive integers up to 9007199254740991 for formal Revisions. Zero represents an empty local head only. Comparisons require matching Namespace and Epoch. The server chooses an increasing candidate without reservation. Never wrap on exhaustion. Distinguish a draft receipt (digest of the unsigned Commit statement) from a formal receipt (digest of the complete publication body). Both use SHA-256 of JCS UTF-8. Only the latter includes a formal Revision.
+
+### Signed messages and membership
+
+Use lowercase hex SHA-256 digests. The SSHSIG message is the UTF-8 JCS serialization of the statement without a trailing newline. Use SSHSIG hash sha256 and distinct purposes.
+
+| Purpose | Statement |
+| --- | --- |
+| `pathchord-sync-commit-v1` | Object with `version` 1, `hash` sha256, `namespaceId`, `epoch`, `commitId`, leaf `count`, `root` and, only for initialization, `genesis` |
+| `pathchord-sync-checkpoint-v1` | Complete Checkpoint object omitting only `signatures`. Its digest identifies the trusted parent for a successor |
+
+For an ordinary Commit, keep the authored change array order. Hash each entire canonical change including the content digest, base, operation, metadata, group and fresh 16-byte nonce encoded in lowercase hex. Prefix the canonical bytes with one zero byte. For a pair, hash one byte of value 1 followed by the two raw 32-byte digests in left-to-right order. Promote a final unpaired node unchanged. A single leaf is its own root. Genesis has zero ordinary leaves and uses the SHA-256 digest of the canonical single-member object wrapping the Genesis data under `genesis`.
+
+A proof contains only zero-based `index`, signed `count` and bottom-up `siblings`. Determine direction by index parity and skip unpaired levels without consuming a sibling. Require exactly the path for that index and count, at most ten siblings for 1–1024 leaves. Ordinary payload digests cover JCS content, including null for a tombstone. An authored reference remains visible. No supplementary manifest or hidden metadata is permitted.
+
+The empty and populated Genesis vectors bind the Owner, optional Recovery Key, previous head or null, candidate and Epoch separately from ordinary edits. Their initial trusted resource map is empty. In the ordinary test sequence the state digest covers a canonical map keyed by resource UUID containing the Revision, Commit ID and canonical change digest for each latest approved record. The authority digest covers the initial Owner and recovery binding. The revocation digest covers an empty list. These simple fixture states do not establish local trust or approve legacy resources.
+
+For historical acceptance, verify both purposes against authority at the recorded transition, using previously verified Checkpoints to establish ordering. A signature timestamp or server receipt cannot establish authorization before removal. Apply compromise and recovery decisions, preserve permanent denials and require local verification of the first root as defined in [signing and trust](signing-and-trust.md).

@@ -37,3 +37,8 @@ Thumbs.db
 /desktop/src-tauri/target/
 /desktop/src-tauri/gen/
 /desktop/src-tauri/binaries/
+
+# Standalone Sync Server
+/sync/node_modules/
+/sync/.wrangler/
+/sync/dist/

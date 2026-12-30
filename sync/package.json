@@ -1,0 +1,35 @@
+{
+  "name": "pathchord-sync",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test --test-concurrency=1 test/*.test.ts",
+    "build:schema": "node tools/build-schema.mjs",
+    "precheck": "npm run build:schema",
+    "pretest": "npm run build",
+    "build": "npm run build:schema && node tools/build.mjs",
+    "init": "node dist/node.mjs init",
+    "start": "node dist/node.mjs",
+    "provision": "node tools/provision.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261225.1",
+    "@types/node": "^26.6.12",
+    "ajv": "^8.21.0",
+    "ajv-formats": "^3.0.1",
+    "esbuild": "^0.28.2",
+    "miniflare": "^5.20261217.1",
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2",
+    "yaml": "^2.9.1"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.2.0",
+    "hono": "^5.0.6"
+  }
+}

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>PathChord Sync</title>
+    <link rel="stylesheet" href="/console.css" />
+    <script src="/console.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="row">
+        <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+          <rect width="34" height="34" rx="9" fill="#abf4da" />
+          <path
+            d="M6 12h9c6 0 5 10 12 10m-21 0h9c6 0 5-10 12-10"
+            fill="none"
+            stroke="#17302c"
+            stroke-width="3"
+            stroke-linecap="round"
+          />
+        </svg>
+        <strong>PathChord <span>Sync</span></strong>
+        <button id="logout" hidden>Disconnect</button>
+      </div>
+    </header>
+    <main>
+      <section id="welcome">
+        <p class="eyebrow">SERVER ADMINISTRATION</p>
+        <h1>Connect to Sync</h1>
+        <p>
+          Use a device Token to inspect a Namespace, or provision a new one with
+          the instance Root Token.
+        </p>
+        <form id="connect" autocomplete="off">
+          <label
+            >Operation<select id="action">
+              <option value="open">Open Namespace</option>
+              <option value="create">Create Namespace</option>
+            </select></label
+          >
+          <label
+            ><span id="target">Namespace UUID</span
+            ><input id="identity" required maxlength="128" spellcheck="false"
+          /></label>
+          <label
+            ><span id="credential">Namespace Token</span
+            ><input id="token" type="password" required autocomplete="off"
+          /></label>
+          <button id="submit" class="primary">Connect</button>
+        </form>
+        <small
+          >Credentials stay in this tab until you disconnect or reload.</small
+        >
+      </section>
+      <section id="workspace" hidden>
+        <p class="eyebrow">NAMESPACE</p>
+        <div class="row">
+          <h1 id="name"></h1>
+          <button id="refresh">Refresh</button>
+        </div>
+        <dl>
+          <dt>UUID</dt>
+          <dd id="ns"></dd>
+          <dt>Epoch</dt>
+          <dd id="epoch"></dd>
+          <dt>Mode</dt>
+          <dd id="mode"></dd>
+        </dl>
+        <section id="issued" hidden>
+          <h2>Save your Admin Token</h2>
+          <p>This credential is shown only once. Keep it in private storage.</p>
+          <input
+            id="once"
+            aria-label="Issued Admin Token"
+            readonly
+            type="password"
+          />
+          <button id="copy">Copy Token</button>
+          <button id="dismiss">Dismiss</button>
+        </section>
+        <div class="row">
+          <h2>Publications</h2>
+          <button id="more" hidden>Load more</button>
+        </div>
+        <p id="empty">No visible publications.</p>
+        <div id="entries"></div>
+        <section id="admin" hidden>
+          <h2>Device Tokens</h2>
+          <div id="devices"></div>
+          <button id="moreDevices" hidden>Load more devices</button>
+        </section>
+      </section>
+      <p role="status" id="notice"></p>
+    </main>
+  </body>
+</html>
