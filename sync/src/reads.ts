@@ -13,6 +13,7 @@ import { Conflict } from "./publication.ts";
 import { groupView } from "./selection.ts";
 import type { Access } from "./storage/access.ts";
 import type { Database } from "./storage/db.ts";
+import { verifySnapshot } from "./storage/publish.ts";
 import { describe } from "./storage/namespaces.ts";
 
 type Env = { Variables: { access: Access } };
@@ -86,7 +87,8 @@ async function* projection(
        FROM publications p JOIN json_each(p.body,'$.commit.changes') item
        LEFT JOIN resources r ON r.ns=p.ns AND r.epoch=p.epoch
           AND r.id=json_extract(item.value,'$.resourceId')
-       WHERE p.ns=? AND p.epoch=? AND (p.revision,item.key)>(?,?)
+       WHERE p.ns=? AND p.epoch=? AND json_extract(p.body,'$.pruned') IS NULL
+       AND (p.revision,item.key)>(?,?)
        ORDER BY p.revision,item.key LIMIT 256`,
       row.id,
       row.epoch,
@@ -224,8 +226,40 @@ async function pageItems(db: Database, access: Access, entries: IndexEntry[]) {
 }
 
 export function reads<P extends string>(app: Hono<Env, {}, P>, db: Database) {
+  app.get("/namespaces/:ns/resources/:resourceId/diff", async (c) => {
+    const access = c.get("access");
+    const { row, actor } = access;
+    const resource = c.req.param("resourceId")!;
+    if (!active(actor, Date.now())) throw new Conflict("unauthorized", 401);
+    if (row.id !== c.req.param("ns") || !uuid.test(resource))
+      throw new Conflict("not found", 404);
+    const query = c.req.queries();
+    const revisions = ["from", "to"].map((key) => {
+      const values = query[key];
+      if (
+        values?.length !== 1 ||
+        !/^[1-9][0-9]{0,15}$/.test(values[0]) ||
+        !Number.isSafeInteger(Number(values[0]))
+      )
+        throw new Conflict("invalid revision", 400);
+      return Number(values[0]);
+    });
+    if (Object.keys(query).length !== 2 || revisions[0] >= revisions[1])
+      throw new Conflict("invalid range", 400);
+    const entries: IndexEntry[] = [];
+    for await (const group of projection(db, access, undefined, resource)) {
+      for (const entry of group)
+        if (revisions.includes(entry.revision)) entries.push(entry);
+    }
+    if (entries.length !== 2) throw new Conflict("not found", 404);
+    const [before, after] = await pageItems(db, access, entries);
+    if (!after) throw new Conflict("diff too large", 413);
+    await verifySnapshot(db, row, actor);
+    return c.json({ before, after });
+  });
   for (const [kind, path] of [
     ["manifest", "/namespaces/:ns/manifest"],
+    ["export", "/namespaces/:ns/export"],
     ["changes", "/namespaces/:ns/changes"],
     ["history", "/namespaces/:ns/resources/:resourceId/revisions"],
   ] as const) {
@@ -263,6 +297,7 @@ export function reads<P extends string>(app: Hono<Env, {}, P>, db: Database) {
         mode,
         frozen,
         actor,
+        partialExport: kind === "export",
         filter: filter ?? null,
         resource: resource ?? null,
       });
@@ -285,7 +320,13 @@ export function reads<P extends string>(app: Hono<Env, {}, P>, db: Database) {
       } else {
         const items = await pageItems(db, access, page.entries);
         const nextCursor = await page.next(items.length);
-        result = c.json({ namespaceId, epoch, items, nextCursor });
+        result = c.json({
+          namespaceId,
+          epoch,
+          items,
+          nextCursor,
+          ...(kind === "export" ? { complete: false } : {}),
+        });
       }
       // The Namespace generation covers credential, metadata and history
       // mutations. Never release data assembled from different generations.

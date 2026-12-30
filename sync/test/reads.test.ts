@@ -267,3 +267,48 @@ test("generation changes during projection discard both bodies and cached respon
     assert.equal((await f.get("/changes")).status, 200);
   }
 });
+
+test("partial exports and two-sided comparisons reauthorize every version and proof", async (t) => {
+  for (const db of await hosts(t)) {
+    const f = await fixture(db);
+    const initial = (await (await f.get("/export?limit=1")).json()) as any;
+    assert.equal(initial.complete, false);
+    assert.ok(initial.nextCursor);
+    const continuation = "/export?cursor=" + initial.nextCursor;
+    assert.equal(
+      (await f.get("/changes?cursor=" + initial.nextCursor)).status,
+      410,
+    );
+    await f.write(1);
+    assert.equal((await f.get(continuation)).status, 410);
+    const path = (id: string) =>
+      "/resources/" +
+      id +
+      "/diff?from=" +
+      history[0].receipt.revision +
+      "&to=" +
+      history[1].receipt.revision;
+    const diff = path(visible.resourceId);
+    const result = (await (await f.get(diff)).json()) as any;
+    assert.deepEqual(result.before.change, visible);
+    assert.equal(result.after.change.metadata.name, "renamed");
+    assert.equal(JSON.stringify(result).includes(hidden.resourceId), false);
+    assert.equal((await f.get(diff + "&from=1")).status, 400);
+    for (const name of ["visible", "renamed"]) {
+      f.as(f.reader({ names: [name] }));
+      for (const url of [
+        diff,
+        path(hidden.resourceId),
+        path(crypto.randomUUID()),
+      ])
+        assert.equal((await f.get(url)).status, 404);
+      const partial = (await (await f.get("/export")).json()) as any;
+      assert.equal(JSON.stringify(partial).includes(hidden.resourceId), false);
+      assert.equal(partial.items.length, name === "visible" ? 0 : 1);
+      assert.equal(partial.complete, false);
+    }
+    f.as({ ...f.reader(), state: "revoked" });
+    for (const url of [diff, continuation])
+      assert.equal((await f.get(url)).status, 401);
+  }
+});

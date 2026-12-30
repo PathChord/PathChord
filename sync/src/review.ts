@@ -17,8 +17,8 @@ export type Review = {
 };
 export async function propose(scope: Scope, commit: Commit) {
   if (!sameScope(scope, commit)) throw new Conflict("destination changed");
-  if (commit.genesis)
-    throw new Conflict("initialization requires atomic publication", 400);
+  if (commit.genesis || commit.revocation || commit.repair)
+    throw new Conflict("evidence requires atomic publication", 400);
   const statement = await commitStatement(commit);
   return {
     namespaceId: scope.namespaceId,

@@ -180,7 +180,9 @@ impl OfflineQueue {
         if self.entries.contains_key(&id) || self.resources.values().any(|r| r.commit_id == id) {
             return Err(Error::Duplicate);
         }
-        if commit.get("genesis").is_some()
+        if ["genesis", "revocation", "repair"]
+            .iter()
+            .any(|key| commit.get(key).is_some())
             || !commit["signatures"].is_array()
             || commit_statement(&commit).is_none()
         {

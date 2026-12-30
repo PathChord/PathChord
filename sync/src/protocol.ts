@@ -31,7 +31,19 @@ export type Change = {
   digest: string;
   nonce: string;
 };
+export type Revocation = {
+  type: "compromise";
+  fingerprint: string;
+  scope: "namespace" | "global";
+};
+export type Repair = {
+  observedDigest: string;
+  parentRevision: number;
+  parentDigest: string;
+};
 export type Commit = Scope & {
+  revocation?: Revocation;
+  repair?: Repair;
   commitId: string;
   changes: Change[];
   signatures: Signature[];

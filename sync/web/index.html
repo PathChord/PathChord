@@ -27,72 +27,64 @@
     </header>
     <main>
       <section id="welcome">
-        <p class="eyebrow">SERVER ADMINISTRATION</p>
-        <h1>Connect to Sync</h1>
-        <p>
-          Use a device Token to inspect a Namespace, or provision a new one with
-          the instance Root Token.
-        </p>
-        <form id="connect" autocomplete="off">
+        <div>
+          <p class="eyebrow">Server administration</p>
+          <h1>Connect to Sync</h1>
+          <p>
+            Use a Namespace Token to review publications and manage access. Use
+            the Root Token for instance administration.
+          </p>
+          <small
+            >Credentials stay in this tab until you disconnect or reload.</small
+          >
+        </div>
+        <form id="connect" autocomplete="off" class="card">
           <label
-            >Operation<select id="action">
-              <option value="open">Open Namespace</option>
-              <option value="create">Create Namespace</option>
+            >Access<select id="action">
+              <option value="open">Namespace</option>
+              <option value="root">Instance</option>
             </select></label
           >
-          <label
-            ><span id="target">Namespace UUID</span
-            ><input id="identity" required maxlength="128" spellcheck="false"
+          <label id="target"
+            >Namespace UUID<input
+              id="identity"
+              required
+              maxlength="36"
+              spellcheck="false"
+              pattern="[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}"
           /></label>
           <label
             ><span id="credential">Namespace Token</span
             ><input id="token" type="password" required autocomplete="off"
           /></label>
-          <button id="submit" class="primary">Connect</button>
+          <button class="primary">Connect</button>
         </form>
-        <small
-          >Credentials stay in this tab until you disconnect or reload.</small
-        >
       </section>
       <section id="workspace" hidden>
-        <p class="eyebrow">NAMESPACE</p>
         <div class="row">
-          <h1 id="name"></h1>
+          <div>
+            <p class="eyebrow" id="role"></p>
+            <h1 id="name"></h1>
+          </div>
           <button id="refresh">Refresh</button>
         </div>
-        <dl>
-          <dt>UUID</dt>
-          <dd id="ns"></dd>
-          <dt>Epoch</dt>
-          <dd id="epoch"></dd>
-          <dt>Mode</dt>
-          <dd id="mode"></dd>
-        </dl>
-        <section id="issued" hidden>
-          <h2>Save your Admin Token</h2>
-          <p>This credential is shown only once. Keep it in private storage.</p>
-          <input
-            id="once"
-            aria-label="Issued Admin Token"
-            readonly
-            type="password"
-          />
-          <button id="copy">Copy Token</button>
-          <button id="dismiss">Dismiss</button>
-        </section>
-        <div class="row">
-          <h2>Publications</h2>
-          <button id="more" hidden>Load more</button>
-        </div>
-        <p id="empty">No visible publications.</p>
-        <div id="entries"></div>
-        <section id="admin" hidden>
-          <h2>Device Tokens</h2>
-          <div id="devices"></div>
-          <button id="moreDevices" hidden>Load more devices</button>
-        </section>
+        <div id="summary"></div>
+        <nav id="tabs" aria-label="Administration"></nav>
+        <div id="content"></div>
+        <p>
+          API access is separate from signing authority. Changing access
+          preserves accepted local configuration and traffic grants.
+        </p>
       </section>
       <p role="status" id="notice"></p>
     </main>
+    <dialog aria-labelledby="dialog-title">
+      <div class="row">
+        <h2 id="dialog-title"></h2>
+        <button id="close" aria-label="Close">×</button>
+      </div>
+      <div id="details"></div>
+      <p role="status" id="message"></p>
+    </dialog>
   </body>
 </html>

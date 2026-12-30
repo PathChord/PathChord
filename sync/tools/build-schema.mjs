@@ -29,10 +29,15 @@ const schemaNames = [
   "NewInvitation",
   "Redemption",
   "Commit",
+  "Proposal",
   "Review",
   "Publication",
   "Selector",
   "Freeze",
+  "Quota",
+  "Retention",
+  "RevisionPin",
+  "ExportRequest",
 ];
 const formats = await import("ajv/dist/compile/codegen/index.js");
 ajv.opts.code.formats = formats._`require("ajv-formats/dist/formats").fullFormats`;
@@ -55,11 +60,20 @@ writeFileSync(
 );
 
 const assets = Object.fromEntries(
-  ["index.html", "console.css", "console.js"].map((name) => [
+  ["index.html", "console.css"].map((name) => [
     name,
     readFileSync("web/" + name, "utf8"),
   ]),
 );
+const bundle = await build({
+  entryPoints: ["web/console.js"],
+  bundle: true,
+  platform: "browser",
+  format: "iife",
+  write: false,
+  minify: true,
+});
+assets["console.js"] = bundle.outputFiles[0].text;
 writeFileSync(
   "dist/assets.js",
   "export default " + JSON.stringify(assets) + ";\n",

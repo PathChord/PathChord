@@ -1,3 +1,4 @@
+import { evidenceSchema } from "./evidence-schema.ts";
 export type Bind = string | number | null;
 export type Statement = { sql: string; args?: Bind[] };
 export interface Database {
@@ -6,8 +7,8 @@ export interface Database {
 }
 
 // Migrations are explicit. Never create an empty service on a missing binding.
-export const schemaVersion = 1;
-export const schema = [
+export const schemaVersion = 2;
+export const initial = [
   "CREATE TABLE sync_schema (version INTEGER PRIMARY KEY)",
   "CREATE TABLE namespaces (id TEXT PRIMARY KEY, epoch TEXT NOT NULL, name TEXT NOT NULL, head TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0, quota INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0)",
   "CREATE TABLE tokens (ns TEXT NOT NULL, id TEXT NOT NULL, verifier TEXT NOT NULL UNIQUE, info TEXT NOT NULL, PRIMARY KEY(ns,id), FOREIGN KEY(ns) REFERENCES namespaces(id))",
@@ -22,6 +23,17 @@ export const schema = [
   "INSERT INTO sync_schema(version) VALUES (1)",
 ];
 
+export const upgrade = [
+  "INSERT INTO sync_guard SELECT 0 WHERE (SELECT count(*) FROM sync_schema)<>1 OR NOT EXISTS(SELECT 1 FROM sync_schema WHERE version=1)",
+  ...evidenceSchema,
+  "CREATE TABLE pins(ns TEXT NOT NULL,epoch TEXT NOT NULL,revision INTEGER NOT NULL,PRIMARY KEY(ns,epoch,revision))",
+  "CREATE TABLE policies(ns TEXT PRIMARY KEY,retention TEXT NOT NULL)",
+  "CREATE TABLE pruning(ns TEXT PRIMARY KEY,through INTEGER NOT NULL)",
+  "CREATE TABLE retired(ns TEXT NOT NULL,epoch TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(ns,epoch,id))",
+  "CREATE TABLE exports(ns TEXT NOT NULL,actor TEXT NOT NULL,request TEXT NOT NULL,generation INTEGER NOT NULL,digest TEXT NOT NULL,bookmarks TEXT NOT NULL,PRIMARY KEY(ns,actor,request))",
+  "UPDATE sync_schema SET version=2 WHERE version=1",
+];
+export const schema = [...initial, ...upgrade];
 export async function checkSchema(db: Database) {
   const rows = await db.read<{ version: number }>(
     "SELECT version FROM sync_schema LIMIT 2",
@@ -35,6 +47,11 @@ export async function initialize(db: Database) {
     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
   );
   if (existing.length) {
+    const versions = await db.read<{ version: number }>(
+      "SELECT version FROM sync_schema LIMIT 2",
+    );
+    if (versions.length === 1 && versions[0].version === 1)
+      await db.batch(upgrade.map((sql) => ({ sql })));
     await checkSchema(db);
     return;
   }

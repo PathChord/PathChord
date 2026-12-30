@@ -16,13 +16,13 @@ Depends on the versioned envelopes and conditional write fixtures in phase 1.
 
 - [x] 2.1 Isolate shared Hono handlers, SQLite and D1 adapters, Web assets and schema migrations. Verify clean initialization, incompatible schema rejection and persistence after restart. Exercise phase 1 fixtures on both adapters before freezing shared limits.
 - [x] 2.2 Implement Root bootstrap and optional default Namespace, scoped device Tokens and Admin-only invitation exchange. Test expiry, cancellation, parallel redemption, privilege escalation, credential redaction and known versus unverified invitation baselines.
-- [ ] 2.3 Enforce selectors on old and new metadata, history, diffs, proof delivery, exports and retries. Test hidden IDs, stale cursors, relabeling and revoked access.
+- [x] 2.3 Enforce selectors on old and new metadata, history, diffs, proof delivery, exports and retries. Test hidden IDs, stale cursors, relabeling and revoked access.
 - [x] 2.4 Implement manifests, incremental views, pending alternatives, review outcomes and conditional commits. Inject partial writes and competing publication requests on both stores and verify all-or-none results.
-- [ ] 2.5 Implement retention overrides, quota accounting, pinning and forward-only restore. Exercise interrupted cleanup, pinned ancestry, missing bases, tombstones and signed versus unsigned restoration.
-- [ ] 2.6 Build the shared administration UI. Verify Root and scoped Token views, permission checks, invitations, quotas, history and backup actions without client-side trust authority.
-- [ ] 2.7 Serve a separate minimal permanent revocation directory to every valid reader. Test relabeling, empty resource scopes, unchanged manifests, expired Tokens and ordinary grant removals.
-- [ ] 2.8 Reserve capacity for permanent revocations and trust recovery on both hosts. Fill ordinary storage, then exhaust the reserve and verify atomic rejection, alerts and no false acknowledgement.
-- [ ] 2.9 Commit each signed Revision with its matching Checkpoint, receipt and evidence, including explicit signed repair against the observed storage tip. Race competing recoveries and verify preserved anomalies, audit evidence and no server trust decision.
+- [x] 2.5 Implement retention overrides, quota accounting, pinning and forward-only restore. Exercise interrupted cleanup, pinned ancestry, missing bases, tombstones and signed versus unsigned restoration.
+- [x] 2.6 Build the shared administration UI. Verify Root and scoped Token views, permission checks, invitations, quotas, history and backup actions without client-side trust authority.
+- [x] 2.7 Serve a separate minimal permanent revocation directory to every valid reader. Test relabeling, empty resource scopes, unchanged manifests, expired Tokens and ordinary grant removals.
+- [x] 2.8 Reserve capacity for permanent revocations and trust recovery on both hosts. Fill ordinary storage, then exhaust the reserve and verify atomic rejection, alerts and no false acknowledgement.
+- [x] 2.9 Commit each signed Revision with its matching Checkpoint, receipt and evidence, including explicit signed repair against the observed storage tip. Race competing recoveries and verify preserved anomalies, audit evidence and no server trust decision.
 - [x] 2.10 Race formal publications against the same head on both hosts. Verify a single winner, stable retry receipts, strictly increasing allocation after pruning and no force or rewrite path.
 - [x] 2.11 Compare the same visible object when a second member is hidden by the Token or by a client filter. Verify the authorized-group truncation indicator across page boundaries and no extra disclosure.
 - [x] 2.12 Race non-reserving candidates on both adapters. Interrupt before and after commit, reject missing or late Checkpoints, verify no allocation on failure, and recover the complete durable result by receipt without resending content.
@@ -30,7 +30,7 @@ Depends on the versioned envelopes and conditional write fixtures in phase 1.
 - [x] 2.14 Race initialization against another Owner and an unsigned publication. Inject failure before commit and lose a successful reply. Verify mode and evidence atomicity, unchanged allocation on failure, stable retries and rejection of stale unsigned writes and downgrade attempts.
 - [x] 2.15 Exercise full-scope independent issuance and restricted multi-level delegation on both stores. Verify expiry ceilings, unbounded chains, narrowing without automatic restoration, reclassification and invitation rechecks after expiry, reset or scope changes.
 - [x] 2.16 Race redemption and issuance against revocation. Verify dependent cascades, independent children surviving routine resets, explicit historical subtree revocation, scoped previews and redacted audit across restart.
-- [ ] 2.17 Verify the Web console distinguishes mandatory and optional cascade effects and shows only permitted lineage. Check that loss of API access preserves already valid local configuration and grants.
+- [x] 2.17 Verify the Web console distinguishes mandatory and optional cascade effects and shows only permitted lineage. Check that loss of API access preserves already valid local configuration and grants.
 
 ## 3. Client trust and signing
 

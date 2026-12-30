@@ -71,7 +71,7 @@ function labelsMatch(required: Selector["labels"], actual: Selector["labels"]) {
 // selector, which grants access to the whole Namespace.
 export function matches(
   scope: Selector | null | undefined,
-  change: Change,
+  change: Pick<Change, "kind" | "metadata">,
 ): boolean {
   return (
     scope !== null &&

@@ -18,7 +18,11 @@ import { groupView } from "./selection.ts";
 import type { Access } from "./storage/access.ts";
 import { assertChanged, type Database, type Statement } from "./storage/db.ts";
 import { audit, guard } from "./storage/namespaces.ts";
-import { verifySnapshot, visibleChanges } from "./storage/publish.ts";
+import {
+  requireEvidenceAccess,
+  verifySnapshot,
+  visibleChanges,
+} from "./storage/publish.ts";
 
 type Env = { Variables: { access: Access } };
 type Stored = { body: string; decision: string | null };
@@ -48,6 +52,11 @@ async function authorizeCommit(
     (commit.genesis && !fullAdmin(actor))
   )
     throw unavailable();
+  try {
+    requireEvidenceAccess(actor, commit);
+  } catch {
+    throw unavailable();
+  }
   const visible = await visibleChanges(
     db,
     row,
@@ -120,7 +129,7 @@ async function submit(
   const { row, actor } = a;
   const request = requestId(c);
   const candidate =
-    operation === "proposal" ? await input<Commit>(c, "Commit") : undefined;
+    operation === "proposal" ? await input<Commit>(c, "Proposal") : undefined;
   const decision =
     operation === "review" ? await input<Review>(c, "Review") : undefined;
   const id = candidate?.commitId ?? c.req.param("commitId")!;
@@ -169,7 +178,10 @@ async function submit(
     return c.json(JSON.parse(previous.result) as Result, 201);
   }
   const [published] = await db.read(
-    "SELECT 1 FROM publications WHERE ns=? AND epoch=? AND commit_id=?",
+    "SELECT 1 FROM publications WHERE ns=? AND epoch=? AND commit_id=? UNION ALL SELECT 1 FROM retired WHERE ns=? AND epoch=? AND id=?",
+    row.id,
+    row.epoch,
+    id,
     row.id,
     row.epoch,
     id,

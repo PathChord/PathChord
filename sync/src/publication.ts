@@ -93,9 +93,9 @@ export async function planPublication(
   const { operation, commit, checkpoint } = body;
   if (!sameScope(head, body.candidate) || !sameScope(head, commit))
     throw new Conflict("destination changed");
-  if (operation === "recover")
-    throw new Conflict("recovery requires explicit review", 409);
-  if (operation === "genesis" && !fullAdmin)
+  if ((operation === "recover") !== !!commit.repair)
+    throw new Conflict("recovery requires explicit evidence", 409);
+  if ((operation === "genesis" || operation === "recover") && !fullAdmin)
     throw new Conflict("full Admin required", 403);
   const fingerprint = await digest(body);
   if (receipt) {
@@ -123,10 +123,19 @@ export async function planPublication(
   } else if (
     commit.genesis !== undefined ||
     checkpoint?.genesis !== undefined ||
-    !commit.changes.length
+    (!commit.changes.length && !commit.revocation && !commit.repair)
   ) {
     throw new Conflict("unexpected initialization", 400);
   }
+  if (
+    commit.repair &&
+    (!head.checkpoint ||
+      !checkpoint ||
+      commit.repair.observedDigest !== head.digest ||
+      commit.repair.parentRevision >= head.revision ||
+      commit.repair.parentDigest === head.checkpoint)
+  )
+    throw new Conflict("invalid recovery basis");
   const signed = operation === "genesis" || head.checkpoint !== null;
   if (signed !== Boolean(checkpoint)) throw new Conflict("mode mismatch");
   checkBases(commit, resources);
@@ -137,7 +146,8 @@ export async function planPublication(
       checkpoint.revision !== version.revision ||
       checkpoint.commitId !== commit.commitId ||
       checkpoint.root !== statement.root ||
-      checkpoint.parentDigest !== head.checkpoint
+      checkpoint.parentDigest !==
+        (commit.repair?.parentDigest ?? head.checkpoint)
     )
       throw new Conflict("checkpoint mismatch");
     if (

@@ -19,6 +19,7 @@ import {
 } from "../publication.ts";
 import { propose } from "../review.ts";
 import { assertChanged, type Database } from "./db.ts";
+import { evidenceWrites, reserve } from "./evidence.ts";
 import { audit, guard, type NamespaceRow } from "./namespaces.ts";
 
 export async function publicationTag(row: NamespaceRow): Promise<string> {
@@ -28,6 +29,43 @@ export async function publicationTag(row: NamespaceRow): Promise<string> {
 function requireScope(actor: TokenInfo, change: Change) {
   if (!matches(actor.grant.scope, change))
     throw new Conflict("resource scope denied", 403);
+}
+
+// Resource names are lowercase DNS labels. Use the same 32 fingerprint
+// bytes in lowercase, unpadded RFC 4648 base32 for name-based grants.
+export function revocationName(fingerprint: string) {
+  if (!/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(fingerprint))
+    throw new Conflict("noncanonical fingerprint", 400);
+  const raw = atob(fingerprint.replaceAll("-", "+").replaceAll("_", "/") + "=");
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  let name = "",
+    bits = 0,
+    remaining = 0;
+  for (const ch of raw) {
+    bits = (bits << 8) | ch.charCodeAt(0);
+    remaining += 8;
+    while (remaining >= 5) {
+      remaining -= 5;
+      name += alphabet[(bits >>> remaining) & 31];
+    }
+  }
+  return name + alphabet[(bits << (5 - remaining)) & 31];
+}
+
+export function requireEvidenceAccess(actor: TokenInfo, commit: Commit) {
+  if ((commit.genesis || commit.repair) && !fullAdmin(actor))
+    throw new Conflict("full Admin required", 403);
+  if (
+    commit.revocation &&
+    !matches(actor.grant.scope, {
+      kind: "PermanentRevocation",
+      metadata: {
+        namespace: "default",
+        name: revocationName(commit.revocation.fingerprint),
+      },
+    })
+  )
+    throw new Conflict("revocation scope denied", 403);
 }
 
 async function resourceHeads(
@@ -161,8 +199,7 @@ export async function publish(
     !["admin", "write"].includes(actor.grant.permission)
   )
     throw new Conflict("write access required", 403);
-  if (operation === "genesis" && !fullAdmin(actor))
-    throw new Conflict("full Admin required", 403);
+  requireEvidenceAccess(actor, commit);
   if (
     !sameScope(head, body.candidate) ||
     !sameScope(head, commit) ||
@@ -196,7 +233,10 @@ export async function publish(
   if (ifMatch !== (await publicationTag(row)))
     throw new Conflict("head changed");
   const [existing] = await db.read(
-    "SELECT 1 FROM publications WHERE ns=? AND epoch=? AND commit_id=?",
+    "SELECT 1 FROM publications WHERE ns=? AND epoch=? AND commit_id=? UNION ALL SELECT 1 FROM retired WHERE ns=? AND epoch=? AND id=?",
+    row.id,
+    row.epoch,
+    commit.commitId,
     row.id,
     row.epoch,
     commit.commitId,
@@ -245,9 +285,13 @@ export async function publish(
   if (result.replay) throw new Error("unexpected replay without a receipt");
   const receipt = canonicalize(result.receipt);
   const revision = result.receipt.revision;
+  const emergency = !!(commit.revocation || commit.repair);
+  const useReserve = emergency && row.used + bytes > row.quota;
   try {
+    const writes = await evidenceWrites(db, body);
     await db.batch([
-      ...guard(row, actor, bytes),
+      ...guard(row, actor, useReserve ? 0 : bytes),
+      ...(useReserve ? await reserve(db, row, bytes) : []),
       {
         sql: "UPDATE namespaces SET head=? WHERE id=? AND epoch=? AND head=?",
         args: [canonicalize(result.head), row.id, row.epoch, row.head],
@@ -257,6 +301,7 @@ export async function publish(
         sql: "INSERT INTO publications(ns,epoch,revision,commit_id,body,receipt) VALUES(?,?,?,?,?,?)",
         args: [row.id, row.epoch, revision, commit.commitId, wire, receipt],
       },
+      ...writes,
       // Select from the just-stored canonical body to avoid one statement
       // per resource and avoid exceeding host parameter limits.
       {
@@ -277,6 +322,15 @@ export async function publish(
   } catch (error) {
     if (error instanceof Error && error.message.includes("sync_precondition"))
       throw new Conflict("publication precondition failed");
+    if (emergency && (!(error instanceof Conflict) || error.status === 507)) {
+      // A storage fault may itself prevent durable audit writes. Emit a
+      // redacted operator alert independently of the failed transaction.
+      console.error(
+        "pathchord-sync: emergency publication not acknowledged",
+        row.id,
+        operation,
+      );
+    }
     throw error;
   }
   return result.receipt;

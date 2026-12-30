@@ -1,6 +1,6 @@
 import { build } from "esbuild";
 import { writeFileSync } from "node:fs";
-import { schema } from "../src/storage/db.ts";
+import { initial, upgrade } from "../src/storage/db.ts";
 await build({
   entryPoints: ["src/node.ts"],
   bundle: true,
@@ -17,4 +17,8 @@ await build({
   outfile: "dist/worker.mjs",
   target: "es2024",
 });
-writeFileSync("dist/0001.sql", schema.map((s) => s + ";").join("\n") + "\n");
+for (const [index, statements] of [initial, upgrade].entries())
+  writeFileSync(
+    "dist/000" + (index + 1) + ".sql",
+    statements.map((s) => s + ";").join("\n") + "\n",
+  );

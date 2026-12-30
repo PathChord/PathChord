@@ -13,7 +13,7 @@ const fromHex = (s: string) => {
   if (!/^[0-9a-f]{64}$/.test(s)) throw new Error("invalid SHA-256 digest");
   return Uint8Array.from(s.match(/../g)!, (pair) => parseInt(pair, 16));
 };
-async function sha256(bytes: Uint8Array<ArrayBuffer>) {
+export async function sha256(bytes: Uint8Array<ArrayBuffer>) {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 }
 export const digest = (value: unknown) =>
@@ -110,10 +110,21 @@ export async function verifyInclusion(
 }
 
 export async function commitStatement(commit: Commit) {
-  const { namespaceId, epoch, commitId, changes, genesis } = commit;
+  const { namespaceId, epoch, commitId, changes, genesis, revocation, repair } =
+    commit;
   if (genesis && changes.length)
     throw new Error("Genesis cannot contain edits");
-  const root = genesis ? await digest({ genesis }) : (await tree(changes)).root;
+  const special = {
+    ...(genesis ? { genesis } : {}),
+    ...(revocation ? { revocation } : {}),
+    ...(repair ? { repair } : {}),
+  };
+  const countSpecial = Object.keys(special).length;
+  if (countSpecial > 1 || (countSpecial && changes.length))
+    throw new Error("invalid change commitment");
+  const root = countSpecial
+    ? await digest(special)
+    : (await tree(changes)).root;
   return {
     version: 1,
     hash: "sha256",
@@ -122,7 +133,7 @@ export async function commitStatement(commit: Commit) {
     commitId,
     count: changes.length,
     root,
-    ...(genesis ? { genesis } : {}),
+    ...special,
   };
 }
 

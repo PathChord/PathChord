@@ -2,7 +2,7 @@
 
 ## Boundaries and identities
 
-Version the HTTPS JSON API independently of server packages, role releases, the data plane and the local resource schema. Publish OpenAPI with examples, limits, errors and conditional requests. The v1 paths below are design proposals pending the machine-readable contract.
+Version the HTTPS JSON API independently of server packages, role releases, the data plane and the local resource schema. Publish OpenAPI with examples, limits, errors and conditional requests. The [OpenAPI draft](../../../../sync/openapi.yaml) defines the v1 request and response shapes.
 
 | Identity | Scope and lifetime |
 | --- | --- |
@@ -25,6 +25,8 @@ Use prefix `/api/v1`. The table uses `N` for `/namespaces/{namespaceId}`. Accept
 | `GET N/revocations` | Minimal permanent fingerprint records for every valid reader, independent of ordinary selectors and cursors |
 | `GET N/changes` | Cursor-paged visible revisions, tombstones, group boundaries and proof references |
 | `GET N/resources/{uuid}/revisions` | Scoped history and immutable content references |
+| `GET N/resources/{uuid}/diff`, `GET N/export` | Compare two authorized Revisions or export a partial, non-importable resource view |
+| `PUT N/resources/{uuid}/pins`, `GET N/resources/{uuid}/revisions/{revision}/restore` | Protect a publication or prepare an unsigned draft for its historical atomic group |
 | `POST N/commits` | Store an immutable proposal under its Commit ID without issuing a Revision |
 | `POST N/commits/{id}/reviews` | Attach a rejection or approval statement to exact content |
 | `GET N/publications/candidate` | Non-reserving next Revision, Epoch and current publication preconditions |
@@ -35,6 +37,30 @@ Use prefix `/api/v1`. The table uses `N` for `/namespaces/{namespaceId}`. Accept
 | `POST N/invitations`, `POST /invitations/redeem` | Create or consume an invitation |
 | `POST N/tokens`, `DELETE N/tokens/{id}` | Issue or revoke one credential |
 | `POST N/exports`, `POST /imports` | Produce or stage a complete Namespace archive after explicit risk confirmation |
+
+## Dedicated evidence and archives
+
+A dedicated Commit carries exactly one of `genesis`, `revocation` or `repair`
+and an empty change list. Hash the canonical single-property object with that
+key and value as the statement root. Include the same property in the Commit
+statement. A repair binds the observed publication digest and the selected
+parent Checkpoint digest and Revision. It appends above the observed tip.
+
+A compromise fingerprint encodes 32 bytes as unpadded base64url. Match write
+selectors against kind `PermanentRevocation`, namespace `default`, no labels and
+the same bytes encoded as lowercase unpadded RFC 4648 base32 for the name.
+This fits the resource name grammar without losing case-sensitive bits.
+The independent directory starts at version zero with the digest of `[]`.
+For each addition increment its version and hash the canonical object containing
+`previous` (the prior directory digest), `version` (the publication identity),
+`commitId` and `revocation`. Checkpoints commit to both directory values.
+
+Complete exports bind a confirmed full Admin request to one storage generation.
+Concatenate zero-based raw chunks to recover UTF-8 newline-delimited canonical
+JSON records with `section` and `record`. Verify SHA-256 for each raw chunk and
+the canonical manifest excluding its own `digest`. The Web download wraps this
+manifest as `archive` alongside the base64-encoded `chunks`. Discard incomplete
+downloads after a generation change. Verify trust separately before migration.
 
 ## Envelope and validation
 

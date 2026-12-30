@@ -35,6 +35,8 @@
       "RevocationPage",
       {
         "namespaceId": "bd206005-a36e-462d-92f8-a6bc167ef975",
+        "directoryVersion": 0,
+        "directoryDigest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
         "epoch": "ebaa595e-bbbd-4d6e-a84f-a2ae6c69e584",
         "items": [],
         "nextCursor": null

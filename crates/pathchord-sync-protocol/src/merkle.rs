@@ -114,12 +114,15 @@ pub fn commit_statement(commit: &Value) -> Option<Value> {
         "epoch":commit.get("epoch")?.as_str()?, "commitId":commit.get("commitId")?.as_str()?,
         "count":changes.len()
     });
-    let root = if let Some(genesis) = commit.get("genesis") {
-        if !changes.is_empty() || !genesis.is_object() {
+    let mut evidence = ["genesis", "revocation", "repair"]
+        .into_iter()
+        .filter_map(|key| commit.get(key).map(|value| (key, value)));
+    let root = if let Some((key, value)) = evidence.next() {
+        if !changes.is_empty() || !value.is_object() || evidence.next().is_some() {
             return None;
         }
-        statement["genesis"] = genesis.clone();
-        Sha256::digest(canonicalize(&json!({"genesis":genesis})).ok()?).into()
+        statement[key] = value.clone();
+        Sha256::digest(canonicalize(&json!({(key):value})).ok()?).into()
     } else {
         if !(1..=MAX_CHANGES).contains(&changes.len()) {
             return None;

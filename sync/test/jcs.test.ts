@@ -38,3 +38,17 @@ test("reject non-JSON runtime values instead of silently rewriting them", () => 
     assert.throws(() => canonicalize(value));
   }
 });
+
+test("dedicated evidence statements use the same roots as the Rust verifier", async () => {
+  const { commitStatement } = await import("../src/merkle.ts");
+  const fixtures = JSON.parse(
+    readFileSync(
+      new URL("../fixtures/evidence-statements.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  for (const { commit, statement } of fixtures) {
+    assert.deepEqual(await commitStatement(commit), statement);
+    await assert.rejects(commitStatement({ ...commit, genesis: {} }));
+  }
+});

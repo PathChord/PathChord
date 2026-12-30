@@ -1,3 +1,7 @@
+import { archives } from "./archive.ts";
+import { evidence } from "./evidence.ts";
+import { retention } from "./retention.ts";
+import { limits, account } from "./limits.ts";
 import assets from "../dist/assets.js";
 import { management } from "./management.ts";
 import { proposals } from "./proposals.ts";
@@ -102,6 +106,7 @@ export function createApp(db: Database, root: string) {
   app.post("/invitations/redeem", async (c) =>
     c.json(await exchange(db, requestId(c), await input(c, "Redemption")), 201),
   );
+  limits(app, db, rootDigest);
   app.use("/namespaces/:ns/*", async (c, next) => {
     const ns = c.req.param("ns");
     if (!ns || !uuid.test(ns)) return failure(404);
@@ -157,6 +162,10 @@ export function createApp(db: Database, root: string) {
       201,
     );
   });
+  account(app, db);
+  retention(app, db, rootDigest);
+  evidence(app, db);
+  archives(app, db);
   management(app, db);
   proposals(app, db);
   reads(app, db);

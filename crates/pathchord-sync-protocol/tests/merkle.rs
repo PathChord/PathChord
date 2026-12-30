@@ -73,3 +73,19 @@ fn verifies_visible_leaves_without_a_full_manifest() {
     wrong["manifest"] = json!([]);
     assert!(serde_json::from_value::<CommitStatement>(wrong).is_err());
 }
+
+#[test]
+fn rebuilds_separate_revocation_and_repair_statements() {
+    let vectors = parse_strict(include_str!(
+        "../../../sync/fixtures/evidence-statements.json"
+    ))
+    .unwrap();
+    for item in vectors.as_array().unwrap() {
+        let mut commit = item["commit"].clone();
+        assert_eq!(commit_statement(&commit).unwrap(), item["statement"]);
+        commit["genesis"] = json!({});
+        assert!(commit_statement(&commit).is_none());
+        commit["changes"] = json!([{}]);
+        assert!(commit_statement(&commit).is_none());
+    }
+}

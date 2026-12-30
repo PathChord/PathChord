@@ -1,6 +1,6 @@
 # PathChord implementation status
 
-Status snapshot: 2026-12-29 (UTC).
+Status snapshot: 2026-12-30 (UTC).
 
 This document records the current implementation and validation state. Final
 architecture remains under `docs/design/`; behavioral contracts live under
@@ -32,27 +32,39 @@ and [deferred work](#deferred-work) for limits on those capabilities.
 The [active change](changes/add-config-sync/) has a standalone
 [TypeScript service](../sync/) and a
 [Rust protocol crate](../crates/pathchord-sync-protocol/). The service builds
-a Node.js loopback upstream, a Worker bundle and an initial SQL migration.
+a Node.js loopback upstream, a Worker bundle and two ordered SQL migrations.
 The shared handlers cover explicit Namespace creation, scoped credentials and
 invitations, proposals and reviews, conditional publication, receipts,
-manifests, change pages and history. The Web console supports creation,
-connection and inspection of publications and permitted Token inventories.
+manifests, change pages, scoped history, comparisons and exports. Both hosts
+serve separate permanent revocations, Checkpoints and Genesis or repair
+evidence. Signed repair binds the observed storage tip and earlier parent.
+Service acceptance makes no assertion about signer trust.
+
+The shared console manages quotas, retention, pins, scoped delegation,
+invitation files and QR codes, revocation previews, unsigned restore drafts
+and complete backup downloads. Local Chromium tests exercised the Hono app
+with SQLite, including mandatory versus optional cascades, restricted lineage,
+stale confirmation and session loss. Offline configuration and grants in the
+browser check are fixtures. No live role was connected.
 
 Rust and TypeScript share canonical JSON, publication and selective proof
 vectors. Local checks exercised the Rust queue and authority models, OpenSSH
 verification of separate signed statements, the role field inventory and its
 schema drift checks. SQLite and local Miniflare D1 tests covered restarts,
-competing writers, rollback, scoped reads and invitation redemption. A Chromium
+competing writers, rollback, scoped reads and invitation redemption.
+They also covered the schema upgrade, interrupted pruning, quota exhaustion,
+emergency reserve rollback, concurrent signed repair and chunk validation. A Chromium
 loopback check exercised creation, disconnect and reconnection at 390 px.
 A 1 MiB publication and rejection of an extra byte were checked on both local
 adapters. The request cap leaves room below the documented
 [D1 row limit](https://developers.cloudflare.com/d1/platform/limits/).
 
 This is partial implementation evidence. The [OpenAPI draft](../sync/openapi.yaml)
-includes operations beyond the mounted routes. In particular full recovery,
-retention, trust and revocation distribution and the complete administration UI
-remain unverified or absent. Reads currently scan retained history to recompute
-visibility. Local policy tests use verified signer identities as inputs.
+includes operations beyond the mounted routes, including archive import,
+Epoch recovery and Namespace reset. Retention conservatively keeps signed
+publications intact. Quotas track logical data and cannot reserve physical disk.
+Scoped reads scan retained history and archive generation scans the complete
+Namespace. Large-store deployment limits have not been measured. Local policy tests use verified signer identities as inputs.
 The role daemons and product clients have no automatic synchronization or
 signing integration yet. No live Cloudflare deployment, Docker release,
 hardware or external password manager evidence is claimed.

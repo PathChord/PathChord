@@ -105,7 +105,8 @@ export function guard(
   actor: TokenInfo,
   bytes = 0,
 ): Statement[] {
-  if (row.used + bytes > row.quota) throw new Conflict("quota exhausted", 507);
+  if (bytes > 0 && row.used + bytes > row.quota)
+    throw new Conflict("quota exhausted", 507);
   if ((JSON.parse(row.head) as Head).frozen) throw new Conflict("frozen", 409);
   const deadline =
     actor.grant.expiresAt === null
@@ -114,9 +115,18 @@ export function guard(
   return [
     {
       sql: `UPDATE namespaces SET generation=generation+1, used=used+?
-   WHERE id=? AND epoch=? AND generation=? AND used+?<=quota
+   WHERE id=? AND epoch=? AND generation=? AND (?<=0 OR used+?<=quota) AND used+?>=0
    AND (julianday('now')-2440587.5)*86400000 < ?`,
-      args: [bytes, row.id, row.epoch, row.generation, bytes, deadline],
+      args: [
+        bytes,
+        row.id,
+        row.epoch,
+        row.generation,
+        bytes,
+        bytes,
+        bytes,
+        deadline,
+      ],
     },
     assertChanged(),
   ];
