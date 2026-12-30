@@ -56,6 +56,19 @@ encrypted keys and acceptance or refusal by an isolated SSH Agent. The
 checks Cargo, npm and Ubuntu signing-host updates. Its schedule and package
 reporting have local fixture coverage only.
 
+The [sync client library](../crates/pathchord-sync-client/) implements
+per-source scheduling and route checks, portable field projection, credential
+consent, compatible group selection and SQLite ownership decisions. Local
+HTTP CONNECT and SOCKS5 refusal tests checked that the transport never fell
+back to a direct connection. System proxy and active routing inputs come from
+host adapters. Tests used local credential fixtures.
+
+Directory and managed workspace tests use the existing role graph validators,
+an independent catalog and the configuration source lock for directory writes.
+Local checks exercised a shared DNS declaration, concurrent edits, interrupted
+publication, restart-only acknowledgement and combined discovery limits.
+These library calls do not start background synchronization in either daemon.
+
 The shared console manages quotas, retention, pins, scoped delegation,
 invitation files and QR codes, revocation previews, unsigned restore drafts
 and complete backup downloads. Local Chromium tests exercised the Hono app

@@ -1,0 +1,30 @@
+[package]
+name = "pathchord-sync-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+description = "Source routing, projection and reconciliation for PathChord configuration sync"
+
+[dependencies]
+getrandom.workspace = true
+pathchord-config = { path = "../pathchord-config" }
+pathchord-policy = { path = "../pathchord-policy" }
+pathchord-sync-protocol = { path = "../pathchord-sync-protocol" }
+reqwest = { workspace = true, features = ["socks"] }
+rusqlite.workspace = true
+semver = "1.0.28"
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["rt", "macros", "net", "time","io-util"] }
+
+[lints]
+workspace = true

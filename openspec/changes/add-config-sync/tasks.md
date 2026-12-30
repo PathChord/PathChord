@@ -56,11 +56,11 @@ Depends on phase 1. Use server fixtures until phase 2 is available.
 
 Depends on phases 1 and 3. Exercise integration against phase 2.
 
-- [ ] 4.1 Implement per-source direction, filters, proxy routing and scheduling. Test five-minute defaults, startup, recovery, jitter, loop rejection, manual operation and no direct fallback.
-- [ ] 4.2 Implement portable projection, per-class consent, reference and skip handling. Verify local secrets, preferences, subscription caches and host settings never escape and credential retargeting always prompts.
-- [ ] 4.3 Implement compatibility selection and local-first dependency resolution. Test old clients, upgrades, explicit exclusions, restricted views and all three dependency policies. Forbid mixed A2/B1 fallback, respect every floor and let independent groups advance.
-- [ ] 4.4 Implement ownership sharing, remembered bindings, UUID moves, three-way merge and tombstones. Exercise ambiguous renames, ordered changes, missing bases, removal versus editing and re-creation.
-- [ ] 4.5 Integrate directory publication and managed persistence into normal validation. Verify one file per effective key including the default directory, shared UUID mappings and dirty-group isolation. Inject crashes and file races and distinguish staged changes from activation.
+- [x] 4.1 Implement per-source direction, filters, proxy routing and scheduling. Test five-minute defaults, startup, recovery, jitter, loop rejection, manual operation and no direct fallback.
+- [x] 4.2 Implement portable projection, per-class consent, reference and skip handling. Verify local secrets, preferences, subscription caches and host settings never escape and credential retargeting always prompts.
+- [x] 4.3 Implement compatibility selection and local-first dependency resolution. Test old clients, upgrades, explicit exclusions, restricted views and all three dependency policies. Forbid mixed A2/B1 fallback, respect every floor and let independent groups advance.
+- [x] 4.4 Implement ownership sharing, remembered bindings, UUID moves, three-way merge and tombstones. Exercise ambiguous renames, ordered changes, missing bases, removal versus editing and re-creation.
+- [x] 4.5 Integrate directory publication and managed persistence into normal validation. Verify one file per effective key including the default directory, shared UUID mappings and dirty-group isolation. Inject crashes and file races and distinguish staged changes from activation.
 - [ ] 4.6 Implement one-way local YAML publishing and protected external workspace edits. Verify no echo, implicit signing, automatic deletion or dirty-file overwrite.
 - [ ] 4.7 Persist offline commits and per-target queues. Verify cancellation, restart, fetch before push, destination choices, lost acknowledgements and re-signing after changed content.
 - [ ] 4.8 Exercise Token loss, permission recovery, detachment defaults and independent YAML export. Verify retained local credentials, permanent denials and no implicit forwarding to another source.

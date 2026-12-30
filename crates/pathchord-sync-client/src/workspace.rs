@@ -1,0 +1,474 @@
+//! Host-local publication. Validation and activation are separate. A pending
+//! directory generation must be recovered before using its ownership records.
+use crate::ownership::{Catalog, Change, Key, Policy};
+use pathchord_config::{
+    ConfigurationDocuments, ConfigurationError, ConfigurationSource, MAX_CONFIGURATION_BYTES,
+    MAX_CONFIGURATION_DEPTH, MAX_CONFIGURATION_FILES, Role, SourceTransaction, WorkspaceChange,
+};
+use pathchord_policy::{Generation, KubeConfig};
+use rusqlite::{Connection, params};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Directory,
+    Managed,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    pub files: usize,
+    pub bytes: u64,
+    pub depth: usize,
+}
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("source unavailable")]
+    Source(#[from] ConfigurationError),
+    #[error("sync ownership conflict")]
+    Conflict(#[from] crate::ownership::Error),
+    #[error("workspace unavailable")]
+    Store(#[from] rusqlite::Error),
+    #[error("unsafe or conflicting workspace path")]
+    Path,
+    #[error("workspace files were independently edited")]
+    Edited,
+    #[error("combined configuration failed validation")]
+    Graph,
+    #[error("workspace recovery required")]
+    Recovery,
+    #[error("configuration exceeds discovery limits: current {current:?}, projected {projected:?}")]
+    Limits { current: Usage, projected: Usage },
+}
+type Result<T> = std::result::Result<T, Error>;
+type Files = BTreeMap<PathBuf, String>;
+
+fn segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !matches!(s, "con" | "prn" | "aux" | "nul")
+        && !(s.len() == 4
+            && (s.starts_with("com") || s.starts_with("lpt"))
+            && s.as_bytes()[3].is_ascii_digit())
+}
+pub fn relative(key: &Key) -> Result<PathBuf> {
+    let mut kind = String::new();
+    let raw = key.kind.as_bytes();
+    for (i, &b) in raw.iter().enumerate() {
+        if b.is_ascii_uppercase()
+            && i > 0
+            && (raw[i - 1].is_ascii_lowercase()
+                || raw.get(i + 1).is_some_and(u8::is_ascii_lowercase))
+        {
+            kind.push('-');
+        }
+        kind.push(b.to_ascii_lowercase() as char);
+    }
+    if !segment(&key.namespace) || !segment(&kind) || !segment(&key.name) {
+        return Err(Error::Path);
+    }
+    Ok(Path::new("synced")
+        .join(&key.namespace)
+        .join(kind)
+        .join(format!("{}.yaml", key.name)))
+}
+
+impl Usage {
+    pub fn of<'a>(files: impl IntoIterator<Item = (&'a Path, u64)>) -> Self {
+        let mut sizes = Self::default();
+        for (path, size) in files {
+            sizes.files = sizes.files.saturating_add(1);
+            sizes.bytes = sizes.bytes.saturating_add(size);
+            sizes.depth = sizes.depth.max(path.components().count().saturating_sub(1));
+        }
+        sizes
+    }
+    pub fn preflight(self, projected: Self) -> Result<()> {
+        if projected.files > MAX_CONFIGURATION_FILES
+            || projected.bytes > MAX_CONFIGURATION_BYTES
+            || projected.depth > MAX_CONFIGURATION_DEPTH
+        {
+            return Err(Error::Limits {
+                current: self,
+                projected,
+            });
+        }
+        Ok(())
+    }
+}
+fn usage(files: &Files) -> Usage {
+    Usage::of(files.iter().map(|(p, v)| (p.as_path(), v.len() as u64)))
+}
+fn read_files(source: &ConfigurationSource, docs: ConfigurationDocuments) -> Result<Files> {
+    docs.files
+        .into_iter()
+        .zip(docs.documents)
+        .map(|(path, data)| {
+            let key = path
+                .strip_prefix(source.base_directory())
+                .map_err(|_| Error::Path)?;
+            Ok((key.to_owned(), data))
+        })
+        .collect()
+}
+
+fn validate(role: Role, files: &Files) -> Result<()> {
+    let docs = files.values().map(String::as_str);
+    match role {
+        Role::Ingress => {
+            KubeConfig::from_documents(docs)
+                .and_then(|g| g.into_validated_snapshot(Generation::new(1)))
+                .map_err(|_| Error::Graph)?;
+        }
+        Role::Egress => {
+            pathchord_config::parse_egress_service_documents(docs).map_err(|_| Error::Graph)?;
+        }
+    }
+    Ok(())
+}
+
+pub struct Workspace<'a> {
+    db: &'a mut Connection,
+    source: &'a ConfigurationSource,
+    mode: Mode,
+    role: Role,
+}
+impl<'a> Workspace<'a> {
+    /// The host opens its private SQLite file outside configuration discovery.
+    /// Pin mode and source identity at first enrollment. Permission failures
+    /// must not silently switch the materialization strategy.
+    pub fn open(
+        db: &'a mut Connection,
+        source: &'a ConfigurationSource,
+        role: Role,
+        mode: Option<Mode>,
+    ) -> Result<Self> {
+        let root = source.path().to_str().ok_or(Error::Path)?;
+        if let Some(path) = db.path().filter(|s| !s.is_empty()) {
+            source.validate_private_path("sync database", Path::new(path))?;
+        }
+        if mode == Some(Mode::Directory) && !source.is_directory() {
+            return Err(Error::Path);
+        }
+        Catalog::initialize(db)?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS workspace(
+      id INTEGER PRIMARY KEY CHECK(id=1),root TEXT NOT NULL,role TEXT NOT NULL,
+      directory INTEGER NOT NULL, generation INTEGER NOT NULL, files BLOB NOT NULL, previous BLOB, active INTEGER, restart INTEGER)",
+        )?;
+        let default = source.is_directory()
+            && !cfg!(target_os = "android")
+            && std::fs::metadata(root).is_ok_and(|m| !m.permissions().readonly());
+        db.execute(
+            "INSERT OR IGNORE INTO workspace VALUES(1,?,?,?,0,X'7b7d',NULL,NULL,NULL)",
+            params![
+                root,
+                role.name(),
+                mode.map_or(default, |m| m == Mode::Directory)
+            ],
+        )?;
+        let directory: bool = db.query_row(
+            "SELECT directory FROM workspace WHERE id=1 AND root=? AND role=?",
+            params![root, role.name()],
+            |r| r.get(0),
+        )?;
+        let pinned = if directory {
+            Mode::Directory
+        } else {
+            Mode::Managed
+        };
+        if (directory && !source.is_directory()) || mode.is_some_and(|m| m != pinned) {
+            return Err(Error::Path);
+        }
+        Ok(Self {
+            db,
+            source,
+            mode: pinned,
+            role,
+        })
+    }
+    /// Record only the host's explicit outcome for this generation. A
+    /// restart-only change never advances the active generation.
+    pub fn acknowledge(&self, generation: i64, outcome: Reload) -> Result<()> {
+        let sql = match outcome {
+            Reload::Active => "UPDATE workspace SET active=generation,restart=NULL",
+            Reload::NeedsRestart => "UPDATE workspace SET restart=generation",
+        };
+        if self.db.execute(&format!("{sql} WHERE id=1 AND generation=? AND previous IS NULL AND active IS NOT generation"),[generation])?!=1{
+            return Err(Error::Recovery)
+        }
+        Ok(())
+    }
+    pub fn generations(&self) -> Result<Generations> {
+        Ok(self.db.query_row(
+            "SELECT generation,active,restart,previous IS NOT NULL FROM workspace WHERE id=1",
+            [],
+            |r| {
+                Ok(Generations {
+                    persisted: r.get(0)?,
+                    active: r.get(1)?,
+                    pending_restart: r.get(2)?,
+                    recovering: r.get(3)?,
+                })
+            },
+        )?)
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+}
+
+struct Snapshot {
+    generation: i64,
+    files: Files,
+    previous: Option<Files>,
+}
+fn snapshot(db: &Connection) -> Result<Snapshot> {
+    let (generation, files, previous): (i64, Vec<u8>, Option<Vec<u8>>) = db.query_row(
+        "SELECT generation,files,previous FROM workspace WHERE id=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let parse = |data: Vec<u8>| -> Result<Files> {
+        let files: Files = serde_json::from_slice(&data).map_err(|_| Error::Recovery)?;
+        for (p, doc) in &files {
+            let value: Value = serde_yaml::from_str(doc).map_err(|_| Error::Recovery)?;
+            if relative(&Key::from_resource(&value)?)? != *p {
+                return Err(Error::Recovery);
+            }
+        }
+        Ok(files)
+    };
+    Ok(Snapshot {
+        generation,
+        files: parse(files)?,
+        previous: previous.map(parse).transpose()?,
+    })
+}
+fn combine(
+    role: Role,
+    mode: Mode,
+    live: &Files,
+    before: &Files,
+    after: &Files,
+) -> Result<(Files, Vec<WorkspaceChange>)> {
+    let mut candidate = live.clone();
+    let mut changes = Vec::new();
+    let paths = before
+        .keys()
+        .chain(after.keys())
+        .collect::<std::collections::BTreeSet<_>>();
+    for path in paths {
+        let old = before.get(path);
+        let new = after.get(path);
+        let current = live.get(path);
+        if mode == Mode::Directory {
+            if old != current {
+                // A valid external edit remains the active declaration.
+                // Only a write touching this file must await reconciliation.
+                if old == new
+                    && let Some(yaml) = current
+                    && let Ok(doc) = serde_yaml::from_str::<Value>(yaml)
+                    && relative(&Key::from_resource(&doc).map_err(|_| Error::Edited)?)? == *path
+                {
+                    continue;
+                }
+                return Err(Error::Edited);
+            }
+            if old != new {
+                changes.push(WorkspaceChange {
+                    path: path.to_owned(),
+                    before: old.cloned(),
+                    after: new.cloned(),
+                });
+            }
+            candidate.remove(path);
+        }
+        if let Some(content) = new
+            && candidate.insert(path.clone(), content.clone()).is_some()
+        {
+            return Err(Error::Path);
+        }
+    }
+    usage(live).preflight(usage(&candidate))?;
+    validate(role, &candidate)?;
+    Ok((candidate, changes))
+}
+
+fn publish_files(
+    root: &Path,
+    guard: &SourceTransaction,
+    changes: &[WorkspaceChange],
+) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    for change in changes {
+        let mut parent = root.to_owned();
+        for component in change.path.parent().ok_or(Error::Path)?.components() {
+            let std::path::Component::Normal(segment) = component else {
+                return Err(Error::Path);
+            };
+            parent.push(segment);
+            match std::fs::create_dir(&parent) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                _ => return Err(Error::Path),
+            }
+            if !std::fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir()) {
+                return Err(Error::Path);
+            }
+        }
+    }
+    guard.commit_workspace(changes)?;
+    Ok(())
+}
+
+pub enum Reload {
+    Active,
+    NeedsRestart,
+}
+
+pub struct Generations {
+    pub persisted: i64,
+    pub active: Option<i64>,
+    pub pending_restart: Option<i64>,
+    pub recovering: bool,
+}
+
+pub struct Validated {
+    pub generation: i64,
+    pub documents: Vec<String>,
+}
+impl Workspace<'_> {
+    async fn lock(&self) -> Result<Option<SourceTransaction>> {
+        if self.mode == Mode::Managed {
+            return Ok(None);
+        }
+        Ok(Some(
+            SourceTransaction::begin(self.source.path().to_owned()).await?,
+        ))
+    }
+    async fn live(
+        source: &ConfigurationSource,
+        guard: &Option<SourceTransaction>,
+    ) -> Result<Files> {
+        let docs = if guard.is_some() {
+            source.load_unlocked().await
+        } else {
+            source.load().await
+        };
+        match docs {
+            Ok(docs) => read_files(source, docs),
+            Err(ConfigurationError::EmptyDirectory) => Ok(Files::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    fn finish(&self, generation: i64) -> Result<()> {
+        let updated=self.db.execute(
+            "UPDATE workspace SET previous=NULL WHERE id=1 AND generation=? AND previous IS NOT NULL",
+            [generation],
+        )?;
+        if updated != 1 {
+            return Err(Error::Recovery);
+        }
+        Ok(())
+    }
+
+    /// Complete an interrupted write before accepting further changes. The
+    /// source lock first rolls back any partially materialized file set. Never
+    /// overwrite a third state introduced by an external editor.
+    pub async fn load(&self) -> Result<Validated> {
+        let guard = self.lock().await?;
+        let live = Self::live(self.source, &guard).await?;
+        let state = snapshot(self.db)?;
+        let already = state.files.iter().all(|(p, v)| live.get(p) == Some(v))
+            && state.previous.as_ref().is_none_or(|prev| {
+                prev.keys()
+                    .all(|p| state.files.contains_key(p) || !live.contains_key(p))
+            });
+        let old = if already {
+            &state.files
+        } else {
+            state.previous.as_ref().unwrap_or(&state.files)
+        };
+        let (combined, changes) = combine(self.role, self.mode, &live, old, &state.files)?;
+        if state.previous.is_some() {
+            publish_files(
+                self.source.path(),
+                guard.as_ref().ok_or(Error::Recovery)?,
+                &changes,
+            )?;
+            self.finish(state.generation)?;
+        }
+        Ok(Validated {
+            generation: state.generation,
+            documents: combined.into_values().collect(),
+        })
+    }
+
+    /// Render the host's approved, locally bound declarations, including any
+    /// required private references. No approval can be inferred from YAML.
+    pub async fn apply(
+        &mut self,
+        expected: i64,
+        operations: &[Change],
+        policy: &Policy,
+        mut render: impl FnMut(&Key, &crate::ownership::Entry) -> Option<Value>,
+    ) -> Result<Validated> {
+        let guard = self.lock().await?;
+        let live = Self::live(self.source, &guard).await?;
+        let state = snapshot(self.db)?;
+        if state.previous.is_some() || state.generation != expected {
+            return Err(Error::Recovery);
+        }
+        let generation = expected.checked_add(1).ok_or(Error::Recovery)?;
+        let tx = self.db.transaction()?;
+        let catalog = Catalog::apply_in(&tx, operations, policy, |_| true)?;
+        let mut next = Files::new();
+        for (key, entry) in catalog.materialized() {
+            let value = render(key, entry).ok_or(Error::Graph)?;
+            if &Key::from_resource(&value)? != key {
+                return Err(Error::Path);
+            }
+            let yaml = serde_yaml::to_string(&value).map_err(|_| Error::Graph)?;
+            if next.insert(relative(key)?, yaml).is_some() {
+                return Err(Error::Path);
+            }
+        }
+        let (combined, changes) = combine(self.role, self.mode, &live, &state.files, &next)?;
+        if Self::live(self.source, &guard).await? != live {
+            return Err(Error::Edited);
+        }
+        let bytes = serde_json::to_vec(&next).map_err(|_| Error::Graph)?;
+        let updated = tx.execute(
+            "UPDATE workspace SET generation=?,restart=NULL,previous=CASE WHEN ? THEN files END, files=?
+             WHERE id=1 AND generation=? AND previous IS NULL",
+            params![generation, !changes.is_empty(), bytes, expected],
+        )?;
+        if updated != 1 {
+            return Err(Error::Recovery);
+        }
+        tx.commit()?;
+        if !changes.is_empty() {
+            publish_files(
+                self.source.path(),
+                guard.as_ref().ok_or(Error::Recovery)?,
+                &changes,
+            )?;
+            self.finish(generation)?;
+        }
+        Ok(Validated {
+            generation,
+            documents: combined.into_values().collect(),
+        })
+    }
+}

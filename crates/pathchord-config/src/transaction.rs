@@ -17,10 +17,19 @@ pub struct ResourceChange {
     pub after: String,
 }
 
+/// A replacement or explicit removal inside the generated synced tree.
+/// The journal remains compatible with existing string-valued adoptions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceChange {
+    pub path: PathBuf,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
 pub struct SourceTransaction {
     root: PathBuf,
     lock: Option<File>,
-    pending: Vec<ResourceChange>,
+    pending: Vec<WorkspaceChange>,
 }
 
 impl SourceTransaction {
@@ -106,6 +115,29 @@ impl SourceTransaction {
     }
 
     pub fn commit(&self, changes: &[ResourceChange]) -> Result<(), ConfigurationError> {
+        if changes.len() > 2 {
+            return Err(ConfigurationError::Transaction("invalid transaction"));
+        }
+        self.replace(
+            &changes
+                .iter()
+                .map(|c| WorkspaceChange {
+                    path: c.path.clone(),
+                    before: c.before.clone(),
+                    after: Some(c.after.clone()),
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    pub fn commit_workspace(&self, changes: &[WorkspaceChange]) -> Result<(), ConfigurationError> {
+        if changes.iter().any(|c| !c.path.starts_with("synced")) {
+            return Err(ConfigurationError::UnsupportedSource);
+        }
+        self.replace(changes)
+    }
+
+    fn replace(&self, changes: &[WorkspaceChange]) -> Result<(), ConfigurationError> {
         self.check(changes)?;
         for change in changes {
             if read_snapshot(&self.root.join(&change.path))? != change.before {
@@ -115,7 +147,7 @@ impl SourceTransaction {
             }
         }
         if let [change] = changes {
-            return write_file(&self.root.join(&change.path), change.after.as_bytes());
+            return apply_file(&self.root.join(&change.path), change.after.as_deref());
         }
         let journal = serde_json::to_vec(changes).map_err(|_| ConfigurationError::Io)?;
         if journal.len() as u64 > MAX_JOURNAL_BYTES {
@@ -123,8 +155,24 @@ impl SourceTransaction {
         }
         let journal_path = self.root.join(JOURNAL);
         write_journal(&journal_path, &journal, changes)?;
-        let result = changes.iter().try_for_each(|change| {
-            write_file(&self.root.join(&change.path), change.after.as_bytes())
+        // Shrink before growing so intermediate generations remain inside
+        // file-count and byte limits even if a writer is interrupted.
+        let mut ordered: Vec<_> = changes.iter().collect();
+        ordered.sort_by_key(|c| {
+            (
+                c.after.is_some(),
+                c.after.as_ref().map_or(0, String::len) as i64
+                    - c.before.as_ref().map_or(0, String::len) as i64,
+            )
+        });
+        let result = ordered.into_iter().try_for_each(|change| {
+            let path = self.root.join(&change.path);
+            if read_snapshot(&path)? != change.before {
+                return Err(ConfigurationError::Transaction(
+                    "source changed during publication",
+                ));
+            }
+            apply_file(&path, change.after.as_deref())
         });
         if let Err(error) = result {
             self.recover()?;
@@ -137,11 +185,23 @@ impl SourceTransaction {
         Ok(())
     }
 
-    fn check(&self, changes: &[ResourceChange]) -> Result<(), ConfigurationError> {
-        if self.lock.is_none() || changes.is_empty() || changes.len() > 2 {
+    fn check(&self, changes: &[WorkspaceChange]) -> Result<(), ConfigurationError> {
+        if self.lock.is_none()
+            || changes.is_empty()
+            || changes.len() > 2 * crate::MAX_CONFIGURATION_FILES
+        {
             return Err(ConfigurationError::Transaction("invalid transaction"));
         }
+        let mut paths = std::collections::BTreeSet::new();
         for change in changes {
+            if !paths.insert(&change.path)
+                || change.before.is_none() && change.after.is_none()
+                || ((changes.len() > 2 || change.after.is_none())
+                    && !change.path.starts_with("synced"))
+                || change.path.components().count() > crate::MAX_CONFIGURATION_DEPTH + 1
+            {
+                return Err(ConfigurationError::Transaction("invalid resource path"));
+            }
             if !crate::is_configuration_file(&change.path) {
                 return Err(ConfigurationError::UnsupportedSource);
             }
@@ -170,7 +230,7 @@ impl SourceTransaction {
         Ok(())
     }
 
-    fn read_journal(&self) -> Result<Vec<ResourceChange>, ConfigurationError> {
+    fn read_journal(&self) -> Result<Vec<WorkspaceChange>, ConfigurationError> {
         let path = self.root.join(JOURNAL);
         let metadata = fs::symlink_metadata(&path).map_err(|_| ConfigurationError::Io)?;
         if !metadata.is_file() {
@@ -184,13 +244,13 @@ impl SourceTransaction {
         if data.len() as u64 > MAX_JOURNAL_BYTES {
             return Err(ConfigurationError::TooLarge);
         }
-        let changes: Vec<ResourceChange> = serde_json::from_slice(&data)
+        let changes: Vec<WorkspaceChange> = serde_json::from_slice(&data)
             .map_err(|_| ConfigurationError::Transaction("invalid recovery record"))?;
         self.check(&changes)?;
         for change in &changes {
             let path = self.root.join(&change.path);
             let current = read_snapshot(&path)?;
-            if current != change.before && current.as_deref() != Some(change.after.as_str()) {
+            if current != change.before && current != change.after {
                 return Err(ConfigurationError::Transaction(
                     "resource was edited during recovery",
                 ));
@@ -216,8 +276,16 @@ impl SourceTransaction {
                     loaded.files.remove(index);
                     loaded.documents.remove(index);
                 }
+            } else if let Some(before) = &change.before {
+                let index = loaded.files.partition_point(|f| f < &path);
+                loaded.files.insert(index, path);
+                loaded.documents.insert(index, before.clone());
             }
         }
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     fn recover(&self) -> Result<(), ConfigurationError> {
@@ -259,7 +327,7 @@ fn read_snapshot(path: &Path) -> Result<Option<String>, ConfigurationError> {
 fn write_journal(
     path: &Path,
     contents: &[u8],
-    changes: &[ResourceChange],
+    changes: &[WorkspaceChange],
 ) -> Result<(), ConfigurationError> {
     #[cfg(unix)]
     let group = {
@@ -285,6 +353,14 @@ fn write_journal(
         None
     };
     atomic_write(path, contents, group)
+}
+
+fn apply_file(path: &Path, after: Option<&str>) -> Result<(), ConfigurationError> {
+    if let Some(data) = after {
+        return write_file(path, data.as_bytes());
+    }
+    fs::remove_file(path).map_err(|_| ConfigurationError::Io)?;
+    sync_directory(path.parent().ok_or(ConfigurationError::Io)?)
 }
 
 fn write_file(path: &Path, contents: &[u8]) -> Result<(), ConfigurationError> {
@@ -347,6 +423,47 @@ fn sync_directory(path: &Path) -> Result<(), ConfigurationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reader_sees_old_set_after_interrupted_workspace_rename_and_deletion() {
+        let directory = crate::tests::Directory::new();
+        let root = &directory.0;
+        fs::create_dir(root.join("synced")).unwrap();
+        let changes = [
+            WorkspaceChange {
+                path: "synced/a.yaml".into(),
+                before: Some("old".into()),
+                after: None,
+            },
+            WorkspaceChange {
+                path: "synced/b.yaml".into(),
+                before: None,
+                after: Some("new".into()),
+            },
+            WorkspaceChange {
+                path: "synced/c.yaml".into(),
+                before: Some("prior".into()),
+                after: Some("changed".into()),
+            },
+        ];
+        let source = crate::ConfigurationSource::bind(root.to_owned())
+            .await
+            .unwrap();
+        let guard = SourceTransaction::begin(root.to_owned()).await.unwrap();
+        write_file(&root.join(JOURNAL), &serde_json::to_vec(&changes).unwrap()).unwrap();
+        write_file(&root.join("synced/c.yaml"), b"changed").unwrap();
+        drop(guard);
+        assert_eq!(source.load().await.unwrap().documents, ["old", "prior"]);
+        let guard = SourceTransaction::begin(root.to_owned()).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("synced/a.yaml")).unwrap(),
+            "old"
+        );
+        guard.commit_workspace(&changes).unwrap();
+        drop(guard);
+        assert_eq!(source.load().await.unwrap().documents, ["new", "changed"]);
+        assert!(!root.join(JOURNAL).exists());
+    }
 
     #[tokio::test]
     async fn rejects_stale_resource_contents_before_replacement() {

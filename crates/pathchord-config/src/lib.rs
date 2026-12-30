@@ -7,7 +7,7 @@ mod transaction;
 pub use private_file::{
     IDENTITY_FILE_HEADER, PrivateFileError, read_path_identity, read_web_token,
 };
-pub use transaction::{ResourceChange, SourceTransaction};
+pub use transaction::{ResourceChange, SourceTransaction, WorkspaceChange};
 
 pub use layout::{Role, RoleLayout, SelectedSource, SourceOrigin};
 
@@ -236,16 +236,32 @@ impl ConfigurationSource {
     pub async fn load(&self) -> Result<ConfigurationDocuments, ConfigurationError> {
         let root = self.base_directory().to_owned();
         let guard = SourceTransaction::read_guard(root.clone()).await?;
-        let loaded = self.load_unlocked().await;
+        let loaded = self.load_for_reader(&guard).await;
         if guard.lock_appeared() {
             let guard = SourceTransaction::read_guard(root).await?;
-            let mut loaded = self.load_unlocked().await?;
+            let mut loaded = self.load_for_reader(&guard).await?;
             guard.restore_view(&mut loaded, self);
             Ok(loaded)
         } else {
             let mut loaded = loaded?;
             guard.restore_view(&mut loaded, self);
             Ok(loaded)
+        }
+    }
+
+    async fn load_for_reader(
+        &self,
+        guard: &SourceTransaction,
+    ) -> Result<ConfigurationDocuments, ConfigurationError> {
+        match self.load_unlocked().await {
+            Err(ConfigurationError::EmptyDirectory) if guard.has_pending() => {
+                Ok(ConfigurationDocuments {
+                    documents: vec![],
+                    files: vec![],
+                    directories: BTreeSet::from([self.path.clone()]),
+                })
+            }
+            result => result,
         }
     }
 

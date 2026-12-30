@@ -5,6 +5,8 @@ on:
     paths: &paths
       - 'sync/**'
       - 'crates/pathchord-sync-protocol/**'
+      - 'crates/pathchord-sync-client/**'
+      - 'crates/pathchord-config/src/sync_fields.rs'
       - '.github/workflows/sync-ci.yml'
       - 'Cargo.lock'
       - 'Cargo.toml'
@@ -26,4 +28,4 @@ jobs:
         working-directory: sync
       - run: npm run check && npm test
         working-directory: sync
-      - run: cargo test --locked -p pathchord-sync-protocol --all-targets
+      - run: cargo test --locked -p pathchord-sync-protocol -p pathchord-sync-client --all-targets

@@ -2344,6 +2344,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "pathchord-sync-client"
+version = "0.4.2"
+dependencies = [
+ "getrandom 0.4.4",
+ "noyalib-serde-yaml",
+ "pathchord-config",
+ "pathchord-policy",
+ "pathchord-sync-protocol",
+ "reqwest",
+ "rusqlite",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "pathchord-sync-protocol"
 version = "0.4.2"
 dependencies = [
