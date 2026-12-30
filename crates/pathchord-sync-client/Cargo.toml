@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Source routing, projection and reconciliation for PathChord configuration sync"
 
 [dependencies]
+pathchord-peer-trust = { path = "../pathchord-peer-trust" }
 getrandom.workspace = true
 pathchord-config = { path = "../pathchord-config" }
 pathchord-policy = { path = "../pathchord-policy" }

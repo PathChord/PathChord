@@ -1201,3 +1201,38 @@ async fn malformed_subscription_metadata_does_not_leave_stale_observations() {
         ["metadata"]
     );
 }
+
+#[tokio::test]
+async fn only_explicit_user_declarations_get_legacy_egress_trust() {
+    let root = tempfile::tempdir().unwrap();
+    let document = include_str!("../../../examples/ingress-egress.yaml")
+        .replace("REPLACE_WITH_EGRESS_PUBLIC_KEY", &"A".repeat(43));
+    let (egress, others) = document.split_once("---\n").unwrap();
+    let manual = root.path().join("managed.yaml");
+    std::fs::write(&manual, egress).unwrap();
+    std::fs::write(root.path().join("role.yaml"), others).unwrap();
+    let source = ConfigurationSource::bind(root.path().to_owned())
+        .await
+        .unwrap();
+    let expected = pathchord_policy::KubeConfig::from_yaml(&document)
+        .unwrap()
+        .into_policy_config()
+        .unwrap()
+        .egresses;
+    assert!(
+        generated_egresses(&source, &expected)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let dir = root.path().join("synced/default/egress");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::rename(&manual, dir.join("exit.yaml")).unwrap();
+    assert_eq!(
+        generated_egresses(&source, &expected).await.unwrap(),
+        BTreeSet::from(["exit".to_string()])
+    );
+    let mut wrong = expected;
+    wrong[0].public_key = "changed".into();
+    assert!(generated_egresses(&source, &wrong).await.is_err());
+}

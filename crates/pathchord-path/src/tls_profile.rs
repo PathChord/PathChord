@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
+use pathchord_peer_trust::{Action, Entry, VerifiedContinuity};
 use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{self, cipher_suite, kx_group};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::sign::CertifiedKey;
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error, ServerConfig,
     SignatureScheme, SupportedCipherSuite,
@@ -56,6 +58,22 @@ impl PathTlsPins {
         Self(keys.into_iter().collect())
     }
 
+    /// Use the current non-revoked pins for the exact peer and target.
+    /// A directory-supplied key cannot establish its own continuity. The
+    /// role store must still recheck authorization at its write boundary.
+    pub fn verify_rotation(
+        &self,
+        entry: &Entry,
+        previous_key: &[u8; PUBLIC_KEY_LEN],
+        signature: &[u8],
+    ) -> Result<VerifiedContinuity, pathchord_peer_trust::Error> {
+        VerifiedContinuity::verify(entry, |prior, payload| {
+            self.0.contains(&prior)
+                && fingerprint(previous_key) == prior
+                && verify_ml_dsa_65(previous_key, payload, signature).is_ok()
+        })
+    }
+
     fn check(
         &self,
         certificate: &CertificateDer<'_>,
@@ -87,21 +105,28 @@ impl PathTlsPins {
         {
             return Err(CertificateError::BadEncoding.into());
         }
-        let algorithm = verification_algorithms()
-            .mapping
-            .iter()
-            .find(|(scheme, _)| *scheme == SignatureScheme::ML_DSA_65)
-            .and_then(|(_, algorithms)| algorithms.first())
-            .ok_or(CertificateError::BadSignature)?;
-        algorithm
-            .verify_signature(
-                &key,
-                cert.tbs_certificate.as_ref(),
-                &cert.signature_value.data,
-            )
-            .map_err(|_| CertificateError::BadSignature)?;
-        Ok(())
+        verify_ml_dsa_65(
+            &key,
+            cert.tbs_certificate.as_ref(),
+            &cert.signature_value.data,
+        )
     }
+}
+
+fn verify_ml_dsa_65(
+    key: &[u8; PUBLIC_KEY_LEN],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), Error> {
+    let algorithm = verification_algorithms()
+        .mapping
+        .iter()
+        .find(|(scheme, _)| *scheme == SignatureScheme::ML_DSA_65)
+        .and_then(|(_, algorithms)| algorithms.first())
+        .ok_or(CertificateError::BadSignature)?;
+    algorithm
+        .verify_signature(key, message, signature)
+        .map_err(|_| CertificateError::BadSignature.into())
 }
 
 fn parse_certificate<'a>(
@@ -254,7 +279,6 @@ impl ServerCertVerifier for PathTlsPins {
 impl PathTlsCredentials {
     pub fn from_pem(pem: &[u8]) -> Result<Self, Error> {
         use rustls::pki_types::{PrivatePkcs8KeyDer, pem::PemObject};
-        use rustls::sign::CertifiedKey;
 
         let error = CertificateError::BadEncoding;
         let mut certificates = CertificateDer::pem_slice_iter(pem);
@@ -280,13 +304,37 @@ impl PathTlsCredentials {
             &[],
             UnixTime::now(),
         )?;
-        CertifiedKey::from_der(
-            vec![credentials.certificate.clone()],
-            credentials.private_key.clone_key(),
-            &provider_with_suites(false),
-        )?
-        .keys_match()?;
+        credentials.certified_key()?;
         Ok(credentials)
+    }
+
+    fn certified_key(&self) -> Result<CertifiedKey, Error> {
+        let key = CertifiedKey::from_der(
+            vec![self.certificate.clone()],
+            self.private_key.clone_key(),
+            &provider_with_suites(false),
+        )?;
+        key.keys_match()?;
+        Ok(key)
+    }
+
+    /// Sign only a validated normal rotation, with the dedicated domain
+    /// and all reviewed fields supplied by the directory entry. Only the
+    /// prior public key and detached signature leave this credential.
+    pub fn prove_rotation(&self, entry: &Entry) -> Result<([u8; PUBLIC_KEY_LEN], Vec<u8>), Error> {
+        let Action::Rotate { prior } = entry.action else {
+            return Err(Error::General("expected a normal peer rotation".into()));
+        };
+        let payload = entry
+            .rotation_message()
+            .map_err(|_| Error::General("invalid peer rotation".into()))?;
+        PathTlsPins::from_fingerprints([prior]).check(&self.certificate, &[], UnixTime::now())?;
+        let key = self.certified_key()?;
+        let signer = key
+            .key
+            .choose_scheme(&[SignatureScheme::ML_DSA_65])
+            .ok_or(CertificateError::BadSignature)?;
+        Ok((Self::public_key(&self.certificate)?, signer.sign(&payload)?))
     }
 
     pub fn fingerprint(&self) -> Result<[u8; 32], Error> {
@@ -457,6 +505,128 @@ mod tests {
         Arc::new(PathTlsPins::new(vec![
             PathTlsCredentials::public_key(&credentials.certificate).unwrap(),
         ]))
+    }
+
+    fn rotation(old: &PathTlsCredentials, new: &PathTlsCredentials) -> Entry {
+        Entry {
+            source: "db7ae1ac-22e7-4cfb-a01d-728e2731341e".into(),
+            epoch: "6fba69bb-893f-4ceb-b176-53a00d70f410".into(),
+            revision: 7,
+            peer: "transit-a".into(),
+            target: "laptop".into(),
+            role: pathchord_peer_trust::Role::Egress,
+            fingerprint: new.fingerprint().unwrap(),
+            action: Action::Rotate {
+                prior: old.fingerprint().unwrap(),
+            },
+            expires_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn rotation_requires_the_pinned_prior_credential_and_an_exact_review() {
+        let old = identity();
+        let next = identity();
+        let unrelated = identity();
+        let entry = rotation(&old, &next);
+        let trusted = pins(&old);
+        let (key, signature) = old.prove_rotation(&entry).unwrap();
+        assert_eq!(fingerprint(&key), old.fingerprint().unwrap());
+        let proof = trusted.verify_rotation(&entry, &key, &signature).unwrap();
+        let reviewed = entry.preview().unwrap();
+        assert!(entry.confirm(reviewed).is_err());
+        let approved = entry.confirm_rotation(reviewed, proof).unwrap();
+        assert_eq!(approved.fingerprint(), next.fingerprint().unwrap());
+        assert!(verify_ml_dsa_65(&key, &reviewed, &signature).is_err());
+        assert!(unrelated.prove_rotation(&entry).is_err());
+        assert!(next.prove_rotation(&entry).is_err());
+        let mismatched = PathTlsCredentials {
+            certificate: old.certificate.clone(),
+            private_key: unrelated.private_key.clone_key(),
+        };
+        assert!(mismatched.prove_rotation(&entry).is_err());
+        assert!(
+            pins(&unrelated)
+                .verify_rotation(&entry, &key, &signature)
+                .is_err()
+        );
+        let wrong = PathTlsCredentials::public_key(&unrelated.certificate).unwrap();
+        assert!(trusted.verify_rotation(&entry, &wrong, &signature).is_err());
+        assert!(
+            trusted
+                .verify_rotation(&entry, &key, &signature[1..])
+                .is_err()
+        );
+        let mut corrupted = signature;
+        corrupted[0] ^= 1;
+        assert!(trusted.verify_rotation(&entry, &key, &corrupted).is_err());
+    }
+
+    #[test]
+    fn rotation_proof_cannot_be_retargeted_or_reused_for_another_operation() {
+        let old = identity();
+        let next = identity();
+        let entry = rotation(&old, &next);
+        let prior = old.fingerprint().unwrap();
+        let trusted = pins(&old);
+        let (key, signature) = old.prove_rotation(&entry).unwrap();
+        for altered in [
+            Entry {
+                source: entry.epoch.clone(),
+                ..entry.clone()
+            },
+            Entry {
+                epoch: entry.source.clone(),
+                ..entry.clone()
+            },
+            Entry {
+                revision: entry.revision + 1,
+                ..entry.clone()
+            },
+            Entry {
+                role: pathchord_peer_trust::Role::Ingress,
+                ..entry.clone()
+            },
+            Entry {
+                peer: "other-peer".into(),
+                ..entry.clone()
+            },
+            Entry {
+                target: "other-target".into(),
+                ..entry.clone()
+            },
+            Entry {
+                fingerprint: [7; 32],
+                ..entry.clone()
+            },
+            Entry {
+                expires_at_ms: Some(1234),
+                ..entry.clone()
+            },
+            Entry {
+                action: Action::Rotate { prior: [8; 32] },
+                ..entry.clone()
+            },
+        ] {
+            let new_review = altered.preview().unwrap();
+            assert!(trusted.verify_rotation(&altered, &key, &signature).is_err());
+            let proof = trusted.verify_rotation(&entry, &key, &signature).unwrap();
+            assert!(altered.confirm_rotation(new_review, proof).is_err());
+        }
+        for action in [
+            Action::Add,
+            Action::Remove,
+            Action::Compromise { global: true },
+            Action::Replace { prior },
+        ] {
+            let other = Entry {
+                action,
+                ..entry.clone()
+            };
+            assert!(old.prove_rotation(&other).is_err());
+            assert!(trusted.verify_rotation(&other, &key, &signature).is_err());
+        }
+        assert!(old.prove_rotation(&rotation(&old, &old)).is_err());
     }
 
     fn exchange(client: &mut ClientConnection, server: &mut ServerConnection) -> Result<(), Error> {

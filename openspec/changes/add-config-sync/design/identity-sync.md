@@ -8,6 +8,24 @@ Users can inspect and select an entry for local enrollment even in an unsigned N
 
 Keep independent local switches per Namespace and confirmed source binding for trusting signed Ingress keys on Egress, signed Egress keys on Ingress, signed replacement and global compromise revocation. All four default off. An authorized signer can approve both sides, but each side decides independently. Signed source withdrawals may be applied automatically only within a locally delegated revocation scope. Otherwise request review. Unsigned withdrawals always require review. Local settings cannot arrive by sync.
 
+### Public grant records
+
+Carry a grant as a `DeviceGrant` change. Its content names the exact `peer`,
+`target`, peer `role` (`ingress` or `egress`), `displayName`, 32-byte TLS
+`fingerprint`, tagged `action` and optional `expiresAtMs`. Use byte arrays for
+fingerprints in these role records. Bind the Namespace, Epoch and Revision
+from verified publication evidence. Never copy local trust switches into a
+grant. A `remove` action is a withdrawal, while an ordinary deletion or a
+missing grant is not. Permanent compromise reports use the independent
+revocation directory and retain their own wire encoding.
+
+The `rotate` and `replace` actions bind a `prior` fingerprint. Normal rotation
+requires a separate ML-DSA-65 proof under the exact eligible predecessor Path
+credential. Bind the candidate, peer, role, target, source and both keys to
+the dedicated `pathchord-peer-rotation-v1` purpose. Recheck the prior pin at
+the role transaction boundary. Replacing a lost key requires explicit review
+or the separate local signed replacement option.
+
 ## Local records and enforcement
 
 Attribute legacy enrollments to `Local` once, preserving current states, generation, staged keys, audit and existing revocations. Before allowing admission or deleting legacy records, add every identifiable fingerprint associated with a revoked record to the durable local denial set. Make migration idempotent, report incomplete evidence and never infer a fingerprint from a reused device name. No migration event triggers a remote publication.

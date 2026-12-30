@@ -225,6 +225,155 @@ async fn revoked_session_does_not_fail_ingress_shutdown() {
 }
 
 #[tokio::test]
+async fn two_source_enrollment_preserves_the_session_until_the_last_grant_is_removed() {
+    use pathchord_ingress::EgressTrustChange;
+    use pathchord_peer_trust::{Action, Entry, Role};
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let dir = tempfile::tempdir().unwrap();
+        let ingress_key = identity();
+        let egress_key = Arc::new(identity());
+        let ingress_pin = ingress_key.fingerprint().unwrap();
+        let egress_pin = egress_key.fingerprint().unwrap();
+        let store = Arc::new(
+            AuthorizationStore::open(
+                dir.path().join("grants.db"),
+                StoreEgressId::new("egress-a"),
+                egress_pin,
+            )
+            .unwrap(),
+        );
+        let egress = Arc::new(
+            EgressNode::bind(
+                EgressNodeConfig {
+                    binds: vec!["127.0.0.1:0".parse().unwrap()],
+                    egress_id: "egress-a".into(),
+                    identity: Arc::clone(&egress_key),
+                    authorizations: Arc::clone(&store),
+                    protocol_limits: ProtocolLimits::default(),
+                    ready_limits: PathReady {
+                        max_frame_payload: 32 * 1024,
+                        max_control_payload: 4 * 1024,
+                        max_session_buffering: 4 * 1024 * 1024,
+                    },
+                    required_capabilities: 1,
+                    supported_capabilities: 1,
+                    max_concurrent_paths: 8,
+                    capacity_bps: 1_000_000_000,
+                    max_inbound_target_connections: 128,
+                    remote_dns_only: false,
+                    quota_remaining: None,
+                    traffic_multiplier_basis_points: 10_000,
+                },
+                TcpTargetConnector::new(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (stop, shutdown) = oneshot::channel();
+        let owner = Arc::clone(&egress);
+        let task = tokio::spawn(async move {
+            owner
+                .run_until_shutdown(async {
+                    let _ = shutdown.await;
+                })
+                .await
+        });
+
+        let plane = IngressDataPlane::new(IngressDataPlaneConfig::new(
+            "ingress-a",
+            ingress_key,
+            policy("default", egress.local_addr(), &egress_pin),
+        ))
+        .unwrap()
+        .with_egress_trust(
+            &dir.path().join("pins.db"),
+            &BTreeSet::from(["egress-a".into()]),
+        )
+        .unwrap();
+        let approval = |source: u64, role, rev, action| {
+            let (peer, target, fingerprint) = match role {
+                Role::Egress => ("egress-a", "ingress-a", egress_pin),
+                Role::Ingress => ("ingress-a", "egress-a", ingress_pin),
+            };
+            let entry = Entry {
+                source: format!("00000000-0000-4000-8000-{source:012}"),
+                epoch: "00000000-0000-4000-8000-000000000099".into(),
+                role,
+                peer: peer.into(),
+                target: target.into(),
+                fingerprint,
+                revision: rev,
+                action,
+                expires_at_ms: None,
+            };
+            entry.confirm(entry.preview().unwrap()).unwrap()
+        };
+        assert!(plane.eligible_egress_keys("egress-a").unwrap().is_empty());
+        for source in [1, 2] {
+            let add = approval(source, Role::Ingress, 1, Action::Add);
+            egress
+                .apply_sync(
+                    &add,
+                    store.snapshot().unwrap().generation(),
+                    "test",
+                    &format!("add-{source}"),
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            let add = approval(source, Role::Egress, 1, Action::Add);
+            plane
+                .update_egress_trust(
+                    plane.egress_trust_generation().unwrap(),
+                    EgressTrustChange::Directory(&add),
+                )
+                .await
+                .unwrap();
+        }
+        plane.warmup().await;
+        assert_eq!(plane.snapshot().await.sessions, 1);
+        let remove = approval(1, Role::Ingress, 2, Action::Remove);
+        let receipt = egress
+            .apply_sync(
+                &remove,
+                store.snapshot().unwrap().generation(),
+                "test",
+                "remove-1",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.cleanup.sessions, 0);
+        let remove = approval(1, Role::Egress, 2, Action::Remove);
+        let result = plane
+            .update_egress_trust(
+                plane.egress_trust_generation().unwrap(),
+                EgressTrustChange::Directory(&remove),
+            )
+            .await
+            .unwrap();
+        assert!(result.closed.is_empty());
+        assert_eq!(plane.snapshot().await.sessions, 1);
+        let remove = approval(2, Role::Egress, 2, Action::Remove);
+        plane
+            .update_egress_trust(
+                plane.egress_trust_generation().unwrap(),
+                EgressTrustChange::Directory(&remove),
+            )
+            .await
+            .unwrap();
+        assert!(plane.eligible_egress_keys("egress-a").unwrap().is_empty());
+        plane.warmup().await;
+        assert_eq!(plane.snapshot().await.sessions, 0);
+        plane.shutdown().await.unwrap();
+        let _ = stop.send(());
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .expect("bounded two-source grant test");
+}
+#[tokio::test]
 async fn retiring_a_replaced_transit_path_prevents_new_streams_from_using_it() {
     use pathchord_policy::{
         SubscriptionConfig, SubscriptionId, SubscriptionSource, SubscriptionSourceType,

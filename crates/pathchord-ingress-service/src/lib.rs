@@ -324,6 +324,58 @@ async fn run_host(
     .await
 }
 
+/// Only a declaration positively identified in the user's selected source
+/// may retain the legacy local enrollment behavior. A generated file stays
+/// generated even after localization. Compare the complete Egress list again
+/// before using paths from a second discovery snapshot.
+async fn generated_egresses(
+    source: &ConfigurationSource,
+    expected: &[pathchord_policy::EgressConfig],
+) -> Result<BTreeSet<String>, ServiceError> {
+    if expected.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let loaded = source.load().await?;
+    let current =
+        pathchord_policy::KubeConfig::from_documents(loaded.documents.iter().map(String::as_str))?
+            .into_policy_config()?;
+    if current.egresses != expected {
+        return Err(pathchord_config::ConfigurationError::Transaction(
+            "Egress declarations changed while checking provenance",
+        )
+        .into());
+    }
+    let mut generated = BTreeSet::new();
+    let root = source.base_directory().join("synced");
+    for (file, text) in loaded.files.iter().zip(&loaded.documents) {
+        if !file.starts_with(&root) {
+            continue;
+        }
+        for resource in pathchord_policy::resource_objects(text)? {
+            if resource.get("kind").and_then(|v| v.as_str()) != Some("Egress") {
+                continue;
+            }
+            let metadata = resource
+                .get("metadata")
+                .ok_or(ServiceError::InvalidIdentity)?;
+            let ns = metadata
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let name = metadata
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or(ServiceError::InvalidIdentity)?;
+            generated.insert(
+                pathchord_policy::EgressId::in_namespace(ns, name)
+                    .as_str()
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(generated)
+}
+
 async fn run(
     source: ConfigurationSource,
     host: Host,
@@ -439,8 +491,20 @@ async fn run(
     if let Some(routes) = management.as_mut().and_then(|m| m.1.take()) {
         data_plane.set_device_routing(routes);
     }
-    let data_plane = Arc::new(data_plane);
     std::fs::create_dir_all(&data_dir)?;
+    if !policy_config.egresses.is_empty() {
+        let generated = if management.is_some() {
+            // Current Android profiles are explicitly imported local input.
+            // Synced managed profiles must supply provenance separately.
+            BTreeSet::new()
+        } else {
+            generated_egresses(&source, &policy_config.egresses).await?
+        };
+        let trust_path = data_dir.join("egress-trust.sqlite");
+        source.validate_private_path("egress trust", &trust_path)?;
+        data_plane = data_plane.with_egress_trust(&trust_path, &generated)?;
+    }
+    let data_plane = Arc::new(data_plane);
     #[cfg(feature = "standalone")]
     let _desktop_cache_owner = if settings.and_then(|s| s.data_dir.as_deref())
         == Some(std::path::Path::new("../state"))

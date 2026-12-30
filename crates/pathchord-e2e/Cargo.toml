@@ -8,6 +8,8 @@ publish = false
 description = "End-to-end tests of the PathChord roles and management client"
 
 [dev-dependencies]
+pathchord-peer-trust = { path = "../pathchord-peer-trust" }
+tempfile = "3.27.0"
 async-trait.workspace = true
 base64.workspace = true
 pathchord-core = { path = "../pathchord-core" }

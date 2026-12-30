@@ -371,6 +371,7 @@ impl Pages {
 /// Validated public succession only. Hidden ordinary checkpoints establish
 /// continuity but confer no approval on any resource.
 pub struct Chain {
+    verified_denials: Vec<VerifiedDenial>,
     pub head: Head,
     pub roots: Roots,
     pub keys: Vec<PublicKey>,
@@ -425,6 +426,42 @@ pub fn commitment(trust: &LocalTrust, keys: &[PublicKey]) -> Result<Digest> {
     hash(&value)
 }
 
+/// A directory link checked against its own Commit, Checkpoint and preceding
+/// authority. There is no public constructor or wire deserializer.
+pub struct VerifiedDenial {
+    baseline: Option<Head>,
+    version: Version,
+    fingerprint: Fingerprint,
+    global: bool,
+    previous: crate::recovery::DirectoryHead,
+    current: crate::recovery::DirectoryHead,
+}
+impl Chain {
+    pub fn verified_denials(&self) -> &[VerifiedDenial] {
+        &self.verified_denials
+    }
+}
+impl VerifiedDenial {
+    pub fn baseline(&self) -> Option<Head> {
+        self.baseline
+    }
+    pub fn version(&self) -> &Version {
+        &self.version
+    }
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.fingerprint
+    }
+    pub fn global_requested(&self) -> bool {
+        self.global
+    }
+    pub fn previous(&self) -> crate::recovery::DirectoryHead {
+        self.previous
+    }
+    pub fn current(&self) -> crate::recovery::DirectoryHead {
+        self.current
+    }
+}
+
 impl Pages {
     /// Verify from independently confirmed roots, honoring any existing floor.
     /// Do not replace an established local state with this temporary bootstrap.
@@ -439,6 +476,7 @@ impl Pages {
         let mut trust = LocalTrust::new(namespace.into(), epoch.into());
         let mut keys = vec![];
         let mut chain = Chain {
+            verified_denials: Vec::new(),
             head: Head {
                 revision: 0,
                 digest: [0; 32],
@@ -463,6 +501,7 @@ impl Pages {
             }
             let mut action = self.actions.remove(&rev);
             let mut denial = None;
+            let mut previous = directory;
             while let Some(item) = denials.peek() {
                 let at = version(&item["version"])?;
                 if at.namespace_id != namespace || at.epoch != epoch {
@@ -476,6 +515,7 @@ impl Pages {
                     return Err(Error::Missing);
                 }
                 let r = json!({"type":item["type"],"fingerprint":item["fingerprint"],"scope":item["scope"]});
+                previous = directory;
                 directory = (
                     directory.0 + 1,
                     hash(
@@ -596,6 +636,16 @@ impl Pages {
                     }
                 }
                 if let Some(entry) = denial {
+                    let head =
+                        |(version, digest)| crate::recovery::DirectoryHead { version, digest };
+                    chain.verified_denials.push(VerifiedDenial {
+                        baseline: floor,
+                        version: v.clone(),
+                        fingerprint: Fingerprint(entry.0),
+                        global: entry.1 == "global",
+                        previous: head(previous),
+                        current: head(directory),
+                    });
                     chain.denials.insert(entry);
                 }
             } else {

@@ -75,6 +75,24 @@ and independent retry decisions. A host callback supplies transport results,
 graph inputs and credential storage. The CLI does not expose these operations
 yet. These library calls do not start synchronization in either daemon.
 
+[Peer review](../crates/pathchord-peer-trust/) binds the source, target,
+role, identity, action and TLS fingerprint. The sync client checks detached
+approvals against the locally verified Checkpoint and revocation directory.
+Local tests covered independent opt-in, signed replacement, tampering and
+manual enrollment. Path credentials supply a dedicated ML-DSA-65 proof
+for normal rotation. The SSH management keys remain separate.
+
+Egress persists source grants, legacy Local enrollment and permanent denials
+in its authorization store. Ingress uses a private Egress trust database and
+checks actual Path TLS fingerprints. Ingress service startup distinguishes
+generated declarations under `synced/` from user configuration. SQLite tests
+exercised both keys across restart, forced disable, grant expiry, withdrawal
+and deletion. A two-role loopback test verified that one surviving source
+keeps a Session alive and final withdrawal prevents reconnection. The
+test supplied reviewed entries directly to each role. The new management
+commands and automatic directory polling are not wired into the running
+services. Embedded profiles still use explicit local import.
+
 The shared console manages quotas, retention, pins, scoped delegation,
 invitation files and QR codes, revocation previews, unsigned restore drafts
 and complete backup downloads. Local Chromium tests exercised the Hono app

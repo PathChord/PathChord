@@ -409,6 +409,13 @@ mod tests {
         assert_eq!(approved.observed_generation.value, 1);
         assert_eq!(server.dispatch(approval).await, approved);
         assert_eq!(server.store().snapshot().unwrap().records().count(), 1);
+        assert_eq!(
+            server
+                .store()
+                .grant_sources(&IngressId::new("phone"), &[2; 32])
+                .unwrap(),
+            ["Local"]
+        );
         let status = server
             .dispatch_from(
                 exchange("invite.receipt", json!({"receipt_hash":hash(3)})),
@@ -484,6 +491,42 @@ mod tests {
             );
             assert_eq!(server.store().generation().unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn invitation_approval_cannot_reenroll_a_permanently_denied_key() {
+        let store = AuthorizationStore::open_in_memory(EgressId::new("exit"), [9; 32]).unwrap();
+        store.invitation(&create(), "local", "create").unwrap();
+        store.invitation(&submit(3), "web", "submit").unwrap();
+        for (generation, mutation) in [
+            AuthorizationMutation::Enroll {
+                public_key: [2; 32],
+                administrator_labels: BTreeMap::new(),
+            },
+            AuthorizationMutation::Revoke,
+            AuthorizationMutation::Delete,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .mutate(AuthorizationMutationRequest {
+                    actor_id: "admin".into(),
+                    request_id: format!("mutation-{generation}"),
+                    ingress_id: IngressId::new("other"),
+                    expected_generation: generation as u64,
+                    mutation,
+                })
+                .unwrap();
+        }
+        let mut approve = review("invite.approve");
+        approve.expected_generation.as_mut().unwrap().value = 3;
+        assert!(matches!(
+            store.invitation(&approve, "local", "approve"),
+            Err(Error::RevokedIsTerminal)
+        ));
+        assert_eq!(store.generation().unwrap(), 3);
+        assert_eq!(store.snapshot().unwrap().records().count(), 0);
     }
 
     #[test]

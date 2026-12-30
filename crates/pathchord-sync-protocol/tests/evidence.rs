@@ -245,7 +245,15 @@ fn empty_scope_bootstraps_rotation_and_denials_only_after_all_pages() {
     assert_eq!(chain.roots, history.current);
     assert_eq!(chain.head.revision, 4);
     assert!(chain.denials.contains(&([0; 32], "global".into())));
-    history.verify(Some(chain.head)).unwrap();
+    let pinned = history.verify(Some(chain.head)).unwrap();
+    let [denial] = pinned.verified_denials() else {
+        panic!("expected one verified denial")
+    };
+    assert_eq!(denial.baseline(), Some(chain.head));
+    assert_eq!(denial.previous(), Default::default());
+    assert_eq!(denial.current().version, 1);
+    assert_eq!(denial.fingerprint().0, [0; 32]);
+    assert!(denial.global_requested());
     assert!(
         history
             .verify(Some(Head {

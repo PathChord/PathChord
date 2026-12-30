@@ -455,6 +455,7 @@ pub struct AuthorizationSnapshot {
     egress_public_key: [u8; 32],
     records: HashMap<IngressId, AuthorizationRecord>,
     staged_keys: HashMap<IngressId, [u8; 32]>,
+    grants: Option<authorization_store::grants::Index>,
 }
 
 impl AuthorizationSnapshot {
@@ -493,6 +494,7 @@ impl AuthorizationSnapshot {
             egress_public_key,
             records: indexed,
             staged_keys: HashMap::new(),
+            grants: None,
         })
     }
 
@@ -512,7 +514,12 @@ impl AuthorizationSnapshot {
         self.records.values()
     }
 
-    pub(crate) fn with_staged_keys(mut self, keys: HashMap<IngressId, [u8; 32]>) -> Self {
+    pub(crate) fn with_staged_keys(
+        mut self,
+        keys: HashMap<IngressId, [u8; 32]>,
+        grants: authorization_store::grants::Index,
+    ) -> Self {
+        self.grants = Some(grants);
         self.staged_keys = keys;
         self
     }
@@ -520,13 +527,20 @@ impl AuthorizationSnapshot {
     pub(crate) fn tls_keys(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
         self.records()
             .filter(|record| record.state == AuthorizationState::Enabled)
-            .flat_map(|record| {
+            .flat_map(move |record| {
                 [
                     Some(record.ingress_public_key),
                     self.staged_keys.get(&record.ingress_id).copied(),
                 ]
+                .into_iter()
+                .flatten()
+                .filter(move |key| {
+                    matches!(
+                        self.authorize(&record.ingress_id, key),
+                        AuthorizationDecision::Authorized { .. }
+                    )
+                })
             })
-            .flatten()
     }
 
     pub fn authorize(
@@ -534,6 +548,13 @@ impl AuthorizationSnapshot {
         ingress_id: &IngressId,
         presented_key: &[u8; 32],
     ) -> AuthorizationDecision {
+        if self
+            .grants
+            .as_ref()
+            .is_some_and(|index| index.denied(presented_key))
+        {
+            return AuthorizationDecision::Denied(DenialReason::Revoked);
+        }
         let Some(record) = self.records.get(ingress_id) else {
             return AuthorizationDecision::Denied(DenialReason::NotEnrolled);
         };
@@ -543,6 +564,14 @@ impl AuthorizationSnapshot {
             return AuthorizationDecision::Denied(DenialReason::KeyMismatch);
         }
         match record.state {
+            AuthorizationState::Enabled
+                if self
+                    .grants
+                    .as_ref()
+                    .is_some_and(|index| !index.permits(ingress_id, presented_key)) =>
+            {
+                AuthorizationDecision::Denied(DenialReason::NotEnrolled)
+            }
             AuthorizationState::Enabled => AuthorizationDecision::Authorized {
                 generation: self.generation,
             },

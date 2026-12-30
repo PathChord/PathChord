@@ -502,6 +502,53 @@ where
         })
     }
 
+    /// Apply only an already approved, target-bound directory entry. The
+    /// admission fence and cleanup receipt use the same mutation gate as
+    /// local control requests. Repeating a lost response resumes cleanup.
+    pub async fn apply_sync(
+        &self,
+        approved: &pathchord_peer_trust::Approved,
+        expected_generation: u64,
+        actor: &str,
+        request_id: &str,
+        deadline: Duration,
+    ) -> Result<crate::AuthorizationMutationResult, EgressNodeError> {
+        let store = &self.config.authorizations;
+        let _gate = store.lock_mutations().await;
+        let result = store.apply_sync(approved, expected_generation, actor, request_id)?;
+        self.finish_mutation(actor, request_id, result, deadline)
+            .await
+    }
+
+    pub async fn mutate_authorization(
+        &self,
+        request: crate::AuthorizationMutationRequest,
+        deadline: Duration,
+    ) -> Result<crate::AuthorizationMutationResult, EgressNodeError> {
+        let store = &self.config.authorizations;
+        let _gate = store.lock_mutations().await;
+        let result = store.mutate(request.clone())?;
+        self.finish_mutation(&request.actor_id, &request.request_id, result, deadline)
+            .await
+    }
+
+    async fn finish_mutation(
+        &self,
+        actor: &str,
+        id: &str,
+        mut result: crate::AuthorizationMutationResult,
+        deadline: Duration,
+    ) -> Result<crate::AuthorizationMutationResult, EgressNodeError> {
+        if !result.cleanup_complete {
+            result.cleanup = self.reconcile_authorizations_until(deadline).await?;
+            self.config
+                .authorizations
+                .record_cleanup(actor, id, result.cleanup)?;
+            result.cleanup_complete = true;
+        }
+        Ok(result)
+    }
+
     pub fn reconcile_authorizations(&self) -> Result<AuthorizationCleanup, EgressNodeError> {
         let CleanupBarrier {
             cleanup,
@@ -661,10 +708,20 @@ where
         }
         drop(accepted_sender);
         let mut shutdown = Box::pin(shutdown);
+        let mut expiry = Box::pin(self.config.authorizations.expiry_due());
 
         loop {
             tokio::select! {
                 () = shutdown.as_mut() => break,
+                result = expiry.as_mut()=>{
+                    result?;
+                    if self.config.authorizations.expire_grants()?{
+                        // Awaiting a cleanup barrier in this loop would block
+                        // pending claims. Signal actors and keep draining events.
+                        self.begin_authorization_cleanup()?;
+                    }
+                    expiry.set(self.config.authorizations.expiry_due());
+                }
                 event = accepted.recv() => {
                     let event = event.ok_or(EgressNodeError::ListenersStopped)?;
                     let (endpoint_index, stream) = match event {
@@ -1557,6 +1614,10 @@ impl TlsConfigCache {
         let snapshot = authorizations.snapshot().map_err(std::io::Error::other)?;
         if let Some(config) = &*cached
             && config.generation == snapshot.generation()
+            && !snapshot
+                .grants
+                .as_ref()
+                .is_some_and(|index| index.expired())
         {
             return Ok(config.clone());
         }
@@ -1839,7 +1900,6 @@ async fn run_path_task<C>(
             // Hold the one-use claim across the command queue. The Session
             // actor runs this check at commit, before confirmation or dispatch.
             let ingress = IngressId::new(ingress_id);
-            let generation = path.generation;
             let authorizations = Arc::clone(&config.authorizations);
             let attached = controller
                 .add_checked_tls_path_with_usage(
@@ -1851,18 +1911,14 @@ async fn run_path_task<C>(
                     Some(attribution),
                     path.usage,
                     move || {
-                        // The Claim was authorized after loading the TLS
-                        // config. Re-read the enrollment only on a mutation.
-                        let authorized = match authorizations.generation() {
-                            Ok(current) if current == generation => true,
-                            Ok(_) => authorizations.snapshot().is_ok_and(|state| {
-                                matches!(
-                                    state.authorize(&ingress, &ingress_public_key),
-                                    AuthorizationDecision::Authorized { .. }
-                                )
-                            }),
-                            Err(_) => false,
-                        };
+                        // Grant expiry can race a queued Join even before
+                        // the Egress clock commits the corresponding generation.
+                        let authorized = authorizations.snapshot().is_ok_and(|state| {
+                            matches!(
+                                state.authorize(&ingress, &ingress_public_key),
+                                AuthorizationDecision::Authorized { .. }
+                            )
+                        });
                         authorized && path.claim.valid()
                     },
                 )
@@ -3558,6 +3614,121 @@ mod tests {
     #[tokio::test]
     async fn authorization_cleanup_does_not_count_pending_duplicate_join() {
         exercise_authorization_cleanup(false, true, AuthorizationMutation::Disable).await;
+    }
+
+    #[tokio::test]
+    async fn withdrawing_only_the_last_grant_stops_a_live_session_and_retires_its_tickets() {
+        use pathchord_peer_trust::{Action, Entry, Role};
+        let ingress_key = test_identity();
+        let fingerprint = ingress_key.fingerprint().unwrap();
+        let egress_key = Arc::new(test_identity());
+        let store = Arc::new(
+            AuthorizationStore::open(
+                ":memory:",
+                EgressId::new("runtime-egress"),
+                egress_key.fingerprint().unwrap(),
+            )
+            .unwrap(),
+        );
+        enroll(&store, &ingress_key);
+        let connector = EchoConnector::default();
+        let node = Arc::new(
+            EgressNode::bind(
+                node_config(Arc::clone(&egress_key), Arc::clone(&store)),
+                connector.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let runner = tokio::spawn(run_node(Arc::clone(&node), shutdown_rx));
+        let ingress = dial_ingress(&node, &ingress_key, &egress_key, 5, 5)
+            .await
+            .unwrap()
+            .start();
+        let mut stream = ingress
+            .open_tcp(TargetEndpoint {
+                hostname: b"cleanup.test".to_vec(),
+                port: 443,
+                resolved_addresses: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let approved = |action, revision| {
+            let entry = Entry {
+                role: Role::Ingress,
+                peer: "runtime-ingress".into(),
+                target: "runtime-egress".into(),
+                source: "00000000-0000-4000-8000-000000000001".into(),
+                epoch: "00000000-0000-4000-8000-000000000002".into(),
+                action,
+                revision,
+                fingerprint,
+                expires_at_ms: None,
+            };
+            entry.confirm(entry.preview().unwrap()).unwrap()
+        };
+        let deadline = Duration::from_secs(2);
+        node.apply_sync(&approved(Action::Add, 1), 1, "admin", "also", deadline)
+            .await
+            .unwrap();
+        let still_allowed = node
+            .mutate_authorization(
+                AuthorizationMutationRequest {
+                    actor_id: "admin".into(),
+                    request_id: "local-remove".into(),
+                    expected_generation: 2,
+                    ingress_id: IngressId::new("runtime-ingress"),
+                    mutation: AuthorizationMutation::RemoveSource {
+                        public_key: fingerprint,
+                        source: "Local".into(),
+                    },
+                },
+                deadline,
+            )
+            .await
+            .unwrap();
+        assert_eq!(still_allowed.cleanup, AuthorizationCleanup::default());
+        stream.write_all(b"live").await.unwrap();
+        let mut echoed = [0_u8; 4];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"live");
+        let remove = approved(Action::Remove, 2);
+        let receipt = node
+            .apply_sync(&remove, 3, "admin", "final", deadline)
+            .await
+            .unwrap();
+        assert!(receipt.cleanup_complete);
+        assert_eq!(
+            receipt.cleanup,
+            AuthorizationCleanup {
+                sessions: 1,
+                paths: 1,
+                streams: 1,
+                target_connections: 1
+            }
+        );
+        assert_eq!(
+            node.snapshot().unwrap().last_session_end_generation,
+            Some(4)
+        );
+        assert!(!node.tickets.can_recover(SessionId::new(5)));
+        let replay = node
+            .apply_sync(&remove, 3, "admin", "final", deadline)
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(receipt.cleanup, replay.cleanup);
+        assert!(
+            dial_ingress(&node, &ingress_key, &egress_key, 7, 7)
+                .await
+                .is_err()
+        );
+        drop(stream);
+        drop(ingress);
+        shutdown.send(()).unwrap();
+        runner.await.unwrap().unwrap();
+        connector.join().await;
     }
 
     #[tokio::test]

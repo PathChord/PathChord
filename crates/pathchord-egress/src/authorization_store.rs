@@ -12,7 +12,9 @@ use crate::{
     EgressId, IngressId,
 };
 
+pub(crate) mod grants;
 mod invitation;
+use pathchord_peer_trust::{Action, Approved};
 
 const MAX_FAILED_REQUESTS: u64 = 4096;
 const FAILED_REQUEST_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -87,6 +89,14 @@ pub enum AuthorizationMutation {
     Enable,
     Disable,
     Revoke,
+    RevokeKey {
+        public_key: [u8; 32],
+    },
+    RemoveSource {
+        public_key: [u8; 32],
+        source: String,
+    },
+    Sync(Approved),
     Delete,
 }
 
@@ -100,6 +110,16 @@ impl AuthorizationMutation {
             Self::Enable => "enable",
             Self::Disable => "disable",
             Self::Revoke => "revoke",
+            Self::RevokeKey { .. } => "revoke-key",
+            Self::RemoveSource { .. } => "remove-source",
+            Self::Sync(a) => match a.action() {
+                Action::Add => "sync-add",
+                Action::Rotate { .. } => "sync-stage",
+                Action::Replace { .. } => "sync-replace",
+                Action::Remove => "sync-remove",
+                Action::Compromise { global: false } => "sync-deny",
+                Action::Compromise { global: true } => "sync-deny-global",
+            },
             Self::Delete => "delete",
         }
     }
@@ -115,7 +135,22 @@ impl AuthorizationMutation {
                 encode_key(public_key),
                 serde_json::to_string(administrator_labels)?
             ),
-            Self::StageKey { public_key } => {
+            Self::Sync(a) => serde_json::to_string(&(
+                self.operation(),
+                a.peer(),
+                a.target(),
+                a.role(),
+                a.source(),
+                a.epoch(),
+                a.revision(),
+                a.fingerprint(),
+                a.action(),
+                a.expires_at_ms(),
+            ))?,
+            Self::RemoveSource { public_key, source } => {
+                serde_json::to_string(&(self.operation(), public_key, source))?
+            }
+            Self::StageKey { public_key } | Self::RevokeKey { public_key } => {
                 format!("{}:{}", self.operation(), encode_key(public_key))
             }
             _ => self.operation().to_owned(),
@@ -214,6 +249,7 @@ pub enum AuthorizationStoreError {
 pub struct AuthorizationStore {
     connection: Mutex<Connection>,
     mutation_gate: tokio::sync::Mutex<()>,
+    expiry_changed: tokio::sync::Notify,
 }
 
 impl AuthorizationStore {
@@ -301,8 +337,10 @@ impl AuthorizationStore {
                 )?;
             }
         }
+        grants::migrate(&transaction)?;
         transaction.commit()?;
         Ok(Self {
+            expiry_changed: tokio::sync::Notify::new(),
             connection: Mutex::new(connection),
             mutation_gate: tokio::sync::Mutex::new(()),
         })
@@ -396,7 +434,10 @@ impl AuthorizationStore {
             .connection
             .lock()
             .map_err(|_| AuthorizationStoreError::Lock)?;
-        let (generation, egress_id, egress_public_key) = metadata(&connection)?;
+        let snapshot_tx = connection.unchecked_transaction()?;
+        let connection = &snapshot_tx;
+        let (generation, egress_id, egress_public_key) = metadata(connection)?;
+        let grants = grants::Index::read(connection)?;
         let mut statement = connection.prepare(
             "SELECT ingress_id, ingress_public_key, state, administrator_labels, record_generation FROM authorizations ORDER BY ingress_id",
         )?;
@@ -441,7 +482,7 @@ impl AuthorizationStore {
             decode_key(egress_public_key)?,
             records,
         )?
-        .with_staged_keys(staged))
+        .with_staged_keys(staged, grants))
     }
 
     pub fn mutate(
@@ -466,7 +507,22 @@ impl AuthorizationStore {
         review: Option<RotationReview>,
     ) -> Result<AuthorizationMutationResult, AuthorizationStoreError> {
         validate_request(&request)?;
+        let source = match &request.mutation {
+            AuthorizationMutation::Sync(a) => a.source(),
+            AuthorizationMutation::RemoveSource { source, .. } => source.as_str(),
+            _ => source,
+        };
         let mut fingerprint = request.mutation.fingerprint(&request.ingress_id)?;
+        let scoped = matches!(
+            &request.mutation,
+            AuthorizationMutation::RevokeKey { .. }
+                | AuthorizationMutation::RemoveSource { .. }
+                | AuthorizationMutation::Sync(_)
+        );
+        if scoped {
+            fingerprint =
+                fingerprint_digest(&format!("{fingerprint}:{}", request.expected_generation));
+        }
         if let Some(review) = &review {
             // Runtime observations may have changed by the time a lost reply is replayed.
             fingerprint = fingerprint_digest(&format!(
@@ -526,6 +582,9 @@ impl AuthorizationStore {
                 return Err(AuthorizationStoreError::OfflineAcknowledgmentRequired);
             }
         }
+        let prior = scoped
+            .then(|| grants::effective(&transaction))
+            .transpose()?;
         let (changed, state) = apply_mutation(&transaction, &request, current_state)?;
         let applied_generation = if changed {
             current_generation
@@ -552,14 +611,18 @@ impl AuthorizationStore {
             }
         }
 
-        let cleanup_complete = !matches!(
-            &request.mutation,
-            AuthorizationMutation::Disable
-                | AuthorizationMutation::Revoke
-                | AuthorizationMutation::Delete
-                | AuthorizationMutation::PromoteKey
-                | AuthorizationMutation::CancelKey
-        );
+        let cleanup_complete = if let Some(before) = prior {
+            before.is_subset(&grants::effective(&transaction)?)
+        } else {
+            !matches!(
+                &request.mutation,
+                AuthorizationMutation::Disable
+                    | AuthorizationMutation::Revoke
+                    | AuthorizationMutation::Delete
+                    | AuthorizationMutation::PromoteKey
+                    | AuthorizationMutation::CancelKey
+            )
+        };
         transaction.execute(
             "INSERT INTO authorization_requests(actor_id, request_id, fingerprint, applied_generation, state, cleanup_complete) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -589,6 +652,9 @@ impl AuthorizationStore {
         }
         transaction.commit()?;
         pathchord_core::management::local_commit_completed();
+        if scoped {
+            self.expiry_changed.notify_one();
+        }
 
         Ok(AuthorizationMutationResult {
             applied_generation,
@@ -894,7 +960,19 @@ fn apply_mutation(
     request: &AuthorizationMutationRequest,
     current_state: Option<AuthorizationState>,
 ) -> Result<(bool, Option<AuthorizationState>), AuthorizationStoreError> {
+    let id = request.ingress_id.as_str();
     match &request.mutation {
+        AuthorizationMutation::Sync(approved) => {
+            grants::sync(transaction, id, approved, current_state)
+        }
+        AuthorizationMutation::RemoveSource { public_key, source } => {
+            grants::remove_source(transaction, id, public_key, source)?;
+            Ok((true, current_state))
+        }
+        AuthorizationMutation::RevokeKey { public_key } => Ok((
+            grants::revoke_key(transaction, id, public_key)?,
+            current_state,
+        )),
         AuthorizationMutation::Enroll {
             public_key,
             administrator_labels,
@@ -908,12 +986,13 @@ fn apply_mutation(
                     params![request.ingress_id.as_str(), public_key.as_slice()],
                     |row| row.get(0),
                 )?;
-                return Err(if same {
-                    AuthorizationStoreError::AlreadyEnrolled
-                } else {
-                    AuthorizationStoreError::IdentityConflict
-                });
+                if !same {
+                    return Err(AuthorizationStoreError::IdentityConflict);
+                }
+                grants::local(transaction, id, public_key)?;
+                return Ok((true, current_state));
             }
+            grants::local(transaction, id, public_key)?;
             transaction.execute(
                 "INSERT INTO authorizations(ingress_id, ingress_public_key, state, administrator_labels, record_generation) VALUES (?1, ?2, 'enabled', ?3, 0)",
                 params![
@@ -939,6 +1018,8 @@ fn apply_mutation(
                     field: "public_key",
                 });
             }
+            grants::available(transaction, "Local", &decode_key(primary)?)?;
+            grants::local(transaction, id, public_key)?;
             let added = transaction.execute(
                 "INSERT OR IGNORE INTO authorization_staged_keys VALUES (?1, ?2)",
                 params![request.ingress_id.as_str(), public_key.as_slice()],
@@ -953,6 +1034,11 @@ fn apply_mutation(
                 return Err(AuthorizationStoreError::RevokedIsTerminal);
             }
             let current = current_state.ok_or(AuthorizationStoreError::NotFound)?;
+            grants::retire(
+                transaction,
+                id,
+                request.mutation == AuthorizationMutation::PromoteKey,
+            )?;
             if request.mutation == AuthorizationMutation::PromoteKey {
                 transaction.execute(
                     "UPDATE authorizations SET ingress_public_key = (SELECT public_key FROM authorization_staged_keys WHERE ingress_id = ?1)
@@ -981,16 +1067,23 @@ fn apply_mutation(
             current_state,
             AuthorizationState::Disabled,
         ),
-        AuthorizationMutation::Revoke => set_state(
-            transaction,
-            request,
-            current_state,
-            AuthorizationState::Revoked,
-        ),
+        AuthorizationMutation::Revoke => {
+            grants::revoke_device(transaction, id)?;
+            set_state(
+                transaction,
+                request,
+                current_state,
+                AuthorizationState::Revoked,
+            )
+        }
         AuthorizationMutation::Delete => {
             if current_state.is_none() {
                 return Err(AuthorizationStoreError::NotFound);
             }
+            transaction.execute(
+                "UPDATE authorization_grants SET active=0 WHERE ingress_id=?",
+                [id],
+            )?;
             transaction.execute(
                 "DELETE FROM authorizations WHERE ingress_id = ?1",
                 [request.ingress_id.as_str()],

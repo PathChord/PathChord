@@ -78,16 +78,16 @@ Depends on phases 1 and 3. Exercise integration against phase 2.
 
 Depends on phase 3 authority checks and phase 4 source handling.
 
-- [ ] 5.1 Integrate the public directory and source-aware grants into role-local stores. Test manual and signed onboarding in each direction, independent switches, multiple grant sources and forced disable.
-- [ ] 5.2 Verify normal rotation, compromised-key replacement, source removal and permanent local/global revocation. Exercise last-grant Session closure, offline catch-up and revocation during configuration conflicts.
+- [x] 5.1 Integrate the public directory and source-aware grants into role-local stores. Test manual and signed onboarding in each direction, independent switches, multiple grant sources and forced disable.
+- [x] 5.2 Verify normal rotation, compromised-key replacement, source removal and permanent local/global revocation. Exercise last-grant Session closure, offline catch-up and revocation during configuration conflicts.
 - [ ] 5.3 Implement typed control operations and full CLI management. Verify terminal QR, invitation files, manual entry, deep links, review, restore, migration and redaction.
 - [ ] 5.4 Integrate desktop, Android and both role Web surfaces. Verify daily workflow parity, QR handoff, no arbitrary Web signing and caller capability checks.
 - [ ] 5.5 Implement independent trust backup, damaged-store recovery and cross-host archive reconciliation. Simulate partial exports, stale history, conflicting old instances and missing credentials without trust reset.
-- [ ] 5.6 Migrate legacy grants to Local. Compare remove-source, disable, revoke and delete across restart. Check same-ID key conflicts, terminal local denial and explicit-only remote propagation.
-- [ ] 5.7 Exercise both Egress fingerprints with local and generated YAML through detach, localization, reload, lost provenance and restart. Verify immediate connection cleanup and no implicit grant.
+- [x] 5.6 Migrate legacy grants to Local. Compare remove-source, disable, revoke and delete across restart. Check same-ID key conflicts, terminal local denial and explicit-only remote propagation.
+- [x] 5.7 Exercise both Egress fingerprints with local and generated YAML through detach, localization, reload, lost provenance and restart. Verify immediate connection cleanup and no implicit grant.
 - [ ] 5.8 Check local operation permissions and generation conflicts. Interrupt detach between stores and verify recoverable receipts without reviving revoked grants. Reject mismatched invitations and redirected terminal QR before disclosure.
 - [ ] 5.9 Migrate an active source with sensitive queued commits. Verify retained Namespace decisions, a new Token, explicit endpoint and network approval, and renewed consent for uploads and each automation before queue resumption.
-- [ ] 5.10 Test device-wide revoke and targeted revoke-key with both primary and staged keys, generation races and old revoked records. Verify no automatic promotion or remote propagation and durable fingerprint denials after deletion.
+- [x] 5.10 Test device-wide revoke and targeted revoke-key with both primary and staged keys, generation races and old revoked records. Verify no automatic promotion or remote propagation and durable fingerprint denials after deletion.
 - [ ] 5.11 Exercise create, view, validate, patch, confirmed delete and single and batch adopt by ownership. Verify localize preserves local credentials without granting trust, then verify eligible adoption and no duplicate files.
 - [ ] 5.12 Test actor-bound preview_id replay and stale or mismatched cross-store generations using the existing single expectation. Verify no partial writes on conflict and recovery after interruption.
 - [ ] 5.13 Modify files, including membership, between preview and execution before reload and during pending restart. Require conflict with unchanged runtime generations, no partial mutation and idempotent response to an already committed retry.

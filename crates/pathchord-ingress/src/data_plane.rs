@@ -44,6 +44,10 @@ use crate::{
     DnsRouteRequest, DnsRouteSelection, FlowBridgeError, MAX_DNS_MESSAGE_BYTES, TcpFlowOpener,
 };
 
+#[path = "egress_trust.rs"]
+mod egress_trust;
+pub use egress_trust::{EgressTrustChange, EgressTrustError, EgressTrustOutcome};
+
 #[path = "data_plane_network.rs"]
 mod network;
 use network::{NetworkPool, PathBinding};
@@ -122,6 +126,7 @@ impl IngressDataPlaneConfig {
 }
 
 struct DialedPath {
+    fingerprint: [u8; 32],
     binding: PathBinding,
     stream: tokio_rustls::client::TlsStream<BoxedSessionStream>,
     admission: TlsPathAdmission,
@@ -132,6 +137,7 @@ struct DialedPath {
 // A replacement attempt always carries that owner and can never fall back to
 // bootstrap if a concurrent maintenance pass retires the slot.
 struct SessionTls {
+    watcher: Option<egress_trust::Watch>,
     id: SessionId,
     client: tokio_rustls::rustls::ClientConfig,
     tickets: Arc<ClientTicketStore>,
@@ -223,6 +229,8 @@ pub enum DataPlaneError {
     InvalidIngressIdentity,
     #[error("configured Egress public key is invalid")]
     InvalidEgressKey,
+    #[error(transparent)]
+    EgressTrust(#[from] EgressTrustError),
     #[error("policy compilation failed: {0}")]
     PolicyCompile(#[from] pathchord_policy::CompileError),
     #[error("compiled policy does not match its validated configuration generation")]
@@ -263,6 +271,7 @@ pub enum DataPlaneError {
 
 #[derive(Clone)]
 struct AdmittedSession {
+    fingerprint: [u8; 32],
     tls: Arc<SessionTls>,
     handle: Arc<IngressSessionHandle>,
     generation: u64,
@@ -575,6 +584,7 @@ pub type ProxyRuleRuntimeRow = (String, Option<String>, Vec<String>);
 pub type ConnectionProvenance = (String, String, Option<String>, Vec<String>);
 
 pub struct IngressDataPlane {
+    egress_trust: Option<egress_trust::Store>,
     diagnostics: Arc<DiagnosticHistory>,
     ingress_id: String,
     identity: Option<PathTlsCredentials>,
@@ -717,6 +727,7 @@ impl IngressDataPlane {
             policy.node_probe.as_ref(),
         )?);
         Ok(Self {
+            egress_trust: None,
             ingress_id: config.ingress_id,
             identity: config.identity,
             compiled: RwLock::new(compiled),
@@ -2463,7 +2474,11 @@ impl IngressDataPlane {
         slot: &SessionSlot,
         candidate: &EgressRouteCandidate,
     ) -> Option<(Arc<IngressSessionHandle>, BTreeMap<PathId, u32>)> {
-        let session = slot.session_handle().await?;
+        let admitted = slot.session.lock().await.clone()?;
+        if !self.egress_authorized(slot.egress.id.as_str(), admitted.fingerprint) {
+            return None;
+        }
+        let session = admitted.handle;
         let ready = session.ready_path_ids();
         if ready.is_empty() {
             return None;
@@ -3253,6 +3268,12 @@ impl IngressDataPlane {
             return Err(DataPlaneError::ShuttingDown);
         }
         let existing = slot.session.lock().await.clone();
+        if existing.as_ref().is_some_and(|s| {
+            !s.handle.admission_summary().closed
+                && !self.egress_authorized(egress_id.as_str(), s.fingerprint)
+        }) {
+            return Err(DataPlaneError::AdmissionRejected);
+        }
         let now = Instant::now();
         let mut trust = slot.trust_failures.lock().await;
         if let Some(session) = existing.as_ref() {
@@ -3344,17 +3365,21 @@ impl IngressDataPlane {
         slot.session_attempts.fetch_add(1, Ordering::Relaxed);
         let session_id = SessionId::new(random_u128()?);
         let path_id = PathId::new(random_u128()?);
-        let mut pins = vec![decode_key(&slot.egress.public_key)?];
-        if let Some(next) = &slot.egress.next_public_key {
-            pins.push(decode_key(next)?);
+        let pins = self.eligible_pins(&slot.egress)?;
+        if pins.is_empty() {
+            return Err(DataPlaneError::AdmissionRejected);
         }
         let (client, tickets) = self
             .identity
             .as_ref()
             .ok_or(DataPlaneError::InvalidIngressIdentity)?
-            .client_config_with_tickets(Arc::new(PathTlsPins::from_fingerprints(pins)), false)
+            .client_config_with_tickets(
+                Arc::new(PathTlsPins::from_fingerprints(pins.iter().copied())),
+                false,
+            )
             .map_err(|_| DataPlaneError::InvalidIngressIdentity)?;
         let mut tls = SessionTls {
+            watcher: None,
             id: session_id,
             client,
             tickets,
@@ -3367,15 +3392,27 @@ impl IngressDataPlane {
                     0
                 },
         };
-        let (path, attribution) = self
-            .dial_session_path(
+        // The TLS dial carries the full handshake state. Keep it out of
+        // the select tuple and the enclosing mobile recovery futures.
+        let (path, attribution) = {
+            let dial = Box::pin(self.dial_session_path(
                 slot,
                 transit_id,
                 PathIntent::Bootstrap(&tls),
                 path_id,
                 dial_timeout,
-            )
-            .await?;
+            ));
+            tokio::select! {
+                biased;
+                _ = self.wait_egress_withdrawal(egress_id.as_str(), &pins) =>
+                    return Err(DataPlaneError::AdmissionRejected),
+                result = dial => result?,
+            }
+        };
+        let fingerprint = path.fingerprint;
+        if !self.egress_authorized(egress_id.as_str(), fingerprint) {
+            return Err(DataPlaneError::AdmissionRejected);
+        }
         path.binding.check_current()?;
         tls.capabilities = path.admission.capabilities;
         // Keep the negotiated cap for subsequent joins, including a cellular
@@ -3434,7 +3471,14 @@ impl IngressDataPlane {
             if self.shutting_down.load(Ordering::Acquire) {
                 return Err(DataPlaneError::ShuttingDown);
             }
+            tls.watcher =
+                self.watch_egress(egress_id.as_str(), fingerprint, &session, &tls.tickets);
+            if !self.egress_authorized(egress_id.as_str(), fingerprint) {
+                tls.tickets.retire();
+                return Err(DataPlaneError::AdmissionRejected);
+            }
             *owner = Some(AdmittedSession {
+                fingerprint,
                 tls: Arc::new(tls),
                 handle: Arc::clone(&session),
                 generation: self.policy_generation(),
@@ -3454,6 +3498,9 @@ impl IngressDataPlane {
         let Some(admitted) = slot.session.lock().await.clone() else {
             return 0;
         };
+        if !self.egress_authorized(slot.egress.id.as_str(), admitted.fingerprint) {
+            return 0;
+        }
         let session = &admitted.handle;
         let snapshot = session.snapshot();
         let suspended = snapshot.state == SessionState::Suspended;
@@ -3620,6 +3667,9 @@ impl IngressDataPlane {
             weight_basis_points: weight,
             ..MultipathPathObservation::default()
         };
+        if !self.egress_authorized(slot.egress.id.as_str(), path.fingerprint) {
+            return Err(DataPlaneError::AdmissionRejected);
+        }
         let claim = path.claim.ok_or(DataPlaneError::AdmissionRejected)?;
         let binding = path.binding;
         session
@@ -3804,7 +3854,14 @@ impl IngressDataPlane {
             binding.check_current()?;
             let outcome = match timeout(
                 remaining,
-                Self::dial_admitted_path(io, intent, &attach, required_capabilities, binding),
+                Box::pin(self.dial_admitted_path(
+                    slot.egress.id.as_str(),
+                    io,
+                    intent,
+                    &attach,
+                    required_capabilities,
+                    binding,
+                )),
             )
             .await
             {
@@ -3873,6 +3930,8 @@ impl IngressDataPlane {
     }
 
     async fn dial_admitted_path(
+        &self,
+        peer: &str,
         io: pathchord_transit::BoxedTransitConnection,
         intent: PathIntent<'_>,
         attach: &TlsAttach,
@@ -3895,6 +3954,19 @@ impl IngressDataPlane {
             session.handle.request_tls_tickets();
         }
         let stream = result?;
+        let fingerprint = match intent {
+            PathIntent::Bootstrap(_) => stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .and_then(|cert| PathTlsCredentials::peer_fingerprint(cert).ok())
+                .ok_or(PathAdmissionError::InvalidIdentity)?,
+            PathIntent::Join(admitted) => admitted.fingerprint,
+        };
+        if !self.egress_authorized(peer, fingerprint) {
+            return Err(PathAdmissionError::InvalidIdentity);
+        }
         let mut records = TlsRecordStream::new(stream, limits);
         let next_frame_seq = match intent {
             PathIntent::Bootstrap(_) => {
@@ -3921,6 +3993,7 @@ impl IngressDataPlane {
                 .await?
             {
                 PathAdmissionOutcome::Ready(admission) => PathAdmissionOutcome::Ready(DialedPath {
+                    fingerprint,
                     binding,
                     stream: records.into_inner(),
                     admission,
@@ -4530,6 +4603,7 @@ fn flow_error(error: DataPlaneError) -> FlowBridgeError {
         DataPlaneError::ShuttingDown => FlowBridgeError::ShuttingDown,
         DataPlaneError::Transit(source) => FlowBridgeError::Dial(source.to_string()),
         DataPlaneError::InvalidIngressIdentity
+        | DataPlaneError::EgressTrust(_)
         | DataPlaneError::InvalidEgressKey
         | DataPlaneError::PolicyCompile(_)
         | DataPlaneError::PolicyGenerationMismatch
@@ -5660,7 +5734,9 @@ mod tests {
             );
             let slot = &plane.sessions[&egress_id];
             *slot.session.lock().await = Some(AdmittedSession {
+                fingerprint: egress_key.fingerprint().unwrap(),
                 tls: Arc::new(SessionTls {
+                    watcher: None,
                     id: session_id,
                     client: client_config,
                     tickets,

@@ -21,6 +21,7 @@ name = "control_transports"
 required-features = ["web-gateway"]
 
 [dependencies]
+pathchord-peer-trust = { path = "../pathchord-peer-trust" }
 tokio-rustls = "0.26.6"
 atomic-write-file.workspace = true
 async-trait.workspace = true

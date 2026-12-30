@@ -2184,10 +2184,12 @@ dependencies = [
  "pathchord-egress",
  "pathchord-ingress",
  "pathchord-path",
+ "pathchord-peer-trust",
  "pathchord-policy",
  "pathchord-transit",
  "rcgen",
  "serde_json",
+ "tempfile",
  "tokio",
  "zeroize",
 ]
@@ -2200,6 +2202,7 @@ dependencies = [
  "base64",
  "pathchord-core",
  "pathchord-path",
+ "pathchord-peer-trust",
  "rcgen",
  "rusqlite",
  "serde_json",
@@ -2248,6 +2251,7 @@ dependencies = [
  "pathchord-control",
  "pathchord-core",
  "pathchord-path",
+ "pathchord-peer-trust",
  "pathchord-policy",
  "pathchord-transit",
  "rcgen",
@@ -2315,6 +2319,7 @@ dependencies = [
  "async-trait",
  "getrandom 0.4.4",
  "pathchord-core",
+ "pathchord-peer-trust",
  "rcgen",
  "rustls",
  "serde_json",
@@ -2323,6 +2328,16 @@ dependencies = [
  "tokio-rustls",
  "x509-parser",
  "zeroize",
+]
+
+[[package]]
+name = "pathchord-peer-trust"
+version = "0.4.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -2350,6 +2365,7 @@ dependencies = [
  "getrandom 0.4.4",
  "noyalib-serde-yaml",
  "pathchord-config",
+ "pathchord-peer-trust",
  "pathchord-policy",
  "pathchord-sync-protocol",
  "reqwest",

@@ -585,6 +585,14 @@ impl TrustStore {
         }
     }
 
+    /// Idempotent delivery of an older verified denial is safe only when
+    /// its exact digest is in this device's retained prefix.
+    pub fn covers(&self, link: DirectoryHead) -> Result<bool> {
+        self.fresh()?;
+        let position = usize::try_from(link.version).map_err(|_| Error::Inconsistent)?;
+        Ok(self.state.directory.get(position) == Some(&link.digest))
+    }
+
     pub fn directory(&self) -> DirectoryHead {
         DirectoryHead {
             version: (self.state.directory.len() - 1) as u64,
