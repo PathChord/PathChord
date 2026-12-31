@@ -4,7 +4,7 @@
 
 - [x] 1.1 Add a shared resolver to both callers and extend scripts/check-package-versions.py with tagged, manual, scheduled, conflicting override, stale target, same-day and retry fixtures. Verify expected order and rejection cases.
 - [x] 1.2 Propagate the resolved identity into pathchordctl and GUI About. Assert matching version and revision in packaged builds and manifest fallback locally.
-- [ ] 1.3 Map versions in each native recipe and Windows installer. Test previous stable, two successive nightlies and target stable with native comparators and Windows upgrade tests including numeric limits.
+- [x] 1.3 Map versions in each native recipe and Windows installer. Test previous stable, two successive nightlies and target stable with native comparators and Windows upgrade tests including numeric limits.
 - [x] 1.4 Pass version and revision to container builds. Inspect local labels and tag plans for both channels and verify promotion guards remain intact.
 
 ## 2. Downloads

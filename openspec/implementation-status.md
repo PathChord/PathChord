@@ -338,9 +338,14 @@ shared metered byte allowance (64 KiB ahead reservation). See
   passed both Alpine jobs and ARM64 Windows, DEB, and RPM jobs (27 checksums
   matched; 8 portable archives verified). Nightly/release version resolution
   (`distinguish-nightly-packages`) passed local Python, Docker label, portable
-  layout, and native comparator checks (Arch `vercmp`, `dpkg`, `apk`, FreeBSD
-  `pkg` comparison routine); native Windows upgrades, FreeBSD host execution,
-  and GitHub-hosted workflow publication remain pending.
+  layout, and native ordering checks in local x86-64 QEMU guests. Arch
+  `vercmp`, Debian `dpkg`, RPM, Alpine `apk` and FreeBSD 15.1 `pkg` ordered
+  0.4.1, two same-day nightlies and 0.4.2. Windows build 26100 passed both
+  service installer profiles through 0.1.0, two 0.1.1 nightlies, 0.1.1,
+  rollback and uninstall with preserved state. These native NSIS fixtures
+  used the same cached 0.3.7 binaries across versions. Separate PE tests
+  covered 16-bit limits, date bounds and full sequence display. Hosted
+  verification is tracked separately.
 - **Docker distribution:** Separate Alpine images assembled from verified musl
   role archives run as UID 10001 with all capabilities dropped (except opt-in
   TUN/TPROXY profiles). Local Compose, TUN namespace capture, VM TPROXY/
