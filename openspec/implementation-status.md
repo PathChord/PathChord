@@ -408,6 +408,12 @@ a [sync client library](../crates/pathchord-sync-client/), and
   staging sync edits and confirmed deletions, and recovery of adoption into
   managed.yaml. Control tests preserve the private binding on localization
   without establishing trust or contacting the server.
+  The Rust gates passed with isolated role and CLI builds, workspace Clippy,
+  formatting and feature checks. Local x86-64 QEMU ran 86 Rust test binaries
+  including control without default features, CLI and cross-role processes
+  (1,671 passed, 126 ignored). Enrollment, HTTP forwarding and SOCKS5 UDP
+  echo passed without Node.js in the guest. The two Rust smoke fixtures
+  were compiled on the host before boot.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
   import, Epoch recovery, Namespace reset). The host lacks a private credential
