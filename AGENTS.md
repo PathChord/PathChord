@@ -101,7 +101,8 @@ provider references must preserve fetch budgets and credential origin boundaries
 
 Commits must use the identity of the harness that created them so GitHub
 attribution remains accurate. Codex commits use exactly `Codex
-<codex@openai.com>`. Commits created by authorized instances of `dsh` or OpenCode use
+<codex@openai.com>`. Antigravity commits use exactly `Antigravity
+<noreply@google.com>`. Commits created by authorized instances of `dsh` or OpenCode use
 that harness's configured name and email, and the configured identity must be
 recognizable on GitHub. Do not use the Codex identity for another harness.
 
