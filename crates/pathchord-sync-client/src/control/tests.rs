@@ -571,3 +571,73 @@ async fn detach_retries_only_the_pending_grant_acknowledgement_after_restart() {
     assert_eq!(generation(&db).unwrap(), 2);
     assert_eq!(host.calls.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn localize_retains_the_private_binding_without_creating_peer_grants() {
+    use crate::ownership::{Carrier, Change, Choice, Definition, Incoming, Pair, Policy};
+    use crate::workspace::{Workspace, relative};
+    let (_dir, c, host) = setup();
+    configure(&c).await;
+    let source = ConfigurationSource::bind(c.config.clone()).await.unwrap();
+    let mut db = c.open().unwrap();
+    let definition=Definition::projected(&json!({"resource":{"apiVersion":"pathchord.io/v1","kind":"TransitProxy","metadata":{"name":"bound"},"spec":{"protocol":"direct"}}}), Some([7;32])).unwrap();
+    let key = definition.key().unwrap();
+    let pair = Pair {
+        namespace_id: NS.into(),
+        resource_id: EPOCH.into(),
+    };
+    let incoming = Incoming {
+        pair: pair.clone(),
+        version: Version {
+            namespace_id: NS.into(),
+            epoch: EPOCH.into(),
+            revision: 1,
+        },
+        verified: None,
+    };
+    Workspace::open(&mut db, &source, Role::Ingress, None)
+        .unwrap()
+        .apply(
+            0,
+            &[Change::Apply {
+                incoming,
+                definition,
+                choice: Choice::Automatic,
+                restore: false,
+            }],
+            &Policy::default(),
+            |_, e| Some(e.definition.resource().clone()),
+        )
+        .await
+        .unwrap();
+    let path = c.config.join(relative(&key).unwrap());
+    let original = std::fs::read(&path).unwrap();
+    let mut body = json!({"source":NS,"resource":key});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.localize","body":body}),
+        1,
+    );
+    let detail = send(&c, preview).await.result.unwrap();
+    body["preview_id"] = detail["preview_id"].clone();
+    let mut localize = request(Op::Localize, body, 1);
+    localize.actor.capabilities = vec!["sync:write".into(), "config:apply".into()];
+    let done = send(&c, localize).await;
+    assert!(done.ok, "{done:?}");
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    let catalog = Catalog::load(&db).unwrap();
+    let local = catalog.entry(&key).unwrap();
+    assert_eq!(local.carrier, Carrier::Localized);
+    assert_eq!(local.definition.binding(), Some([7; 32]));
+    assert!(catalog.is_unlinked(&pair));
+    assert_eq!(catalog.sources(&key).count(), 0);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    assert!(
+        db.query_row(
+            "SELECT owner IS NULL FROM sync_bindings WHERE ns=?",
+            [NS],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+}

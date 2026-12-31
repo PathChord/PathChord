@@ -10,13 +10,14 @@ pub(super) struct Existing {
     db: Connection,
     catalog: Catalog,
     generation: i64,
+    managed: Vec<String>,
 }
 
 impl Existing {
-    pub(super) fn find(
+    pub(super) async fn find(
         role: Role,
         source: &ConfigurationSource,
-        before: &ConfigurationDocuments,
+        before: &mut ConfigurationDocuments,
     ) -> Result<Option<Self>> {
         let layout = RoleLayout::current(role)?;
         let base = source.base_directory();
@@ -69,22 +70,77 @@ impl Existing {
                 return Err("sync workspace must be private".into());
             }
         }
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         if !db.table_exists(None, "workspace")? {
             return Ok(None);
         }
-        let generation = db.query_row("SELECT generation FROM workspace WHERE id=1 AND root=? AND role=? AND previous IS NULL",
-            rusqlite::params![source.path().to_str(),role.name()], |row| row.get(0))
-            .map_err(|_| "sync workspace needs recovery or belongs to another configuration source")?;
+        let workspace = Workspace::open(&mut db, source, role, None)?;
+        let generations = workspace.generations()?;
+        if generations.recovering {
+            workspace.load().await?;
+            *before = source.load().await?;
+        }
+        let managed = workspace.managed_documents()?;
+        let generation = generations.persisted;
         let catalog = Catalog::load(&db)?;
         Ok(Some(Self {
             db,
             catalog,
             generation,
+            managed,
         }))
+    }
+
+    pub(super) fn documents(&self) -> &[String] {
+        &self.managed
+    }
+
+    pub(super) fn check_create(&self, resource: &Value) -> Result<()> {
+        let key = Key::from_resource(resource)?;
+        if self
+            .catalog
+            .entry(&key)
+            .is_some_and(|entry| entry.pending_delete)
+        {
+            return Err("resource already has a staged deletion".into());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn adopt(
+        &mut self,
+        role: Role,
+        source: &ConfigurationSource,
+        key: &Key,
+        before: &ConfigurationDocuments,
+        managed: &ResourceChange,
+    ) -> Result<()> {
+        Workspace::open(&mut self.db, source, role, None)?
+            .adopt_localized(self.generation, key, before, managed)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) fn status(&self) -> Value {
+        let items: Vec<_> = self
+            .catalog
+            .declarations()
+            .map(|(key, entry)| {
+                let owners: Vec<_> = self
+                    .catalog
+                    .sources(key)
+                    .map(|pair| &pair.namespace_id)
+                    .collect();
+                json!({
+                    "resource": key, "ownership": entry.carrier, "sources": owners,
+                    "uncommitted": entry.dirty, "pending_delete": entry.pending_delete,
+                })
+            })
+            .collect();
+        json!({"workspace_generation":self.generation,"resources":items})
     }
 
     pub(super) async fn edit(
@@ -92,6 +148,7 @@ impl Existing {
         role: Role,
         source: &ConfigurationSource,
         command: &ConfigCommand,
+        confirm: fn(&str) -> Result<bool>,
     ) -> Result<Option<Value>> {
         let (selector, dry_run, patch) = match command {
             ConfigCommand::Patch {
@@ -114,10 +171,12 @@ impl Existing {
             patch_resource(selector, &mut value, file)?;
             Some(value)
         } else {
-            if entry.carrier == Carrier::Synced {
-                return Err("sync-owned deletion requires a reviewed change".into());
-            }
-            if !dry_run && !confirm("Delete this local database resource?")? {
+            let prompt = if entry.carrier == Carrier::Synced {
+                "Stage this deletion locally without publishing it?"
+            } else {
+                "Delete this local database resource?"
+            };
+            if !dry_run && !confirm(prompt)? {
                 return Err("deletion cancelled".into());
             }
             None
@@ -138,7 +197,7 @@ pub(super) fn check_adoption(
     source: &ConfigurationSource,
     file: &Path,
     resource: &Value,
-) -> Result<()> {
+) -> Result<Option<Key>> {
     let key = Key::from_resource(resource)?;
     let carrier = existing
         .and_then(|w| w.catalog.entry(&key))
@@ -153,9 +212,32 @@ pub(super) fn check_adoption(
         .into());
     }
     if carrier == Some(Carrier::Localized) {
-        return Err("localized database resource already supports config patch and delete".into());
+        if file
+            != source
+                .path()
+                .join(pathchord_sync_client::workspace::relative(&key)?)
+        {
+            return Err("localized resource is not in its owning file".into());
+        }
+        return Ok(Some(key));
     }
-    Ok(())
+    Ok(None)
+}
+
+pub(super) async fn inspect(
+    role: Role,
+    source: &ConfigurationSource,
+) -> Result<(ConfigurationDocuments, Option<Value>)> {
+    let mut loaded = source.load().await?;
+    let Some(existing) = Existing::find(role, source, &mut loaded).await? else {
+        return Ok((loaded, None));
+    };
+    let status = existing.status();
+    for doc in existing.managed {
+        loaded.files.push(PathBuf::from("local database"));
+        loaded.documents.push(doc);
+    }
+    Ok((loaded, Some(status)))
 }
 
 #[cfg(test)]
@@ -284,6 +366,131 @@ mod tests {
                 fs::remove_dir_all(root).unwrap();
             }
         }
+    }
+
+    fn select() -> Selector {
+        Selector {
+            resource: "TransitProxy/direct".into(),
+            namespace: "default".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_edits_are_visible_and_confirmed_deletion_only_stages_a_change() {
+        for directory in [true, false] {
+            let (root, source, db, key, pair) = fixture(directory, false).await;
+            let role = Role::Ingress;
+            let file = root.join("patch.yaml");
+            let (before, status) = inspect(role, &source).await.unwrap();
+            validate(role, &source, &before.documents).unwrap();
+            assert_eq!(status.unwrap()["resources"][0]["sources"], json!([NS]));
+            let initial = Catalog::load(&db).unwrap();
+            let entry = initial.entry(&key).unwrap();
+            fs::write(
+                &file,
+                serde_yaml::to_string(entry.definition.resource()).unwrap(),
+            )
+            .unwrap();
+            let create = ConfigCommand::Create {
+                file: file.clone(),
+                dry_run: false,
+            };
+            assert!(
+                edit(role, &source, create, Output::Json, |_| panic!())
+                    .await
+                    .is_err()
+            );
+            fs::write(&file, "spec: {weight: 9}").unwrap();
+            edit(
+                role,
+                &source,
+                ConfigCommand::Patch {
+                    selector: select(),
+                    file,
+                    dry_run: false,
+                },
+                Output::Json,
+                |_| panic!(),
+            )
+            .await
+            .unwrap();
+            let delete = || ConfigCommand::Delete {
+                selector: select(),
+                dry_run: false,
+            };
+            assert!(
+                edit(role, &source, delete(), Output::Json, |_| Ok(false))
+                    .await
+                    .is_err()
+            );
+            let patched = Catalog::load(&db).unwrap();
+            let entry = patched.entry(&key).unwrap();
+            assert!(entry.dirty && !entry.pending_delete);
+            assert_eq!(entry.definition.resource()["spec"]["weight"], 9);
+            edit(role, &source, delete(), Output::Json, |_| Ok(true))
+                .await
+                .unwrap();
+            let (after, status) = inspect(role, &source).await.unwrap();
+            validate(role, &source, &after.documents).unwrap();
+            assert_eq!(status.unwrap()["resources"][0]["pending_delete"], true);
+            assert!(after.documents.iter().all(|d| !d.contains("TransitProxy")));
+            let current = Catalog::load(&db).unwrap();
+            assert!(current.entry(&key).unwrap().dirty);
+            assert!(!current.is_unlinked(&pair));
+            assert!(!root.join("config/managed.yaml").exists());
+            drop(db);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn localized_adoption_recovers_one_declaration_and_keeps_exclusions() {
+        let (root, source, mut db, key, pair) = fixture(true, false).await;
+        let role = Role::Ingress;
+        let generated = source
+            .path()
+            .join(pathchord_sync_client::workspace::relative(&key).unwrap());
+        Workspace::open(&mut db, &source, role, None)
+            .unwrap()
+            .apply(
+                1,
+                &[Change::Localize(key.clone())],
+                &Policy::default(),
+                |_, e| Some(e.definition.resource().clone()),
+            )
+            .await
+            .unwrap();
+        let old = fs::read(&generated).unwrap();
+        db.execute_batch("CREATE TRIGGER interrupt BEFORE UPDATE OF previous ON workspace WHEN OLD.previous IS NOT NULL AND NEW.previous IS NULL BEGIN SELECT RAISE(ABORT,'lost acknowledgement'); END;").unwrap();
+        let command = ConfigCommand::Adopt {
+            resource: Some("TransitProxy/direct".into()),
+            namespace: "default".into(),
+            all_from: None,
+        };
+        assert!(
+            edit(role, &source, command, Output::Json, |_| Ok(true))
+                .await
+                .is_err()
+        );
+        assert!(!generated.exists());
+        let managed = source.path().join(MANAGED);
+        let committed = fs::read(&managed).unwrap();
+        // Simulate a reset before the two-file rename as well.
+        fs::remove_file(&managed).unwrap();
+        fs::write(&generated, old).unwrap();
+        db.execute_batch("DROP TRIGGER interrupt").unwrap();
+        for _ in 0..2 {
+            let (current, _) = inspect(role, &source).await.unwrap();
+            validate(role, &source, &current.documents).unwrap();
+            assert_eq!(fs::read(&managed).unwrap(), committed);
+            assert!(!generated.exists());
+        }
+        let catalog = Catalog::load(&db).unwrap();
+        assert!(catalog.is_unlinked(&pair));
+        assert_eq!(catalog.entry(&key).unwrap().carrier, Carrier::User);
+        assert_eq!(catalog.materialized().count(), 0);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

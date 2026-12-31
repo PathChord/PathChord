@@ -130,6 +130,23 @@ impl SourceTransaction {
         )
     }
 
+    /// Move a sole generated declaration into the regular managed list.
+    pub fn commit_localized_adoption(
+        &self,
+        changes: &[WorkspaceChange; 2],
+    ) -> Result<(), ConfigurationError> {
+        let [managed, localized] = changes;
+        if managed.path != Path::new("managed.yaml")
+            || managed.after.is_none()
+            || !localized.path.starts_with("synced")
+            || localized.before.is_none()
+            || localized.after.is_some()
+        {
+            return Err(ConfigurationError::UnsupportedSource);
+        }
+        self.replace(changes)
+    }
+
     pub fn commit_workspace(&self, changes: &[WorkspaceChange]) -> Result<(), ConfigurationError> {
         if changes.iter().any(|c| !c.path.starts_with("synced")) {
             return Err(ConfigurationError::UnsupportedSource);

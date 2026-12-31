@@ -356,15 +356,15 @@ impl Controller {
         let current = generation(db)?;
         let mut w = Workspace::open(db, source, self.role, None)?;
         let generation = w.generations()?.persisted;
+        let bound = w.bound_resources()?;
         let published = w
             .apply_fenced(
                 generation,
                 changes,
                 &Policy::default(),
-                |_, e| {
-                    // Reprojection cannot drop an existing private binding.
+                |key, e| {
                     if e.definition.binding().is_some() {
-                        return None;
+                        return bound.get(key).cloned();
                     }
                     Some(e.definition.resource().clone())
                 },

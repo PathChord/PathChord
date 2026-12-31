@@ -400,6 +400,10 @@ a [sync client library](../crates/pathchord-sync-client/), and
   can complete the grant check. QEMU fault injection verified receipt replay,
   stale grant rejection, and refusal of mismatched invitations and redirected QR.
   Role adapters require source grants to be cleared before detach.
+  Local QEMU CLI tests cover combined graph inspection, duplicate creation,
+  staging sync edits and confirmed deletions, and recovery of adoption into
+  managed.yaml. Control tests preserve the private binding on localization
+  without establishing trust or contacting the server.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
   import, Epoch recovery, Namespace reset). The host lacks a private credential

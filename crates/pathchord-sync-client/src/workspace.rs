@@ -221,6 +221,36 @@ impl<'a> Workspace<'a> {
             },
         )?)
     }
+    /// Preserve already materialized private references during ownership-only
+    /// changes. Never use this copy to project a changed definition.
+    pub(crate) fn bound_resources(&self) -> Result<BTreeMap<Key, Value>> {
+        let state = snapshot(self.db)?;
+        let mut bound = BTreeMap::new();
+        for (key, entry) in Catalog::load(self.db)?.materialized() {
+            if entry.definition.binding().is_some() {
+                let yaml = state.files.get(&relative(key)?).ok_or(Error::Recovery)?;
+                bound.insert(
+                    key.clone(),
+                    serde_yaml::from_str(yaml).map_err(|_| Error::Recovery)?,
+                );
+            }
+        }
+        Ok(bound)
+    }
+
+    /// Return only declarations that are absent from normal file discovery.
+    pub fn managed_documents(&self) -> Result<Vec<String>> {
+        let state = snapshot(self.db)?;
+        if state.previous.is_some() {
+            return Err(Error::Recovery);
+        }
+        Ok(if self.mode == Mode::Managed {
+            state.files.into_values().collect()
+        } else {
+            vec![]
+        })
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }
@@ -230,6 +260,7 @@ struct Snapshot {
     generation: i64,
     files: Files,
     previous: Option<Files>,
+    adoption: Option<[WorkspaceChange; 2]>,
 }
 fn snapshot(db: &Connection) -> Result<Snapshot> {
     let (generation, files, previous): (i64, Vec<u8>, Option<Vec<u8>>) = db.query_row(
@@ -247,10 +278,21 @@ fn snapshot(db: &Connection) -> Result<Snapshot> {
         }
         Ok(files)
     };
+    // Legacy recovery stores a map of generated files. A localized adoption
+    // instead journals the exact managed addition and generated removal.
+    let files = parse(files)?;
+    let (previous, adoption) = match previous {
+        Some(bytes) if bytes.first() == Some(&b'[') => {
+            let changes = serde_json::from_slice(&bytes).map_err(|_| Error::Recovery)?;
+            (Some(files.clone()), Some(changes))
+        }
+        other => (other.map(parse).transpose()?, None),
+    };
     Ok(Snapshot {
         generation,
-        files: parse(files)?,
-        previous: previous.map(parse).transpose()?,
+        files,
+        previous,
+        adoption,
     })
 }
 fn combine(
@@ -390,6 +432,20 @@ impl Workspace<'_> {
         let guard = self.lock().await?;
         let live = Self::live(self.source, &guard).await?;
         let state = snapshot(self.db)?;
+        if let Some(changes) = state.adoption {
+            let (candidate, published) = self.adoption_candidate(live, &changes)?;
+            if !published {
+                guard
+                    .as_ref()
+                    .ok_or(Error::Recovery)?
+                    .commit_localized_adoption(&changes)?;
+            }
+            self.finish(state.generation)?;
+            return Ok(Validated {
+                generation: state.generation,
+                documents: candidate.into_values().collect(),
+            });
+        }
         let already = state.files.iter().all(|(p, v)| live.get(p) == Some(v))
             && state.previous.as_ref().is_none_or(|prev| {
                 prev.keys()
@@ -413,6 +469,113 @@ impl Workspace<'_> {
             generation: state.generation,
             documents: combined.into_values().collect(),
         })
+    }
+
+    fn adoption_candidate(
+        &self,
+        mut live: Files,
+        changes: &[WorkspaceChange; 2],
+    ) -> Result<(Files, bool)> {
+        let done = changes
+            .iter()
+            .all(|c| live.get(&c.path) == c.after.as_ref());
+        if !done {
+            if changes
+                .iter()
+                .any(|c| live.get(&c.path) != c.before.as_ref())
+            {
+                return Err(Error::Edited);
+            }
+            let before = usage(&live);
+            let [managed, localized] = changes;
+            live.remove(&localized.path);
+            live.insert(
+                managed.path.clone(),
+                managed.after.clone().ok_or(Error::Path)?,
+            );
+            before.preflight(usage(&live))?;
+        }
+        validate(self.role, &live)?;
+        Ok((live, done))
+    }
+
+    /// Transfer a localized directory declaration to managed.yaml. The
+    /// database journal survives a crash on either side of the file rename.
+    pub async fn adopt_localized(
+        &mut self,
+        expected: i64,
+        key: &Key,
+        documents: &ConfigurationDocuments,
+        managed: &pathchord_config::ResourceChange,
+    ) -> Result<()> {
+        if self.mode != Mode::Directory || managed.path != Path::new("managed.yaml") {
+            return Err(Error::Path);
+        }
+        let guard = self.lock().await?;
+        let live = Self::live(self.source, &guard).await?;
+        if documents.files.len() != live.len()
+            || documents
+                .files
+                .iter()
+                .zip(&documents.documents)
+                .any(|(path, text)| {
+                    path.strip_prefix(self.source.base_directory())
+                        .ok()
+                        .and_then(|p| live.get(p))
+                        != Some(text)
+                })
+        {
+            return Err(Error::Edited);
+        }
+        let mut state = snapshot(self.db)?;
+        if state.previous.is_some() || state.generation != expected {
+            return Err(Error::Recovery);
+        }
+        let path = relative(key)?;
+        let original = state.files.remove(&path).ok_or(Error::Path)?;
+        let parse = |s: &str| pathchord_policy::resource_objects(s).map_err(|_| Error::Graph);
+        let mut resources = parse(managed.before.as_deref().unwrap_or_default())?;
+        resources.extend(parse(&original)?);
+        if resources != parse(&managed.after)? {
+            return Err(Error::Edited);
+        }
+        let changes = [
+            WorkspaceChange {
+                path: managed.path.clone(),
+                before: managed.before.clone(),
+                after: Some(managed.after.clone()),
+            },
+            WorkspaceChange {
+                path,
+                before: Some(original),
+                after: None,
+            },
+        ];
+        self.adoption_candidate(live, &changes)?;
+        let generation = expected.checked_add(1).ok_or(Error::Recovery)?;
+        let tx = self.db.transaction()?;
+        Catalog::apply_in(
+            &tx,
+            &[Change::AdoptLocalized(key.clone())],
+            &Policy::default(),
+            |_| true,
+        )?;
+        let journal = serde_json::to_vec(&changes).map_err(|_| Error::Recovery)?;
+        let files = serde_json::to_vec(&state.files).map_err(|_| Error::Recovery)?;
+        if tx.execute(
+            "UPDATE workspace SET generation=?,restart=NULL,previous=?,files=?
+             WHERE id=1 AND generation=? AND previous IS NULL",
+            params![generation, journal, files, expected],
+        )? != 1
+        {
+            return Err(Error::Recovery);
+        }
+        tx.commit()?;
+        guard
+            .as_ref()
+            .ok_or(Error::Recovery)?
+            .commit_localized_adoption(&changes)?;
+        self.finish(generation)
     }
 
     /// Render the host's approved, locally bound declarations, including any
@@ -461,6 +624,8 @@ impl Workspace<'_> {
                 key: key.clone(),
                 definition: Definition::projected(&content, None)?,
             }
+        } else if entry.carrier == Carrier::Synced {
+            Change::StageDeletion(key.clone())
         } else {
             Change::DeleteLocal(key.clone())
         };
@@ -512,8 +677,7 @@ impl Workspace<'_> {
             }
             let yaml = serde_yaml::to_string(&value).map_err(|_| Error::Graph)?;
             let path = relative(key)?;
-            if self.mode == Mode::Directory
-                && !entry.dirty
+            if !entry.dirty
                 && entry.carrier == crate::ownership::Carrier::Synced
                 && state.files.get(&path) != Some(&yaml)
             {

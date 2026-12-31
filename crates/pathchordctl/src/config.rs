@@ -256,7 +256,7 @@ pub(super) async fn run(
             return Err("--no-headers requires table output".into());
         }
         let source = selection.bind().await?;
-        let loaded = source.load().await?;
+        let (loaded, _) = workspace::inspect(role, &source).await?;
         validate(role, &source, &loaded.documents)?;
         get(
             &loaded,
@@ -272,7 +272,7 @@ pub(super) async fn run(
     let source = selection.bind().await?;
     match args.command {
         ConfigCommand::Validate => {
-            let loaded = source.load().await?;
+            let (loaded, _) = workspace::inspect(role, &source).await?;
             if let Err(error) = validate(role, &source, &loaded.documents) {
                 let (code, message) = validation_diagnostic(error.as_ref());
                 if !matches!(output, Output::Human) {
@@ -301,7 +301,7 @@ pub(super) async fn run(
                     "--reveal-secrets requires an interactive terminal and human output".into(),
                 );
             }
-            let loaded = source.load().await?;
+            let (loaded, status) = workspace::inspect(role, &source).await?;
             let mut resources = loaded
                 .documents
                 .iter()
@@ -316,13 +316,14 @@ pub(super) async fn run(
                 }
             }
             let paths = paths(role, &layout, &selection, &source, &loaded, socket)?;
-            print(
-                output,
-                &json!({"effective_paths": paths, "resources": resources}),
-            )
+            let mut report = json!({"effective_paths":paths,"resources":resources});
+            if let Some(status) = status {
+                report["sync"] = status;
+            }
+            print(output, &report)
         }
         ConfigCommand::Paths => {
-            let loaded = source.load().await?;
+            let (loaded, _) = workspace::inspect(role, &source).await?;
             print(
                 output,
                 &paths(role, &layout, &selection, &source, &loaded, socket)?,
@@ -404,7 +405,9 @@ fn get(
         ];
         if wide {
             row.push(
-                if source.is_directory() && *file == source.path().join(MANAGED) {
+                if *file == Path::new("local database") {
+                    "database"
+                } else if source.is_directory() && *file == source.path().join(MANAGED) {
                     "managed"
                 } else {
                     "authored"
@@ -679,19 +682,15 @@ async fn edit(
     output: Output,
     confirm: fn(&str) -> Result<bool>,
 ) -> Result<bool> {
-    let before = match source.load().await {
+    let mut before = match source.load().await {
         Ok(loaded) => loaded,
         Err(ConfigurationError::EmptyDirectory) => empty_documents(),
         Err(error) => return Err(error.into()),
     };
-    let mut workspace = match &command {
-        ConfigCommand::Patch { .. }
-        | ConfigCommand::Delete { .. }
-        | ConfigCommand::Adopt { .. } => workspace::Existing::find(role, source, &before)?,
-        _ => None,
-    };
+    let mut workspace = workspace::Existing::find(role, source, &mut before).await?;
+    let mut localized = None;
     if let Some(existing) = &mut workspace
-        && let Some(report) = existing.edit(role, source, &command).await?
+        && let Some(report) = existing.edit(role, source, &command, confirm).await?
     {
         print(output, &report)?;
         return Ok(false);
@@ -722,7 +721,13 @@ async fn edit(
             diff || dry_apply
         }
         ConfigCommand::Create { file, dry_run } => {
-            managed.extend(resources(&read_manifest(&file)?)?);
+            let created = resources(&read_manifest(&file)?)?;
+            if let Some(existing) = &workspace {
+                for resource in &created {
+                    existing.check_create(resource)?;
+                }
+            }
+            managed.extend(created);
             dry_run
         }
         ConfigCommand::Patch {
@@ -787,7 +792,14 @@ async fn edit(
                     return Err("resource identity occurs in more than one source file".into());
                 }
                 for resource in &adopted {
-                    workspace::check_adoption(workspace.as_ref(), source, file, resource)?;
+                    if let Some(key) =
+                        workspace::check_adoption(workspace.as_ref(), source, file, resource)?
+                    {
+                        if adopted.len() != 1 {
+                            return Err("localized resource must be the sole declaration".into());
+                        }
+                        localized = Some(key);
+                    }
                     eprintln!(
                         "Move {:?}/{:?} from {} to {MANAGED}",
                         resource["kind"],
@@ -818,8 +830,11 @@ async fn edit(
     if let Some(change) = extra {
         changes.push(change);
     }
-    let original = validate(role, source, &before.documents).ok().flatten();
     let mut candidate = before.documents.clone();
+    if let Some(existing) = &workspace {
+        candidate.extend_from_slice(existing.documents());
+    }
+    let original = validate(role, source, &candidate).ok().flatten();
     for change in &changes {
         let path = source.path().join(&change.path);
         if let Some(index) = before.files.iter().position(|file| *file == path) {
@@ -845,7 +860,15 @@ async fn edit(
         return Err("adoption cancelled".into());
     }
     if !dry_run && changed {
-        publish(role, source, &before, &candidate, &changes).await?;
+        if let Some(key) = localized {
+            workspace
+                .as_mut()
+                .ok_or("missing workspace")?
+                .adopt(role, source, &key, &before, &changes[0])
+                .await?;
+        } else {
+            publish(role, source, &before, &candidate, &changes).await?;
+        }
     }
     let activation = match (original, next) {
         _ if !changed => "configuration unchanged",

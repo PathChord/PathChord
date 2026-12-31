@@ -170,6 +170,10 @@ pub struct Entry {
     pub definition: Definition,
     pub preferred: Option<Pair>,
     pub dirty: bool,
+    #[serde(default)]
+    pub pending_delete: bool,
+    #[serde(default)]
+    pub adopted: bool,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -219,6 +223,8 @@ pub enum Change {
     Reattach(String),
     /// After explicit local deletion confirmation. Never a remote tombstone.
     DeleteLocal(Key),
+    StageDeletion(Key),
+    AdoptLocalized(Key),
     /// The outbox captures this exact locally validated draft in the same
     /// transaction. Its recorded base and publication evidence do not advance.
     Commit {
@@ -392,7 +398,7 @@ impl Catalog {
     }
     pub fn materialized(&self) -> impl Iterator<Item = (&Key, &Entry)> {
         self.declarations()
-            .filter(|(_, e)| e.carrier != Carrier::User)
+            .filter(|(_, e)| e.carrier != Carrier::User && !e.pending_delete)
     }
 
     /// Caller owns the outer transaction so a queue hold or publication
@@ -541,6 +547,7 @@ impl Catalog {
                     return Err(Error::Conflict);
                 }
                 let preferred = self.entry(&key).and_then(|entry| entry.preferred.clone());
+                let adopted = self.entry(&key).is_some_and(|e| e.adopted);
                 self.entries.insert(
                     key,
                     Entry {
@@ -548,6 +555,8 @@ impl Catalog {
                         definition: definition.clone(),
                         preferred,
                         dirty: false,
+                        pending_delete: false,
+                        adopted,
                     },
                 );
             }
@@ -578,6 +587,26 @@ impl Catalog {
             }
             Change::UnlinkMissing(key) => self.unlink(key, true)?,
             Change::Localize(key) => self.unlink(key, false)?,
+            Change::StageDeletion(key) => {
+                let entry = self.entries.get_mut(key).ok_or(Error::Invalid)?;
+                if entry.carrier != Carrier::Synced || entry.pending_delete {
+                    return Err(Error::Conflict);
+                }
+                // Keep the definition and formal base until explicit commit.
+                entry.dirty = true;
+                entry.pending_delete = true;
+            }
+            Change::AdoptLocalized(key) => {
+                if self.sources(key).next().is_some() {
+                    return Err(Error::Conflict);
+                }
+                let entry = self.entries.get_mut(key).ok_or(Error::Invalid)?;
+                if entry.carrier != Carrier::Localized {
+                    return Err(Error::Conflict);
+                }
+                entry.carrier = Carrier::User;
+                entry.adopted = true;
+            }
             Change::DeleteLocal(key) => {
                 if self
                     .entry(key)
@@ -611,7 +640,8 @@ impl Catalog {
             }
             Change::Edit { key, definition } => {
                 let entry = self.entries.get_mut(key).ok_or(Error::Invalid)?;
-                if !matches!(entry.carrier, Carrier::Synced | Carrier::Localized)
+                if entry.pending_delete
+                    || !matches!(entry.carrier, Carrier::Synced | Carrier::Localized)
                     || (entry.definition.binding.is_some() && definition.binding.is_none())
                     || definition.key()? != *key
                 {
@@ -873,6 +903,8 @@ impl Catalog {
                     carrier: Carrier::Synced,
                     definition: definition.clone(),
                     preferred: (choice == Choice::Remember).then(|| pair.clone()),
+                    pending_delete: false,
+                    adopted: false,
                     dirty: false,
                 },
             );
@@ -1185,6 +1217,9 @@ impl Catalog {
                     Carrier::Synced
                         if request.configuration == ConfigurationDisposition::Localize =>
                     {
+                        if entry.pending_delete {
+                            return Err(Error::Conflict);
+                        }
                         entry.carrier = Carrier::Localized;
                         entry.dirty = false;
                     }

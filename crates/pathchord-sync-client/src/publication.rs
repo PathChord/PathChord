@@ -429,6 +429,7 @@ impl Publisher {
             let automatic = matches!(item.release, Release::Automatic);
             if automatic {
                 if entry.carrier != Carrier::User
+                    || entry.adopted
                     || !self.automation.commit_user_yaml
                     || self.settings.direction == Direction::Manual
                 {
