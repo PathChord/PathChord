@@ -499,3 +499,75 @@ async fn push_observes_a_freeze_before_submitting_and_keeps_the_pause_after_rest
     assert_eq!(host.calls.load(Ordering::Relaxed), calls);
     assert_eq!(host.publications.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn detach_retries_only_the_pending_grant_acknowledgement_after_restart() {
+    let (_dir, c, host) = setup();
+    let c = c.with_grant_check(|_| true);
+    configure(&c).await;
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.detach","body":{"source":NS}}),
+        1,
+    );
+    let detail = send(&c, preview).await.result.unwrap();
+    let execute = request(
+        Op::Detach,
+        json!({"source":NS,"preview_id":detail["preview_id"]}),
+        1,
+    );
+    let db = c.open().unwrap();
+    let mut changed = c.clone();
+    changed.owners = Arc::new(|| Some((1, 3)));
+    assert_eq!(
+        send(&changed, execute.clone()).await.error.unwrap().code,
+        Code::GenerationConflict
+    );
+    assert!(Binding::load(&db, NS).is_ok());
+    assert_eq!(generation(&db).unwrap(), 1);
+    db.execute_batch("CREATE TRIGGER interrupt BEFORE UPDATE ON sync_receipts BEGIN SELECT RAISE(ABORT,'lost acknowledgement'); END;").unwrap();
+    assert!(!send(&c, execute.clone()).await.ok);
+    assert!(Binding::load(&db, NS).is_err());
+    assert!(Catalog::load(&db).unwrap().pending_detach(NS).is_some());
+    assert_eq!(generation(&db).unwrap(), 2);
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    let mut restarted = Controller::new(Role::Ingress, c.data.clone(), c.config.clone(), || {
+        Some((1, 2))
+    });
+    restarted.remote = host.clone();
+    for cap in ["sync:admin", "config:apply"] {
+        let mut denied = execute.clone();
+        denied.actor.capabilities.retain(|s| s != cap);
+        assert_eq!(
+            send(&restarted, denied).await.error.unwrap().code,
+            Code::CapabilityDenied
+        );
+    }
+    let mut other = execute.clone();
+    other.actor.id = "another".into();
+    assert!(!send(&restarted, other).await.ok);
+    let mut different = execute.clone();
+    different.body["source"] = json!(EPOCH);
+    assert_eq!(
+        send(&restarted, different).await.error.unwrap().code,
+        Code::IdempotencyConflict
+    );
+    assert!(!send(&restarted, execute.clone()).await.ok);
+    assert!(!send(&changed, execute.clone()).await.ok);
+    assert!(Catalog::load(&db).unwrap().pending_detach(NS).is_some());
+    let restarted = restarted.with_grant_check(|_| true);
+    let done = send(&restarted, execute.clone()).await;
+    assert!(done.ok, "{done:?}");
+    assert!(
+        done.result
+            .as_ref()
+            .unwrap()
+            .get("pending_detach")
+            .is_none()
+    );
+    assert_eq!(done.observed_generation.value, 2);
+    assert!(Catalog::load(&db).unwrap().pending_detach(NS).is_none());
+    assert_eq!(send(&c, execute).await, done);
+    assert_eq!(generation(&db).unwrap(), 2);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+}

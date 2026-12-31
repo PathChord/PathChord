@@ -64,7 +64,7 @@ operations! {
     Configure => "sync.configure", ["sync:admin"];
     Invite => "sync.invite", ["sync:admin"];
     Join => "sync.join", ["sync:admin"];
-    Detach => "sync.detach", ["sync:admin"];
+    Detach => "sync.detach", ["sync:admin", "config:apply"];
     Migrate => "sync.migrate", ["sync:admin"];
     Recover => "sync.recover", ["sync:admin"];
     Trust => "sync.trust", ["sync:trust"];

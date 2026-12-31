@@ -406,10 +406,11 @@ impl Controller {
                         "request ID reused with different inputs",
                     ));
                 }
-                return Ok((
-                    n.try_into().map_err(|_| STORE)?,
-                    serde_json::from_str(&result)?,
-                ));
+                let mut saved = serde_json::from_str(&result)?;
+                if op == Op::Detach {
+                    saved = self.finish_detach(db, &actor, request_id, saved)?;
+                }
+                return Ok((n.try_into().map_err(|_| STORE)?, saved));
             }
         }
         let current = generation(db)?;
@@ -483,11 +484,7 @@ impl Controller {
                         let result = self
                             .workspace_action(db, source, op, &binding, body, &receipt)
                             .await?;
-                        // Detach still needs the grant owner's acknowledgement.
-                        if op != Op::Detach {
-                            return Ok((current + 1, result));
-                        }
-                        result
+                        return Ok((current + 1, result));
                     }
                     Op::Trust => {
                         let tx = db.transaction()?;

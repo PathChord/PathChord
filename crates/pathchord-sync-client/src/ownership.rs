@@ -1064,6 +1064,12 @@ pub struct DetachRequest {
     configuration: ConfigurationDisposition,
 }
 
+impl DetachRequest {
+    pub(crate) fn decision(&self) -> &GrantDecision {
+        &self.grant
+    }
+}
+
 pub struct DetachPreview {
     pub exclusive: BTreeSet<Key>,
     pub shared: BTreeSet<Key>,
@@ -1220,7 +1226,18 @@ impl Catalog {
         apply: impl FnOnce(&GrantDecision) -> Result<()>,
     ) -> Result<()> {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut catalog = Self::load(&tx)?;
+        Self::finish_detach_in(&tx, namespace, request_id, apply)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_detach_in(
+        tx: &Transaction<'_>,
+        namespace: &str,
+        request_id: &str,
+        apply: impl FnOnce(&GrantDecision) -> Result<()>,
+    ) -> Result<()> {
+        let mut catalog = Self::load(tx)?;
         let receipt = catalog.detached.get_mut(namespace).ok_or(Error::Stale)?;
         if receipt.decision.request_id != request_id {
             return Err(Error::Stale);
@@ -1233,7 +1250,7 @@ impl Catalog {
                 params![serde_json::to_vec(&catalog.detached)?],
             )?;
         }
-        tx.commit()?;
+
         Ok(())
     }
 

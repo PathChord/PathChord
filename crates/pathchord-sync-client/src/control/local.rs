@@ -291,36 +291,60 @@ impl Controller {
             }
             _ => return Err(INVALID),
         }
-        let affected = changes.len();
         let version = self
-            .apply_changes(
-                db,
-                source,
-                &changes,
-                &review.stamp,
-                (op != Op::Detach).then_some(receipt),
-            )
+            .apply_changes(db, source, &changes, &review.stamp, Some(receipt))
             .await?;
         if op == Op::Detach {
-            let catalog = Catalog::load(db)?;
-            let pending = catalog.pending_detach(ns).ok_or(STALE)?;
-            let request_id = pending.request_id.clone();
-            Catalog::finish_detach(db, ns, &request_id, |decision| {
-                if (self.grants_clear)(ns)
-                    && (self.owners)().map(|v| v.1) == Some(decision.expected.generation)
-                {
-                    Ok(())
-                } else {
-                    Err(crate::ownership::Error::Stale)
-                }
-            })?;
-            db.execute("DELETE FROM sync_bindings WHERE ns=?", [ns])?;
+            let saved = db.query_row(
+                "SELECT result FROM sync_receipts WHERE actor=? AND request=?",
+                params![receipt.actor, receipt.request_id],
+                |r| r.get::<_, String>(0),
+            )?;
+            return self.finish_detach(
+                db,
+                receipt.actor,
+                receipt.request_id,
+                serde_json::from_str(&saved)?,
+            );
         }
-        Ok(workspace_result(version, affected))
+        Ok(workspace_result(version, changes.len()))
     }
-}
 
-impl Controller {
+    // The first transaction isolates the binding. Only the original actor's
+    // authorized retry may finish an interrupted grant acknowledgement.
+    pub(super) fn finish_detach(
+        &self,
+        db: &mut Connection,
+        actor: &str,
+        request_id: &str,
+        mut saved: Value,
+    ) -> Result<Value> {
+        let Some(pending) = saved.as_object_mut().ok_or(STORE)?.remove("pending_detach") else {
+            return Ok(saved);
+        };
+        let ns = id(&pending, "source")?;
+        let decision_id = id(&pending, "decision")?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Catalog::finish_detach_in(&tx, ns, decision_id, |decision| {
+            if (self.grants_clear)(ns)
+                && (self.owners)().map(|v| v.1) == Some(decision.expected.generation)
+            {
+                Ok(())
+            } else {
+                Err(crate::ownership::Error::Stale)
+            }
+        })?;
+        if tx.execute(
+            "UPDATE sync_receipts SET result=? WHERE actor=? AND request=?",
+            params![saved.to_string(), actor, request_id],
+        )? != 1
+        {
+            return Err(STORE);
+        }
+        tx.commit()?;
+        Ok(saved)
+    }
+
     async fn apply_changes(
         &self,
         db: &mut Connection,
@@ -351,10 +375,20 @@ impl Controller {
                         == Some(stamp)
                 },
                 |tx, version| {
-                    if let Some(receipt) = receipt
-                        && !receipt.record(tx, &workspace_result(version, changes.len()))?
-                    {
-                        return Err(crate::workspace::Error::Recovery);
+                    if let Some(receipt) = receipt {
+                        let mut result = workspace_result(version, changes.len());
+                        if let [Change::Detach(request)] = changes {
+                            let decision = request.decision();
+                            let ns = &decision.expected.namespace_id;
+                            result["pending_detach"] =
+                                json!({"source":ns,"decision":decision.request_id});
+                            if tx.execute("DELETE FROM sync_bindings WHERE ns=?", [ns])? != 1 {
+                                return Err(crate::workspace::Error::Recovery);
+                            }
+                        }
+                        if !receipt.record(tx, &result)? {
+                            return Err(crate::workspace::Error::Recovery);
+                        }
                     }
                     Ok(true)
                 },

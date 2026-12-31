@@ -396,6 +396,10 @@ a [sync client library](../crates/pathchord-sync-client/), and
   The conditional Namespace freeze is available on both hosts. Local QEMU
   tests cover the SQLite restart, Miniflare D1, protected exports, blocked
   queued pushes, restored denials, and fresh root review under a new UUID.
+  Interrupted detach isolates the binding until the same authorized request
+  can complete the grant check. QEMU fault injection verified receipt replay,
+  stale grant rejection, and refusal of mismatched invitations and redirected QR.
+  Role adapters require source grants to be cleared before detach.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
   import, Epoch recovery, Namespace reset). The host lacks a private credential
