@@ -740,6 +740,15 @@ GET /api/v1/egresses 返回公开设备请求、已保存的服务器和版本�
 - **WHEN** 拥有全部权限的操作员请求发现桌面工具
 - **THEN** 所有配置操作均指向同一本地资源图，且不返回任何方案管理工具
 
+### Requirement: Public rule names
+
+Web 规则编辑器 SHALL 通过 `pathchord.io/display-name` 注解接受 Unicode 显示名，同时保留既有标识符语法并保护所有其他注解。
+
+#### Scenario: Rename an existing Web rule
+
+- **WHEN** 用户在已有规则上保存新的显示名
+- **THEN** 资源 ID、私有注解和标签保持不变
+
 ## Detailed contract
 
 ### MCP 传输与恢复契约

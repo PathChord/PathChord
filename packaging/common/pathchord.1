@@ -1,4 +1,4 @@
-.TH PATHCHORD 1 "November 2026" "PathChord" "PathChord manual"
+.TH PATHCHORD 1 "January 2027" "PathChord" "PathChord manual"
 .SH NAME
 pathchordctl \- PathChord local management client
 .SH SYNOPSIS
@@ -41,25 +41,64 @@ for a resource directory.
 Start the Egress runtime.  The Egress service owns its authorization database
 and public Path listener.
 .TP
-.B pathchordctl get status
-Query the local control endpoint.
+.B pathchordctl status, get, describe
+Query runtime status or list and expand named resources (alias for
+.B get status
+). Use
+.B api-resources
+to list supported types.
+.TP
+.B pathchordctl diagnostics, export-diagnostics
+Show recent Path failures and counters, or export retained diagnostics to a
+bounded JSON file.
+.TP
+.B pathchordctl is-active, is-ready, is-connected, show, wait
+Scriptable checks for process activity, listener readiness, Session
+connectivity, stable status properties, and bounded readiness waits.
 .TP
 .B pathchordctl keygen
 Create a private TLS identity with an ML-DSA-65 certificate and key.
 Existing files are never overwritten.  Only the public-key fingerprint is printed.
 The file contains tagged PEM data even for paths ending in .key.json.
 .TP
+.B pathchordctl identity
+Create a public Ingress pairing request (JSON or terminal QR).
+.TP
 .B pathchordctl enroll
 Manage Egress authorization records from a protected local control endpoint.
 Supply the independently verified Ingress fingerprint to --public-key.
 .TP
 .B pathchordctl config
-Initialize, validate, inspect, and edit the local configuration. Resource changes
-are written to managed.yaml in a directory source.
+Initialize, validate, inspect, diff, apply, and edit local configuration.
+Resource edits are written to managed.yaml in a directory source.
+.TP
+.B pathchordctl explain, api-resources
+Inspect configuration schemas and supported resource types offline.
+.TP
+.B pathchordctl sync
+Manage configuration synchronization, review, and local signing.
+.TP
+.B pathchordctl system-proxy
+Manage the Windows system-proxy switch.
+.TP
+.B pathchordctl completion, version
+Generate a static shell completion script offline or print the local client version.
 .SH OPTIONS
 .TP
-.BI -o, --output\  human|json|yaml
-Select output format. Human-readable output is the default.
+.BI -o, --output\  human|json|yaml|wide|name
+Select output format. Human-readable output is the default. Wide and name apply to lists.
+.TP
+.B --no-headers
+Omit column headings from list tables.
+.TP
+.BI --role\  ingress|egress
+Select the target service role. Defaults to ingress except for Egress enrollment.
+.TP
+.BI --actor\  name
+Requested actor name; local control assigns the authenticated OS owner.
+.TP
+.BI --retry-request\  REQUEST_ID:GENERATION
+Replay an uncertain mutation at its original socket with the same arguments.
 .TP
 .BI -c, --config\  path
 Use a YAML, YML, or JSON resource file or a resource directory.

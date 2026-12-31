@@ -128,13 +128,6 @@ SHALL 使用 Brutal 发包控制和丢包补偿。
 
 ### Requirement: Validate native parameters without downgrade
 
-节点 SHALL 仅在选定的原生适配器验证完整消费参数集合后才变为可选。未知或不支持的参数 SHALL 产生规定的配置错误或脱敏不可用节点诊断。TLS 和传输验证失败 SHALL NOT 触发明文、direct、plugin 进程或外部兼容进程回退；敏感选项和完整导入文档 SHALL 保留在私有凭据中。
-
-#### Scenario: Requested TLS configuration fails
-
-- **WHEN** 节点请求的 TLS 配置验证失败
-- **THEN** 节点被拒绝，或保持不可用并带类型化诊断，且不会选择明文或 direct 回退。
-
 原生 TLS 适配器 SHALL 默认加载系统根证书，应用有序 truststore 来源列表，并在任一来源无法读取或解析时拒绝准备。除非显式选择 insecure，TLS 校验必须保持开启；失败不得降级为明文或其他协议。
 
 #### Scenario: Intrinsic TLS has no explicit TLS block
@@ -142,23 +135,10 @@ SHALL 使用 Brutal 发包控制和丢包补偿。
 - **WHEN** Hysteria2、TUIC、AnyTLS 或其他内置 TLS 节点省略显式 TLS 选项
 - **THEN** 适配器仍使用系统根证书并执行证书校验
 
-### Requirement: Truststore source lists are atomic
+#### Scenario: Requested TLS configuration fails
 
-适配器 SHALL 将 truststore 来源作为一个原子集合处理。来源必须是 `system` 或本地 PEM/DER 文件；相对路径从选定配置来源解析，符号链接目标必须是普通文件，任一无效来源都必须拒绝候选。
-
-#### Scenario: One source in a list is invalid
-
-- **WHEN** 列表中某个来源不可读、超大、格式错误或不包含有效证书
-- **THEN** 适配器 fail closed，不静默移除该来源，也不恢复系统根证书
-
-### Requirement: Explicit insecure verification is separate
-
-适配器 SHALL 仅在 TLS 选项显式请求 insecure 时跳过证书校验。没有该选项时，空 truststore 必须 fail closed，TLS 失败不得降级为明文或 insecure TLS。
-
-#### Scenario: Custom roots do not validate the peer
-
-- **WHEN** 节点使用的自定义 truststore 无法锚定对端证书
-- **THEN** TLS 连接以类型化适配器错误失败，不重试为明文或 insecure TLS
+- **WHEN** 节点请求的 TLS 配置验证失败
+- **THEN** 节点被拒绝，或保持不可用并带类型化诊断，且不会选择明文或 direct 回退。
 
 ### Requirement: Bounded imports and source-bound caches
 
@@ -235,6 +215,24 @@ HTTP(S) provider 展开 SHALL 每次刷新最多 32 个引用、深度 3、正�
 
 - **WHEN** Egress UDP Session 由可选的 TCP 或 TLS Transit Path 承载
 - **THEN** 该 Transit 节点不支持原生 UDP 这一事实本身不会导致 Session 数据报被拒绝。
+
+### Requirement: Truststore source lists are atomic
+
+适配器 SHALL 将 truststore 来源作为一个原子集合处理。来源必须是 `system` 或本地 PEM/DER 文件；相对路径从选定配置来源解析，符号链接目标必须是普通文件，任一无效来源都必须拒绝候选。
+
+#### Scenario: One source in a list is invalid
+
+- **WHEN** 列表中某个来源不可读、超大、格式错误或不包含有效证书
+- **THEN** 适配器 fail closed，不静默移除该来源，也不恢复系统根证书
+
+### Requirement: Explicit insecure verification is separate
+
+适配器 SHALL 仅在 TLS 选项显式请求 insecure 时跳过证书校验。没有该选项时，空 truststore 必须 fail closed，TLS 失败不得降级为明文或 insecure TLS。
+
+#### Scenario: Custom roots do not validate the peer
+
+- **WHEN** 节点使用的自定义 truststore 无法锚定对端证书
+- **THEN** TLS 连接以类型化适配器错误失败，不重试为明文或 insecure TLS
 
 ### Requirement: Subscription User-Agent identifies source content
 

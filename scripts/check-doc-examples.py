@@ -44,6 +44,13 @@ def main():
             else:
                 validate(role, source, source.relative_to(ROOT))
 
+        for rel_path, role in (
+            ("monitoring/ingress.yaml", "ingress"),
+            ("packaging/common/default-config.yaml", "ingress"),
+            ("packaging/common/default-egress-config.yaml", "egress"),
+        ):
+            validate(role, ROOT / rel_path, rel_path)
+
         documents = sorted([
             *ROOT.glob("README*.md"),
             *ROOT.glob("docs/**/*.md"),

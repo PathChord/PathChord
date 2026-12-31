@@ -1109,6 +1109,52 @@ The desktop SHALL support generating a self-signed certificate for a specific li
 - **WHEN** a certificate or key is missing from an existing pair
 - **THEN** startup fails and the remaining file is preserved
 
+### Requirement: Stopped desktop subscription management
+
+The desktop SHALL allow refreshing a saved, enabled remote subscription with a private cache while stopped and fetch after a user adds one in the subscription form. Both Subscriptions and Nodes SHALL show verified, unexpired cached nodes without opening listeners, enabling capture or claiming live health. Only the active local directory may be used.
+
+#### Scenario: Reopen without service
+
+- **WHEN** the user reopens a directory containing a valid committed snapshot
+- **THEN** nodes appear under the matching subscription with unknown health without network access or disclosure of credentials
+
+#### Scenario: Failed refresh
+
+- **WHEN** a stopped refresh fails or the source changes during the fetch
+- **THEN** the client reports failure and does not replace the committed snapshot with the failed or stale result
+
+### Requirement: Actionable enrollment guidance
+
+Ingress clients SHALL expose the current public device request and independently verifiable Web and CLI enrollment guidance without disclosing private credentials. The Egress Console SHALL offer a connection card handoff after manual enrollment.
+
+#### Scenario: Missing connection evidence
+
+- **WHEN** a saved Egress has no fresh active Session and ready Path
+- **THEN** the desktop distinguishes missing evidence from a rejected invitation and provides checks appropriate to the available observations
+
+#### Scenario: Copy enrollment instructions
+
+- **WHEN** a user copies an enrollment command
+- **THEN** it uses the current Ingress ID and complete public fingerprint and does not execute or submit an authorization
+
+### Requirement: Localized subscription names
+
+The desktop subscription form SHALL support nonempty Unicode display names of up to 256 UTF-8 bytes without control characters. The desktop SHALL retain the resource ID when a user renames an existing subscription.
+
+#### Scenario: Rename a subscription with a hidden URL
+
+- **WHEN** the user edits only the display name and saves
+- **THEN** the new name appears in the subscription view and the saved URL, cache path and node association remain unchanged
+
+### Requirement: Resource display names
+
+Desktop forms SHALL separate Unicode presentation names from resource identifiers for all editable resource kinds. Existing IDs SHALL remain stable during display edits. Named references SHALL store IDs and show corresponding display names.
+
+#### Scenario: Egress alias
+
+- **WHEN** an operator assigns a local name to an Egress
+- **THEN** the authenticated ID and saved fingerprint stay unchanged and routing continues to reference that ID
+
 ## Detailed contract
 
 ### MCP process boundaries

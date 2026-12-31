@@ -37,8 +37,9 @@ def prose_lines(text):
 
 
 def requirements(document, text):
-    """Include the owning requirement in each scenario identity."""
-    identities = set()
+    """Include the owning requirement in each scenario identity, preserving order."""
+    identities = []
+    seen = set()
     owner = None
     in_requirements = False
     for number, line in enumerate(prose_lines(text), 1):
@@ -56,9 +57,10 @@ def requirements(document, text):
             continue
         if not in_requirements or not owner:
             raise ValueError(f"{document}:{number}: {line} has no valid parent")
-        if identity in identities:
+        if identity in seen:
             raise ValueError(f"{document}:{number}: duplicate {identity}")
-        identities.add(identity)
+        seen.add(identity)
+        identities.append(identity)
     if not identities:
         raise ValueError(f"{document}: missing requirement identities")
     return identities
@@ -99,6 +101,18 @@ def compare(label, english, chinese):
         raise ValueError(f"{label}: English only {english_only}, Chinese only {chinese_only}")
 
 
+def compare_ordered(label, english, chinese):
+    english_set = set(english)
+    chinese_set = set(chinese)
+    if english_set != chinese_set:
+        compare(label, english_set, chinese_set)
+    for index, (en_item, zh_item) in enumerate(zip(english, chinese), 1):
+        if en_item != zh_item:
+            raise ValueError(
+                f"{label}: order mismatch at item {index}: English {en_item}, Chinese {zh_item}"
+            )
+
+
 def main():
     if not (SPECS / "wire-profile").is_dir():
         raise ValueError(f"{SPECS}: missing wire-profile")
@@ -108,7 +122,7 @@ def main():
         zh = capability / "spec.zh-CN.md"
         en_text = en.read_text(encoding="utf-8")
         zh_text = zh.read_text(encoding="utf-8")
-        compare(capability.name, requirements(en, en_text), requirements(zh, zh_text))
+        compare_ordered(capability.name, requirements(en, en_text), requirements(zh, zh_text))
         if capability.name == "wire-profile":
             en_tables = wire_registries(en, en_text)
             zh_tables = wire_registries(zh, zh_text)

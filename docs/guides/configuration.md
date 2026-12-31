@@ -220,19 +220,19 @@ source refresh and prevents reuse of cached content fetched with another value.
 
 See [credential-file setup](deployment.md#credentials-management-and-shutdown). The [Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md) defines which adapter consumes each option and how unsupported nodes are reported. Check individual node diagnostics after importing a subscription; an imported protocol name alone does not establish that the node is usable.
 
+## Configure Transit protocol and multiplex options
+
 For Hysteria2 Gecko, optional private credential fields
 `gecko_min_packet_size` and `gecko_max_packet_size` select the long-header
 fragment padding range; omitted or zero values use 512 and 1200 bytes. The
-peer must accept the chosen wire size. On Linux loopback, PathChord exchanged
-TCP and UDP traffic with sing-box 1.14.7 using fixed 1452-byte Gecko datagrams.
-With both endpoints set to 2048 bytes, the direct QUIC handshake timed out.
-An independent sing-quic relay accepted fixed 2048-byte Gecko datagrams.
-The chosen size must also fit the network path. On Linux, PathChord's QUIC
-socket disables IP fragmentation; with a 1500-byte MTU and no additional
-encapsulation, UDP payloads above 1472 bytes over IPv4 or 1452 bytes over IPv6
-do not fit. Such Gecko fragments can be dropped and appear as a handshake
-timeout. Tunnels or smaller path MTUs can require lower settings. The local
-2048-byte relay test used loopback and does not verify a 1500-byte path.
+peer must accept the chosen wire size, and it must fit the network path. On
+Linux, PathChord's QUIC socket disables IP fragmentation; with a 1500-byte MTU
+and no additional encapsulation, UDP payloads above 1472 bytes over IPv4 or
+1452 bytes over IPv6 do not fit. Such Gecko fragments can be dropped and appear
+as a handshake timeout. Tunnels or smaller path MTUs can require lower
+settings. See the [Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md)
+and [implementation status](../../openspec/implementation-status.md#transit-interoperability)
+for tested compatibility boundaries.
 
 For SOCKS5 or Shadowsocks UDP-over-TCP, set `spec.options.udpOverTcpVersion` to `1` or
 `2`; omit it for the adapter's ordinary UDP transport. When an imported Clash
@@ -259,14 +259,9 @@ reports an error even though a sent datagram may already have arrived.
 
 Use `smux` only when its full-close behavior fits the application: a FIN does
 not provide a reliable TCP write-half close, and a response sent by the target
-after that FIN may not arrive. Each smux session supports up to 256 streams and
-has separate 4 MiB receive and transmit queue budgets. A slow receiver can be
-closed with a resource error and FIN to keep other streams moving. An active
-stream on a stalled carrier needs cancellation by its caller or a higher-level
-timeout. After the last stream is released, pending I/O shares a ten-second
-drain deadline. See the
+after that FIN may not arrive. See the
 [Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md) for
-the full limits and failure behavior.
+stream count, queue, drain, and failure limits.
 
 For Hysteria2, `up_mbps` and `down_mbps` are optional nonnegative integer Mbps
 fields in the private credential. `down_mbps` is a receive-rate hint that the
@@ -275,7 +270,11 @@ server can ignore. The upload setting participates in authentication: with
 target, while a positive response selects the smaller rate. If `up_mbps` is
 omitted or zero, the client uses BBR even when the server supplies a positive
 rate. The client's BBR is also used when the server responds `auto`, regardless
-of `up_mbps`.
+of `up_mbps`. Brutal compensates for packet loss and can pace ordinary QUIC
+data above the target rate, so it is neither a strict physical bandwidth cap
+nor a guaranteed throughput. See the
+[Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md) for the
+complete negotiation rules and option boundaries.
 
 Trojan-Go share links are normalized to the native Trojan adapter. Original/TCP,
 WebSocket, gRPC and HTTPUpgrade forms are supported within the tested option
@@ -286,13 +285,12 @@ the reference Trojan-Go server's HTTP request sniffing can wait indefinitely on
 short encrypted streams. Unsupported combinations remain unavailable with a
 diagnostic.
 
-Brutal compensates for packet loss and can pace ordinary QUIC data up to 1.25
-times its target. PTO probes and ACK-only packets can bypass pacing, and bursts
-and outer-protocol overhead add further traffic. The setting is therefore
-neither a strict physical bandwidth cap nor a guaranteed throughput; very
-short RTTs and ACK timing can also reduce the achieved rate. See the
-[Transit Proxy contract](../../openspec/specs/transit-proxies/spec.md) for the
-complete negotiation rules and option boundaries.
+TLS-capable Transit nodes use system roots by default. Set the ordered
+`truststore` list to `system` and/or local PEM/DER files when custom roots are
+needed. Relative files resolve from the selected configuration source. An
+empty list deliberately disables trust anchors, and `insecure: true` is the
+only certificate-verification bypass. Invalid, oversized, directory, or bad
+symlink sources reject the node instead of downgrading its transport.
 
 ## Configure Egress resource ceilings
 
@@ -322,6 +320,8 @@ even when another subscription is available. Unknown nodes can still be
 tried. Availability and admission also affect the live mix. Inspect `pathchordctl get paths -o json` and group active entries by
 `egress_id` and `transit.transit_subscription_id`. Different subscriptions
 can share physical infrastructure.
+
+### Web Gateway and multiple endpoints
 
 `EgressService` Web Gateway settings, when needed, are grouped under `web`:
 
@@ -382,13 +382,6 @@ Update only PathChord-authored resource keys. Clash, sing-box, and share-link
 documents keep their source spellings and are normalized by the importer;
 private credential JSON, HTTP header names, Listener interface addresses,
 CLI flags, and protocol identifiers have separate contracts.
-
-TLS-capable Transit nodes use system roots by default. Set the ordered
-`truststore` list to `system` and/or local PEM/DER files when custom roots are
-needed. Relative files resolve from the selected configuration source. An
-empty list deliberately disables trust anchors, and `insecure: true` is the
-only certificate-verification bypass. Invalid, oversized, directory, or bad
-symlink sources reject the node instead of downgrading its transport.
 
 ## Check subscription eligibility
 

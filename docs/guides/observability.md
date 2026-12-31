@@ -1,6 +1,8 @@
 # Runtime observability
 
-[简体中文](observability.zh-CN.md)
+**English** | [简体中文](observability.zh-CN.md)
+
+[Deployment and local operation](deployment.md) · [Configuration guide](configuration.md)
 
 ## Inspect runtime resources
 

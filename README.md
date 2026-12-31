@@ -16,12 +16,11 @@ Proxies, and route TCP/UDP flows through authenticated Session/Path runtimes.
 Egress exposes the authenticated Path listener and authorization control plane;
 the optional REST/SSE Web Gateway is shared by both control planes.
 
-Ingress and Egress now require TLS 1.3 and wire version 2 on every Path.
-Upgrade both roles together. Test installations using Noise need
-[new identities and explicit re-enrollment](docs/guides/enrollment.md#tls-13-v2-enrollment).
-Configuration resources still use `pathchord.io/v1`.
-
-**[Breaking changes and upgrade steps for v0.2.0](docs/guides/upgrade-to-0-2-0.md)**
+Ingress and Egress require TLS 1.3 and wire version 2 on every Path;
+configuration resources use `pathchord.io/v1`. When upgrading legacy v0.1.x
+Noise installations, see
+[TLS 1.3 v2 enrollment](docs/guides/enrollment.md#tls-13-v2-enrollment) and the
+[v0.2.0 upgrade guide](docs/guides/upgrade-to-0-2-0.md).
 
 Linux, Windows, and FreeBSD support explicit HTTP, SOCKS4/4a/5 and Mixed
 listeners. HTTP supports forwarding, CONNECT, streaming bodies, persistent
@@ -42,19 +41,14 @@ package results and validation limits.
 
 Node imports support automatic detection, Clash/Mihomo providers, SIP008,
 URI/Base64 lists, sing-box JSON, and supported Surge/Quantumult X/Loon node
-lines. Native transports support typed TLS settings, VLESS/Trojan TCP/TLS/
-WebSocket and HTTPUpgrade transports, VLESS + REALITY and XTLS Vision flows, VMess TCP/TLS/WebSocket/HTTPUpgrade with AEAD or AES-128-CFB body
-records and single-target UDP, AnyTLS TCP plus UDP-over-TCP framing, native
-Hysteria2 TCP/UDP with Salamander and port hopping, and TUIC TCP/UDP with
-heartbeats. Native h2mux, yamux and smux support eligible Shadowsocks, VLESS,
-VMess, and Trojan nodes. smux FIN follows the peer's full-close semantics and
-does not provide TCP half-close compatibility. Direct/SOCKS5/Shadowsocks UDP,
-including SS2022, remain available. The REALITY adapter supports dae Chrome 133, iOS 14,
-Safari 16, Edge 85, QQ 11.1 and Firefox 120 fingerprints;
-other unsupported options produce individual diagnostics. See the
+lines. Native adapters cover direct/SOCKS5/Shadowsocks (including SS2022),
+VLESS (with REALITY and XTLS Vision), Trojan, VMess (AEAD or AES-128-CFB with
+single-target UDP), AnyTLS (TCP and UDP-over-TCP), Hysteria2 (with Salamander
+and port hopping), and TUIC, plus native `h2mux`/`yamux`/`smux` multiplexing
+for eligible nodes. Unsupported options produce individual diagnostics. See the
 [Transit Proxy and subscription contract](openspec/specs/transit-proxies/spec.md) for
-the exact compatibility boundaries and [deployment guide](docs/guides/deployment.md)
-for runnable configurations.
+the exact compatibility boundaries, supported fingerprints, and limits, and the
+[deployment guide](docs/guides/deployment.md) for runnable configurations.
 
 ## Terminology
 
@@ -85,6 +79,7 @@ versions; planning artifacts and the implementation-status snapshot use English.
 - [Linux transparent and TUN listeners](docs/guides/transparent-proxy.md)
 - [Ingress and Egress enrollment](docs/guides/enrollment.md)
 - [Runtime observability and diagnostics](docs/guides/observability.md)
+- [Upgrading from v0.1.2 to v0.2.0](docs/guides/upgrade-to-0-2-0.md)
 - [Native packages](packaging/README.md)
 - [Monitoring deployment](monitoring/README.md)
 
@@ -215,6 +210,9 @@ The [repository guidelines](AGENTS.md#build-test-and-development-commands) expla
 how to mark complete YAML examples for validation.
 
 The workspace disables rustc incremental artifacts in dev/test profiles so a configured `RUSTC_WRAPPER=sccache` can reuse complete compilation units. The repository does not require a machine-specific wrapper; local Cargo configuration decides whether sccache is available.
+
+For the standalone TypeScript configuration sync service developed under the
+active `add-config-sync` change, see [sync/README.md](sync/README.md).
 
 ## License
 

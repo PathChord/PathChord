@@ -43,3 +43,6 @@ PATHCHORD_MONITORING_STATE="$state_dir" docker compose -f monitoring/docker-comp
 Prometheus is available at `http://127.0.0.1:19090` and Grafana at
 `http://127.0.0.1:13000` with the local smoke credentials. Do not reuse those
 credentials outside the local deployment.
+
+Recorded regression constants and local Docker smoke evidence are in
+[probe-autoscaler-baseline.md](probe-autoscaler-baseline.md).

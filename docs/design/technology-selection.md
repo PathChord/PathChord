@@ -25,6 +25,9 @@ This document defines the selected technologies and implementation boundaries. P
 | Transit protocols | Native direct/HTTP/SOCKS/SS/VLESS/Trojan, VMess TCP/TLS/WebSocket/UDP, AnyTLS, Hysteria2, TUIC, and VLESS REALITY adapters, with typed rustls/QUIC TLS options | Reuses focused protocol implementations while preserving node parameters, process ownership, and explicit unsupported errors |
 | Subscription imports | Bounded node normalizers and HTTP provider expansion, followed by adapter validation | Document formats do not imply protocol availability; malformed nodes remain visible without discarding valid siblings |
 | DNS wire handling | `hickory-proto` behind route adapters | Mature DNS parsing/encoding while keeping local, Transit, Egress, and blocked routing replaceable |
+| Desktop client | Tauri 2 with native WebView and packaged local-control sidecars | Cross-platform Windows/Linux UI isolated from service privileges and arbitrary paths |
+| Android client | Kotlin / Jetpack Compose foreground `VpnService` with JNI `pathchord-android` | Owns Android VPN consent, TUN descriptor, and network callbacks while running Rust data plane |
+| Configuration sync | TypeScript / Hono (Node.js SQLite and Cloudflare D1) with Rust protocol/client crates and OpenSSH `ssh-keygen -Y` signing | Portable sync server and verifiable detached signatures independent of runtime Cargo builds |
 | Testing | `cargo test`, deterministic fake transports, property tests, packet traces, and fault injection | Multipath correctness depends on reproducible loss, duplication, reordering, and restart tests |
 
 The scheduler uses effective-capacity weighting. Configured relationship weights
@@ -55,18 +58,27 @@ priority; optional replication is admitted only from residual capacity.
 The implementation is divided into crates or equivalent modules:
 
 ```text
-pathchord-core       protocol types, frame codec, Session, Stream, UDP
-pathchord-path       TLS authentication, Path lifecycle, loss handling, scheduling, congestion reports
-pathchord-policy     configuration snapshots, rule compiler, selectors
-pathchord-transit    Transit Proxy adapters and subscription normalization
-pathchord-egress     target dialing, Egress status, authorization store
-pathchord-ingress    local listeners, transparent interception, process metadata
-pathchordctl         local management API client and operational commands
-pathchord-config      shared role-scoped configuration loading
-pathchord-control     shared local control transport and Web Gateway
-pathchord-ingressd    Ingress service entry point
-pathchord-egressd     Egress service entry point
+pathchord-core             protocol types, frame codec, Session, Stream, UDP
+pathchord-path             TLS authentication, Path lifecycle, loss handling, scheduling, congestion reports
+pathchord-policy           configuration snapshots, rule compiler, selectors
+pathchord-transit          Transit Proxy adapters and subscription normalization
+pathchord-egress           target dialing, Egress status, authorization store
+pathchord-ingress          local listeners, transparent interception, process metadata
+pathchord-ingress-service  shared Ingress daemon/embedded service runner
+pathchord-android          JNI bridge and Android VPN lifecycle integration
+pathchord-peer-trust       peer review, trust records, and ML-DSA-65 rotation proofs
+pathchord-sync-protocol    canonical sync encoding, proofs, and signature verification
+pathchord-sync-client      sync workspace reconciliation, scheduling, and recovery
+pathchord-config           shared role-scoped configuration loading
+pathchord-control          shared local control transport and Web Gateway
+pathchordctl               local management API client and operational commands
+pathchord-ingressd         Ingress service entry point
+pathchord-egressd          Egress service entry point
+pathchord-e2e              test-only cross-role integration and process tests
 ```
+
+Companion non-Rust applications live in `desktop/` (Tauri 2 UI), `android/`
+(Gradle/Kotlin host), and `sync/` (standalone TypeScript sync service).
 
 `pathchord-core` must not depend on Linux, Windows, FreeBSD, subscription formats, or listener implementations. Platform adapters communicate through narrow traits for byte transport, local sockets, target dialing, and process metadata.
 

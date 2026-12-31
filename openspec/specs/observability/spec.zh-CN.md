@@ -42,6 +42,33 @@
 - **WHEN** 最新的经过认证 Egress 报告超过配置的新鲜度阈值
 - **THEN** 其观测标记为 `stale`，不解释为零负载，且除非策略明确允许降级运行，否则不允许新准入。
 
+### Requirement: Authorized bounded aggregate metrics
+
+Web Gateway SHALL 以规定的 Prometheus 文本格式提供 `/metrics`，并与 JSON 指标查询使用相同的认证、Origin 和 `metrics:read` 边界。聚合指标 SHALL 使用有界标签域、声明其类型并区分当前 gauge 与历史 counter；缺失事实 SHALL NOT 被伪造。
+
+#### Scenario: Prometheus reads the current snapshot
+
+- **WHEN** 已授权客户端请求 `/metrics`
+- **THEN** 响应读取同一规范快照，报告不带目标地址或用户控制标签的当前聚合 gauge，且不把这些 gauge 作为生命周期总量。
+
+### Requirement: Ordered recoverable event streams
+
+SSE 事件 SHALL 使用规范类型化事件注册表、进程内顺序、有界重放和客户端预算，并与快照查询使用相同授权和脱敏规则。`Last-Event-ID` SHALL 重放仍保留的事件，或在新增量前建立完整快照。
+
+#### Scenario: Requested replay is outside the retained buffer
+
+- **WHEN** SSE 客户端提供的 `Last-Event-ID` 无法从有界缓冲区重放
+- **THEN** 服务在后续增量前发送完整快照事件。
+
+### Requirement: Redaction before serialization
+
+观测响应、事件和审计 SHALL 在序列化前应用 actor-capability 脱敏。它们 SHALL 排除私钥、握手材料、bearer 和订阅凭据、签名订阅 URL、密文及载荷字节；目标和进程详情 SHALL 遵循详细契约中的按角色隐私规则。
+
+#### Scenario: Role lacks target-detail access
+
+- **WHEN** 为不需要目标主机名或进程元数据的角色序列化观测
+- **THEN** 这些详情在序列化前脱敏，而不是仅由前端代码隐藏。
+
 ### Requirement: Egress status is global and policy-free
 
 Egress status SHALL 只描述跨所有配置 listener endpoint 聚合的全局 Egress 资源事实，不得包含路由规则、Egress Transit selector、TrafficPolicy identity、业务类别策略或 Ingress demand 元数据。Path-local 质量观测由 Ingress 从本地 Path 流量和控制反馈推导并拥有。
@@ -165,33 +192,6 @@ Session 观测 SHALL 标识所属 Egress、公共最小值、请求基线、受�
 
 - **WHEN** 已授权客户端读取 `/metrics`
 - **THEN** 四个 Path-planning gauge 对同一份 live Session 快照求和，不加新标签，live 集合为空时为零，不包含已退役 Session 历史，也不表示生命周期计数器
-
-### Requirement: Authorized bounded aggregate metrics
-
-Web Gateway SHALL 以规定的 Prometheus 文本格式提供 `/metrics`，并与 JSON 指标查询使用相同的认证、Origin 和 `metrics:read` 边界。聚合指标 SHALL 使用有界标签域、声明其类型并区分当前 gauge 与历史 counter；缺失事实 SHALL NOT 被伪造。
-
-#### Scenario: Prometheus reads the current snapshot
-
-- **WHEN** 已授权客户端请求 `/metrics`
-- **THEN** 响应读取同一规范快照，报告不带目标地址或用户控制标签的当前聚合 gauge，且不把这些 gauge 作为生命周期总量。
-
-### Requirement: Ordered recoverable event streams
-
-SSE 事件 SHALL 使用规范类型化事件注册表、进程内顺序、有界重放和客户端预算，并与快照查询使用相同授权和脱敏规则。`Last-Event-ID` SHALL 重放仍保留的事件，或在新增量前建立完整快照。
-
-#### Scenario: Requested replay is outside the retained buffer
-
-- **WHEN** SSE 客户端提供的 `Last-Event-ID` 无法从有界缓冲区重放
-- **THEN** 服务在后续增量前发送完整快照事件。
-
-### Requirement: Redaction before serialization
-
-观测响应、事件和审计 SHALL 在序列化前应用 actor-capability 脱敏。它们 SHALL 排除私钥、握手材料、bearer 和订阅凭据、签名订阅 URL、密文及载荷字节；目标和进程详情 SHALL 遵循详细契约中的按角色隐私规则。
-
-#### Scenario: Role lacks target-detail access
-
-- **WHEN** 为不需要目标主机名或进程元数据的角色序列化观测
-- **THEN** 这些详情在序列化前脱敏，而不是仅由前端代码隐藏。
 
 ### Requirement: Active Transit diversity
 

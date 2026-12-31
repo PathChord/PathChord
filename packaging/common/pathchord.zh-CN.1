@@ -1,4 +1,4 @@
-.TH PATHCHORD 1 "2026 年 11 月" "PathChord" "PathChord 手册"
+.TH PATHCHORD 1 "2027 年 1 月" "PathChord" "PathChord 手册"
 .SH 名称
 pathchordctl \- PathChord 本地管理客户端
 .SH 用法
@@ -6,11 +6,22 @@ pathchordctl \- PathChord 本地管理客户端
 .RI [ 全局选项 ] " 命令"
 .SH 命令
 .TP
-.B get status
-查询 Ingress 状态。使用 describe status 查看详细信息。
+.B status, get, describe
+查询运行时状态或列出、展开命名资源。使用
+.B api-resources
+查看支持的资源类型。
+.TP
+.B diagnostics, export-diagnostics
+查看近期 Path 故障与计数器，或将保留的诊断信息导出为有界 JSON 文件。
+.TP
+.B is-active, is-ready, is-connected, show, wait
+面向脚本的进程活跃性、监听器就绪性、Session 连通性检查、稳定状态属性输出与有界等待。
 .TP
 .B get enrollments
 查询 Egress 授权列表。使用 describe enrollment INGRESS_ID 查看单条记录。
+.TP
+.B identity
+生成公开的 Ingress 配对请求（JSON 或终端二维码）。
 .TP
 .B enroll
 在 Egress 主机上管理 Ingress 授权。省略 Egress ID 或授权代次时，
@@ -27,13 +38,37 @@ pathchordctl \- PathChord 本地管理客户端
 .B config validate, paths, view
 校验完整资源图，查看实际路径及权限，或查看生效配置。显示敏感值需要在交互式终端中显式传入 --reveal-secrets。
 .TP
-.B config create, get, patch, delete, adopt
-查询或编辑本地声明式资源。资源编辑需要目录来源，并在整体校验后写入 managed.yaml。
+.B config create, get, patch, delete, adopt, diff, apply
+查询、预览、应用或编辑本地声明式资源。资源编辑需要目录来源，并在整体校验后写入 managed.yaml。
 迁移手写资源会预览并要求两次确认。静态变更会提示重启，重启由操作者发起。
+.TP
+.B explain, api-resources
+离线查看配置 schema 与支持的资源类型。
+.TP
+.B sync
+管理配置同步、审核和本地签名。
+.TP
+.B system-proxy
+管理 Windows 系统代理开关。
+.TP
+.B completion, version
+离线生成静态 shell 补全脚本或打印本地客户端版本。
 .SH 全局选项
 .TP
-.BI -o, --output\  human|json|yaml
-选择输出格式。默认使用人类可读格式。
+.BI -o, --output\  human|json|yaml|wide|name
+选择输出格式。默认使用人类可读格式；wide 和 name 适用于列表。
+.TP
+.B --no-headers
+省略列表输出的表头。
+.TP
+.BI --role\  ingress|egress
+选择目标服务角色；除 Egress 登记外默认使用 ingress。
+.TP
+.BI --actor\  名称
+请求的 actor 名称；本地控制面会赋予已认证的操作系统属主。
+.TP
+.BI --retry-request\  REQUEST_ID:GENERATION
+使用相同参数在原 socket 上重放结果不确定的变更请求。
 .TP
 .BI -c, --config\  路径
 选择一个配置文件或目录。

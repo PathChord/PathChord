@@ -964,6 +964,52 @@ Windows 与 Linux 桌面包必须同时提供本地 stdio 启动器和可选装�
 - **WHEN** 已有证书和密钥中缺少任一文件
 - **THEN** 启动失败并保留剩余文件
 
+### Requirement: Stopped desktop subscription management
+
+桌面端 SHALL 允许在服务停止时刷新已保存、已启用且带有私有缓存的远程订阅，并在用户在订阅表单中添加订阅后立即拉取。**订阅**和**节点**视图 SHALL 显示已验证且未过期的缓存节点，期间不得打开监听器、启用接管或宣称实时健康状态。仅可使用当前活动的本地目录。
+
+#### Scenario: Reopen without service
+
+- **WHEN** 用户重新打开包含有效已提交快照的目录
+- **THEN** 节点显示在对应订阅下且健康状态为未知，不发起网络访问，也不泄露凭据
+
+#### Scenario: Failed refresh
+
+- **WHEN** 停止状态下的刷新失败，或拉取期间来源发生变化
+- **THEN** 客户端报告失败，且不得用失败或过期结果替换已提交的快照
+
+### Requirement: Actionable enrollment guidance
+
+Ingress 客户端 SHALL 展示当前公开设备请求以及可独立核验的 Web 和 CLI 登记指引，且不泄露私有凭据。Egress 控制台 SHALL 在手动登记后提供连接卡片交接入口。
+
+#### Scenario: Missing connection evidence
+
+- **WHEN** 已保存的 Egress 缺少新鲜的活动 Session 和就绪 Path
+- **THEN** 桌面端区分缺失观测证据与被拒绝的邀请，并根据可用观测提供相应检查项
+
+#### Scenario: Copy enrollment instructions
+
+- **WHEN** 用户复制登记命令
+- **THEN** 该命令使用当前 Ingress ID 和完整公钥指纹，且不执行或提交授权
+
+### Requirement: Localized subscription names
+
+桌面订阅表单 SHALL 支持非空、不含控制字符且长度不超过 256 个 UTF-8 字节的 Unicode 显示名。用户重命名已有订阅时，桌面端 SHALL 保留其资源 ID。
+
+#### Scenario: Rename a subscription with a hidden URL
+
+- **WHEN** 用户仅修改显示名并保存
+- **THEN** 订阅视图显示新名称，且已保存的 URL、缓存路径和节点关联保持不变
+
+### Requirement: Resource display names
+
+桌面表单 SHALL 为所有可编辑资源类型将 Unicode 展示名与资源标识符分开管理。编辑显示名期间现有 ID SHALL 保持稳定。命名引用 SHALL 存储 ID 并显示对应的显示名。
+
+#### Scenario: Egress alias
+
+- **WHEN** 操作员为 Egress 指定本地名称
+- **THEN** 已认证的 ID 和已保存的指纹保持不变，路由继续引用该 ID
+
 ## Detailed contract
 
 ### MCP 进程边界

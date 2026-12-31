@@ -192,16 +192,16 @@ IP 集合任一匹配即可选路，应使用多条有序规则。`targetHosts` 
 
 凭据文件的设置方法见[凭据、管理与关停](deployment.zh-CN.md#凭据管理与关停)。[Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)定义各选项由哪个适配器消费，以及如何报告不支持的节点。导入订阅后应检查单节点诊断；仅导入了协议名称并不代表节点可用。
 
+## 配置 Transit 协议与复用选项
+
 Hysteria2 Gecko 可使用私有凭据中的可选字段 `gecko_min_packet_size` 和
 `gecko_max_packet_size` 选择长头分片的填充范围；字段缺省或为零时分别使用 512 和 1200 字节。
-对端需要接受所选的线上包长。在 Linux 回环测试中，PathChord 通过固定 1452 字节的 Gecko
-数据报与 sing-box 1.14.7 收发 TCP 和 UDP 流量。两端都设为 2048 字节时，直连对端的 QUIC
-握手超时。独立的 sing-quic relay 可以接收固定 2048 字节的 Gecko 数据报。
-所选包长还必须适合网络路径。Linux 上 PathChord 的 QUIC socket 禁止 IP 分片；在 MTU 为
-1500 字节且没有额外封装时，IPv4 的 UDP 载荷超过 1472 字节或 IPv6 的 UDP 载荷超过
-1452 字节就无法装入一个 IP 包。这类 Gecko 分片可能被丢弃，表现为握手超时。隧道或更小的
-路径 MTU 可能要求更低的设置。本地 2048 字节 relay 测试使用回环接口，不能证明该设置适用于
-1500 字节的路径。
+对端需要接受所选的线上包长，且该包长必须适合网络路径。Linux 上 PathChord 的 QUIC socket
+禁止 IP 分片；在 MTU 为 1500 字节且没有额外封装时，IPv4 的 UDP 载荷超过 1472 字节或 IPv6 的
+UDP 载荷超过 1452 字节就无法装入一个 IP 包。这类 Gecko 分片可能被丢弃，表现为握手超时。
+隧道或更小的路径 MTU 可能要求更低的设置。已验证的兼容边界见
+[Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)与
+[实现状态](../../openspec/implementation-status.md#transit-interoperability)。
 
 SOCKS5 或 Shadowsocks UDP-over-TCP 可将 `spec.options.udpOverTcpVersion` 设为 `1` 或 `2`；省略时
 使用适配器的普通 UDP 传输。导入的 Clash 节点启用 UDP-over-TCP 但省略版本时使用 v1，
@@ -220,16 +220,16 @@ padding 时，将 `spec.options.multiplex.padding` 设为 `true`。
 如果 multiplex UDP Association 在对端确认前关闭，关闭操作会报错，但已发送的数据报可能已经到达目标。
 
 只有应用能够接受整流关闭语义时才使用 `smux`：FIN 不提供可靠的 TCP 写端半关闭，目标在
-该 FIN 后发送的响应可能无法到达。每个 smux 会话最多支持 256 条流，接收和发送队列各有
-4 MiB 预算。慢接收流可能以资源错误关闭并发送 FIN，以便其他流继续运行。活动流所在的载体
-停滞时需要调用方或上层超时取消；最后一条流释放后，待完成 I/O 共用十秒的排空期限。完整限制和失败语义见
+该 FIN 后发送的响应可能无法到达。流数、队列、排空和失败限制见
 [Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)。
 
 Hysteria2 的 `up_mbps` 和 `down_mbps` 是私有凭据中可选的非负整数 Mbps 字段。
 `down_mbps` 是接收速率提示，服务端可以忽略。上传设置参与认证协商：例如配置
 `up_mbps: 10` 时，服务端返回数值零会选择 10 Mbps 的 Brutal 目标，返回正数则选择两者中
 较小的速率。`up_mbps` 缺省或为零时，即使服务端返回正数速率，客户端也使用 BBR。服务端
-返回 `auto` 时，无论 `up_mbps` 如何配置，客户端同样使用 BBR。
+返回 `auto` 时，无论 `up_mbps` 如何配置，客户端同样使用 BBR。Brutal 会补偿丢包，发包速率
+可能高于目标速率，因此既不是严格的物理带宽上限，也不是吞吐保证。完整协商规则和选项边界见
+[Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)。
 
 Trojan-Go 分享链接会规范化为原生 Trojan 适配器。原始/TCP、WebSocket、gRPC 和
 HTTPUpgrade 形式在已验证的选项范围内支持。WebSocket SS 加密使用私有凭据
@@ -237,10 +237,10 @@ HTTPUpgrade 形式在已验证的选项范围内支持。WebSocket SS 加密使�
 和 ChaCha20-IETF-Poly1305。带此加密的原始/TCP 暂不可用：参考 Trojan-Go 服务端的
 HTTP 请求嗅探在短加密流上可能无限等待。不支持的组合会保留为带诊断的不可用节点。
 
-Brutal 会补偿丢包，正常经过 pacing 的 QUIC 发包速率最高可达目标的 1.25 倍。PTO 探测包和
-纯 ACK 包可以绕过 pacing，突发和外层协议开销也会增加流量。因此该设置既不是严格的物理
-带宽上限，也不是吞吐保证；极短 RTT 和 ACK 时序也可能降低实际速率。完整协商规则和选项边界
-见 [Transit Proxy 契约](../../openspec/specs/transit-proxies/spec.zh-CN.md)。
+支持 TLS 的 Transit 节点默认使用系统根证书。需要自定义根时，将有序 `truststore` 列表设置为
+`system` 和/或本地 PEM/DER 文件。相对路径从选定的配置来源解析。空列表表示明确不加载信任锚点，
+只有 `insecure: true` 才能绕过证书校验。无效、过大、目录或错误符号链接来源会拒绝节点，不会降级
+为其他传输方式。
 
 ## 配置 Egress 资源上限
 
@@ -260,6 +260,8 @@ profile 计算 Path 安全上限及 pending reservation。Path 池配置属于 I
 试用机会。实际分布还取决于节点可达性和准入结果。运行 `pathchordctl get paths -o json`，按 `egress_id` 和
 `transit.transit_subscription_id` 对活跃 Path 分组即可核查。不同订阅
 可能共享物理基础设施。
+
+### Web Gateway 与多端点
 
 如需启用 Egress Web Gateway，其配置归组在 `web` 下：
 
@@ -310,11 +312,6 @@ endpoint 拓扑属于启动配置，变化后需要重启。
 
 只迁移 PathChord 原生资源字段。Clash、sing-box 和分享链接继续使用各自格式，由导入器归一化；
 私有凭据 JSON、HTTP header 名称、Listener 接口地址、CLI 参数和协议标识遵循各自契约。
-
-支持 TLS 的 Transit 节点默认使用系统根证书。需要自定义根时，将有序 `truststore` 列表设置为
-`system` 和/或本地 PEM/DER 文件。相对路径从选定的配置来源解析。空列表表示明确不加载信任锚点，
-只有 `insecure: true` 才能绕过证书校验。无效、过大、目录或错误符号链接来源会拒绝节点，不会降级
-为其他传输方式。
 
 ## 检查订阅节点资格
 

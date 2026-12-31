@@ -10,11 +10,10 @@ PathChord 为本地应用程序提供常规代理语义，同时在 Ingress 与�
 
 本仓库包含设计基线、`wire-profile-v2` 协议契约、Kubernetes 风格配置契约，以及可运行的 Rust 实现。Ingress 可以绑定 HTTP、SOCKS5、Linux 透明模式和 TUN 监听器，维护持久化控制状态，刷新由订阅提供的 Transit Proxy，并通过经过认证的 Session/Path 运行时承载 TCP/UDP 流量。Egress 提供经过认证的 Path 监听器和授权控制面；可选的 REST/SSE Web Gateway 由两个控制面共享。
 
-Ingress 和 Egress 的每条 Path 都要求使用 TLS 1.3 和第 2 版线协议。请同时升级两端。
-使用 Noise 的测试部署需要[生成新身份并重新显式登记](docs/guides/enrollment.zh-CN.md#tls-13-v2-登记)。
-配置资源仍使用 `pathchord.io/v1`。
-
-**[v0.2.0 破坏性变更与升级步骤](docs/guides/upgrade-to-0-2-0.zh-CN.md)**
+Ingress 和 Egress 的每条 Path 都要求使用 TLS 1.3 和第 2 版线协议，配置资源使用
+`pathchord.io/v1`。从旧版 v0.1.x Noise 部署升级时，请参阅
+[TLS 1.3 v2 登记](docs/guides/enrollment.zh-CN.md#tls-13-v2-登记)和
+[v0.2.0 升级指南](docs/guides/upgrade-to-0-2-0.zh-CN.md)。
 
 Linux、Windows 和 FreeBSD 均支持 HTTP、SOCKS4/4a/5 和 Mixed 显式监听器。HTTP 支持转发、CONNECT、流式正文、持久连接和 Upgrade。SOCKS5 支持 UDP ASSOCIATE。`socks` 是 `socks5` 的别名。使用 `type: mixed` 可在同一个 TCP 端口上提供 HTTP 和 SOCKS。Windows 和 FreeBSD 的显式监听器与本地控制已通过各自的原生 QEMU 测试。
 
@@ -23,15 +22,11 @@ Windows 11 QEMU 测试使用预先部署的二进制文件，验证了 TUN 路�
 该测试未覆盖全新安装或标准用户的提权提示。主机版本、软件包结果和验证范围见[实现状态](openspec/implementation-status.md)。
 
 节点导入支持自动识别、Clash/Mihomo provider、SIP008、URI/Base64 列表、sing-box JSON，以及
-所支持的 Surge/Quantumult X/Loon 节点行。原生传输支持类型化 TLS 设置、VLESS/Trojan 的
-TCP/TLS/WebSocket/HTTPUpgrade 传输、VLESS + REALITY 和 XTLS Vision flow、带 AEAD 或 AES-128-CFB 正文记录和单目标 UDP 的 VMess TCP/TLS/
-WebSocket/HTTPUpgrade、AnyTLS TCP 与 UDP-over-TCP、带 Salamander 和端口跳转的原生 Hysteria2 TCP/UDP，
-以及带 heartbeat 的 TUIC TCP/UDP。原生 h2mux、yamux 和 smux 支持满足条件的 Shadowsocks、VLESS、
-VMess 和 Trojan 节点。smux FIN 遵循对端的整流关闭语义，不具备 TCP 半关闭兼容性。
-direct/SOCKS5/Shadowsocks UDP（包括 SS2022）
-仍可用。REALITY 适配器支持 dae Chrome 133、iOS 14、Safari 16、Edge 85、QQ 11.1 和 Firefox 120 指纹；
-其他不支持的参数会产生单独诊断。
-精确的兼容边界见
+所支持的 Surge/Quantumult X/Loon 节点行。原生适配器覆盖 direct/SOCKS5/Shadowsocks（含
+SS2022）、VLESS（含 REALITY 和 XTLS Vision）、Trojan、VMess（AEAD 或 AES-128-CFB，
+单目标 UDP）、AnyTLS（TCP 与 UDP-over-TCP）、Hysteria2（含 Salamander 和端口跳转）和
+TUIC，并支持在满足条件的节点上使用原生 `h2mux`/`yamux`/`smux` 复用。不支持的参数会
+产生单独诊断。精确的兼容边界、支持的指纹和限制见
 [Transit Proxy 与订阅契约](openspec/specs/transit-proxies/spec.zh-CN.md)，可运行配置见
 [部署指南](docs/guides/deployment.zh-CN.md)。
 
@@ -61,6 +56,7 @@ direct/SOCKS5/Shadowsocks UDP（包括 SS2022）
 - [Linux 透明代理与 TUN 监听器](docs/guides/transparent-proxy.zh-CN.md)
 - [Ingress 与 Egress 登记](docs/guides/enrollment.zh-CN.md)
 - [运行时可观测性与诊断](docs/guides/observability.zh-CN.md)
+- [从 v0.1.2 升级到 v0.2.0](docs/guides/upgrade-to-0-2-0.zh-CN.md)
 - [原生软件包](packaging/README.md)
 - [监控部署](monitoring/README.md)
 
@@ -174,6 +170,8 @@ openspec validate --all --strict --no-interactive
 完整 YAML 示例的验证标记见[仓库指南](AGENTS.md#build-test-and-development-commands)。
 
 工作区在 dev/test profile 中关闭 rustc 增量产物，以便已配置的 `RUSTC_WRAPPER=sccache` 复用完整编译单元。仓库不强制机器专属 wrapper；是否使用 sccache 由本地 Cargo 配置决定。
+
+进行中的 `add-config-sync` 变更对应的独立 TypeScript 配置同步服务见 [sync/README.md](sync/README.md)。
 
 ## 许可证
 

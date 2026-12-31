@@ -25,6 +25,9 @@
 | Transit 协议 | 原生 direct/HTTP/SOCKS/SS/VLESS/Trojan、VMess TCP/TLS/WebSocket/UDP、AnyTLS、Hysteria2、TUIC 和 VLESS REALITY adapter，并提供类型化 rustls/QUIC TLS 选项 | 复用聚焦的协议实现，同时保留节点参数、进程所有权和明确的不支持错误 |
 | 订阅导入 | 有界节点规范化及 HTTP provider 展开，之后执行适配器验证 | 文档格式不等于协议可用性；错误节点保持可见且不丢弃有效兄弟节点 |
 | DNS 线协议处理 | 路由 adapter 后使用 `hickory-proto` | 使用成熟的 DNS 解析/编码，同时保持 local、Transit、Egress 和 blocked 路由可替换 |
+| 桌面客户端 | Tauri 2、原生 WebView 与随包分发的本地控制 sidecar | 跨 Windows/Linux 的界面与服务特权、任意路径隔离 |
+| Android 客户端 | Kotlin / Jetpack Compose 前台 `VpnService` 与 JNI `pathchord-android` | 由宿主管理 VPN 授权、TUN 描述符与网络回调，由 Rust 运行数据面 |
+| 配置同步 | TypeScript / Hono（Node.js SQLite 与 Cloudflare D1）配合 Rust 协议/客户端 crate 及 OpenSSH `ssh-keygen -Y` 签名 | 可移植同步服务与可校验分离签名，独立于守护进程 Cargo 构建 |
 | 测试 | `cargo test`、确定性模拟传输、属性测试、数据包跟踪和故障注入 | 多路径正确性依赖可复现的丢包、重复、重排序和重启测试 |
 
 调度器使用有效容量加权。配置的关系权重提供基线；Ingress 分别观测上行和下行 Path 的容量、拥塞、RTT、抖动、丢包和重传，以调整即时分配。Egress 执行全局 wire 硬上限，并报告聚合的配置/有效容量和准入状态；它不解释 Ingress 规则，也不提供期望 Path 数。每个 Egress 绑定提供一个 Session Path 池和 TrafficPolicy。Session 建立时必须协商复制硬上限；每个发送方在所有 flow 和 Path 之间共享 outbound allowance，额外副本只能使用主流量、普通重传和必要控制流量之后的剩余容量。
@@ -38,18 +41,27 @@ Egress 资源面保持刻意简单：authored 配置只提供 aggregate wire 上
 实现划分为以下 crate 或等效模块：
 
 ```text
-pathchord-core       protocol types, frame codec, Session, Stream, UDP
-pathchord-path       TLS authentication, Path lifecycle, loss handling, scheduling, congestion reports
-pathchord-policy     configuration snapshots, rule compiler, selectors
-pathchord-transit    Transit Proxy adapters and subscription normalization
-pathchord-egress     target dialing, Egress status, authorization store
-pathchord-ingress    local listeners, transparent interception, process metadata
-pathchordctl         local management API client and operational commands
-pathchord-config      共享的角色配置加载层
-pathchord-control     共享的本地控制传输和 Web Gateway
-pathchord-ingressd    Ingress 服务入口
-pathchord-egressd     Egress 服务入口
+pathchord-core             protocol types, frame codec, Session, Stream, UDP
+pathchord-path             TLS authentication, Path lifecycle, loss handling, scheduling, congestion reports
+pathchord-policy           configuration snapshots, rule compiler, selectors
+pathchord-transit          Transit Proxy adapters and subscription normalization
+pathchord-egress           target dialing, Egress status, authorization store
+pathchord-ingress          local listeners, transparent interception, process metadata
+pathchord-ingress-service  共享 Ingress 守护进程与嵌入式服务运行层
+pathchord-android          JNI 桥接与 Android VPN 生命周期集成
+pathchord-peer-trust       对端审核、信任记录与 ML-DSA-65 轮换证明
+pathchord-sync-protocol    规范同步编码、证明与签名校验
+pathchord-sync-client      同步工作区对账、调度与恢复
+pathchord-config           共享的角色配置加载层
+pathchord-control          共享的本地控制传输和 Web Gateway
+pathchordctl               local management API client and operational commands
+pathchord-ingressd         Ingress 服务入口
+pathchord-egressd          Egress 服务入口
+pathchord-e2e              仅测试使用的跨角色集成与进程测试
 ```
+
+配套的非 Rust 应用位于 `desktop/`（Tauri 2 界面）、`android/`（Gradle/Kotlin 宿主）
+和 `sync/`（独立 TypeScript 同步服务）。
 
 `pathchord-core` 不得依赖 Linux、Windows、FreeBSD、订阅格式或监听器实现。平台适配器通过面向字节传输、本地套接字、目标拨号和进程元数据的窄 trait 进行通信。
 

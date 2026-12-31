@@ -1,10 +1,12 @@
 globs:
   - "README*.md"
   - "AGENTS.md"
+  - "CLAUDE.md"
   - "docs/**/*.md"
   - "openspec/**/*.md"
   - "packaging/**/*.md"
   - "monitoring/**/*.md"
+  - "sync/**/*.md"
 ignores:
   - "openspec/changes/archive/**"
 config:

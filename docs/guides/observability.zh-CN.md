@@ -1,6 +1,8 @@
 # 运行时可观测性
 
-[English](observability.md)
+[English](observability.md) | **简体中文**
+
+[部署与本地操作](deployment.zh-CN.md) · [配置指南](configuration.zh-CN.md)
 
 ## 查看运行时资源
 

@@ -58,7 +58,8 @@ prevent Cargo from enabling the daemon's Web Gateway dependencies in the CLI.
 Linux release builds set
 `PATHCHORD_GUI_BINARY` to the target desktop executable for Ingress. Use a
 native musl build for Alpine. The RPM recipe consumes the extracted DEB payload
-with RPM lifecycle hooks. Windows Ingress requires the GUI and WinSW inputs
+with RPM lifecycle hooks. FreeBSD package assembly and `rc.d` instructions are
+in [freebsd/README.md](freebsd/README.md). Windows Ingress requires the GUI and WinSW inputs
 described in the [Windows build instructions](windows/README.md).
 
 ```sh
