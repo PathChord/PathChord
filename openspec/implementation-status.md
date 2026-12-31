@@ -374,6 +374,10 @@ a [sync client library](../crates/pathchord-sync-client/), and
   emergency reserve accounting. SQLite and local Miniflare D1 tests cover
   restarts, races, 1 MiB publication limits, rollback, and schema upgrades;
   Chromium loopback tests exercised the shared console at 390 px.
+  The local x86-64 QEMU run passed 86 Node tests with SQLite, Miniflare D1,
+  the Worker bundle and loopback HTTP. Chromium passed the shared Hono
+  console and both role console fixtures in the VM. These runs provide
+  local evidence only. Cloud and native device validation remain open.
 - **Signing, protocol & client:** Rust and TypeScript share JCS, publication,
   and selective proof vectors. OpenSSH checks covered Ed25519, RSA size limits,
   ECDSA P-256/384/521, encrypted keys, and SSH Agent acceptance/refusal.

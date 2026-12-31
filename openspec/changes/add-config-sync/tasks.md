@@ -104,7 +104,7 @@ Depends on integrated phases 2 through 5. Record each evidence category separate
 
 - [ ] 6.1 Build independent server CI, Nightly and sync-tag release workflows. Verify GHCR manifest architectures, stable tag isolation, Compose, Worker package, one-click entry, migrations and OpenAPI assets.
 - [ ] 6.2 Run the repository Rust gates with separate CLI build, independent role builds and cross-role process tests. Verify no Node.js server dependency or regression in standalone traffic and enrollment.
-- [ ] 6.3 Run local adapter, Worker emulator, Web and loopback tests. Record these separately from cloud, device and native validation.
+- [x] 6.3 Run local adapter, Worker emulator, Web and loopback tests. Record these separately from cloud, device and native validation.
 - [ ] 6.4 Exercise native desktop and Android workflows, including independent Android review. Record actual OpenSSH, Bitwarden and 1Password Agent compatibility per tested host, including denied requests.
 - [ ] 6.5 Exercise Docker on amd64 and arm64 hosts with persistent storage, HTTPS, upgrades and restore. Distinguish image builds from actual runtime checks.
 - [ ] 6.6 Validate a deployed Worker and D1 through both deployment paths. Exercise competing writes, restricted sync, redeployment and recovery with live clients.
