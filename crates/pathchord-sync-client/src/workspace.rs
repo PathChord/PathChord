@@ -424,8 +424,15 @@ impl Workspace<'_> {
         policy: &Policy,
         render: impl FnMut(&Key, &crate::ownership::Entry) -> Option<Value>,
     ) -> Result<Validated> {
-        self.apply_fenced(expected, operations, policy, render, |_| true)
-            .await
+        self.apply_fenced(
+            expected,
+            operations,
+            policy,
+            render,
+            |_| true,
+            |_, _| Ok(()),
+        )
+        .await
     }
     pub(crate) async fn apply_fenced(
         &mut self,
@@ -434,6 +441,7 @@ impl Workspace<'_> {
         policy: &Policy,
         mut render: impl FnMut(&Key, &crate::ownership::Entry) -> Option<Value>,
         check: impl Fn(&Files) -> bool,
+        record: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<()>,
     ) -> Result<Validated> {
         let guard = self.lock().await?;
         let live = Self::live(self.source, &guard).await?;
@@ -480,6 +488,7 @@ impl Workspace<'_> {
         if updated != 1 {
             return Err(Error::Recovery);
         }
+        record(&tx, generation)?;
         tx.commit()?;
         if !changes.is_empty() {
             publish_files(

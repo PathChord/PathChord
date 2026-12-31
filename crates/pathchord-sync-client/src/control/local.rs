@@ -74,6 +74,25 @@ pub(super) fn read(db: &Connection, op: Op, body: &Value) -> Result<Value> {
     }
     Ok(json!({"source":ns,"items":changes}))
 }
+pub(super) fn trust(tx: &rusqlite::Transaction<'_>, ns: &str, body: &Value) -> Result<Value> {
+    let owner = PublicKey::parse(field(body, "owner")?).map_err(|_| INVALID)?;
+    if body["owner_fingerprint"] != owner.key_id() {
+        return Err(REVIEW);
+    }
+    if tx.execute(
+        "UPDATE sync_bindings SET owner=? WHERE ns=?",
+        params![owner.as_str(), ns],
+    )? != 1
+    {
+        return Err(STALE);
+    }
+    Ok(json!({"source":ns,"owner_fingerprint":owner.key_id(),"verified":false}))
+}
+
+fn workspace_result(version: i64, affected: usize) -> Value {
+    json!({"workspace_generation":version,"affected":affected,"activation":"pending_reload"})
+}
+
 struct NoSecrets;
 impl PrivateStore for NoSecrets {
     fn resolve(&self, _: &str) -> Option<projection::Credential> {
@@ -179,24 +198,23 @@ impl Controller {
                 let yaml = catalog.export_yaml(&key, |e| Some(e.definition.resource().clone()))?;
                 return Ok(json!({"yaml":yaml}));
             }
-            Op::Trust => {
-                let settings = field(body, "owner")?;
-                let owner = PublicKey::parse(settings).map_err(|_| INVALID)?;
-                if body["owner_fingerprint"] != owner.key_id() {
-                    return Err(REVIEW);
-                }
-                db.execute(
-                    "UPDATE sync_bindings SET owner=? WHERE ns=?",
-                    params![owner.as_str(), ns],
-                )?;
-                return Ok(
-                    json!({"source":ns,"owner_fingerprint":owner.key_id(),"verified":false}),
-                );
-            }
             Op::Commit => return self.commit_yaml(db, b, source, body).await,
             _ => (),
         }
-        let review = review.ok_or(STALE)?;
+        Err(INVALID)
+    }
+
+    pub(super) async fn workspace_action(
+        &self,
+        db: &mut Connection,
+        source: &ConfigurationSource,
+        op: Op,
+        b: &Binding,
+        body: &Value,
+        receipt: &Receipt<'_>,
+    ) -> Result<Value> {
+        let ns = &b.settings.namespace_id;
+        let review = receipt.review.ok_or(STALE)?;
         let catalog = Catalog::load(db)?;
         let mut changes = vec![];
         match op {
@@ -275,7 +293,13 @@ impl Controller {
         }
         let affected = changes.len();
         let version = self
-            .apply_changes(db, source, &changes, &review.stamp)
+            .apply_changes(
+                db,
+                source,
+                &changes,
+                &review.stamp,
+                (op != Op::Detach).then_some(receipt),
+            )
             .await?;
         if op == Op::Detach {
             let catalog = Catalog::load(db)?;
@@ -292,9 +316,7 @@ impl Controller {
             })?;
             db.execute("DELETE FROM sync_bindings WHERE ns=?", [ns])?;
         }
-        Ok(
-            json!({"workspace_generation":version,"affected":affected,"activation":"pending_reload"}),
-        )
+        Ok(workspace_result(version, affected))
     }
 }
 
@@ -305,6 +327,7 @@ impl Controller {
         source: &ConfigurationSource,
         changes: &[Change],
         stamp: &str,
+        receipt: Option<&Receipt<'_>>,
     ) -> Result<i64> {
         let current = generation(db)?;
         let mut w = Workspace::open(db, source, self.role, None)?;
@@ -326,6 +349,14 @@ impl Controller {
                         .and_then(|owners| persisted_stamp(files, owners, current).ok())
                         .as_deref()
                         == Some(stamp)
+                },
+                |tx, version| {
+                    if let Some(receipt) = receipt
+                        && !receipt.record(tx, &workspace_result(version, changes.len()))?
+                    {
+                        return Err(crate::workspace::Error::Recovery);
+                    }
+                    Ok(())
                 },
             )
             .await?;
@@ -370,7 +401,7 @@ impl Controller {
         }
         if !ops.is_empty() {
             let stamp = self.stamp(source, generation(db)?).await?;
-            self.apply_changes(db, source, &ops, &stamp).await?;
+            self.apply_changes(db, source, &ops, &stamp, None).await?;
         }
         Ok(ops.len())
     }

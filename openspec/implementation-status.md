@@ -383,6 +383,9 @@ a [sync client library](../crates/pathchord-sync-client/), and
   proofs. Role daemons and `pathchordctl` expose manual
   [local sync controls](changes/add-config-sync/design/local-control-v1.md),
   CLI invitation/QR handling, and redacted Web inspection.
+  Local control tests cover actor-bound preview replay, stale owner and file
+  checks, rollback on receipt failure for trust and reviewed configuration,
+  and restart recovery after an interrupted YAML acknowledgement.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
   import, Epoch recovery, Namespace reset). The host lacks a private credential

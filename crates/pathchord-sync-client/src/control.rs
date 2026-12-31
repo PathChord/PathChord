@@ -79,6 +79,7 @@ impl From<recovery::Error> for Failure {
 impl From<crate::workspace::Error> for Failure {
     fn from(e: crate::workspace::Error) -> Self {
         match e {
+            crate::workspace::Error::Store(_) => STORE,
             crate::workspace::Error::Edited
             | crate::workspace::Error::Conflict(_)
             | crate::workspace::Error::Recovery => STALE,
@@ -248,6 +249,47 @@ struct Review {
     stamp: String,
     detail: Value,
 }
+struct Receipt<'a> {
+    actor: &'a str,
+    request_id: &'a str,
+    digest: &'a str,
+    current: u64,
+    review: Option<&'a Review>,
+}
+impl Receipt<'_> {
+    fn commit(&self, tx: rusqlite::Transaction<'_>, saved: &Value) -> Result<()> {
+        if !self.record(&tx, saved)? {
+            return Err(STALE);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn record(&self, tx: &rusqlite::Transaction<'_>, saved: &Value) -> rusqlite::Result<bool> {
+        if tx.execute(
+            "UPDATE local_sync SET generation=generation+1 WHERE singleton=1 AND generation=?",
+            [self.current as i64],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        if let Some(review) = self.review {
+            tx.execute("DELETE FROM sync_previews WHERE id=?", [&review.id])?;
+        }
+        tx.execute(
+            "INSERT INTO sync_receipts VALUES(?,?,?,?,?)",
+            params![
+                self.actor,
+                self.request_id,
+                self.digest,
+                self.current as i64 + 1,
+                saved.to_string()
+            ],
+        )?;
+        Ok(true)
+    }
+}
+
 fn identity(actor: &str, channel: ManagementSource) -> String {
     format!("{}/{}", channel.as_str(), actor)
 }
@@ -410,12 +452,35 @@ impl Controller {
         }
         key.replace_range(14..15, "4");
         key.replace_range(19..20, "8");
+        let receipt = Receipt {
+            actor: &actor,
+            request_id,
+            digest: &digest,
+            current,
+            review: review.as_ref(),
+        };
         let result = match op {
             Op::Join | Op::Configure => self.configure(db, op, body, &key).await?,
             _ => {
                 let ns = id(body, "source")?;
                 let binding = Binding::load(db, ns)?;
                 match op {
+                    Op::Localize | Op::Link | Op::Review | Op::Merge | Op::Restore | Op::Detach => {
+                        let result = self
+                            .workspace_action(db, source, op, &binding, body, &receipt)
+                            .await?;
+                        // Detach still needs the grant owner's acknowledgement.
+                        if op != Op::Detach {
+                            return Ok((current + 1, result));
+                        }
+                        result
+                    }
+                    Op::Trust => {
+                        let tx = db.transaction()?;
+                        let result = local::trust(&tx, ns, body)?;
+                        receipt.commit(tx, &result)?;
+                        return Ok((current + 1, result));
+                    }
                     Op::Invite => self.invite(db, &binding, body, &key).await?,
                     Op::Fetch | Op::Pull => {
                         self.fetch(db, &binding, source, op == Op::Pull).await?
@@ -439,27 +504,7 @@ impl Controller {
             result.clone()
         };
         let tx = db.transaction()?;
-        if tx.execute(
-            "UPDATE local_sync SET generation=generation+1 WHERE singleton=1 AND generation=?",
-            [current as i64],
-        )? != 1
-        {
-            return Err(STALE);
-        }
-        if let Some(review) = review {
-            tx.execute("DELETE FROM sync_previews WHERE id=?", [review.id])?;
-        }
-        tx.execute(
-            "INSERT INTO sync_receipts VALUES(?,?,?,?,?)",
-            params![
-                actor,
-                request_id,
-                digest,
-                current as i64 + 1,
-                serde_json::to_string(&saved)?
-            ],
-        )?;
-        tx.commit()?;
+        receipt.commit(tx, &saved)?;
         Ok((current + 1, result))
     }
 
@@ -471,6 +516,19 @@ impl Controller {
         let source = ConfigurationSource::bind(self.config.clone()).await?;
         source.validate_private_path("sync data", &self.data)?;
         let mut db = self.open()?;
+        // A committed workspace decision can precede YAML publication. Never
+        // return its receipt or accept another action until recovery finishes.
+        if db.table_exists(None, "workspace")?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace WHERE previous IS NOT NULL)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            crate::workspace::Workspace::open(&mut db, &source, self.role, None)?
+                .load()
+                .await?;
+        }
         let result = self.execute(request, channel, &mut db, &source).await;
         db.execute(
             "INSERT INTO sync_audit(actor,operation,outcome) VALUES(?,?,?)",

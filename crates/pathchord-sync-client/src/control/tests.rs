@@ -217,6 +217,26 @@ async fn previews_bind_actor_body_owners_and_disk_even_without_reload() {
     );
     body["preview_id"] = send(&c, preview).await.result.unwrap()["preview_id"].clone();
     let execution = request(Op::Trust, body, 1);
+    let db = c.open().unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt BEFORE INSERT ON sync_receipts
+        BEGIN SELECT RAISE(ABORT,'interrupt trust receipt'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        send(&c, execution.clone()).await.error.unwrap().code,
+        Code::PersistenceUnavailable
+    );
+    assert!(
+        db.query_row(
+            "SELECT owner IS NULL FROM sync_bindings WHERE ns=?",
+            [NS],
+            |row| row.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    assert_eq!(generation(&db).unwrap(), 1);
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
     let done = send(&c, execution.clone()).await;
     assert!(done.ok);
     std::fs::write(c.config.join("manual.yaml"), "# changed").unwrap();
@@ -306,4 +326,102 @@ async fn original_genesis_needs_both_local_capabilities_and_both_owner_approvals
     let calls = host.0.load(Ordering::Relaxed);
     assert_eq!(send(&c, execution).await, done);
     assert_eq!(host.0.load(Ordering::Relaxed), calls);
+}
+
+#[tokio::test]
+async fn reviewed_workspace_recovers_before_replaying_the_actor_receipt() {
+    let (_dir, c, _) = setup();
+    configure(&c).await;
+    let manual = c.config.join("manual.yaml");
+    let listener = include_str!("../../../../examples/ingress-direct.yaml")
+        .rsplit_once("---")
+        .map(|(base, _)| base)
+        .unwrap();
+    std::fs::write(&manual, listener).unwrap();
+    let resource = json!({"apiVersion":"pathchord.io/v1","kind":"FallbackPolicy","metadata":{"name":"fallback"},"spec":{"action":"direct"}});
+    let key = Key::from_resource(&resource).unwrap();
+    let yaml = c.config.join(crate::workspace::relative(&key).unwrap());
+    let content = json!({"resource":resource});
+    let item = json!({"revision":1,"commitId":NS,"groupEnd":true,"truncated":false,
+        "change":{"groupId":EPOCH,"resourceId":NS,"kind":"FallbackPolicy","operation":"create",
+            "metadata":resource["metadata"],"digest":hash(&content).unwrap(),"content":content}});
+    let db = c.open().unwrap();
+    db.execute(
+        "INSERT INTO sync_inbox VALUES(?,?,1,?,?)",
+        params![NS, EPOCH, NS, item.to_string()],
+    )
+    .unwrap();
+    let mut input = json!({"source":NS,"commit_id":NS,"group_id":EPOCH});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.review","body":input}),
+        1,
+    );
+    input["preview_id"] = send(&c, preview).await.result.unwrap()["preview_id"].clone();
+    let execute = request(Op::Review, input, 1);
+    let mut stale = execute.clone();
+    stale.expected_generation = Some(scope(0));
+    assert_eq!(
+        send(&c, stale).await.error.unwrap().code,
+        Code::GenerationConflict
+    );
+    let mut moved = c.clone();
+    moved.owners = Arc::new(|| Some((2, 2)));
+    assert_eq!(
+        send(&moved, execute.clone()).await.error.unwrap().code,
+        Code::GenerationConflict
+    );
+    std::fs::write(&manual, format!("{listener}# pending edit\n")).unwrap();
+    assert_eq!(
+        send(&c, execute.clone()).await.error.unwrap().code,
+        Code::GenerationConflict
+    );
+    std::fs::write(&manual, listener).unwrap();
+
+    db.execute_batch(
+        "CREATE TRIGGER interrupt BEFORE INSERT ON sync_receipts
+        BEGIN SELECT RAISE(ABORT,'interrupt receipt'); END;",
+    )
+    .unwrap();
+    let failed = send(&c, execute.clone()).await;
+    assert_eq!(failed.error.unwrap().code, Code::PersistenceUnavailable);
+    assert_eq!(generation(&db).unwrap(), 1);
+    assert!(Catalog::load(&db).unwrap().entry(&key).is_none());
+    assert!(!yaml.exists());
+    db.execute_batch(
+        "DROP TRIGGER interrupt;
+        CREATE TRIGGER interrupt BEFORE UPDATE OF previous ON workspace
+        WHEN OLD.previous IS NOT NULL AND NEW.previous IS NULL
+        BEGIN SELECT RAISE(ABORT,'interrupt acknowledgement'); END;",
+    )
+    .unwrap();
+    let interrupted = send(&c, execute.clone()).await;
+    assert!(!interrupted.ok);
+    let published = std::fs::read(&yaml).unwrap_or_else(|e| panic!("{e}: {interrupted:?}"));
+    assert!(!send(&c, execute.clone()).await.ok);
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    drop(db);
+    let restarted = Controller::new(Role::Ingress, c.data.clone(), c.config.clone(), || {
+        Some((1, 2))
+    });
+    let done = send(&restarted, execute.clone()).await;
+    assert!(done.ok, "{done:?}");
+    assert_eq!(done.observed_generation.value, 2);
+    assert_eq!(done.result.as_ref().unwrap()["workspace_generation"], 1);
+    assert_eq!(send(&restarted, execute.clone()).await, done);
+    let mut other = execute.clone();
+    other.actor.id = "other".into();
+    other.expected_generation = Some(scope(2));
+    let mut reused = execute;
+    reused.request_id = uuid().unwrap();
+    reused.expected_generation = Some(scope(2));
+    for rejected in [other, reused] {
+        assert_eq!(
+            send(&restarted, rejected).await.error.unwrap().code,
+            Code::GenerationConflict
+        );
+    }
+    assert_eq!(generation(&restarted.open().unwrap()).unwrap(), 2);
+    assert_eq!(std::fs::read(yaml).unwrap(), published);
+    assert_eq!(std::fs::read_to_string(manual).unwrap(), listener);
 }
