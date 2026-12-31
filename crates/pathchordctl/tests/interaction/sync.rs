@@ -527,3 +527,68 @@ async fn signing_initialization_retries_the_exact_approval_and_redacts_publicati
     redacted(&out);
     assert_eq!(replay[0], *original);
 }
+
+#[tokio::test]
+async fn review_and_restore_submit_the_exact_previewed_group_and_hide_payloads() {
+    let f = Fixture::new();
+    let selection = json!({"source":NS,"commit_id":EPOCH,"group_id":ID});
+    private(&f, "group", selection.to_string());
+    for action in ["review", "restore"] {
+        let op = format!("sync.{action}");
+        let (out, requests) = serve(
+            &f,
+            &[
+                "sync",
+                "preview",
+                "--operation",
+                action,
+                "--file",
+                "group",
+                "-o",
+                "json",
+            ],
+            &[(
+                "sync.preview",
+                "sync",
+                json!({"preview_id":ID,"changes":[{"content":SECRET}]}),
+            )],
+        )
+        .await;
+        success(&out);
+        redacted(&out);
+        assert_eq!(requests[0].body, json!({"operation":op,"body":selection}));
+        let (out, submitted) = serve(
+            &f,
+            &[
+                "sync",
+                action,
+                "--file",
+                "group",
+                "--preview-id",
+                ID,
+                "--expected-generation",
+                "3",
+                "-o",
+                "json",
+            ],
+            &[(
+                &op,
+                "sync",
+                json!({"activation":"pending_reload","payload":SECRET}),
+            )],
+        )
+        .await;
+        success(&out);
+        redacted(&out);
+        let mut expected = selection.clone();
+        expected["preview_id"] = json!(ID);
+        assert_eq!(submitted[0].body, expected);
+        assert_eq!(submitted[0].actor.id, requests[0].actor.id);
+        for req in [&submitted[0], &requests[0]] {
+            assert!(req.actor.capabilities.iter().any(|s| s == "config:apply"));
+        }
+        let generation = submitted[0].expected_generation.as_ref().unwrap();
+        assert_eq!(generation.scope, "sync");
+        assert_eq!(generation.value, 3);
+    }
+}

@@ -413,6 +413,10 @@ a [sync client library](../crates/pathchord-sync-client/), and
   staging sync edits and confirmed deletions, and recovery of adoption into
   managed.yaml. Control tests preserve the private binding on localization
   without establishing trust or contacting the server.
+  Local QEMU tests cover the v1 CLI with interactive QR round trips,
+  invitation files, manual input, deep links, reviewed group restoration,
+  migration receipt rollback and redaction. A migrated source remains paused
+  pending independent destination review and history reconciliation.
   The Rust gates passed with isolated role and CLI builds, workspace Clippy,
   formatting and feature checks. Local x86-64 QEMU ran 86 Rust test binaries
   including control without default features, CLI and cross-role processes

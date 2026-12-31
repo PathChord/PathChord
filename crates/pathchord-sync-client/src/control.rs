@@ -501,7 +501,12 @@ impl Controller {
                         self.initialize(db, &binding, body, review.as_ref().ok_or(STALE)?, &key)
                             .await?
                     }
-                    Op::Migrate | Op::Recover => self.migrate(db, &binding, body, op).await?,
+                    Op::Migrate | Op::Recover => {
+                        let tx = db.transaction()?;
+                        let result = self.migrate(&tx, &binding, body, op)?;
+                        receipt.commit(tx, &result)?;
+                        return Ok((current + 1, result));
+                    }
                     _ => {
                         self.local_action(db, source, op, &binding, body, review.as_ref())
                             .await?

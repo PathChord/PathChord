@@ -200,6 +200,9 @@ impl SyncOperation {
                 .ok_or_else(|| error(ErrorCode::ValidationFailed, "invalid sync preview target"))?;
             return target.authorize_body(actor, role, source, &body["body"]);
         }
+        if self == Self::Review && body.get("group_id").is_some() {
+            require(actor, "config:apply")?;
+        }
         if matches!(self, Self::Trust | Self::Review | Self::Detach)
             && [
                 "peer",

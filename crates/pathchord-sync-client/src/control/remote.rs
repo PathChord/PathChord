@@ -380,6 +380,36 @@ impl Controller {
         let mut result = json!({"source":ns,"epoch":b.epoch});
         if matches!(target, Op::Review | Op::Link | Op::Merge | Op::Restore) {
             let items = local::approved_group(db, &b, input)?;
+            if target == Op::Restore {
+                let catalog = Catalog::load(db)?;
+                let mut discarded = vec![];
+                for item in &items {
+                    let change = &item["change"];
+                    let key = Key::from_resource(change)?;
+                    let pair = crate::ownership::Pair {
+                        namespace_id: ns.into(),
+                        resource_id: id(change, "resourceId")?.into(),
+                    };
+                    let entry = catalog.entry(&key).ok_or(MISSING)?;
+                    let link = catalog.association(&pair).ok_or(MISSING)?;
+                    if link.key != key
+                        || link.status != crate::ownership::Status::Active
+                        || link.version.as_ref().is_none_or(|v| {
+                            v.epoch != b.epoch
+                                || item["revision"]
+                                    .as_u64()
+                                    .is_none_or(|n| n == 0 || n > v.revision)
+                        })
+                    {
+                        return Err(STALE);
+                    }
+                    if entry.dirty {
+                        discarded
+                            .push(json!({"resource":key,"pending_delete":entry.pending_delete}));
+                    }
+                }
+                result["discarded_edits"] = json!(discarded);
+            }
             result["group_digest"] = json!(hash(&json!(items))?);
             result["changes"] = json!(
                 items
@@ -499,21 +529,20 @@ impl Controller {
         )
     }
 
-    pub(super) async fn migrate(
+    pub(super) fn migrate(
         &self,
-        db: &mut Connection,
+        tx: &rusqlite::Transaction<'_>,
         b: &Binding,
         body: &Value,
         op: Op,
     ) -> Result<Value> {
         let ns = &b.settings.namespace_id;
-        let tx = db.transaction()?;
         if op == Op::Migrate {
             let next = registration(body, false)?;
             if next.settings.namespace_id != *ns {
                 return Err(INVALID);
             }
-            recovery::begin_migration(&tx, &b.settings, &next.settings, &b.epoch, &next.token)?;
+            recovery::begin_migration(tx, &b.settings, &next.settings, &b.epoch, &next.token)?;
             tx.execute(
                 "UPDATE sync_bindings SET settings=?,token=? WHERE ns=?",
                 params![
@@ -523,14 +552,13 @@ impl Controller {
                 ],
             )?;
         } else if body["action"] == "freeze" {
-            recovery::freeze(&tx, ns, &b.epoch)?;
+            recovery::freeze(tx, ns, &b.epoch)?;
         } else if body["action"] == "review_destination" {
             let consent = serde_json::from_value(body["consent"].clone())?;
-            recovery::review(&tx, &b.settings, &b.epoch, &b.token, &consent)?;
+            recovery::review(tx, &b.settings, &b.epoch, &b.token, &consent)?;
         } else {
             return Err(INVALID);
         }
-        tx.commit()?;
         Ok(json!({"source":ns,"uploads_paused":true}))
     }
 

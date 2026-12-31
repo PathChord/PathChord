@@ -224,6 +224,12 @@ pub enum Change {
     /// After explicit local deletion confirmation. Never a remote tombstone.
     DeleteLocal(Key),
     StageDeletion(Key),
+    /// Restoring a historical revision stages a new edit. Only restoring the
+    /// exact formal base can discard an edit without creating a draft.
+    RestoreReviewed {
+        incoming: Incoming,
+        definition: Definition,
+    },
     AdoptLocalized(Key),
     /// The outbox captures this exact locally validated draft in the same
     /// transaction. Its recorded base and publication evidence do not advance.
@@ -587,6 +593,38 @@ impl Catalog {
             }
             Change::UnlinkMissing(key) => self.unlink(key, true)?,
             Change::Localize(key) => self.unlink(key, false)?,
+            Change::RestoreReviewed {
+                incoming,
+                definition,
+            } => {
+                let key = definition.key()?;
+                let link = self.association(&incoming.pair).ok_or(Error::Invalid)?;
+                let current = link.version.as_ref().ok_or(Error::Stale)?;
+                let historical = incoming.version.revision < current.revision;
+                if link.status != Status::Active
+                    || link.key != key
+                    || incoming.version.namespace_id != current.namespace_id
+                    || incoming.version.epoch != current.epoch
+                    || incoming.version.revision == 0
+                    || incoming.version.revision > current.revision
+                    || (!historical
+                        && !link
+                            .base
+                            .as_ref()
+                            .is_some_and(|base| base.identical(definition)))
+                {
+                    return Err(Error::Stale);
+                }
+                let entry = self.entries.get_mut(&key).ok_or(Error::Invalid)?;
+                if entry.carrier != Carrier::Synced
+                    || entry.definition.binding() != definition.binding()
+                {
+                    return Err(Error::Conflict);
+                }
+                entry.definition = definition.clone();
+                entry.pending_delete = false;
+                entry.dirty = historical;
+            }
             Change::StageDeletion(key) => {
                 let entry = self.entries.get_mut(key).ok_or(Error::Invalid)?;
                 if entry.carrier != Carrier::Synced || entry.pending_delete {

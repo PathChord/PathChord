@@ -990,3 +990,29 @@ fn upgrading_existing_ownership_keeps_explicit_exclusions() {
     assert!(load(&db).is_unlinked(&incoming(A, 1).pair));
     assert_eq!(load(&db).entry(&key()).unwrap().carrier, Carrier::Localized);
 }
+
+#[test]
+fn restoring_history_keeps_the_formal_floor_until_explicit_publication() {
+    let mut db = store();
+    edit(&mut db, &[remote(A, 4)]).unwrap();
+    let restore = |revision, definition| Change::RestoreReviewed {
+        incoming: incoming(A, revision),
+        definition,
+    };
+    let earlier = dns("main", 3, 512);
+    let catalog = edit(&mut db, &[restore(2, earlier.clone())]).unwrap();
+    let entry = catalog.entry(&key()).unwrap();
+    assert!(entry.dirty);
+    assert_eq!(entry.definition.digest(), earlier.digest());
+    let pair = incoming(A, 4).pair;
+    let link = catalog.association(&pair).unwrap();
+    assert_eq!(link.version.as_ref().unwrap().revision, 4);
+    for revision in [0, 4, 5] {
+        assert!(matches!(
+            edit(&mut db, &[restore(revision, earlier.clone())]),
+            Err(Error::Stale)
+        ));
+    }
+    let clean = edit(&mut db, &[restore(4, link.base.clone().unwrap())]).unwrap();
+    assert!(!clean.entry(&key()).unwrap().dirty);
+}

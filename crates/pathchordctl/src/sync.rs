@@ -362,6 +362,12 @@ fn envelope(
         && let Some(target) = body["operation"].as_str().and_then(Op::parse)
     {
         caps.extend_from_slice(target.capabilities());
+        if target == Op::Review && body["body"].get("group_id").is_some() {
+            caps.push("config:apply");
+        }
+    }
+    if op == Op::Review && body.get("group_id").is_some() {
+        caps.push("config:apply");
     }
     let mut req = request(op.as_str(), actor, body, caps);
     req.expected_generation = generation.map(|value| GenerationExpectation {

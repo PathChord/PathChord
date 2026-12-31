@@ -378,17 +378,13 @@ async fn reviewed_workspace_recovers_before_replaying_the_actor_receipt() {
     let (_dir, c, _) = setup();
     configure(&c).await;
     let manual = c.config.join("manual.yaml");
-    let listener = include_str!("../../../../examples/ingress-direct.yaml")
-        .rsplit_once("---")
-        .map(|(base, _)| base)
-        .unwrap();
-    std::fs::write(&manual, listener).unwrap();
-    let resource = json!({"apiVersion":"pathchord.io/v1","kind":"FallbackPolicy","metadata":{"name":"fallback"},"spec":{"action":"direct"}});
+    let listener = include_str!("../../../../examples/ingress-direct.yaml");
+    let resource = json!({"apiVersion":"pathchord.io/v1","kind":"TransitProxy","metadata":{"name":"direct"},"spec":{"protocol":"direct"}});
     let key = Key::from_resource(&resource).unwrap();
     let yaml = c.config.join(crate::workspace::relative(&key).unwrap());
     let content = json!({"resource":resource});
     let item = json!({"revision":1,"commitId":NS,"groupEnd":true,"truncated":false,
-        "change":{"groupId":EPOCH,"resourceId":NS,"kind":"FallbackPolicy","operation":"create",
+        "change":{"groupId":EPOCH,"resourceId":NS,"kind":"TransitProxy","operation":"create",
             "metadata":resource["metadata"],"digest":hash(&content).unwrap(),"content":content}});
     let db = c.open().unwrap();
     db.execute(
@@ -396,14 +392,13 @@ async fn reviewed_workspace_recovers_before_replaying_the_actor_receipt() {
         params![NS, EPOCH, NS, item.to_string()],
     )
     .unwrap();
-    let mut input = json!({"source":NS,"commit_id":NS,"group_id":EPOCH});
-    let preview = request(
-        Op::Preview,
-        json!({"operation":"sync.review","body":input}),
-        1,
+    let execute = reviewed_request(&c, Op::Review, 1).await;
+    let mut denied = execute.clone();
+    denied.actor.capabilities.retain(|s| s != "config:apply");
+    assert_eq!(
+        send(&c, denied).await.error.unwrap().code,
+        Code::CapabilityDenied
     );
-    input["preview_id"] = send(&c, preview).await.result.unwrap()["preview_id"].clone();
-    let execute = request(Op::Review, input, 1);
     let mut stale = execute.clone();
     stale.expected_generation = Some(scope(0));
     assert_eq!(
@@ -467,8 +462,50 @@ async fn reviewed_workspace_recovers_before_replaying_the_actor_receipt() {
         );
     }
     assert_eq!(generation(&restarted.open().unwrap()).unwrap(), 2);
-    assert_eq!(std::fs::read(yaml).unwrap(), published);
+    assert_eq!(std::fs::read(&yaml).unwrap(), published);
     assert_eq!(std::fs::read_to_string(manual).unwrap(), listener);
+
+    let source = ConfigurationSource::bind(c.config.clone()).await.unwrap();
+    let mut db = restarted.open().unwrap();
+    let mut workspace =
+        crate::workspace::Workspace::open(&mut db, &source, Role::Ingress, None).unwrap();
+    let mut edited = resource.clone();
+    edited["spec"]["weight"] = json!(3);
+    workspace
+        .edit_resource(1, &key, Some(edited), false)
+        .await
+        .unwrap();
+    let restore = reviewed_request(&restarted, Op::Restore, 2).await;
+    let restored = send(&restarted, restore.clone()).await;
+    assert!(restored.ok, "{restored:?}");
+    assert_eq!(send(&restarted, restore).await, restored);
+    assert_eq!(std::fs::read(&yaml).unwrap(), published);
+    assert!(!Catalog::load(&db).unwrap().entry(&key).unwrap().dirty);
+    let mut workspace =
+        crate::workspace::Workspace::open(&mut db, &source, Role::Ingress, None).unwrap();
+    workspace.edit_resource(3, &key, None, false).await.unwrap();
+    assert!(!yaml.exists());
+    let restore = reviewed_request(&restarted, Op::Restore, 3).await;
+    assert!(send(&restarted, restore).await.ok);
+    assert_eq!(std::fs::read(yaml).unwrap(), published);
+    let catalog = Catalog::load(&db).unwrap();
+    let current = catalog.entry(&key).unwrap();
+    assert!(!current.dirty && !current.pending_delete);
+}
+
+async fn reviewed_request(controller: &Controller, op: Op, n: u64) -> RequestEnvelope {
+    let mut input = json!({"source":NS,"commit_id":NS,"group_id":EPOCH});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":op.as_str(),"body":input}),
+        n,
+    );
+    let detail = send(controller, preview).await.result.unwrap();
+    if op == Op::Restore {
+        assert_eq!(detail["discarded_edits"][0]["pending_delete"], n == 3);
+    }
+    input["preview_id"] = detail["preview_id"].clone();
+    request(op, input, n)
 }
 
 #[tokio::test]
@@ -640,4 +677,42 @@ async fn localize_retains_the_private_binding_without_creating_peer_grants() {
         )
         .unwrap()
     );
+}
+
+#[tokio::test]
+async fn migration_replays_a_redacted_decision_and_requires_new_destination_review() {
+    let (_dir, c, host) = setup();
+    configure(&c).await;
+    let mut input = json!({"source":NS,"settings":{"namespaceId":NS,"origin":"https://replacement.invalid","direction":"manual"},"token":SECRET});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.migrate","body":input}),
+        1,
+    );
+    let detail = send(&c, preview).await.result.unwrap();
+    assert_eq!(detail["uploads_paused"], true);
+    assert!(!detail.to_string().contains(SECRET));
+    input["preview_id"] = detail["preview_id"].clone();
+    let execution = request(Op::Migrate, input, 1);
+    let db = c.open().unwrap();
+    db.execute_batch("CREATE TRIGGER interrupt BEFORE INSERT ON sync_receipts BEGIN SELECT RAISE(ABORT,'migration interrupted'); END;").unwrap();
+    assert!(!send(&c, execution.clone()).await.ok);
+    assert_eq!(
+        Binding::load(&db, NS).unwrap().settings.origin,
+        "https://sync.invalid"
+    );
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    let done = send(&c, execution.clone()).await;
+    assert!(done.ok, "{done:?}");
+    assert_eq!(send(&c, execution).await, done);
+    let binding = Binding::load(&db, NS).unwrap();
+    assert_eq!(binding.settings.origin, "https://replacement.invalid");
+    assert!(binding.allow(&db, Transfer::Payload).is_err());
+    let status = send(&c, request(Op::Status, json!({}), 2))
+        .await
+        .result
+        .unwrap();
+    assert!(!status.to_string().contains(SECRET));
+    assert_eq!(status["sources"][0]["uploads_paused"], true);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 1);
 }

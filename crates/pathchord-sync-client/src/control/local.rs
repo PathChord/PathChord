@@ -41,7 +41,23 @@ pub(super) fn read(db: &Connection, op: Op, body: &Value) -> Result<Value> {
                 "epoch":epoch,"mode":mode,"staged":count,"deliveries":deliveries,"head":queue.head().revision,
                 "uploads_paused":b.allow(db,Transfer::Payload).is_err()}));
         }
-        return Ok(json!({"sources":sources}));
+        let workspace = if db.table_exists(None, "workspace")? {
+            db.query_row(
+                "SELECT generation,active,restart,previous IS NOT NULL FROM workspace WHERE id=1",
+                [],
+                |r| {
+                    Ok(json!({
+                        "persisted":r.get::<_,i64>(0)?,
+                        "active":r.get::<_,Option<i64>>(1)?,
+                        "pending_restart":r.get::<_,Option<i64>>(2)?,
+                        "recovering":r.get::<_,bool>(3)?,
+                    }))
+                },
+            )?
+        } else {
+            Value::Null
+        };
+        return Ok(json!({"sources":sources,"workspace":workspace}));
     }
     let ns = id(body, "source")?;
     let b = Binding::load(db, ns)?;
@@ -279,7 +295,10 @@ impl Controller {
                                 definition: merged.definition,
                             }
                         }
-                        Op::Restore => Change::Edit { key, definition },
+                        Op::Restore => Change::RestoreReviewed {
+                            incoming,
+                            definition,
+                        },
                         _ => Change::Apply {
                             incoming,
                             definition,
