@@ -390,6 +390,9 @@ a [sync client library](../crates/pathchord-sync-client/), and
   YAML, refusal of sync-owned adoption, and dry-run and committed database
   patches beside a read-only Ingress file. Offline patching requires a
   portable resource without a private binding.
+  Local QEMU signing tests cover both role dispatchers and Web gateways,
+  redacted denials, remote scope and Owner checks, stale previews, and
+  replay of a saved initialization request through the CLI.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
   import, Epoch recovery, Namespace reset). The host lacks a private credential

@@ -395,7 +395,7 @@ impl AuditRecord {
             pathchord_core::management::GenerationExpectation {
                 scope: if matches!(
                     value.scope.as_str(),
-                    "configuration" | "observation" | "authorization"
+                    "configuration" | "observation" | "authorization" | "sync"
                 ) {
                     value.scope.clone()
                 } else {
@@ -2280,6 +2280,52 @@ mod tests {
         assert_eq!(event.kind, ControlEventKind::AuditNotice);
         assert_eq!(event.payload["reason"], "NOT_FOUND");
         assert!(!event.payload.to_string().contains("private-value"));
+    }
+
+    #[tokio::test]
+    async fn signing_denials_audit_the_sync_scope_without_body_fields() {
+        use pathchord_core::management::{ManagementDispatcher, ManagementSource};
+        let store = Arc::new(IngressControlStore::open_in_memory().unwrap());
+        let service = IngressControlService::open(Arc::clone(&store)).unwrap();
+        let mut dispatcher =
+            crate::LocalControlDispatcher::with_service(crate::SystemProxyPlatform::Linux, service);
+        for (source, cap) in [
+            (ManagementSource::Local, "sync:admin"),
+            (ManagementSource::Web, "sync:trust"),
+        ] {
+            let request = crate::RequestEnvelope {
+                api_version: crate::LOCAL_API_VERSION.to_owned(),
+                operation: "sync.initialize_signing".into(),
+                request_id: source.as_str().into(),
+                actor: crate::Actor {
+                    id: "operator".into(),
+                    capabilities: vec![cap.into()],
+                },
+                expected_generation: Some(crate::GenerationExpectation {
+                    scope: "sync".into(),
+                    value: 4,
+                }),
+                body: serde_json::json!({"id":"private-marker","publication":{"token":"private-marker"}}),
+            };
+            let reply = dispatcher.dispatch_from(request, source).await;
+            assert_eq!(
+                reply.error.unwrap().code,
+                crate::ErrorCode::CapabilityDenied
+            );
+            let event = dispatcher
+                .service()
+                .events_since(None)
+                .last()
+                .cloned()
+                .unwrap();
+            assert_eq!(event.payload["expected_generation"]["scope"], "sync");
+            assert!(!event.payload.to_string().contains("private-marker"));
+            let count:i64 = store.connection.lock().unwrap().query_row(
+                "SELECT COUNT(*) FROM control_audit WHERE operation='sync.initialize_signing' AND reason='CAPABILITY_DENIED'
+                AND source=? AND expected_scope='sync' AND expected_value=4 AND resource_id='unknown'",
+                [source.as_str()], |r| r.get(0)).unwrap();
+            assert_eq!(count, 1);
+        }
     }
 
     #[tokio::test]

@@ -490,3 +490,40 @@ async fn sign_requires_terminal_approval_and_transmits_only_signed_public_eviden
     let text = String::from_utf8_lossy(&prompt);
     assert!(text.contains(&key.key_id()) && text.contains(NS) && text.contains("Review digest"));
 }
+
+#[tokio::test]
+async fn signing_initialization_retries_the_exact_approval_and_redacts_publication() {
+    let f = Fixture::new();
+    let approval = json!({"source":NS,"preview_id":ID,"publication":{"operation":"genesis","commit":{"commitId":ID}}});
+    private(&f, "approved.json", approval.to_string());
+    let mut args = vec![
+        "sync",
+        "initialize-signing",
+        "--file",
+        "approved.json",
+        "--expected-generation",
+        "3",
+        "-o",
+        "json",
+    ];
+    let response = [(
+        "sync.initialize_signing",
+        "sync",
+        json!({"confirmation_required":true,"publication":{"extra":SECRET}}),
+    )];
+    let (out, requests) = serve(&f, &args, &response).await;
+    success(&out);
+    redacted(&out);
+    let original = &requests[0];
+    assert_eq!(original.body, approval);
+    assert_eq!(original.actor.capabilities, ["sync:admin", "sync:trust"]);
+    let retry = format!("{}:3", original.request_id);
+    args.extend(["--retry-request", &retry]);
+    let missing_socket = f.run(&args);
+    assert!(!missing_socket.status.success());
+    assert!(String::from_utf8_lossy(&missing_socket.stderr).contains("requires --socket"));
+    let (out, replay) = serve(&f, &args, &response).await;
+    success(&out);
+    redacted(&out);
+    assert_eq!(replay[0], *original);
+}

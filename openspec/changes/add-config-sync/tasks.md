@@ -95,7 +95,7 @@ Depends on phase 3 authority checks and phase 4 source handling.
 - [x] 5.15 Inspect outbound requests before migration review. Block drafts, attachments, signatures, retries and manual pushes. Permit only necessary checks and body-free receipt lookup. Verify archive consent cannot release the queue.
 - [x] 5.16 Restore an older workspace after unlinking and losing a receipt. Verify independent ownership and hold recovery, receipt-only checks, no silent association or replay and manual review on incomplete evidence.
 - [x] 5.17 Reconstruct identical Resource UUIDs and payloads at A/101 and B/101. Preserve both histories and their distinct receipts, signatures and Checkpoints. Retain conflicting same-version evidence for review.
-- [ ] 5.18 Check sync.initialize_signing registration, denial of either missing local capability, remote scope, Owner approval, stale previews, authorized retries, redaction and audit across management surfaces.
+- [x] 5.18 Check sync.initialize_signing registration, denial of either missing local capability, remote scope, Owner approval, stale previews, authorized retries, redaction and audit across management surfaces.
 - [ ] 5.19 Freeze an unrecoverable Namespace during a queued publication. Verify restart and protected export, then initialize a new UUID. Exercise fresh review, preserved configuration, permanent denials, mapped local exclusions, ambiguous mappings and no inherited trust or automatic retry.
 
 ## 6. Packaging and acceptance

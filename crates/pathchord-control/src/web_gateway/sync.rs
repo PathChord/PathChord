@@ -59,7 +59,7 @@ async fn dispatch<D: ManagementDispatcher>(
     } else {
         None
     };
-    let request = request_envelope(
+    let mut request = request_envelope(
         state,
         operation.as_str(),
         request_id(&headers),
@@ -72,6 +72,12 @@ async fn dispatch<D: ManagementDispatcher>(
         SyncRole::Ingress
     };
     if let Err(error) = operation.authorize_from(&request, role, ManagementSource::Web) {
+        request.body = Value::Null;
+        state.dispatcher.lock().await.record_sync_denial(
+            request,
+            ManagementSource::Web,
+            error.code,
+        );
         return state.failure(
             &headers,
             error.code,

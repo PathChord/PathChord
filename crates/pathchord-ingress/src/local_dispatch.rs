@@ -127,7 +127,17 @@ impl LocalControlDispatcher {
                 value: 0,
             };
             if let Err(error) = op.authorize_from(&request, SyncRole::Ingress, source) {
-                return ResponseEnvelope::failure(request.request_id, observed, error);
+                let id = request.request_id.clone();
+                if !self.record_sync_denial(request, source, error.code) {
+                    return self.failure(
+                        id,
+                        observed,
+                        ErrorCode::PersistenceUnavailable,
+                        "sync audit unavailable",
+                        None,
+                    );
+                }
+                return ResponseEnvelope::failure(id, observed, error);
             }
             return match &self.sync {
                 Some(hook) => hook.0.dispatch_sync(request, source).await,
@@ -2439,6 +2449,30 @@ impl ManagementDispatcher for LocalControlDispatcher {
         source: ManagementSource,
     ) -> ResponseEnvelope {
         self.dispatch_guarded(request, source).await
+    }
+
+    fn record_sync_denial(
+        &mut self,
+        mut request: RequestEnvelope,
+        source: ManagementSource,
+        code: ErrorCode,
+    ) -> bool {
+        // Sync inputs are private. Even generic resource identifiers in the
+        // supplied body must not become audit targets.
+        request.body = Value::Null;
+        let response = self.failure(
+            request.request_id.clone(),
+            GenerationExpectation {
+                scope: "sync".into(),
+                value: 0,
+            },
+            code,
+            "sync request rejected",
+            None,
+        );
+        self.service
+            .record_management_outcome(&request, &response, source);
+        !self.service.audit_degraded()
     }
 
     async fn record_authentication_failure(&mut self, source: &str) {

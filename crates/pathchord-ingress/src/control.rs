@@ -2198,7 +2198,7 @@ impl IngressControlService {
             .as_ref()
             .and_then(|error| serde_json::to_value(error.code).ok());
         let expected = request.expected_generation.as_ref().map(|value| json!({
-            "scope": if matches!(value.scope.as_str(), "configuration" | "observation" | "authorization") { value.scope.as_str() } else { "invalid" },
+            "scope": if matches!(value.scope.as_str(), "configuration" | "observation" | "authorization" | "sync") { value.scope.as_str() } else { "invalid" },
             "value": value.value,
         }));
         if let Some(event) = self.events.back_mut() {

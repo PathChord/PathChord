@@ -8,18 +8,26 @@ const EPOCH: &str = "22222222-2222-4222-8222-222222222222";
 const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECRET: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
 #[derive(Default)]
-struct Host(AtomicUsize);
+struct Host {
+    calls: AtomicUsize,
+    scoped: std::sync::atomic::AtomicBool,
+    publications: AtomicUsize,
+}
 #[async_trait::async_trait]
 impl Remote for Host {
     async fn call(&self, b: &Binding, call: Call<'_>) -> Result<Document> {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::Relaxed);
         assert_eq!(b.settings.namespace_id, NS);
         let body = match call {
             Call::Get(Read::Manifest, None) => {
                 json!({"namespaceId":NS,"epoch":EPOCH,"mode":"unsigned","frozen":false,"cursor":"opaque"})
             }
             Call::Get(Read::Access, None) => {
-                json!({"fullAdmin":true,"grant":{"permission":"admin"}})
+                if self.scoped.load(Ordering::Relaxed) {
+                    json!({"fullAdmin":true,"grant":{"permission":"admin","scope":{"kinds":["DNSPolicy"]}}})
+                } else {
+                    json!({"fullAdmin":true,"grant":{"permission":"admin"}})
+                }
             }
             Call::Get(Read::Candidate, None) => {
                 json!({"mode":"unsigned","candidate":{"namespaceId":NS,"epoch":EPOCH,"revision":1},"head":null})
@@ -47,6 +55,7 @@ impl Remote for Host {
                 json!({"info":{"invitationId":NS,"request":data},"secret":SECRET})
             }
             Call::Post("publications", data, _, Some("etag")) => {
+                self.publications.fetch_add(1, Ordering::Relaxed);
                 json!({"namespaceId":NS,"epoch":EPOCH,"revision":1,"commitId":data["commit"]["commitId"],"digest":hash(data)?})
             }
             _ => return Err(INVALID),
@@ -136,7 +145,7 @@ async fn invite_is_one_shot_and_replay_must_still_be_authorized() {
         send(&c, changed).await.error.unwrap().code,
         Code::IdempotencyConflict
     );
-    assert_eq!(host.0.load(Ordering::Relaxed), 2);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
     let status = send(&c, request(Op::Status, json!({}), 0)).await;
     assert_eq!(status.observed_generation.value, 2);
     assert_eq!(status.result.unwrap()["sources"][0]["source"], NS);
@@ -160,13 +169,13 @@ async fn invalid_invitation_and_wrong_scope_fail_before_redemption() {
         .await
         .ok
     );
-    assert_eq!(host.0.load(Ordering::Relaxed), 0);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 0);
     assert!(
         send(&c, request(Op::Join, json!({"invitation":inv}), 0))
             .await
             .ok
     );
-    assert_eq!(host.0.load(Ordering::Relaxed), 2);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 2);
     assert!(
         send(&c, request(Op::Fetch, json!({"source":NS}), 1))
             .await
@@ -296,7 +305,13 @@ async fn original_genesis_needs_both_local_capabilities_and_both_owner_approvals
             Code::CapabilityDenied
         );
     }
-    assert_eq!(host.0.load(Ordering::Relaxed), 1);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    host.scoped.store(true, Ordering::Relaxed);
+    assert_eq!(
+        send(&c, preview.clone()).await.error.unwrap().code,
+        Code::CapabilityDenied
+    );
+    host.scoped.store(false, Ordering::Relaxed);
     let detail = send(&c, preview).await.result.unwrap();
     input["preview_id"] = detail["preview_id"].clone();
     let mut publication = detail["publication"].clone();
@@ -321,11 +336,40 @@ async fn original_genesis_needs_both_local_capabilities_and_both_owner_approvals
             Code::CapabilityDenied
         );
     }
+    host.scoped.store(true, Ordering::Relaxed);
+    assert_eq!(
+        send(&c, execution.clone()).await.error.unwrap().code,
+        Code::CapabilityDenied
+    );
+    host.scoped.store(false, Ordering::Relaxed);
+    let mut changed = execution.clone();
+    changed.body["recovery_key"] = changed.body["owner"].clone();
+    let mut stale = execution.clone();
+    stale.expected_generation = Some(scope(0));
+    for rejected in [changed, stale] {
+        assert_eq!(
+            send(&c, rejected).await.error.unwrap().code,
+            Code::GenerationConflict
+        );
+    }
+    assert_eq!(host.publications.load(Ordering::Relaxed), 0);
     let done = send(&c, execution.clone()).await;
     assert!(done.ok, "{done:?}");
-    let calls = host.0.load(Ordering::Relaxed);
+    assert_eq!(done.result.as_ref().unwrap()["confirmation_required"], true);
+    assert!(!serde_json::to_string(&done).unwrap().contains("signatures"));
+    let mut denied = execution.clone();
+    denied.actor.capabilities.retain(|s| s != "sync:trust");
+    assert_eq!(
+        send(&c, denied).await.error.unwrap().code,
+        Code::CapabilityDenied
+    );
+    let calls = host.calls.load(Ordering::Relaxed);
     assert_eq!(send(&c, execution).await, done);
-    assert_eq!(host.0.load(Ordering::Relaxed), calls);
+    assert_eq!(host.publications.load(Ordering::Relaxed), 1);
+    let db = c.open().unwrap();
+    let outcomes: (i64,i64) = db.query_row("SELECT SUM(outcome='rejected'), SUM(outcome='ok') FROM sync_audit WHERE actor='local/local' AND operation='sync.initialize_signing'",[],|r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(outcomes, (4, 2));
+    assert_eq!(host.calls.load(Ordering::Relaxed), calls);
 }
 
 #[tokio::test]

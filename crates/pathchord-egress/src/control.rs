@@ -124,6 +124,31 @@ impl AuthorizationControlDispatcher {
             .await
     }
 
+    fn audit_sync_denial(
+        &self,
+        request: &RequestEnvelope,
+        operation: SyncOperation,
+        source: ManagementSource,
+        code: ErrorCode,
+    ) -> bool {
+        self.store
+            .record_mutation_failure(crate::authorization_store::AuthorizationFailureAudit {
+                actor: safe_audit_identifier(&request.actor.id),
+                request_id: safe_audit_identifier(&request.request_id),
+                operation: operation.as_str(),
+                ingress_id: "",
+                expected_generation: None,
+                result: "denied",
+                reason: if code == ErrorCode::CapabilityDenied {
+                    "CAPABILITY_DENIED"
+                } else {
+                    "INVALID_REQUEST"
+                },
+                source: source.as_str(),
+            })
+            .is_ok()
+    }
+
     async fn dispatch_with_source(
         &self,
         request: RequestEnvelope,
@@ -142,26 +167,7 @@ impl AuthorizationControlDispatcher {
                 if let Err(error) = operation.authorize_from(&request, SyncRole::Egress, source) {
                     // Dispatch was refused before the sync owner could log
                     // it. Store only the trusted operation and identifiers.
-                    if self
-                        .store
-                        .record_mutation_failure(
-                            crate::authorization_store::AuthorizationFailureAudit {
-                                actor: safe_audit_identifier(&request.actor.id),
-                                request_id: safe_audit_identifier(&request.request_id),
-                                operation: operation.as_str(),
-                                ingress_id: "",
-                                expected_generation: None,
-                                result: "denied",
-                                reason: if error.code == ErrorCode::CapabilityDenied {
-                                    "CAPABILITY_DENIED"
-                                } else {
-                                    "INVALID_REQUEST"
-                                },
-                                source: source.as_str(),
-                            },
-                        )
-                        .is_err()
-                    {
+                    if !self.audit_sync_denial(&request, operation, source, error.code) {
                         return failure(
                             request.request_id,
                             generation,
@@ -1304,6 +1310,16 @@ impl ManagementDispatcher for AuthorizationControlDispatcher {
         source: ManagementSource,
     ) -> ResponseEnvelope {
         self.dispatch_with_source(request, source).await
+    }
+
+    fn record_sync_denial(
+        &mut self,
+        request: RequestEnvelope,
+        source: ManagementSource,
+        code: ErrorCode,
+    ) -> bool {
+        SyncOperation::parse(&request.operation)
+            .is_some_and(|op| self.audit_sync_denial(&request, op, source, code))
     }
 
     async fn record_authentication_failure(&mut self, source: &str) {

@@ -266,6 +266,17 @@ pub trait ManagementDispatcher: Send + 'static {
         })
     }
 
+    /// A Web operation rejected before dispatch must never be submitted as
+    /// a mutation for auditing. Only the envelope metadata is supplied.
+    fn record_sync_denial(
+        &mut self,
+        _request: RequestEnvelope,
+        _source: ManagementSource,
+        _code: ErrorCode,
+    ) -> bool {
+        false
+    }
+
     async fn record_authentication_failure(&mut self, _source: &str) {}
 }
 

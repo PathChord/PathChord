@@ -1870,6 +1870,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sync_web_audits_missing_signing_capabilities_without_dispatching_private_input() {
+        #[derive(Default)]
+        struct Audit(bool);
+        #[async_trait::async_trait]
+        impl ManagementDispatcher for Audit {
+            async fn dispatch(&mut self, _: RequestEnvelope) -> ResponseEnvelope {
+                panic!("denied action dispatched")
+            }
+            fn record_sync_denial(
+                &mut self,
+                r: RequestEnvelope,
+                source: ManagementSource,
+                code: ErrorCode,
+            ) -> bool {
+                assert_eq!(source, ManagementSource::Web);
+                assert_eq!(code, ErrorCode::CapabilityDenied);
+                assert_eq!(r.operation, "sync.initialize_signing");
+                assert!(r.body.is_null());
+                self.0 = true;
+                true
+            }
+        }
+        let token = "0123456789abcdef";
+        for egress in [true, false] {
+            for cap in ["sync:admin", "sync:trust"] {
+                let audit = Arc::new(Mutex::new(Audit::default()));
+                let gateway = start_with(
+                    WebGatewayConfig {
+                        authorizations_enabled: egress,
+                        bearer_token: Some(WebBearerToken::new(token)),
+                        actor_capabilities: BTreeSet::from([cap.into()]),
+                        ..WebGatewayConfig::default()
+                    },
+                    audit.clone(),
+                )
+                .await;
+                let response = Client::new()
+                    .post(gateway.url("/api/v1/sync/initialize-signing"))
+                    .bearer_auth(token)
+                    .header("x-pathchord-generation", "42")
+                    .json(&json!({"publication":{"id":"private-marker"}}))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+                assert!(!response.text().await.unwrap().contains("private-marker"));
+                assert!(audit.lock().await.0);
+                gateway.stop().await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sync_web_only_delegates_reviewed_actions_with_bearer_and_current_grants() {
         let client = Client::new();
         let token = "0123456789abcdef";

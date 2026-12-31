@@ -40,7 +40,7 @@ struct Cli {
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
     /// Replay an uncertain mutation at its original socket with the same arguments.
-    #[arg(long, global = true, requires = "socket", value_name = "REQUEST_ID:GENERATION", value_parser = parse_retry)]
+    #[arg(long, global = true, value_name = "REQUEST_ID:GENERATION", value_parser = parse_retry)]
     retry_request: Option<RetryRequest>,
     /// Requested actor; local control assigns the authenticated OS owner.
     #[arg(long, global = true, default_value = "local-admin")]
@@ -455,6 +455,10 @@ async fn run(cli: Cli, legacy: bool) -> Result<(), CliError> {
         ),
         _ => false,
     };
+    // Check after clap has propagated global options across subcommands.
+    if retry_request.is_some() && socket.is_none() {
+        return Err(CliError::Config("--retry-request requires --socket".into()));
+    }
     if retry_request.is_some() && !is_mutation {
         return Err(CliError::Config(
             "--retry-request requires a management mutation".into(),
