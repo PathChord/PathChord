@@ -2,12 +2,14 @@
 name: Sync protocol
 on:
   push:
+    branches: ["**"]
     paths: &paths
       - 'sync/**'
       - 'crates/pathchord-sync-protocol/**'
       - 'crates/pathchord-sync-client/**'
       - 'crates/pathchord-config/src/sync_fields.rs'
       - '.github/workflows/sync-ci.yml'
+      - '.github/workflows/sync-packages.yml'
       - 'Cargo.lock'
       - 'Cargo.toml'
   pull_request:
@@ -19,13 +21,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 26
-          cache: npm
-          cache-dependency-path: sync/package-lock.json
-      - run: npm ci --ignore-scripts
-        working-directory: sync
-      - run: npm run check && npm test
-        working-directory: sync
       - run: cargo test --locked -p pathchord-sync-protocol -p pathchord-sync-client --all-targets

@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -21,8 +27,15 @@ test("bundled Node server provisions once and reuses the same private Admin file
   execFileSync(process.execPath, ["dist/node.mjs", "init"], { env });
   let initial = "";
   for (let pass = 0; pass < 2; pass++) {
+    const serviceEnv: NodeJS.ProcessEnv = { ...env };
+    if (pass === 1) {
+      const tokenFile = join(dir, "root.secret");
+      writeFileSync(tokenFile, env.SYNC_ROOT_TOKEN + "\n", { mode: 0o600 });
+      delete serviceEnv.SYNC_ROOT_TOKEN;
+      serviceEnv.SYNC_ROOT_TOKEN_FILE = tokenFile;
+    }
     const child = spawn(process.execPath, ["dist/node.mjs"], {
-      env,
+      env: serviceEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     const exit = once(child, "exit");

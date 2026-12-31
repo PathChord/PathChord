@@ -41,6 +41,48 @@ writes the one-time credential to that file. Repeated provisioning with the
 matching file leaves it unchanged. Check the server state before recovering
 a missing or incomplete file.
 
+## Service packages
+
+Use the Compose file from the selected Sync Server build. Set `SYNC_IMAGE`
+to its versioned GHCR image, `SYNC_DOMAIN` to a DNS name pointing to this
+host, and `SYNC_ROOT_TOKEN_FILE` to an absolute path outside the checkout.
+The file must contain only the private Root Token, readable by UID 1000.
+Allow inbound TCP ports 80 and 443 for Caddy. The upstream shares its
+network namespace and listens only on loopback.
+
+On first installation run `docker compose run --rm sync init`, then
+`docker compose up -d`. To upgrade, stop both services, back up the state
+volume, select the new image, run the same migration command and restart.
+Retain the existing volume and Root Token. A missing store prevents startup.
+
+### Workers
+
+[Deploy to Cloudflare](https://deploy.workers.cloudflare.com/?url=https://github.com/PathChord/PathChord/tree/main/sync)
+
+Use the `sync` directory as the build root and `npm ci --ignore-scripts && npm run build`
+as the build command. The downloadable Worker archive includes the prebuilt
+bundle, Wrangler configuration and the same ordered migrations. For either
+path select your own D1 database, bind it as `DB` and supply
+`SYNC_ROOT_TOKEN` as a Worker secret. Keep the assigned database ID in the
+deployment configuration. For an existing deployment verify that ID before
+applying migrations. Never provision another database as an upgrade.
+
+Use `npx wrangler d1 migrations apply DB --remote` followed by
+`npx wrangler deploy` for the configured target. Only use Wrangler migration
+tracking on a new database or one already managed by this migration set.
+For manually provisioned databases check the schema version first and
+apply only missing SQL files. Verify the deployed health endpoint before
+creating a Namespace. Redeployments reuse existing credentials.
+
+### Build channels
+
+The Sync Server packages workflow verifies both Linux image architectures
+and builds downloadable assets without publishing on ordinary CI runs.
+The scheduled job publishes preview tags only when the repository variable
+`SYNC_NIGHTLY_ENABLED` is `true`. A manual run on main can also opt into
+Nightly publication. Stable images and release assets require a matching
+`sync-vX.Y.Z` tag and service package version.
+
 ## Administration
 
 Connect with the Root Token to create a Namespace, inspect usage or edit

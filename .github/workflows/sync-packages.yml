@@ -1,0 +1,150 @@
+---
+name: Sync Server packages
+"on":
+  schedule:
+    - cron: '17 4 * * *'
+  push:
+    branches: ['**']
+    paths: &paths
+      - 'sync/**'
+      - 'crates/pathchord-sync-protocol/**'
+      - 'crates/pathchord-sync-client/**'
+      - 'crates/pathchord-config/src/sync_fields.rs'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - '.github/workflows/sync-packages.yml'
+    tags: ['sync-v*']
+  workflow_dispatch:
+    inputs:
+      publish_nightly:
+        description: Publish the nightly image from main after verification
+        type: boolean
+        default: false
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-packages-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/pathchord/pathchord-sync
+
+jobs:
+  bundle:
+    runs-on: ubuntu-24.04
+    outputs:
+      tags: ${{ steps.package.outputs.tags }}
+      version: ${{ steps.package.outputs.version }}
+    defaults:
+      run:
+        working-directory: sync
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: sync/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run check && npm test
+      - id: package
+        run: |
+          node tools/package.mjs
+          node tools/check-package.mjs
+          npx --yes wrangler@4.177.0 deploy --dry-run --outdir "$RUNNER_TEMP/worker-check"
+          SYNC_ROOT_TOKEN_FILE=/tmp/placeholder SYNC_IMAGE="$IMAGE:check" SYNC_DOMAIN=sync.example.invalid docker compose config --quiet
+          cd dist/package
+          sha256sum -- * > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pathchord-sync-${{ steps.package.outputs.version }}
+          path: sync/dist/package/
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: internal-sync-node
+          path: sync/dist/node.mjs
+          if-no-files-found: error
+          overwrite: true
+
+  image:
+    needs: bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: internal-sync-node
+          path: sync/dist
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v4
+      - name: Build and check both platforms before publication
+        env:
+          VERSION: ${{ needs.bundle.outputs.version }}
+        run: |
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --provenance=false --output type=oci,dest=sync-image.tar sync
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          skopeo inspect --raw oci-archive:sync-image.tar | jq -e '
+            [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: internal-sync-image
+          path: sync-image.tar
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 2
+
+  publish:
+    if: >-
+      github.repository == 'PathChord/PathChord' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sync-v')) ||
+      (github.ref == 'refs/heads/main' && (inputs.publish_nightly ||
+      (github.event_name == 'schedule' && vars.SYNC_NIGHTLY_ENABLED == 'true'))))
+    needs: [bundle, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAGS: ${{ needs.bundle.outputs.tags }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: internal-sync-image
+      - uses: actions/download-artifact@v8
+        with:
+          name: pathchord-sync-${{ needs.bundle.outputs.version }}
+          path: assets
+      - name: Publish the verified index and inspect GHCR
+        run: |
+          (cd assets && sha256sum --strict -c SHA256SUMS)
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in $TAGS; do
+            skopeo copy --all --preserve-digests oci-archive:sync-image.tar "docker://$IMAGE:$tag"
+            skopeo inspect --raw "docker://$IMAGE:$tag" | jq -e '
+              [.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64","linux/arm64"]'
+          done
+      - name: Attach the service release assets
+        if: startsWith(github.ref, 'refs/tags/sync-v')
+        run: |
+          gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --latest=false --title "PathChord Sync ${{ needs.bundle.outputs.version }}"

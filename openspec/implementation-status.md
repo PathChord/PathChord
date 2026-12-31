@@ -383,6 +383,11 @@ a [sync client library](../crates/pathchord-sync-client/), and
   the Worker bundle and loopback HTTP. Chromium passed the shared Hono
   console and both role console fixtures in the VM. These runs provide
   local evidence only. Cloud and native device validation remain open.
+  The independent service workflow builds an OCI index and Worker archive.
+  Local checks verified linux/amd64 and linux/arm64 image descriptors,
+  isolated Nightly and stable tags, Compose configuration, Worker dry run,
+  OpenAPI and migration files. Registry publication and the hosted deployment
+  entry have no live validation evidence yet.
 - **Signing, protocol & client:** Rust and TypeScript share JCS, publication,
   and selective proof vectors. OpenSSH checks covered Ed25519, RSA size limits,
   ECDSA P-256/384/521, encrypted keys, and SSH Agent acceptance/refusal.

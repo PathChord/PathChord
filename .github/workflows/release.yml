@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   packages:
+    if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'sync-v')
     uses: ./.github/workflows/nightly.yml
     with:
       release_tag: ${{ inputs.release_tag || '' }}

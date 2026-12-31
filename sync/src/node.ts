@@ -1,4 +1,5 @@
 // Bind only to the private loopback upstream. Use an HTTPS reverse proxy.
+import { readFileSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import { openSQLite } from "./storage/sqlite.ts";
 import { checkSchema, initialize } from "./storage/db.ts";
@@ -15,7 +16,13 @@ if (init) {
   }
 } else {
   await checkSchema(db);
-  const app = createApp(db, process.env.SYNC_ROOT_TOKEN ?? "");
+  const file = process.env.SYNC_ROOT_TOKEN_FILE;
+  if (file && process.env.SYNC_ROOT_TOKEN)
+    throw new Error("Select one Root Token source");
+  const root = file
+    ? readFileSync(file, "utf8").trimEnd()
+    : (process.env.SYNC_ROOT_TOKEN ?? "");
+  const app = createApp(db, root);
   const server = serve(
     {
       fetch: app.fetch,

@@ -1,0 +1,31 @@
+services:
+  sync:
+    image: ${SYNC_IMAGE:?Choose the verified pathchord-sync image}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      SYNC_ROOT_TOKEN_FILE: /run/secrets/root_token
+    secrets: [root_token]
+    volumes:
+      - state:/data
+    ports:
+      - "443:443"
+      - "80:80"
+  https:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    network_mode: service:sync
+    depends_on: [sync]
+    command: ["caddy", "reverse-proxy", "--from", "${SYNC_DOMAIN:?Set a public DNS name}", "--to", "127.0.0.1:8787"]
+    volumes:
+      - tls:/data
+      - caddy_config:/config
+volumes:
+  state:
+  tls:
+  caddy_config:
+secrets:
+  root_token:
+    file: ${SYNC_ROOT_TOKEN_FILE:?Set the private Root Token file path}
