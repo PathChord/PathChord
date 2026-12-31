@@ -393,6 +393,9 @@ a [sync client library](../crates/pathchord-sync-client/), and
   Local QEMU signing tests cover both role dispatchers and Web gateways,
   redacted denials, remote scope and Owner checks, stale previews, and
   replay of a saved initialization request through the CLI.
+  The conditional Namespace freeze is available on both hosts. Local QEMU
+  tests cover the SQLite restart, Miniflare D1, protected exports, blocked
+  queued pushes, restored denials, and fresh root review under a new UUID.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
   import, Epoch recovery, Namespace reset). The host lacks a private credential

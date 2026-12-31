@@ -223,13 +223,48 @@ fn migration_reissues_credentials_and_never_sends_sensitive_queue_bytes_before_l
 
 #[test]
 fn frozen_source_and_ambiguous_mappings_cannot_redirect_associations_or_queued_commits() {
-    let mut db = Connection::open_in_memory().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let stores = Stores::under(tmp.path());
+    let mut db = Connection::open(&stores.workspace).unwrap();
     let body = legacy();
-    let (mut q, s, base) = setup(&mut db, &body);
+    let (_, s, base) = setup(&mut db, &body);
     let v = &base.head;
     let ns = &s.namespace_id;
     let id = commit_id(&body);
+    let mut trust = TrustStore::enroll(
+        &stores.trust,
+        "device",
+        ns,
+        &v.epoch,
+        Invitation::Unverified,
+    )
+    .unwrap();
+    let denial = Denial::Global(Fingerprint([88; 32]));
+    trust
+        .record_revocation(
+            ns,
+            DirectoryHead::default(),
+            DirectoryHead {
+                version: 1,
+                digest: [8; 32],
+            },
+            denial,
+        )
+        .unwrap();
+    drop(trust);
+    Connection::open(&stores.grants)
+        .unwrap()
+        .execute_batch("CREATE TABLE trust(generation INTEGER); INSERT INTO trust VALUES(1);")
+        .unwrap();
+    let old = unlink(&mut db, &body);
     recovery::freeze(&db, ns, &v.epoch).unwrap();
+    drop(db);
+    let archive = tmp.path().join("archive");
+    let seal = backup::capture(&stores, &archive, 1).unwrap();
+    let restored =
+        backup::stage(&archive, &seal, &tmp.path().join("restore"), "device", ns).unwrap();
+    let mut db = Connection::open(&restored.workspace).unwrap();
+    let mut q = Outbox::open(&db, ns, &v.epoch).unwrap();
     assert!(
         q.prepare(&mut db, id, |_, _| panic!("a frozen queue leaked data"))
             .is_err()
@@ -239,21 +274,49 @@ fn frozen_source_and_ambiguous_mappings_cannot_redirect_associations_or_queued_c
         Err(Error::Frozen)
     );
     assert!(recovery::bind(&db, &s, &v.epoch, &"z".repeat(43)).is_err());
-    let old = unlink(&mut db, &body);
+    let genesis = fixtures()["empty"]["body"].clone();
+    let other_base = snapshot(&genesis);
+    let next = &other_base.head;
     let mut new = s.clone();
-    new.namespace_id = OTHER.into();
-    recovery::bind(&db, &new, &v.epoch, &"y".repeat(43)).unwrap();
+    new.namespace_id.clone_from(&next.namespace_id);
+    recovery::bind(&db, &new, &next.epoch, &"y".repeat(43)).unwrap();
     let replacement = Pair {
-        namespace_id: OTHER.into(),
+        namespace_id: next.namespace_id.clone(),
         resource_id: old.resource_id.clone(),
     };
     recovery::stage_salvage(&db, ns, &replacement).unwrap();
     assert!(recovery::confirm_mapping(&mut db, &old, &replacement, false).is_err());
-    let mut other_base = base.clone();
-    other_base.head.namespace_id = OTHER.into();
+    let mut fresh = TrustStore::enroll(
+        &tmp.path().join("replacement.sqlite"),
+        "device",
+        &next.namespace_id,
+        &next.epoch,
+        Invitation::Unverified,
+    )
+    .unwrap();
+    assert!(!fresh.automatic().unwrap());
+    assert!(fresh.trust().roots().is_none());
+    let owner = pathchord_sync_protocol::ssh::PublicKey::parse(
+        genesis["commit"]["genesis"]["owner"].as_str().unwrap(),
+    )
+    .unwrap();
+    let roots = pathchord_sync_protocol::trust::Roots {
+        owner: owner.fingerprint(),
+        recovery: None,
+    };
+    let keys = [owner];
+    let policy = Default::default();
+    assert!(
+        fresh
+            .receive(&genesis, &keys, &policy, hash(&json!({})), None, |_| None)
+            .is_err()
+    );
+    assert!(fresh.trust().roots().is_none());
     let mut new_queue = Outbox::create(&mut db, other_base).unwrap();
+    assert!(new_queue.queue().commit(id).is_none());
     let mut recovered = body["commit"].clone();
-    recovered["namespaceId"] = json!(OTHER);
+    recovered["namespaceId"] = json!(new.namespace_id);
+    recovered["epoch"] = genesis["candidate"]["epoch"].clone();
     new_queue.enqueue(&mut db, recovered).unwrap();
     assert!(
         new_queue
@@ -272,6 +335,38 @@ fn frozen_source_and_ambiguous_mappings_cannot_redirect_associations_or_queued_c
             .is_err()
     );
     assert_eq!(q.queue().commit(id), Some(&body["commit"]));
+    let key = &catalog.association(&old).unwrap().key;
+    assert_eq!(
+        catalog.entry(key).unwrap().definition.resource()["spec"]["defaultRoute"],
+        "blocked"
+    );
+    assert_eq!(catalog.sources(key).count(), 0);
+    assert!(
+        TrustStore::open(&restored.trust, "device", ns)
+            .unwrap()
+            .denials()
+            .contains(&denial)
+    );
+    assert!(fresh.trust().roots().is_none());
+    assert!(!fresh.automatic().unwrap());
+    fresh
+        .receive(
+            &genesis,
+            &keys,
+            &policy,
+            hash(&json!({})),
+            Some(roots),
+            |_| None,
+        )
+        .unwrap();
+    assert_eq!(fresh.trust().roots(), Some(roots));
+    assert!(
+        new_queue
+            .prepare(&mut db, id, |_, _| panic!(
+                "mapping must not release a queue"
+            ))
+            .is_err()
+    );
 }
 
 #[test]

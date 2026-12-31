@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openSQLite } from "../src/storage/sqlite.ts";
+import { initialize } from "../src/storage/db.ts";
 import { test } from "node:test";
 import { createApp } from "../src/app.ts";
 import { commitStatement, digest, nonce } from "../src/merkle.ts";
@@ -770,4 +774,139 @@ test("Genesis repair preserves damaged evidence atomically and cannot replace th
       original.checkpoint,
     );
   }
+});
+
+test("freeze preserves signed history, fences a pending write and permits protected export", async (t) => {
+  for (const db of await hosts(t)) {
+    const { app, url, load, record, write, head, admin, reader, namespaceId } =
+      await setup(db);
+    const epoch = (await head()).epoch;
+    const body = { epoch, reason: "unrecoverable_genesis", confirmed: true };
+    const request = id();
+    const freeze = (
+      tag: string,
+      token = admin.token,
+      data = body,
+      key = request,
+    ) =>
+      app.request(url + "/freeze", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + token,
+          "Idempotency-Key": key,
+          "Content-Type": "application/json",
+          ...(tag ? { "If-Match": tag } : {}),
+        },
+        body: JSON.stringify(data),
+      });
+    const unsigned = await publicationTag((await load()).row);
+    assert.equal((await freeze(unsigned)).status, 409);
+    await write(await record({ genesis: initial.commit.genesis }));
+    const scoped = await issueDevice(db, await load(), id(), {
+      permission: "admin",
+      scope: { names: ["one"] },
+      name: "limited",
+      expiresAt: null,
+    });
+    const prior = await head();
+    const { row, actor } = await load();
+    const tag = await publicationTag(row);
+    const pending = await record({ changes: [await ordinary()] });
+    assert.equal((await freeze("", admin.token)).status, 428);
+    assert.equal((await freeze(unsigned)).status, 412);
+    assert.equal((await freeze(tag, reader.token)).status, 403);
+    assert.equal((await freeze(tag, scoped.token)).status, 403);
+    assert.equal(
+      (await freeze(tag, admin.token, { ...body, confirmed: false })).status,
+      400,
+    );
+    assert.equal(
+      (await freeze(tag, admin.token, { ...body, epoch: id() })).status,
+      409,
+    );
+    assert.equal((await freeze(tag)).status, 204);
+    assert.equal((await freeze(tag)).status, 204);
+    assert.equal((await freeze(tag, admin.token, body, id())).status, 409);
+    await assert.rejects(publish(db, row, actor, pending, id(), tag));
+    await assert.rejects(write(pending));
+    assert.deepEqual(await head(), { ...prior, frozen: true });
+    assert.equal(
+      (
+        await db.read(
+          "SELECT seq FROM audit WHERE ns=? AND operation='freeze'",
+          namespaceId,
+        )
+      ).length,
+      1,
+    );
+    const restarted = createApp(db, secret());
+    const headers = { Authorization: "Bearer " + admin.token };
+    const info = await restarted.request(url, { headers });
+    assert.deepEqual(await info.json(), {
+      namespaceId,
+      epoch,
+      name: "evidence",
+      mode: "signed",
+      frozen: true,
+    });
+    const exportArchive = (token: string) =>
+      restarted.request(url + "/exports", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + token,
+          "Content-Type": "application/json",
+          "Idempotency-Key": id(),
+        },
+        body: JSON.stringify({ epoch, confirmed: true }),
+      });
+    assert.equal((await exportArchive(reader.token)).status, 403);
+    const manifest = await exportArchive(admin.token);
+    assert.equal(manifest.status, 201);
+    const archive = (await manifest.json()) as { digest: string };
+    const chunk = await restarted.request(
+      url + "/exports/" + archive.digest + "/chunks/0",
+      { headers },
+    );
+    assert.equal(chunk.status, 200);
+    const text = await chunk.text();
+    assert.match(text, /"operation":"freeze"/);
+    assert.ok(!text.includes(admin.token));
+    const next = await setup(db);
+    await next.write(await next.record({ genesis: initial.commit.genesis }));
+    assert.notEqual(next.namespaceId, namespaceId);
+    assert.equal((await next.head()).frozen, false);
+    assert.equal((await next.app.request(next.url, { headers })).status, 401);
+  }
+});
+
+test("freeze survives reopening the SQLite database", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pathchord-freeze-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "sync.sqlite");
+  const db = openSQLite(path, true);
+  await initialize(db);
+  const { app, url, load, admin, write, record } = await setup(db);
+  await write(await record({ genesis: initial.commit.genesis }));
+  const { row } = await load();
+  const headers = { Authorization: "Bearer " + admin.token };
+  const response = await app.request(url + "/freeze", {
+    method: "POST",
+    headers: {
+      ...headers,
+      "Content-Type": "application/json",
+      "Idempotency-Key": id(),
+      "If-Match": await publicationTag(row),
+    },
+    body: JSON.stringify({
+      epoch: row.epoch,
+      confirmed: true,
+      reason: "unrecoverable_genesis",
+    }),
+  });
+  assert.equal(response.status, 204);
+  db.close();
+  const reopened = openSQLite(path, false);
+  t.after(() => reopened.close());
+  const info = await createApp(reopened, secret()).request(url, { headers });
+  assert.equal((await info.json()).frozen, true);
 });

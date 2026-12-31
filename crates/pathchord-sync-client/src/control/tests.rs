@@ -12,6 +12,7 @@ struct Host {
     calls: AtomicUsize,
     scoped: std::sync::atomic::AtomicBool,
     publications: AtomicUsize,
+    frozen: std::sync::atomic::AtomicBool,
 }
 #[async_trait::async_trait]
 impl Remote for Host {
@@ -20,7 +21,7 @@ impl Remote for Host {
         assert_eq!(b.settings.namespace_id, NS);
         let body = match call {
             Call::Get(Read::Manifest, None) => {
-                json!({"namespaceId":NS,"epoch":EPOCH,"mode":"unsigned","frozen":false,"cursor":"opaque"})
+                json!({"namespaceId":NS,"epoch":EPOCH,"mode":"unsigned","frozen":self.frozen.load(Ordering::Relaxed),"cursor":"opaque"})
             }
             Call::Get(Read::Access, None) => {
                 if self.scoped.load(Ordering::Relaxed) {
@@ -468,4 +469,33 @@ async fn reviewed_workspace_recovers_before_replaying_the_actor_receipt() {
     assert_eq!(generation(&restarted.open().unwrap()).unwrap(), 2);
     assert_eq!(std::fs::read(yaml).unwrap(), published);
     assert_eq!(std::fs::read_to_string(manual).unwrap(), listener);
+}
+
+#[tokio::test]
+async fn push_observes_a_freeze_before_submitting_and_keeps_the_pause_after_restart() {
+    let (_dir, c, host) = setup();
+    configure(&c).await;
+    host.frozen.store(true, Ordering::Relaxed);
+    let push = request(Op::Push, json!({"source":NS,"commit_id":EPOCH}), 1);
+    assert!(!send(&c, push.clone()).await.ok);
+    let db = c.open().unwrap();
+    assert_eq!(
+        recovery::authorize(
+            &db,
+            &Binding::load(&db, NS).unwrap().settings,
+            EPOCH,
+            TOKEN,
+            Transfer::Payload
+        ),
+        Err(recovery::Error::Frozen)
+    );
+    let calls = host.calls.load(Ordering::Relaxed);
+    host.frozen.store(false, Ordering::Relaxed);
+    let mut restarted = Controller::new(Role::Ingress, c.data.clone(), c.config.clone(), || {
+        Some((1, 2))
+    });
+    restarted.remote = host.clone();
+    assert!(!send(&restarted, push).await.ok);
+    assert_eq!(host.calls.load(Ordering::Relaxed), calls);
+    assert_eq!(host.publications.load(Ordering::Relaxed), 0);
 }

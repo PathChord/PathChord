@@ -534,30 +534,37 @@ impl Controller {
         Ok(json!({"source":ns,"uploads_paused":true}))
     }
 
+    // A queued push may be the first contact after an administrator froze
+    // the Namespace. Persist that decision even if no pull was requested.
+    async fn active_manifest(&self, db: &Connection, b: &Binding) -> Result<Value> {
+        let manifest = self
+            .remote
+            .call(b, Call::Get(Read::Manifest, None))
+            .await?
+            .body;
+        let ns = &b.settings.namespace_id;
+        if manifest["namespaceId"] != *ns || manifest["epoch"] != b.epoch {
+            return Err(STALE);
+        }
+        if manifest["frozen"] == true {
+            recovery::freeze(db, ns, &b.epoch)?;
+            return Err(REVIEW);
+        }
+        if manifest["frozen"] != false || b.mode == "signed" && manifest["mode"] != "signed" {
+            return Err(STALE);
+        }
+        Ok(manifest)
+    }
+
     async fn fetch_snapshot(&self, db: &Connection, b: &Binding) -> Result<Vec<Value>> {
         b.allow(db, Transfer::Refresh)?;
         let access = self.remote.call(b, Call::Get(Read::Access, None)).await?;
         let grant = source::Access::from_api(&access.body)?;
         let ns = &b.settings.namespace_id;
         let directory = self.pages(b, Read::Revocations).await?;
-        let manifest = self
-            .remote
-            .call(b, Call::Get(Read::Manifest, None))
-            .await?
-            .body;
-        if manifest["frozen"] == true {
-            recovery::freeze(db, ns, &b.epoch)?;
-            return Err(REVIEW);
-        }
-        if manifest["epoch"] != b.epoch || b.mode == "signed" && manifest["mode"] != "signed" {
-            return Err(STALE);
-        }
+        let manifest = self.active_manifest(db, b).await?;
         let pages = self.pages(b, Read::Changes).await?;
-        let check = self
-            .remote
-            .call(b, Call::Get(Read::Manifest, None))
-            .await?
-            .body;
+        let check = self.active_manifest(db, b).await?;
         if check != manifest {
             return Err(STALE);
         }
@@ -665,6 +672,7 @@ impl Controller {
         if b.settings.direction == Direction::Pull {
             return Err(DENIED);
         }
+        self.active_manifest(db, b).await?;
         let access = self.remote.call(b, Call::Get(Read::Access, None)).await?;
         let access = source::Access::from_api(&access.body)?;
         if !access.writable {

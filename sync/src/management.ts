@@ -14,7 +14,8 @@ import {
 } from "./grants.ts";
 import { input, requestId, uuid } from "./http.ts";
 import { digest } from "./merkle.ts";
-import { Conflict } from "./publication.ts";
+import { Conflict, type Head } from "./publication.ts";
+import { publicationTag } from "./storage/publish.ts";
 import { maxBodyBytes } from "./protocol.ts";
 import type { Access } from "./storage/access.ts";
 import type { Database, Statement } from "./storage/db.ts";
@@ -27,7 +28,7 @@ type Invitation = InvitationInfo & {
 // Persist an effective empty intersection as null. The inventory returns the
 // last declared selector in this case; an omitted selector would imply full scope.
 type StoredToken = TokenInfo & { declaredScope?: Selector };
-type Action = "revoke-token" | "change-grant" | "cancel-invitation";
+type Action = "freeze" | "revoke-token" | "change-grant" | "cancel-invitation";
 
 function admin(c: Context<Env>) {
   const a = c.get("access");
@@ -265,6 +266,27 @@ export function management<P extends string>(
   db: Database,
 ) {
   const base = "/namespaces/:ns";
+  app.post(base + "/freeze", async (c) => {
+    const a = admin(c);
+    if (!fullAdmin(a.actor)) throw new Conflict("full Admin required", 403);
+    const body = await input<{ epoch: string }>(c, "Freeze");
+    const { row } = a;
+    const head: Head = JSON.parse(row.head);
+    if (body.epoch !== row.epoch || !head.checkpoint)
+      throw new Conflict("signed Epoch required", 409);
+    if (!c.req.header("if-match")) throw new Conflict("preview required", 428);
+    const commit = await mutation(c, db, a, "freeze", row.id, body);
+    if (commit) {
+      if (head.frozen) throw new Conflict("frozen", 409);
+      await commit(await publicationTag(row), [
+        {
+          sql: "UPDATE namespaces SET head=? WHERE id=?",
+          args: [JSON.stringify({ ...head, frozen: true }), row.id],
+        },
+      ]);
+    }
+    return c.body(null, 204);
+  });
   app.get(base + "/tokens", (c) => list(c, db, "tokens"));
   app.get(base + "/invitations", (c) => list(c, db, "invitations"));
   const token = "/namespaces/:ns/tokens/:tokenId";
