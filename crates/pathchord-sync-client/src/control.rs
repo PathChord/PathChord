@@ -329,15 +329,21 @@ fn persisted_stamp(
     files: &std::collections::BTreeMap<PathBuf, String>,
     owners: (u64, u64),
     generation: u64,
+    workspace: i64,
 ) -> Result<String> {
     let mut hashes = vec![];
     for (path, body) in files {
         hashes.push((path.to_str().ok_or(STALE)?, hash(&json!(body))?));
     }
-    hash(&json!([generation, owners, hashes]))
+    hash(&json!([generation, workspace, owners, hashes]))
 }
 impl Controller {
-    async fn stamp(&self, source: &ConfigurationSource, generation: u64) -> Result<String> {
+    async fn stamp(
+        &self,
+        db: &Connection,
+        source: &ConfigurationSource,
+        generation: u64,
+    ) -> Result<String> {
         let docs = source.load().await?;
         let mut files = std::collections::BTreeMap::new();
         for (path, text) in docs.files.into_iter().zip(docs.documents) {
@@ -348,7 +354,15 @@ impl Controller {
                 text,
             );
         }
-        persisted_stamp(&files, (self.owners)().ok_or(STALE)?, generation)
+        // Database-only edits can change a preview without touching user YAML.
+        let workspace = if db.table_exists(None, "workspace")? {
+            db.query_row("SELECT generation FROM workspace WHERE id=1", [], |row| {
+                row.get(0)
+            })?
+        } else {
+            0
+        };
+        persisted_stamp(&files, (self.owners)().ok_or(STALE)?, generation, workspace)
     }
     fn validate_review(
         db: &Connection,
@@ -413,9 +427,9 @@ impl Controller {
         if op == Op::Preview {
             let target = Op::parse(field(body, "operation")?).ok_or(INVALID)?;
             let input = &body["body"];
-            let stamp = self.stamp(source, current).await?;
+            let stamp = self.stamp(db, source, current).await?;
             let mut detail = self.preview(db, target, input).await?;
-            if stamp != self.stamp(source, current).await? || generation(db)? != current {
+            if stamp != self.stamp(db, source, current).await? || generation(db)? != current {
                 return Err(STALE);
             }
             let handle = uuid()?;
@@ -440,7 +454,7 @@ impl Controller {
                 &actor,
                 op,
                 body,
-                &self.stamp(source, current).await?,
+                &self.stamp(db, source, current).await?,
             )?)
         } else {
             None

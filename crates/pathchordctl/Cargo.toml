@@ -25,6 +25,7 @@ noyalib = "=0.0.65"
 pathchord-control = { path = "../pathchord-control", default-features = false }
 pathchord-path = { path = "../pathchord-path" }
 sha2.workspace = true
+rusqlite.workspace = true
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs_unstable", "pem", "zeroize"] }
 serde_json.workspace = true
 schemars = "1.2.3"

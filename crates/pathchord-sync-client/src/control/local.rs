@@ -346,7 +346,7 @@ impl Controller {
                 },
                 |files| {
                     (self.owners)()
-                        .and_then(|owners| persisted_stamp(files, owners, current).ok())
+                        .and_then(|owners| persisted_stamp(files, owners, current, generation).ok())
                         .as_deref()
                         == Some(stamp)
                 },
@@ -356,7 +356,7 @@ impl Controller {
                     {
                         return Err(crate::workspace::Error::Recovery);
                     }
-                    Ok(())
+                    Ok(true)
                 },
             )
             .await?;
@@ -400,7 +400,7 @@ impl Controller {
             }
         }
         if !ops.is_empty() {
-            let stamp = self.stamp(source, generation(db)?).await?;
+            let stamp = self.stamp(db, source, generation(db)?).await?;
             self.apply_changes(db, source, &ops, &stamp, None).await?;
         }
         Ok(ops.len())

@@ -430,10 +430,58 @@ impl Workspace<'_> {
             policy,
             render,
             |_| true,
-            |_, _| Ok(()),
+            |_, _| Ok(true),
         )
         .await
     }
+    /// Edit a database declaration without creating a publication. A dry run
+    /// exercises the same graph validation and rolls back before writing YAML.
+    pub async fn edit_resource(
+        &mut self,
+        expected: i64,
+        key: &Key,
+        replacement: Option<Value>,
+        dry_run: bool,
+    ) -> Result<Validated> {
+        use crate::ownership::{Carrier, Definition};
+        let state = snapshot(self.db)?;
+        let catalog = Catalog::load(self.db)?;
+        let entry = catalog.entry(key).ok_or(Error::Path)?;
+        if !matches!(entry.carrier, Carrier::Localized | Carrier::Synced) {
+            return Err(Error::Path);
+        }
+        let change = if let Some(resource) = replacement {
+            let content = serde_json::json!({"resource":resource});
+            if entry.definition.binding().is_some()
+                || !crate::projection::plain_update(self.role, &content)
+            {
+                return Err(Error::Graph);
+            }
+            Change::Edit {
+                key: key.clone(),
+                definition: Definition::projected(&content, None)?,
+            }
+        } else {
+            Change::DeleteLocal(key.clone())
+        };
+        self.apply_fenced(
+            expected,
+            &[change],
+            &Policy::default(),
+            |other, entry| {
+                if other == key {
+                    Some(entry.definition.resource().clone())
+                } else {
+                    // Keep local references in unrelated declarations intact.
+                    serde_yaml::from_str(state.files.get(&relative(other).ok()?)?).ok()
+                }
+            },
+            |_| true,
+            |_, _| Ok(!dry_run),
+        )
+        .await
+    }
+
     pub(crate) async fn apply_fenced(
         &mut self,
         expected: i64,
@@ -441,7 +489,7 @@ impl Workspace<'_> {
         policy: &Policy,
         mut render: impl FnMut(&Key, &crate::ownership::Entry) -> Option<Value>,
         check: impl Fn(&Files) -> bool,
-        record: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<()>,
+        record: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<bool>,
     ) -> Result<Validated> {
         let guard = self.lock().await?;
         let live = Self::live(self.source, &guard).await?;
@@ -488,7 +536,13 @@ impl Workspace<'_> {
         if updated != 1 {
             return Err(Error::Recovery);
         }
-        record(&tx, generation)?;
+        if !record(&tx, generation)? {
+            tx.rollback()?;
+            return Ok(Validated {
+                generation: expected,
+                documents: combined.into_values().collect(),
+            });
+        }
         tx.commit()?;
         if !changes.is_empty() {
             publish_files(

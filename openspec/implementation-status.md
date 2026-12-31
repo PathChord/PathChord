@@ -386,6 +386,10 @@ a [sync client library](../crates/pathchord-sync-client/), and
   Local control tests cover actor-bound preview replay, stale owner and file
   checks, rollback on receipt failure for trust and reviewed configuration,
   and restart recovery after an interrupted YAML acknowledgement.
+  Local x86-64 QEMU tests cover single and bulk adoption of associated user
+  YAML, refusal of sync-owned adoption, and dry-run and committed database
+  patches beside a read-only Ingress file. Offline patching requires a
+  portable resource without a private binding.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
   import, Epoch recovery, Namespace reset). The host lacks a private credential

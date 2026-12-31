@@ -13,6 +13,7 @@ use super::{Output, write_identity};
 
 mod declarative;
 mod schema;
+mod workspace;
 
 pub(super) fn plural(kind: &str) -> String {
     let value = kind.to_ascii_lowercase();
@@ -327,7 +328,7 @@ pub(super) async fn run(
                 &paths(role, &layout, &selection, &source, &loaded, socket)?,
             )
         }
-        command => return edit(role, &source, command, output).await,
+        command => return edit(role, &source, command, output, confirm).await,
     }?;
     Ok(false)
 }
@@ -676,15 +677,28 @@ async fn edit(
     source: &ConfigurationSource,
     command: ConfigCommand,
     output: Output,
+    confirm: fn(&str) -> Result<bool>,
 ) -> Result<bool> {
-    if !source.is_directory() {
-        return Err("resource edits require a configuration directory; migrate the single-file source to a directory first".into());
-    }
     let before = match source.load().await {
         Ok(loaded) => loaded,
         Err(ConfigurationError::EmptyDirectory) => empty_documents(),
         Err(error) => return Err(error.into()),
     };
+    let mut workspace = match &command {
+        ConfigCommand::Patch { .. }
+        | ConfigCommand::Delete { .. }
+        | ConfigCommand::Adopt { .. } => workspace::Existing::find(role, source, &before)?,
+        _ => None,
+    };
+    if let Some(existing) = &mut workspace
+        && let Some(report) = existing.edit(role, source, &command).await?
+    {
+        print(output, &report)?;
+        return Ok(false);
+    }
+    if !source.is_directory() {
+        return Err("resource edits require a configuration directory; migrate the single-file source to a directory first".into());
+    }
     let managed_path = source.path().join(MANAGED);
     let managed_before = before
         .files
@@ -720,17 +734,7 @@ async fn edit(
                 .iter_mut()
                 .find(|resource| selector.matches(resource))
                 .ok_or("managed resource not found; adopt a hand-authored resource first")?;
-            let [patch]: [_; 1] = pathchord_policy::decode_resource_yaml(&read_manifest(&file)?)?
-                .try_into()
-                .map_err(|_| "expected a single patch document")?;
-            let patch = serde_json::to_value(patch)?;
-            if !patch.is_object() {
-                return Err("the patch must be a YAML mapping".into());
-            }
-            merge_patch(resource, patch);
-            if !selector.matches(resource) {
-                return Err("a patch must preserve resource identity".into());
-            }
+            patch_resource(&selector, resource, &file)?;
             dry_run
         }
         ConfigCommand::Delete { selector, dry_run } => {
@@ -783,6 +787,7 @@ async fn edit(
                     return Err("resource identity occurs in more than one source file".into());
                 }
                 for resource in &adopted {
+                    workspace::check_adoption(workspace.as_ref(), source, file, resource)?;
                     eprintln!(
                         "Move {:?}/{:?} from {} to {MANAGED}",
                         resource["kind"],
@@ -951,6 +956,21 @@ fn adopt(text: &str, selector: Option<&Selector>) -> Result<(Vec<Value>, String)
         remaining.push_str(document.source());
     }
     Ok((adopted, remaining))
+}
+
+fn patch_resource(selector: &Selector, resource: &mut Value, file: &Path) -> Result<()> {
+    let [patch]: [_; 1] = pathchord_policy::decode_resource_yaml(&read_manifest(file)?)?
+        .try_into()
+        .map_err(|_| "expected a single patch document")?;
+    let patch = serde_json::to_value(patch)?;
+    if !patch.is_object() {
+        return Err("the patch must be a YAML mapping".into());
+    }
+    merge_patch(resource, patch);
+    if !selector.matches(resource) {
+        return Err("a patch must preserve resource identity".into());
+    }
+    Ok(())
 }
 
 fn merge_patch(resource: &mut Value, patch: Value) {

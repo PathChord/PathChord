@@ -2476,6 +2476,7 @@ dependencies = [
  "qrcodegen",
  "quircs",
  "rcgen",
+ "rusqlite",
  "schemars",
  "serde_json",
  "sha2",
