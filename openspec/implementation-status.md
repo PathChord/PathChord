@@ -344,8 +344,13 @@ shared metered byte allowance (64 KiB ahead reservation). See
   service installer profiles through 0.1.0, two 0.1.1 nightlies, 0.1.1,
   rollback and uninstall with preserved state. These native NSIS fixtures
   used the same cached 0.3.7 binaries across versions. Separate PE tests
-  covered 16-bit limits, date bounds and full sequence display. Hosted
-  verification is tracked separately.
+  covered 16-bit limits, date bounds and full sequence display.
+  [Nightly verification on 80ffe1a](https://github.com/PathChord/PathChord/actions/runs/53023854985)
+  skipped release and container publication. Reconstructing the grouped
+  summary from the hosted inventory resolved 28 direct links. All 27
+  payloads matched SHA256SUMS and all 28 aggregate entries matched the
+  separate downloads. The latest stable tag v0.4.1 predates the new resolver,
+  so this run provides no tagged verification of the new workflow.
 - **Docker distribution:** Separate Alpine images assembled from verified musl
   role archives run as UID 10001 with all capabilities dropped (except opt-in
   TUN/TPROXY profiles). Local Compose, TUN namespace capture, VM TPROXY/
@@ -386,8 +391,11 @@ a [sync client library](../crates/pathchord-sync-client/), and
   The independent service workflow builds an OCI index and Worker archive.
   Local checks verified linux/amd64 and linux/arm64 image descriptors,
   isolated Nightly and stable tags, Compose configuration, Worker dry run,
-  OpenAPI and migration files. Registry publication and the hosted deployment
-  entry have no live validation evidence yet.
+  OpenAPI and migration files. The
+  [hosted package check on 22467fa](https://github.com/PathChord/PathChord/actions/runs/53027191126)
+  passed the bundle and both image architecture checks. All seven downloaded
+  package checksums matched. Publication was skipped. Registry publication
+  and the hosted deployment entry have no live validation evidence yet.
 - **Signing, protocol & client:** Rust and TypeScript share JCS, publication,
   and selective proof vectors. OpenSSH checks covered Ed25519, RSA size limits,
   ECDSA P-256/384/521, encrypted keys, and SSH Agent acceptance/refusal.
