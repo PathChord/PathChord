@@ -417,6 +417,11 @@ a [sync client library](../crates/pathchord-sync-client/), and
   invitation files, manual input, deep links, reviewed group restoration,
   migration receipt rollback and redaction. A migrated source remains paused
   pending independent destination review and history reconciliation.
+  The Rust recovery library checks staged backups against an independent
+  trust store and reports missing bindings and pending or uncertain deliveries.
+  Local QEMU tests rejected incomplete exports, divergent receipt inventories,
+  stale writer heads and missing destination credentials. These fixtures
+  did not perform a live cross-host migration.
   The Rust gates passed with isolated role and CLI builds, workspace Clippy,
   formatting and feature checks. Local x86-64 QEMU ran 86 Rust test binaries
   including control without default features, CLI and cross-role processes

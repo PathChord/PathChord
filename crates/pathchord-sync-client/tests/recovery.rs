@@ -408,6 +408,20 @@ fn protected_copy_restores_unlinks_uncertain_receipts_and_denials_without_reinit
         .prepare(&mut db, id, |_, _| Ok((base.clone(), Submission::Proposal)))
         .unwrap();
     let excluded = unlink(&mut db, &body);
+    let private = Definition::projected(
+        &json!({"resource":{
+        "apiVersion":"pathchord.io/v1","kind":"TransitProxy","metadata":{"name":"private"},
+        "spec":{"protocol":"direct"}},"requires":["spec.credentialsRef"]}),
+        Some([42; 32]),
+    )
+    .unwrap();
+    Catalog::reconcile(
+        &mut db,
+        &[Change::User(private)],
+        &Policy::default(),
+        |_| true,
+    )
+    .unwrap();
     let latest = tmp.path().join("after");
     let seal = backup::capture(&stores, &latest, 2).unwrap();
     assert_ne!(seal, obsolete);
@@ -436,6 +450,27 @@ fn protected_copy_restores_unlinks_uncertain_receipts_and_denials_without_reinit
         &v.namespace_id,
     )
     .unwrap();
+    let report = backup::review(&staged, "device", &trust, |key, digest| {
+        assert_eq!(key.name, "private");
+        assert_eq!(digest, [42; 32]);
+        false
+    })
+    .unwrap();
+    assert_eq!(report.missing_bindings, 1);
+    assert_eq!(report.uncertain_deliveries, 1);
+    assert_eq!(report.pending_deliveries, 0);
+    assert_eq!(
+        backup::review(&staged, "device", &trust, |_, _| true)
+            .unwrap()
+            .missing_bindings,
+        0
+    );
+    // A newer local compromise invalidates this copy at the same Revision.
+    trust.compromise(Fingerprint([99; 32])).unwrap();
+    assert_eq!(
+        backup::review(&staged, "device", &trust, |_, _| panic!("stale trust")),
+        Err(Error::History)
+    );
     let mut db = Connection::open(&staged.workspace).unwrap();
     assert!(Catalog::load(&db).unwrap().is_unlinked(&excluded));
     let mut outbox = Outbox::open(&db, &v.namespace_id, &v.epoch).unwrap();
@@ -527,24 +562,9 @@ fn archive(records: &[Value], head: &Version) -> Value {
 
 #[test]
 fn transfer_rechecks_destination_consent_after_integrity_and_complete_history_checks() {
-    let item = fixtures()["legacy"].clone();
-    let body = &item["body"];
-    let id = commit_id(body);
-    let v: Version = serde_json::from_value(body["candidate"].clone()).unwrap();
-    let change = &body["commit"]["changes"][0];
-    let receipt = &item["receipt"];
-    let expected = FinalHead {
-        version: v.clone(),
-        publication: Some(hash(body)),
-        checkpoint: None,
-        denials: 0,
-    };
-    let mut rows = vec![
-        json!({"section":"namespace","record":{"id":v.namespace_id,"name":"配置","epoch":v.epoch,"head":item["head"].to_string()}}),
-        json!({"section":"publications","record":{"epoch":v.epoch,"revision":1,"commit_id":id,"body":body.to_string(),"receipt":receipt.to_string()}}),
-        json!({"section":"resources","record":{"epoch":v.epoch,"id":change["resourceId"],"revision":1,"commit_id":id,"change":change.to_string()}}),
-        json!({"section":"receipts","record":{"epoch":v.epoch,"actor":OTHER,"operation":"publish","request":OTHER,"fingerprint":receipt["digest"],"result":receipt.to_string()}}),
-    ];
+    let (expected, mut rows) = legacy_archive();
+    let v = expected.version.clone();
+    let body = &legacy();
     let wrapper = archive(&rows, &v);
     let checked = Complete::verify(&wrapper, &expected, |candidate| candidate == body).unwrap();
     let host = "https://new.invalid";
@@ -598,4 +618,105 @@ fn transfer_rechecks_destination_consent_after_integrity_and_complete_history_ch
     assert!(Complete::verify(&damaged, &expected, |_| true).is_err());
     rows.remove(2);
     assert!(Complete::verify(&archive(&rows, &v), &expected, |_| true).is_err());
+}
+
+fn legacy_archive() -> (FinalHead, Vec<Value>) {
+    let item = fixtures()["legacy"].clone();
+    let body = &item["body"];
+    let id = commit_id(body);
+    let v: Version = serde_json::from_value(body["candidate"].clone()).unwrap();
+    let change = &body["commit"]["changes"][0];
+    let receipt = &item["receipt"];
+    let expected = FinalHead {
+        version: v.clone(),
+        publication: Some(hash(body)),
+        checkpoint: None,
+        denials: 0,
+    };
+    let rows = vec![
+        json!({"section":"namespace","record":{"id":v.namespace_id,"name":"配置","epoch":v.epoch,"head":item["head"].to_string()}}),
+        json!({"section":"publications","record":{"epoch":v.epoch,"revision":1,"commit_id":id,"body":body.to_string(),"receipt":receipt.to_string()}}),
+        json!({"section":"resources","record":{"epoch":v.epoch,"id":change["resourceId"],"revision":1,"commit_id":id,"change":change.to_string()}}),
+        json!({"section":"receipts","record":{"epoch":v.epoch,"actor":OTHER,"operation":"publish","request":OTHER,"fingerprint":receipt["digest"],"result":receipt.to_string()}}),
+    ];
+    (expected, rows)
+}
+
+#[test]
+fn migration_requires_matching_old_writer_inventory_local_trust_and_fresh_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (head, mut rows) = legacy_archive();
+    let version = &head.version;
+    let wrapper = archive(&rows, version);
+    let verify =
+        |wrapper: &Value| Complete::verify(wrapper, &head, |body| body == &legacy()).unwrap();
+    let source = verify(&wrapper);
+    let destination = verify(&wrapper);
+    let mut db = Connection::open_in_memory().unwrap();
+    let (mut queue, settings, _) = setup(&mut db, &legacy());
+    let mut next = settings.clone();
+    next.origin = "https://replacement.invalid".into();
+    let token = "y".repeat(43);
+    recovery::begin_migration(&db, &settings, &next, &version.epoch, &token).unwrap();
+    let consent = Consent {
+        confirm_origin: true,
+        confirm_route: true,
+        confirm_credentials: true,
+        ..Default::default()
+    };
+    recovery::review(&db, &next, &version.epoch, &token, &consent).unwrap();
+    let path = tmp.path().join("trusted");
+    let mut trust = TrustStore::enroll(
+        &path,
+        "device",
+        &version.namespace_id,
+        &version.epoch,
+        Invitation::Unverified,
+    )
+    .unwrap();
+    assert_eq!(
+        source.reconcile_destination(&db, &next, &token, &trust, &head, &destination),
+        Err(Error::History)
+    );
+    let digest = head.publication.unwrap();
+    trust
+        .review_unsigned(version, digest, Some(digest))
+        .unwrap();
+    let store = TrustStore::open(&path, "device", &version.namespace_id).unwrap();
+    let reconcile = |credential: &str, old: &FinalHead, copy: &Complete| {
+        source.reconcile_destination(&db, &next, credential, &store, old, copy)
+    };
+    for credential in ["", &"x".repeat(43)] {
+        assert_eq!(
+            reconcile(credential, &head, &destination),
+            Err(Error::Destination)
+        );
+    }
+    let mut conflicting = head.clone();
+    conflicting.publication = Some([42; 32]);
+    assert_eq!(
+        reconcile(&token, &conflicting, &destination),
+        Err(Error::History)
+    );
+    let mut advanced = head.clone();
+    advanced.version.revision += 1;
+    assert_eq!(
+        reconcile(&token, &advanced, &destination),
+        Err(Error::History)
+    );
+    rows[3]["record"]["request"] = json!(version.namespace_id);
+    let changed = verify(&archive(&rows, version));
+    assert_eq!(reconcile(&token, &head, &changed), Err(Error::History));
+    assert!(recovery::needs_reconcile(&db, &next, &version.epoch, &token).unwrap());
+    assert_eq!(store.trust().head().unwrap().digest, digest);
+    reconcile(&token, &head, &destination).unwrap();
+    assert!(!recovery::needs_reconcile(&db, &next, &version.epoch, &token).unwrap());
+    assert!(!store.automatic().unwrap());
+    assert!(
+        queue
+            .prepare(&mut db, commit_id(&legacy()), |_, _| panic!(
+                "unreviewed queued work"
+            ))
+            .is_err()
+    );
 }

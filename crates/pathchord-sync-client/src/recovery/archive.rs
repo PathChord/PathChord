@@ -7,7 +7,8 @@ use pathchord_sync_protocol::{
     jcs::{canonicalize, parse_strict},
     merkle::commit_statement,
     offline::Version,
-    recovery::Access,
+    recovery::{Access, BranchId, DirectoryHead, History, TrustStore},
+    trust::Head,
 };
 use serde_json::{Value, json};
 use std::{
@@ -176,6 +177,8 @@ pub struct FinalHead {
 
 /// No Debug or Serialize implementation. Chunks can contain old passwords.
 pub struct Complete {
+    terminal: FinalHead,
+    directory: DirectoryHead,
     manifest: Value,
     bytes: Vec<Vec<u8>>,
     pub pruned: usize,
@@ -254,10 +257,63 @@ impl Complete {
         }
         check.finish(expected)?;
         Ok(Self {
+            terminal: expected.clone(),
+            directory: DirectoryHead {
+                version: check.position,
+                digest: check.directory.unwrap_or(DirectoryHead::default().digest),
+            },
             manifest: manifest.clone(),
             bytes: data,
             pruned: check.pruned,
         })
+    }
+
+    /// Compare the complete, independently verified destination inventory
+    /// against the final export from the quiesced writer. Equal revision
+    /// numbers alone do not cover proposals, receipts or permanent denials.
+    /// The caller holds the device recovery boundary and supplies a fresh
+    /// observation of the old writer. Queued payloads retain their own holds.
+    pub fn reconcile_destination(
+        &self,
+        db: &rusqlite::Connection,
+        settings: &crate::source::Settings,
+        token: &str,
+        trust: &TrustStore,
+        old_writer: &FinalHead,
+        destination: &Complete,
+    ) -> Result<()> {
+        let version = &self.terminal.version;
+        if old_writer != &self.terminal
+            || destination.terminal != self.terminal
+            || destination.directory != self.directory
+            || self
+                .bytes
+                .iter()
+                .flatten()
+                .ne(destination.bytes.iter().flatten())
+            || trust.directory() != self.directory
+            || trust.trust().roots().is_some() != self.terminal.checkpoint.is_some()
+        {
+            return Err(Error::History);
+        }
+        let branch = BranchId {
+            epoch: version.epoch.clone(),
+            head: Head {
+                revision: version.revision,
+                digest: self
+                    .terminal
+                    .checkpoint
+                    .or(self.terminal.publication)
+                    .ok_or(Error::History)?,
+            },
+        };
+        let accepted = trust
+            .migration_baseline(History::Complete, &branch)
+            .map_err(|_| Error::History)?;
+        if &accepted != version || settings.namespace_id != version.namespace_id {
+            return Err(Error::History);
+        }
+        super::reconcile(db, settings, &version.epoch, token, version, true)
     }
 
     /// Confirmation of export on the source is never proof of consent to

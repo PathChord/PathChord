@@ -285,6 +285,15 @@ impl TrustStore {
         self.state.baseline
     }
 
+    /// Compare the complete private recovery state, including local denials
+    /// and pending decisions that do not advance the formal Revision.
+    pub fn matches_backup(&self, copy: &Self) -> Result<bool> {
+        self.fresh()?;
+        copy.fresh()?;
+        Ok(self.generation == copy.generation
+            && encode(&self.state, self.generation)? == encode(&copy.state, copy.generation)?)
+    }
+
     pub fn automatic(&self) -> Result<bool> {
         self.fresh()?;
         Ok(self.state.incident.is_none()

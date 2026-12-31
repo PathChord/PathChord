@@ -282,3 +282,75 @@ pub fn stage(
     })?;
     Ok(staged)
 }
+
+/// Compare a staged copy against an independent live trust floor without
+/// modifying either. This check does not authorize a cutover or release work.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Review {
+    pub missing_bindings: usize,
+    pub uncertain_deliveries: usize,
+    pub pending_deliveries: usize,
+}
+
+pub fn review(
+    staged: &Stores,
+    binding: &str,
+    independent: &TrustStore,
+    mut available: impl FnMut(&crate::ownership::Key, [u8; 32]) -> bool,
+) -> Result<Review> {
+    let ns = independent.trust().namespace_id();
+    let saved = TrustStore::open(&staged.trust, binding, ns).map_err(|_| Error::Recovery)?;
+    if !independent
+        .matches_backup(&saved)
+        .map_err(|_| Error::Recovery)?
+    {
+        return Err(Error::History);
+    }
+    let db = readonly(&staged.workspace)?;
+    validate_workspace(&db)?;
+    let catalog = Catalog::load(&db).map_err(|_| Error::Recovery)?;
+    let mut report = Review {
+        missing_bindings: 0,
+        uncertain_deliveries: 0,
+        pending_deliveries: 0,
+    };
+    for (key, entry) in catalog.declarations() {
+        if let Some(private) = entry.definition.binding()
+            && !available(key, private)
+        {
+            report.missing_bindings += 1;
+        }
+    }
+    let has_outbox = present(&db, "sync_outbox")?;
+    let mut destinations = db.prepare("SELECT ns,epoch,state FROM sync_destinations")?;
+    let rows = destinations.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (source, epoch, state) = row?;
+        if !matches!(state.as_str(), "recovery" | "frozen") {
+            return Err(Error::Review);
+        }
+        if has_outbox {
+            let queue = Outbox::open(&db, &source, &epoch).map_err(|_| Error::Recovery)?;
+            for id in queue.queue().ids() {
+                if queue.lookup(id).is_some() {
+                    report.uncertain_deliveries += 1;
+                } else if !matches!(
+                    queue.queue().status(id),
+                    Some(
+                        pathchord_sync_protocol::offline::Status::Published
+                            | pathchord_sync_protocol::offline::Status::Cancelled
+                    )
+                ) {
+                    report.pending_deliveries += 1;
+                }
+            }
+        }
+    }
+    Ok(report)
+}

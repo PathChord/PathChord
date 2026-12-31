@@ -82,7 +82,7 @@ Depends on phase 3 authority checks and phase 4 source handling.
 - [x] 5.2 Verify normal rotation, compromised-key replacement, source removal and permanent local/global revocation. Exercise last-grant Session closure, offline catch-up and revocation during configuration conflicts.
 - [x] 5.3 Implement typed control operations and full CLI management. Verify terminal QR, invitation files, manual entry, deep links, review, restore, migration and redaction.
 - [ ] 5.4 Integrate desktop, Android and both role Web surfaces. Verify daily workflow parity, QR handoff, no arbitrary Web signing and caller capability checks.
-- [ ] 5.5 Implement independent trust backup, damaged-store recovery and cross-host archive reconciliation. Simulate partial exports, stale history, conflicting old instances and missing credentials without trust reset.
+- [x] 5.5 Implement independent trust backup, damaged-store recovery and cross-host archive reconciliation. Simulate partial exports, stale history, conflicting old instances and missing credentials without trust reset.
 - [x] 5.6 Migrate legacy grants to Local. Compare remove-source, disable, revoke and delete across restart. Check same-ID key conflicts, terminal local denial and explicit-only remote propagation.
 - [x] 5.7 Exercise both Egress fingerprints with local and generated YAML through detach, localization, reload, lost provenance and restart. Verify immediate connection cleanup and no implicit grant.
 - [x] 5.8 Check local operation permissions and generation conflicts. Interrupt detach between stores and verify recoverable receipts without reviving revoked grants. Reject mismatched invitations and redirected terminal QR before disclosure.
