@@ -8,6 +8,7 @@ mod profiles;
 mod qr;
 mod service;
 mod startup;
+mod sync;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -74,6 +75,7 @@ struct Host {
     offered: Option<PathBuf>,
     attached: Option<PathBuf>,
     pending: Option<profiles::Pending>,
+    sync_pending: Option<sync::Pending>,
     selection: Option<directory::Selection>,
 }
 
@@ -115,6 +117,7 @@ impl Host {
             attached: None,
             offered: None,
             pending: None,
+            sync_pending: None,
             selection: None,
         };
         if !existing {
@@ -146,6 +149,13 @@ struct Desktop {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum Action {
+    Sync {
+        command: pathchord_control::native_sync::NativeSync,
+    },
+    SyncImport {
+        image: bool,
+    },
+    ClearSyncInvitation,
     Status,
     DirectoryStats,
     PickDirectory {
@@ -382,6 +392,33 @@ async fn desktop(
         let executable = std::fs::canonicalize(path).map_err(|_| "file")?;
         return Ok(json!(executable.to_str().ok_or("file")?));
     }
+    if let Action::SyncImport { image } = &action {
+        let image = *image;
+        let extensions: &[&str] = if image {
+            &["png", "jpg", "jpeg"]
+        } else {
+            &["json"]
+        };
+        let path = dialog::pick(window.app_handle(), move |dialog| {
+            dialog.add_filter("PathChord Sync", extensions).pick_file()
+        })
+        .await?;
+        let text = tauri::async_runtime::spawn_blocking(move || {
+            if image {
+                qr::read(&path)
+            } else {
+                profiles::read(&path)
+            }
+            .map(zeroize::Zeroizing::new)
+        })
+        .await
+        .map_err(|_| "file")??;
+        let mut host = shared.lock().await;
+        if host.guarded() {
+            return Err("conflict");
+        }
+        return host.sync_invitation(text);
+    }
     let card_file = matches!(action, Action::CardFile);
     let qr_image = matches!(action, Action::Qr);
     let imported = if matches!(action, Action::Import | Action::CardFile | Action::Qr) {
@@ -440,6 +477,12 @@ async fn desktop(
         return Err("conflict");
     }
     match action {
+        Action::Sync { command } => return host.sync_action(command).await,
+        Action::SyncImport { .. } => unreachable!(),
+        Action::ClearSyncInvitation => {
+            host.sync_pending = None;
+            return Ok(Value::Null);
+        }
         Action::SetLinks { links } => {
             if host.owned.is_some() || host.attached.is_some() {
                 return Err("stopFirst");

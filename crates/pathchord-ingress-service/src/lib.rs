@@ -385,8 +385,11 @@ async fn run(
 ) -> Result<(), ServiceError> {
     #[cfg(feature = "standalone")]
     let mut reloader = None;
-    let (reload_handle, mut management, embedded_identity) = match managed {
-        Some((receiver, profile)) => (profile.handle()?, Some(receiver), profile.identity),
+    let (reload_handle, mut management, embedded_identity, sync_profile) = match managed {
+        Some((receiver, profile)) => {
+            let handle = profile.handle()?;
+            (handle, Some(receiver), profile.identity, Some(profile.yaml))
+        }
         #[cfg(not(feature = "standalone"))]
         None => return Err(ServiceError::InvalidEmbeddedProfile),
         #[cfg(feature = "standalone")]
@@ -400,7 +403,7 @@ async fn run(
             let handle = watcher.handle();
             handle.enable_runtime_commit()?;
             reloader = Some(watcher);
-            (handle, None, None)
+            (handle, None, None, None)
         }
     };
     let initial_snapshot = reload_handle.snapshot()?;
@@ -734,27 +737,45 @@ async fn run(
     let sync_reload = reload_handle.clone();
     let sync_plane = Arc::downgrade(&data_plane);
     let sync_grants = sync_plane.clone();
-    dispatcher.set_sync_dispatcher(Arc::new(
-        pathchord_sync_client::control::Controller::new(
-            pathchord_config::Role::Ingress,
-            data_dir.join("sync"),
-            source.path().to_owned(),
-            move || {
-                Some((
-                    sync_reload.snapshot().ok()?.generation,
-                    sync_plane
-                        .upgrade()?
-                        .egress_trust_generation()
-                        .unwrap_or_default(),
-                ))
-            },
-        )
-        .with_grant_check(move |ns| {
-            sync_grants.upgrade().is_some_and(|plane| {
-                plane.egress_trust_generation().is_some() && !plane.has_source_grants(ns)
-            })
-        }),
-    ));
+    let sync_peers = sync_plane.clone();
+    let mut sync_controller = pathchord_sync_client::control::Controller::new(
+        pathchord_config::Role::Ingress,
+        data_dir.join("sync"),
+        source.path().to_owned(),
+        move || {
+            Some((
+                sync_reload.snapshot().ok()?.generation,
+                sync_plane
+                    .upgrade()?
+                    .egress_trust_generation()
+                    .unwrap_or_default(),
+            ))
+        },
+    )
+    .with_peer_owner(ingress_id.clone(), move |generation, approved, _, _| {
+        let plane = sync_peers.upgrade();
+        async move {
+            Some(
+                plane?
+                    .update_egress_trust(
+                        generation,
+                        pathchord_ingress::EgressTrustChange::Directory(&approved),
+                    )
+                    .await
+                    .ok()?
+                    .generation,
+            )
+        }
+    })
+    .with_grant_check(move |ns| {
+        sync_grants.upgrade().is_some_and(|plane| {
+            plane.egress_trust_generation().is_some() && !plane.has_source_grants(ns)
+        })
+    });
+    if let Some(profile) = sync_profile {
+        sync_controller = sync_controller.with_embedded_profile(profile);
+    }
+    dispatcher.set_sync_dispatcher(Arc::new(sync_controller));
     dispatcher.set_subscription_data_plane(Arc::clone(&data_plane));
     dispatcher.set_protected_endpoints(protected_endpoints.clone());
     for listener in &policy_config.listeners {
@@ -818,6 +839,19 @@ async fn run(
             let mut gateway_config = WebGatewayConfig::default();
             if bearer_token.is_some() && management.is_none() {
                 gateway_config.actor_capabilities.insert("sync:read".into());
+                if web.is_some_and(|settings| settings.manage_sync) {
+                    gateway_config.actor_capabilities.extend(
+                        [
+                            "sync:write",
+                            "sync:trust",
+                            "sync:admin",
+                            "config:read",
+                            "config:apply",
+                            "enrollment:write",
+                        ]
+                        .map(String::from),
+                    );
+                }
                 if web.is_some_and(|settings| settings.edit_rules) {
                     gateway_config
                         .actor_capabilities

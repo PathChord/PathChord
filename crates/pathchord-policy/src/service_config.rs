@@ -30,6 +30,9 @@ pub struct IngressWebSettings {
     #[serde(default)]
     pub allowed_origins: BTreeSet<String>,
     pub protected_transport: Option<bool>,
+    /// Allow reviewed sync actions on the bearer-authenticated gateway.
+    #[serde(default)]
+    pub manage_sync: bool,
     /// Allow a bearer-authenticated web operator to change persisted routing rules.
     #[serde(default)]
     pub edit_rules: bool,
@@ -69,6 +72,9 @@ pub struct EgressWebSettings {
     #[serde(default)]
     pub allowed_origins: BTreeSet<String>,
     pub protected_transport: Option<bool>,
+    /// Allow reviewed sync actions on the bearer-authenticated gateway.
+    #[serde(default)]
+    pub manage_sync: bool,
     /// Public HTTPS origin of the optional invitation exchange.
     pub pairing_exchange_url: Option<String>,
 }
@@ -87,6 +93,13 @@ impl EgressServiceSpec {
             })
         {
             return Err("previousIdentityFingerprint must be a 32-byte base64url fingerprint");
+        }
+        if self
+            .web
+            .as_ref()
+            .is_some_and(|web| web.manage_sync && (web.bind.is_none() || web.token_file.is_none()))
+        {
+            return Err("web.manageSync requires web.bind and web.tokenFile");
         }
         if let Some(web) = &self.web
             && let Some(origin) = &web.pairing_exchange_url
@@ -316,5 +329,30 @@ mod tests {
             .validate(),
             Err("EgressService bind list is invalid")
         );
+    }
+    #[test]
+    fn web_sync_requires_explicit_management_and_bearer_authentication() {
+        assert!(!IngressWebSettings::default().manage_sync);
+        assert!(!EgressWebSettings::default().manage_sync);
+        for web in [
+            "manageSync: true",
+            "manageSync: true, bind: '127.0.0.1:8090'",
+            "manageSync: true, tokenFile: 'token'",
+        ] {
+            let spec: EgressServiceSpec = serde_yaml::from_str(&format!("web: {{{web}}}")).unwrap();
+            assert!(spec.validate().is_err());
+            let ingress = format!(
+                "apiVersion: pathchord.io/v1\nkind: IngressService\nmetadata: {{name: entry}}\nspec: {{web: {{{web}}}}}"
+            );
+            assert!(
+                crate::KubeConfig::from_documents([
+                    include_str!("../../../examples/ingress-direct.yaml"),
+                    ingress.as_str()
+                ])
+                .unwrap()
+                .into_policy_config()
+                .is_err()
+            );
+        }
     }
 }

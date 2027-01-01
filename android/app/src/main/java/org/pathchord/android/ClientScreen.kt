@@ -215,8 +215,16 @@ private fun FailureNotice(model: ClientModel, failure: ActivationFailure, page: 
 
 @Composable
 private fun Settings(model: ClientModel, select: (Page) -> Unit) {
+    var syncOpen by remember { mutableStateOf(false) }
+    if (syncOpen && model.status==Status.ACTIVE) SyncDialog { syncOpen=false }
+    LaunchedEffect(model.status) { if (model.status!=Status.ACTIVE) syncOpen=false }
     val selected = model.profiles.firstOrNull { it.id == model.candidate?.id }
     LazyColumn(contentPadding = pageInsets, verticalArrangement = pageSpacing) {
+        item {
+            OutlinedButton(onClick={syncOpen=true},enabled=model.status==Status.ACTIVE,modifier=Modifier.testTag("sync")) {
+                Text(stringResource(R.string.sync_title))
+            }
+        }
         item { SectionLabel(stringResource(R.string.review_candidate)) }
         items(2) { index ->
             val page = if (index == 0) Page.PROFILES else Page.APPS

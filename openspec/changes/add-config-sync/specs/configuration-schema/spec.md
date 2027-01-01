@@ -2,6 +2,23 @@
 
 ## ADDED Requirements
 
+### Requirement: Role Web synchronization management
+
+Both role service specifications SHALL accept the optional local boolean
+`spec.web.manageSync`, defaulting to false. Enabling it SHALL require
+`web.bind` and `web.tokenFile`. A change requires restart. The field SHALL
+remain local and SHALL NOT appear in a synchronized resource projection.
+
+#### Scenario: Existing bearer-authenticated gateway
+
+- **WHEN** the option is omitted
+- **THEN** the gateway allows redacted synchronization inspection only.
+
+#### Scenario: Explicit management access
+
+- **WHEN** an authenticated Web operator uses a gateway with management enabled
+- **THEN** the role permits reviewed source, configuration, queue and peer operations with the corresponding local capabilities, while keeping private keys, Agent access and secret-bearing setup on trusted clients.
+
 ### Requirement: Portable field allowlist
 
 Clients SHALL classify fields and feature-specific minimum versions together. Only selected portable declarative fields and explicitly permitted sensitive values MAY cross the synchronization boundary. Unknown fields SHALL default to denied in both directions. Local settings, secrets, runtime state and user preferences SHALL remain on their owner. Sync envelopes SHALL leave the authored YAML schema unchanged.

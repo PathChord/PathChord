@@ -43,7 +43,7 @@ PathChord currently uses a 17-crate Rust workspace pinned to Rust 1.100.1
 | Desktop client & MCP | Implemented | Linux X11/WebKitGTK, Windows Server 2025/11 WebView2, Chromium mock-bridge suites, and stdio/HTTPS MCP |
 | Android Ingress client | Implemented | `arm64-v8a`/`x86_64` debug APK; API 28/34 emulators, Lenovo TB-X606F (API 29), Pixel 7 (API 37) |
 | Docker & native packages | Implemented | Debian, RPM, Arch, Alpine, FreeBSD, Windows NSIS, portable archives, and GHCR candidate images |
-| Configuration sync | Partial (`add-config-sync`) | Standalone Node/Worker service, Rust protocol/client crates, peer trust, role-local controls, CLI; no automatic polling or dedicated GUI yet |
+| Configuration sync | Partial (`add-config-sync`) | Standalone Node/Worker service, Rust protocol/client crates, peer trust, role-local controls, CLI, desktop, Android and role Web controls; no automatic polling |
 
 The role executables (`pathchord-ingressd`, `pathchord-egressd`, `pathchordctl`)
 build independently. `pathchord-control`'s default `web-gateway` feature is
@@ -441,12 +441,21 @@ a [sync client library](../crates/pathchord-sync-client/), and
   (1,671 passed, 126 ignored). Enrollment, HTTP forwarding and SOCKS5 UDP
   echo passed without Node.js in the guest. The two Rust smoke fixtures
   were compiled on the host before boot.
+- Owned desktop and active Android VPN settings support manual HTTPS setup,
+  pull, review, merge, rebind, localization, commit, push and confirmed detach.
+  Native controls handle short-lived read-only QR invitations and approval of
+  a single staged DeviceGrant addition against a known Egress identity and
+  an independently verified fingerprint. External desktop attachment remains
+  read-only. Both role Web consoles require local `web.manageSync` opt-in
+  and authentication for management and expose no arbitrary signing.
+  Local QEMU ran 86 Rust test binaries (1,679 passed, 126 ignored), 38 desktop
+  browser tests, the role Web suites and 29 Android emulator tests. Android
+  debug assembly and lint and desktop Rust Clippy passed on the build host.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
   import, Epoch recovery, Namespace reset). The host lacks a private credential
   adapter for automatic application and an automated cross-host disaster
-  recovery cutover endpoint. Automatic directory polling, dedicated desktop/
-  Android sync UIs, large-store measurements, live Cloudflare deployment,
+  recovery cutover endpoint. Automatic directory polling, large-store measurements, live Cloudflare deployment,
   Docker sync releases, and hardware/external password manager evidence are
   not yet implemented or verified.
 
@@ -467,7 +476,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
 - Quantumult X provider validation falls outside the accepted matrix;
   retained anonymized provenance examples are still incomplete across every
   document family.
-- Live Cloudflare deployment, automated sync cutover, and sync GUI clients
+- Live Cloudflare deployment, automated sync cutover, and native sync validation
   remain incomplete under `add-config-sync`.
 - Native ARM64 execution of the v0.3.5 Linux/Windows release binaries,
   Windows fresh-installer TUN elevation for standard users, and phone TalkBack
@@ -485,9 +494,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
   diagnostics pending protocol-specific interoperability fixtures.
 - Third-party policy groups, rules, scripts, and sing-box `detour`/route graphs
   are intentionally excluded from PathChord policy import.
-- Desktop and Android configuration synchronization interfaces and automatic
-  background polling are deferred until the `add-config-sync` core workflow
-  is finalized.
+- Automatic background sync polling and configuration reactivation remain deferred.
 
 ## Validation evidence
 

@@ -22,7 +22,7 @@ const server = http.createServer((req,res) => {
     if (denial) return fail(401);
     if (role === "old") return fail(404);
     const common = ["status","sessions","metrics","events","paths"];
-    return ok({role,context:"1",sync_operations:["sync.status","sync.diff","sync.history","sync.preview","sync.review","sync.fetch"],reads:common.concat("sync",role === "egress" ? ["devices"] : ["nodes","subscriptions","proxy","listeners","rules","egresses"]),writes:role === "ingress" ? ["egresses"] : []});
+    return ok({role,context:"1",sync_peer_review:true,sync_operations:["sync.status","sync.diff","sync.history","sync.preview","sync.review","sync.fetch"],reads:common.concat("sync",role === "egress" ? ["devices"] : ["nodes","subscriptions","proxy","listeners","rules","egresses"]),writes:role === "ingress" ? ["egresses"] : []});
   }
   if (path.startsWith("/api/v1/sync/")) {
     let data = "";
@@ -32,10 +32,17 @@ const server = http.createServer((req,res) => {
       const send = result => res.end(JSON.stringify({ok:true,result,observed_generation:{scope:"sync",value:18}}));
       if(path.endsWith("/status")) return send({sources:[{source:syncSource,origin:"https://sync.invalid",head:2,epoch:"epoch-1",staged:1,deliveries:[],mode:"unsigned",direction:"pull"}]});
       if(path.endsWith("/diff")) return send({items:[{commit_id:"first",revision:2,group_id:"unit",applied:0,change:{name:"<img onerror=alert()>",kind:"Rule",namespace:"default",operation:"create",digest:"digest"}}]});
+      if(path.endsWith("/history")) return send({items:[{commit_id:"second",revision:3,group_id:"peer",applied:0,
+        change:{name:"mobile",kind:"DeviceGrant",namespace:"default",operation:"create",digest:"digest"}}]});
       if(path.endsWith("/preview")) {
+        if(body.body.identity) {
+          assert.equal(body.body.group_id,"peer");
+          return send({source:syncSource,preview_id:"peer-preview",identity:{role:"egress",peer:"exit",target:"mobile",fingerprint:"independent-pin"}});
+        }
         assert.equal(body.operation,"sync.review");
         assert.equal(body.body.group_id,"unit");
-        return send({source:syncSource,preview_id:"preview",group_digest:"group-digest"});
+        return send({source:syncSource,preview_id:"preview",group_digest:"group-digest",
+          changes:[{namespace:"default",kind:"Rule",name:"other-member",operation:"update",digest:"second-digest",content:"hidden-content"}]});
       }
       assert.equal(path,"/api/v1/sync/review");
       assert.equal(req.headers["x-pathchord-generation"],"18");
@@ -144,6 +151,9 @@ const server = http.createServer((req,res) => {
     assert.equal(await page.locator("#sync-changes img").count(),0);
     await page.getByRole("button",{name:"Review group"}).click();
     await wait("#sync-detail","group-digest");
+    await wait("#sync-detail","default/Rule/other-member");
+    await wait("#sync-detail","second-digest");
+    assert(!(await page.textContent("#sync-detail")).includes("hidden-content"));
     await click("sync-back");
     assert.equal(syncMutation,undefined);
     await page.getByRole("button",{name:"Review group"}).click();
@@ -153,6 +163,12 @@ const server = http.createServer((req,res) => {
     await page.waitForFunction(()=>!document.getElementById("sync-sources").inert);
     assert.equal(syncMutation.preview_id,"preview");
     assert.equal(syncMutation.source,syncSource);
+    await page.getByRole("button",{name:"History",exact:true}).click();
+    await wait("#sync-changes","DeviceGrant");
+    await page.getByRole("button",{name:"Review group"}).click();
+    await wait("#sync-detail","independent-pin");
+    await click("sync-back");
+    assert.equal(syncMutation.preview_id,"preview");
     await view("listeners");
     await page.selectOption("#listener-source", "office");
     await page.fill("#listener-port", "9090");

@@ -61,10 +61,13 @@ const syncPanel = (() => {
   }
   async function send(op, body, writing = false) {
     if (!allowed(op)) throw new Error(t("Access denied. Check the token and permissions."));
+    const started = sequence, owner = context;
     const headers = writing ? {"X-PathChord-Generation": String(generation)} : {};
     const reply = await api("/api/v1/sync/" + op, {
       method:"POST", body:JSON.stringify(body), headers,
     }, true);
+    if (started !== sequence || owner !== context || !allowed(op))
+      throw Object.assign(new Error(), {status:409});
     if (reply.observed_generation?.scope !== "sync" || !Number.isSafeInteger(reply.observed_generation.value))
       throw new Error(t("Invalid response"));
     if (!writing && op !== "status" && generation !== reply.observed_generation.value)
@@ -100,9 +103,23 @@ const syncPanel = (() => {
     if (op === "localize") panel.append(note(t("Stop synchronization for this resource. Existing trust decisions remain.")));
     if (op === "push") panel.append(note(t("Send only this commit to the selected Namespace.")));
     if (op === "commit") panel.append(note(t("Create an unsigned local commit.")));
+    if (body.identity) {
+      const peer = detail?.identity;
+      if (!peer?.fingerprint) throw new Error(t("Invalid response"));
+      panel.append(element("strong",peer.role + " · " + peer.peer + " → " + peer.target), code(peer.fingerprint),
+        note(t("Confirm the fingerprint independently before granting access.")));
+    }
     if (detail?.group_digest) panel.append(code(detail.group_digest));
+    for (const edit of detail?.discarded_edits ?? []) {
+      panel.append(note(t(edit.pending_delete ? "Discard staged deletion" : "Discard local edits") + " · " + resource(edit.resource)));
+    }
     const list = element("ul");
-    for (const row of detail?.resources ?? detail?.affected ?? []) {
+    for (const change of detail?.changes ?? []) {
+      const item = element("li",resource(change) + " · " + change.operation);
+      item.append(code(change.digest));
+      list.append(item);
+    }
+    for (const row of detail?.changes ? [] : detail?.resources ?? detail?.affected ?? []) {
       const key = row.resource || row;
       list.append(element("li",resource(key) + (row.dirty ? " · " + t("Local edits") : "") +
         (row.shared ? " · " + t("Shared") : "")));
@@ -138,7 +155,12 @@ const syncPanel = (() => {
       else if (group_id) {
         const group = {source, commit_id:item.commit_id, group_id};
         const title = [resource(identity),item.commit_id,group_id].join(" · ");
-        if (key.operation === "delete") add(buttons,"review",{...group,confirm_delete:true},title,"danger");
+        const deleting = items.some(other => other.commit_id === item.commit_id &&
+          (other.group_id || other.change.group_id) === group_id && other.change.operation === "delete");
+        if (key.kind === "DeviceGrant") {
+          if (!deleting && !item.unlinked && grants.sync_peer_review) add(buttons,"review",{...group,identity:true},title);
+        } else if (deleting && !item.unlinked && item.revision > item.applied)
+          add(buttons,"review",{...group,confirm_delete:true},title,"danger");
         else if (item.unlinked) add(buttons,"link",group,title);
         else {
           if (item.revision > item.applied) add(buttons,"review",group,title);
@@ -148,7 +170,7 @@ const syncPanel = (() => {
           }
         }
       }
-      if (item.applied && !item.unlinked) {
+      if (key.kind !== "DeviceGrant" && item.applied && !item.unlinked) {
         add(buttons,"localize",{source,resource:identity},resource(identity));
         add(buttons,"commit",{source,resources:[identity]},resource(identity));
       }
@@ -164,6 +186,11 @@ const syncPanel = (() => {
     generation = reply.observed_generation.value;
     const panel = $("sync-sources");
     panel.replaceChildren();
+    const state = reply.result.workspace;
+    if (state) {
+      const versions = [[t("Saved configuration"),state.persisted],[t("Active configuration"),state.active],[t("Restart required"),state.pending_restart]];
+      panel.append(note(versions.filter(([,n])=>n!=null).map(([label,n])=>label+" "+n).join(" · ")));
+    }
     if (!sources.length) panel.append(note(t("No sources. Add a Namespace with pathchordctl sync.")));
     for (const item of sources) {
       const card = element("div",null,"sync-card");

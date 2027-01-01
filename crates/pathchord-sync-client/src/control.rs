@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{fmt::Write, fs::OpenOptions, path::PathBuf, sync::Arc};
 use zeroize::Zeroizing;
 
+mod identity;
 mod local;
 mod remote;
 use remote::{Binding, Endpoint, Remote};
@@ -150,9 +151,11 @@ pub struct Controller {
     role: Role,
     data: PathBuf,
     config: PathBuf,
+    embedded: Option<Arc<Zeroizing<Vec<u8>>>>,
     owners: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
     grants_clear: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     remote: Arc<dyn Remote>,
+    peer: Option<Arc<identity::Owner>>,
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 impl Controller {
@@ -166,12 +169,19 @@ impl Controller {
             role,
             data,
             config,
+            embedded: None,
             owners: Arc::new(owners),
             grants_clear: Arc::new(|_| false),
             remote: Arc::new(Endpoint),
+            peer: None,
             gate: Default::default(),
         }
     }
+    pub fn with_embedded_profile(mut self, profile: Zeroizing<Vec<u8>>) -> Self {
+        self.embedded = Some(Arc::new(profile));
+        self
+    }
+
     /// Without a grant owner, detaching must fail closed. Never report a
     /// completed detach while the source still grants a traffic identity.
     pub fn with_grant_check(
@@ -480,6 +490,10 @@ impl Controller {
                 let ns = id(body, "source")?;
                 let binding = Binding::load(db, ns)?;
                 match op {
+                    Op::Review if body["identity"] == true => {
+                        let result = self.approve_peer(db, &binding, body, &receipt).await?;
+                        return Ok((current + 1, result));
+                    }
                     Op::Localize | Op::Link | Op::Review | Op::Merge | Op::Restore | Op::Detach => {
                         let result = self
                             .workspace_action(db, source, op, &binding, body, &receipt)
@@ -531,6 +545,10 @@ impl Controller {
     ) -> Result<(u64, Value)> {
         let source = ConfigurationSource::bind(self.config.clone()).await?;
         source.validate_private_path("sync data", &self.data)?;
+        let source = match &self.embedded {
+            Some(profile) => source.embedded_profile(profile.clone())?,
+            None => source,
+        };
         let mut db = self.open()?;
         // A committed workspace decision can precede YAML publication. Never
         // return its receipt or accept another action until recovery finishes.

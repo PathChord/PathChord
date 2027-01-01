@@ -1,0 +1,32 @@
+<resources>
+    <string name="sync_title">配置同步</string>
+    <string name="sync_refresh">刷新状态</string>
+    <string name="sync_stale">来源已更改，请刷新后重新审核。</string>
+    <string name="sync_failure">请求失败，请刷新并检查来源及权限。</string>
+    <string name="sync_private">一次性邀请有效期为 10 分钟，请私下出示。</string>
+    <string name="sync_done">已完成</string>
+    <string name="sync_staged">已保存在本地，等待生效。</string>
+    <string name="sync_discard">放弃本地修改</string>
+    <string name="sync_token">设备令牌</string>
+    <string name="sync_add">添加来源</string>
+    <string name="sync_scan">导入邀请二维码图片</string>
+    <string name="sync_paused">上传已暂停</string>
+    <string name="sync_history">历史记录</string>
+    <string name="sync_diff">待处理变更</string>
+    <string name="sync_fetch">获取更新</string>
+    <string name="sync_pull">拉取</string>
+    <string name="sync_detach">解除同步来源</string>
+    <string name="sync_invite">邀请只读设备</string>
+    <string name="sync_trust">请独立核实来源。加入不会授予本地信任。</string>
+    <string name="sync_push">推送</string>
+    <string name="sync_cancel">取消提交</string>
+    <string name="sync_empty">没有变更</string>
+    <string name="sync_incomplete">变更组不完整，请检查来源筛选条件。</string>
+    <string name="sync_review">审核变更组</string>
+    <string name="sync_merge">合并修改</string>
+    <string name="sync_restore">在本地恢复</string>
+    <string name="sync_link">重新绑定变更组</string>
+    <string name="sync_localize">转为本地资源</string>
+    <string name="sync_commit">提交修改</string>
+    <string name="sync_verify">请独立核实指纹，再授予访问权限。</string>
+</resources>

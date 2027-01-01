@@ -150,7 +150,7 @@ async function desktop(t, camera = "absent", clock = false) {
     const url = new URL(route.request().url());
     const asset = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
     if (url.origin !== "https://desktop.invalid" ||
-        !["index.html", "app.css", "logo.svg", "app.js", "editor.js"].includes(asset)) {
+        !["index.html", "app.css", "logo.svg", "app.js", "editor.js", "sync.js"].includes(asset)) {
       return route.abort();
     }
     const type = {js:"text/javascript",html:"text/html",css:"text/css",svg:"image/svg+xml"};
@@ -1929,4 +1929,41 @@ test("stopped subscriptions fetch on add, retain nodes after failure and isolate
   assert.deepEqual(await page.evaluate(() => window.downloads),
     Array(2).fill({ type: "subscriptionCache", revision: "current", refresh: "demo" }));
   assert.equal(await page.evaluate(() => window.calls.includes("start")), false);
+});
+
+test("sync reviews the whole group before restoring, and attached services stay read-only", async t => {
+  const {page,btn}=await desktop(t);
+  await page.evaluate(()=>{
+    window.fake.owner="desktop";
+    const original=window.__TAURI__.core.invoke;
+    window.syncWrites=[];
+    window.__TAURI__.core.invoke=async (cmd,args)=>{
+      if(args.action.type!=="sync")return original(cmd,args);
+      const q=args.action.command;
+      const change={group_id:"g",kind:"DNSPolicy",name:"dns",namespace:"default",digest:"digest",operation:"update"};
+      let result;
+      if(q.operation==="sync.status")result={sources:[{source:"source-id",origin:"https://sync.invalid",direction:"manual",mode:"unsigned",head:3,staged:1,deliveries:[]}]};
+      else if(q.operation==="sync.history")result={items:[{change,revision:3,applied:3,commit_id:"commit"}]};
+      else if(q.preview)result={source:"source-id",preview_id:"approved",changes:[change,{...change,name:"second"}],discarded_edits:[{resource:change}]};
+      else {window.syncWrites.push(q); result={activation:"pending_reload"};}
+      return {generation:9,result};
+    };
+  });
+  await btn("Settings").click();
+  await btn("Manage sync").click();
+  await btn("History").click();
+  await btn("Restore locally").click();
+  await page.getByText("default/DNSPolicy/second",{exact:false}).waitFor();
+  await btn("Cancel").click();
+  assert.deepEqual(await page.evaluate(()=>window.syncWrites),[]);
+  await btn("Restore locally").click();
+  await btn("Confirm").click();
+  await page.getByText("Saved. Reload to activate.").waitFor();
+  assert.deepEqual(await page.evaluate(()=>window.syncWrites),[{operation:"sync.restore",preview:false,generation:9,body:{source:"source-id",commit_id:"commit",group_id:"g",preview_id:"approved"}}]);
+  await page.evaluate(()=>window.fake.owner="external");
+  await btn("Refresh").click();
+  await btn("Manage sync").click();
+  await btn("History").click();
+  await page.getByText("default/DNSPolicy/dns",{exact:true}).waitFor();
+  for(const name of ["Restore locally","Invite reader","Detach source","Add source"])assert.equal(await btn(name).count(),0);
 });

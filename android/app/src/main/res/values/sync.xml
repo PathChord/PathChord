@@ -1,0 +1,32 @@
+<resources>
+    <string name="sync_title">Configuration sync</string>
+    <string name="sync_refresh">Refresh status</string>
+    <string name="sync_stale">Source changed. Refresh before reviewing again.</string>
+    <string name="sync_failure">Request failed. Refresh and check the source and permissions.</string>
+    <string name="sync_private">Single-use invitation valid for 10 minutes. Show it privately.</string>
+    <string name="sync_done">Completed</string>
+    <string name="sync_staged">Saved locally. Activation is pending.</string>
+    <string name="sync_discard">Discard local edit</string>
+    <string name="sync_token">Device token</string>
+    <string name="sync_add">Add source</string>
+    <string name="sync_scan">Import invitation QR image</string>
+    <string name="sync_paused">Uploads paused</string>
+    <string name="sync_history">History</string>
+    <string name="sync_diff">Pending changes</string>
+    <string name="sync_fetch">Fetch</string>
+    <string name="sync_pull">Pull</string>
+    <string name="sync_detach">Detach source</string>
+    <string name="sync_invite">Invite reader</string>
+    <string name="sync_trust">Verify the source independently. Joining grants no local trust.</string>
+    <string name="sync_push">Push</string>
+    <string name="sync_cancel">Cancel commit</string>
+    <string name="sync_empty">No changes</string>
+    <string name="sync_incomplete">Incomplete group. Check the source filters.</string>
+    <string name="sync_review">Review group</string>
+    <string name="sync_merge">Merge edits</string>
+    <string name="sync_restore">Restore locally</string>
+    <string name="sync_link">Rebind group</string>
+    <string name="sync_localize">Keep locally</string>
+    <string name="sync_commit">Commit edit</string>
+    <string name="sync_verify">Confirm the fingerprint independently before granting access.</string>
+</resources>

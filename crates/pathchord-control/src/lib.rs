@@ -7,6 +7,7 @@ mod local_server;
 pub mod management;
 #[cfg(feature = "web-gateway")]
 mod metrics_export;
+pub mod native_sync;
 mod runtime_resource;
 mod shutdown;
 #[cfg(feature = "web-gateway")]

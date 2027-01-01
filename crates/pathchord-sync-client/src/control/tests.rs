@@ -716,3 +716,93 @@ async fn migration_replays_a_redacted_decision_and_requires_new_destination_revi
     assert_eq!(status["sources"][0]["uploads_paused"], true);
     assert_eq!(host.calls.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn embedded_peer_approval_binds_target_fingerprint_and_authority_without_yaml_on_disk() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    let (_dir, c, _) = setup();
+    let manual = c.config.join("manual.yaml");
+    let profile = Zeroizing::new(std::fs::read(&manual).unwrap());
+    std::fs::remove_file(&manual).unwrap();
+    let grants = Arc::new(AtomicUsize::new(0));
+    let applied = grants.clone();
+    let c = c.with_embedded_profile(profile).with_peer_owner(
+        "local-ingress".into(),
+        move |generation, approved, _, _| {
+            assert_eq!(approved.fingerprint(), [7; 32]);
+            assert_eq!(approved.peer(), "exit");
+            assert_eq!(generation, 2);
+            applied.fetch_add(1, Ordering::SeqCst);
+            async { Some(3) }
+        },
+    );
+    configure(&c).await;
+    let db = c.open().unwrap();
+    let content = json!({"role":"egress","target":"local-ingress","peer":"exit","displayName":"Exit",
+        "fingerprint":vec![7;32],"action":{"type":"add"},"expiresAtMs":null});
+    let item = json!({"revision":1,"commitId":NS,"groupEnd":true,"truncated":false,"change":{
+        "operation":"create","kind":"DeviceGrant","resourceId":NS,"groupId":EPOCH,
+        "metadata":{"name":"exit","namespace":"default"},"content":content,"digest":hash(&content).unwrap()}});
+    db.execute(
+        "INSERT INTO sync_inbox VALUES(?,?,1,?,?)",
+        params![NS, EPOCH, NS, item.to_string()],
+    )
+    .unwrap();
+    let directory = |items: Vec<Value>| {
+        let pages =
+            json!([{"namespaceId":NS,"epoch":EPOCH,"directoryVersion":items.len(),"items":items}]);
+        db.execute(
+            "INSERT OR REPLACE INTO sync_directory VALUES(?,?)",
+            params![NS, pages.to_string()],
+        )
+        .unwrap();
+    };
+    directory(vec![]);
+    let mut input = json!({"source":NS,"commit_id":NS,"group_id":EPOCH,"identity":true});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.review","body":input}),
+        1,
+    );
+    let mut denied = preview.clone();
+    denied
+        .actor
+        .capabilities
+        .retain(|s| s != "enrollment:write");
+    assert_eq!(
+        send(&c, denied).await.error.unwrap().code,
+        Code::CapabilityDenied
+    );
+    let detail = send(&c, preview).await.result.unwrap();
+    let fingerprint = URL_SAFE_NO_PAD.encode([7; 32]);
+    assert_eq!(detail["identity"]["fingerprint"], fingerprint);
+    input["preview_id"] = detail["preview_id"].clone();
+    let approval = request(Op::Review, input, 1);
+    let mut denied = approval.clone();
+    denied
+        .actor
+        .capabilities
+        .retain(|s| s != "enrollment:write");
+    assert_eq!(
+        send(&c, denied).await.error.unwrap().code,
+        Code::CapabilityDenied
+    );
+    assert_eq!(grants.load(Ordering::SeqCst), 0);
+    let done = send(&c, approval.clone()).await;
+    assert!(done.ok, "{done:?}");
+    assert_eq!(send(&c, approval).await, done);
+    assert_eq!(grants.load(Ordering::SeqCst), 1);
+    directory(vec![json!({"fingerprint":fingerprint})]);
+    let denied = request(
+        Op::Preview,
+        json!({"operation":"sync.review","body":{"source":NS,"commit_id":NS,"group_id":EPOCH,"identity":true}}),
+        2,
+    );
+    assert_eq!(
+        send(&c, denied).await.error.unwrap().code,
+        Code::CapabilityDenied
+    );
+    assert_eq!(grants.load(Ordering::SeqCst), 1);
+    assert!(!manual.exists());
+    assert!(!c.config.join("ingress.yaml").exists());
+}

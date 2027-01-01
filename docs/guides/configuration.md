@@ -120,6 +120,25 @@ Add or edit an EgressRule or ProxyRule in the visual form and apply it to the dr
 
 Use **Validate** to check the full graph without saving. **Save rules** persists the draft. Check reload diagnostics to confirm activation. Each request is limited to 64 KiB and a save may touch at most two files. On conflict, copy the draft before reloading and reapply your changes to the latest rules.
 
+## Review configuration sync
+
+On a desktop-owned Ingress, open Settings and choose Manage sync. On Android,
+start the VPN and open Settings → Configuration sync. Enter the HTTPS origin,
+Namespace UUID and device Token, or import a private invitation QR image.
+Check the origin, Namespace and access before joining. The Invite reader
+action shows a single-use QR for ten minutes. Keep it private.
+
+Use Fetch to stage changes and Pending changes to review each group. Check
+the complete fingerprint independently before approving a device. Restoring
+the accepted version discards local edits. Restoring an older version stages
+a draft. Check activation separately after saving.
+
+Both standalone role consoles allow redacted sync inspection with a bearer
+token. To enable changes, set `spec.web.manageSync: true` alongside `bind`
+and `tokenFile`, then restart the role. This grants the bearer operator
+configuration, peer review, queue and source management permissions. Use
+a trusted native client for invitations and private signing operations.
+
 ## Route with geosite and geoip sets
 
 Geosite and geoip use operator-provided V2Fly databases. Obtain a pinned

@@ -100,6 +100,22 @@ class VpnSmokeTest {
             command(IngressVpnService.START)
             await { IngressVpnService.status == Status.ACTIVE }
             val original = checkNotNull(IngressVpnService.owner)
+            val syncStatus = org.json.JSONObject(NativeBridge.manage(
+                """{"requestId":"status-1","sync":{"operation":"sync.status","body":{}}}"""
+            ))
+            assertTrue(syncStatus.getBoolean("ok"))
+            assertEquals("sync", syncStatus.getJSONObject("observed_generation").getString("scope"))
+            val denied = org.json.JSONObject(NativeBridge.manage(
+                """{"requestId":"deny-1","sync":{"operation":"sync.sign","body":{"agent":"never-forward"}}}"""
+            ))
+            assertFalse(denied.getBoolean("ok"))
+            assertFalse(denied.toString().contains("never-forward"))
+            val invitation = """{"kind":"pathchord-sync-invitation","version":1,"origin":"https://sync.invalid","namespaceId":"11111111-1111-4111-8111-111111111111","epoch":"22222222-2222-4222-8222-222222222222","secret":"test-only"}"""
+            val bitmap = requestQr(invitation)
+            try {
+                assertEquals("https://sync.invalid", syncInvitation(readQr(bitmap)).getString("origin"))
+                assertTrue(runCatching { syncInvitation(invitation.replace("sync-invitation","pairing-invitation").toByteArray()) }.isFailure)
+            } finally { bitmap.recycle() }
             command(IngressVpnService.START)
             activity.recreate()
             instrumentation.waitForIdleSync()

@@ -75,6 +75,7 @@ struct EgressConfiguration {
     web_token_file: Option<PathBuf>,
     web_origins: Vec<String>,
     web_protected_transport: bool,
+    web_manage_sync: bool,
     pairing_exchange_url: Option<String>,
 }
 
@@ -152,6 +153,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
     let args = resolve(args).await?;
     let restart_required = Arc::new(AtomicBool::new(false));
     let sync_config = args.source.0.clone();
+    let sync_target = args.egress_id.clone();
     let (watcher_stop, watcher_task) =
         start_restart_watcher(args.source, Arc::clone(&restart_required));
     let identity = load_identity(&args.identity)?;
@@ -213,6 +215,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
     let sync_store = Arc::downgrade(&authorizations);
     let sync_restart = Arc::clone(&restart_required);
     let sync_grants = sync_store.clone();
+    let sync_peers = sync_store.clone();
     let sync = pathchord_sync_client::control::Controller::new(
         Role::Egress,
         args.authorization_db.with_added_extension("sync"),
@@ -222,6 +225,22 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                 u64::from(sync_restart.load(Ordering::Acquire)),
                 sync_store.upgrade()?.snapshot().ok()?.generation(),
             ))
+        },
+    )
+    .with_peer_owner(
+        sync_target,
+        move |generation, approved, actor_id, request_id| {
+            let store = sync_peers.upgrade();
+            async move {
+                let request = pathchord_egress::AuthorizationMutationRequest {
+                    actor_id,
+                    request_id,
+                    expected_generation: generation,
+                    ingress_id: pathchord_egress::IngressId::new(approved.peer()),
+                    mutation: pathchord_egress::AuthorizationMutation::Sync(approved),
+                };
+                Some(store?.mutate(request).ok()?.applied_generation)
+            }
         },
     )
     .with_grant_check(move |ns| {
@@ -344,6 +363,18 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
                         let mut caps = WebGatewayConfig::default().actor_capabilities;
                         if args.web_token_file.is_some() {
                             caps.insert("sync:read".into());
+                            if args.web_manage_sync {
+                                caps.extend(
+                                    [
+                                        "sync:write",
+                                        "sync:trust",
+                                        "sync:admin",
+                                        "config:read",
+                                        "config:apply",
+                                    ]
+                                    .map(String::from),
+                                );
+                            }
                         }
                         caps
                     },
@@ -490,6 +521,7 @@ fn merge(
             .web
             .as_ref()
             .and_then(|web| web.pairing_exchange_url.clone()),
+        web_manage_sync: spec.web.as_ref().is_some_and(|web| web.manage_sync),
         web_protected_transport: spec
             .web
             .as_ref()
@@ -514,6 +546,7 @@ fn validate(config: EgressConfiguration) -> Result<EgressConfiguration, ServiceE
             token_file: config.web_token_file.clone(),
             allowed_origins: config.web_origins.iter().cloned().collect(),
             protected_transport: Some(config.web_protected_transport),
+            manage_sync: config.web_manage_sync,
             pairing_exchange_url: config.pairing_exchange_url.clone(),
         }),
         ..EgressServiceSpec::default()

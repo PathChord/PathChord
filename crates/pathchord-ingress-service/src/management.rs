@@ -1,5 +1,5 @@
 //! A bounded, app-private adapter to the Ingress management service. Android
-//! never supplies an actor, capabilities, a raw request envelope or a URL.
+//! never supplies an actor, capabilities, or a raw request envelope.
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
@@ -45,8 +45,22 @@ pub fn embedded_management() -> (EmbeddedManagement, EmbeddedReceiver) {
 }
 
 struct Call {
-    command: Command,
+    command: AppCommand,
     response: mpsc::SyncSender<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AppCommand {
+    Device(Command),
+    Sync(SyncCall),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SyncCall {
+    request_id: String,
+    sync: pathchord_control::native_sync::NativeSync,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize)]
@@ -94,11 +108,18 @@ impl Op {
 impl EmbeddedManagement {
     /// Invoke from a blocking application worker, never a Tokio reactor thread.
     pub fn request(&self, input: &str) -> String {
-        if input.len() > 2048 {
+        if input.len() > 16 * 1024 {
             return error("RESOURCE_LIMIT").to_string();
         }
         let Ok(command) = serde_json::from_str(input) else {
             return error("MALFORMED_REQUEST").to_string();
+        };
+        let timeout = match &command {
+            AppCommand::Device(_) if input.len() > 2048 => {
+                return error("RESOURCE_LIMIT").to_string();
+            }
+            AppCommand::Device(_) => 4,
+            AppCommand::Sync(_) => 35,
         };
         let (response, rx) = mpsc::sync_channel(1);
         if let Err(err) = self.0.try_send(Call { command, response }) {
@@ -108,7 +129,7 @@ impl EmbeddedManagement {
             })
             .to_string();
         }
-        rx.recv_timeout(Duration::from_secs(4))
+        rx.recv_timeout(Duration::from_secs(timeout))
             .unwrap_or_else(|_| error("UNAVAILABLE").to_string())
     }
 }
@@ -144,6 +165,35 @@ impl EmbeddedReceiver {
         let mut state = State::default();
         let mut probes = tokio::task::JoinSet::new();
         while let Some(call) = self.0.recv().await {
+            let command = match call.command {
+                AppCommand::Device(command) => command,
+                AppCommand::Sync(action) => {
+                    use pathchord_core::management::ManagementDispatcher;
+                    let response = match action.sync.request(&actor.id, action.request_id, true) {
+                        Ok(request) => {
+                            control
+                                .lock()
+                                .await
+                                .dispatch_from(
+                                    request,
+                                    pathchord_core::management::ManagementSource::Local,
+                                )
+                                .await
+                        }
+                        Err(code) => {
+                            let _ = call
+                                .response
+                                .send(json!({"ok":false,"error":{"code":code}}).to_string());
+                            continue;
+                        }
+                    };
+                    let _ = call.response.send(
+                        serde_json::to_string(&response)
+                            .unwrap_or_else(|_| error("UNAVAILABLE").to_string()),
+                    );
+                    continue;
+                }
+            };
             // Take the publication lock in the same order as the subscription
             // worker. An inventory replacement cannot race an accepted choice.
             let mut dispatcher = control.lock().await;
@@ -151,7 +201,7 @@ impl EmbeddedReceiver {
             let mut response = state
                 .execute(
                     &actor,
-                    &call.command,
+                    &command,
                     &mut dispatcher,
                     &plane,
                     &traffic,

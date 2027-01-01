@@ -1426,13 +1426,13 @@ impl KubeConfig {
                 KubeResource::FallbackPolicy(value) => config.fallback = Some(value.spec.action),
                 KubeResource::IngressService(value) => {
                     if value.spec.web.as_ref().is_some_and(|web| {
-                        (web.edit_rules || web.edit_resources)
+                        (web.edit_rules || web.edit_resources || web.manage_sync)
                             && (web.bind.is_none() || web.token_file.is_none())
                     }) {
                         return Err(invalid_spec(
                             &value.kind,
                             &value.metadata.name,
-                            "web.editRules or web.editResources requires web.bind and web.tokenFile",
+                            "web.editRules, web.editResources or web.manageSync requires web.bind and web.tokenFile",
                         ));
                     }
                     config.ingress_service = Some(value.spec);

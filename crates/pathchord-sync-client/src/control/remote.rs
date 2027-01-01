@@ -380,6 +380,11 @@ impl Controller {
         let mut result = json!({"source":ns,"epoch":b.epoch});
         if matches!(target, Op::Review | Op::Link | Op::Merge | Op::Restore) {
             let items = local::approved_group(db, &b, input)?;
+            if target == Op::Review && input["identity"] == true {
+                result["identity"] = self.peer_preview(db, &b, &items)?.0;
+            } else if items.iter().any(|i| i["change"]["kind"] == "DeviceGrant") {
+                return Err(REVIEW);
+            }
             if target == Op::Restore {
                 let catalog = Catalog::load(db)?;
                 let mut discarded = vec![];

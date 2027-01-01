@@ -136,10 +136,19 @@ pub async fn load_egress_service(
     Ok((source, service))
 }
 
-#[derive(Debug)]
 pub struct ConfigurationSource {
     path: PathBuf,
     directory: bool,
+    embedded: Option<std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>>,
+}
+
+impl std::fmt::Debug for ConfigurationSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigurationSource")
+            .field("path", &self.path)
+            .field("directory", &self.directory)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct ConfigurationDocuments {
@@ -164,7 +173,26 @@ impl ConfigurationSource {
         Ok(Self {
             path,
             directory: metadata.is_dir(),
+            embedded: None,
         })
+    }
+
+    /// Represent a host-owned decrypted profile as a read-only source. The
+    /// logical file must never be read from or written to the filesystem.
+    pub fn embedded_profile(
+        mut self,
+        bytes: std::sync::Arc<zeroize::Zeroizing<Vec<u8>>>,
+    ) -> Result<Self, ConfigurationError> {
+        if !self.directory
+            || bytes.len() as u64 > MAX_CONFIGURATION_BYTES
+            || std::str::from_utf8(&bytes).is_err()
+        {
+            return Err(ConfigurationError::UnsupportedSource);
+        }
+        self.path.push("ingress.yaml");
+        self.directory = false;
+        self.embedded = Some(bytes);
+        Ok(self)
     }
 
     pub fn path(&self) -> &Path {
@@ -234,6 +262,9 @@ impl ConfigurationSource {
     }
 
     pub async fn load(&self) -> Result<ConfigurationDocuments, ConfigurationError> {
+        if self.embedded.is_some() {
+            return self.load_unlocked().await;
+        }
         let root = self.base_directory().to_owned();
         let guard = SourceTransaction::read_guard(root.clone()).await?;
         let loaded = self.load_for_reader(&guard).await;
@@ -266,6 +297,17 @@ impl ConfigurationSource {
     }
 
     pub async fn load_unlocked(&self) -> Result<ConfigurationDocuments, ConfigurationError> {
+        if let Some(bytes) = &self.embedded {
+            return Ok(ConfigurationDocuments {
+                documents: vec![
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| ConfigurationError::UnsupportedSource)?
+                        .to_owned(),
+                ],
+                files: vec![self.path.clone()],
+                directories: BTreeSet::new(),
+            });
+        }
         let metadata = tokio::fs::symlink_metadata(&self.path)
             .await
             .map_err(|_| ConfigurationError::Io)?;

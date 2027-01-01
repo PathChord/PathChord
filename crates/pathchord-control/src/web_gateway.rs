@@ -710,6 +710,8 @@ async fn console_capabilities<D>(State(state): State<WebState<D>>, headers: Head
                 "context": state.context_id.as_ref(),
                 "reads": reads,
                 "sync_operations": sync_operations,
+                "sync_peer_review": sync_operations.contains(&SyncOperation::Review)
+                    && has("config:apply") && has(if egress {"authorization:write"}else{"enrollment:write"}),
                 "writes": writes,
             }),
         ),

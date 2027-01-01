@@ -1,3 +1,4 @@
+import {syncSection} from "./sync.js";
 import { editProfile,resourceName,idProblem,nameProblem,validResourceId } from "./editor.js";
 export { node, group, actions, button, section, t, run, review, showDialog, errorText };
 export type { Preview };
@@ -3323,6 +3324,7 @@ async function configuration(m: Model, seq: number) {
 }
 
 function settings(m: Model) {
+  if (m.owner !== "none") screen.append(syncSection(m.owner === "desktop"));
   function choice(
     name: string,
     values: string[],

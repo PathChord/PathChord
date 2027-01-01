@@ -311,6 +311,7 @@ inventory! {
         "spec.web" Local V02 "object|null=null";
         "spec.web.allowedOrigins" Local V02 "[string]=[]";
         "spec.web.bind" Local V02 "string|null";
+        "spec.web.manageSync" Local V04 "boolean=false";
         "spec.web.pairingExchangeUrl" Local V03 "string|null";
         "spec.web.protectedTransport" Local V02 "boolean|null";
         "spec.web.tokenFile" Secret V02 "string|null";
@@ -336,6 +337,7 @@ inventory! {
         "spec.web.bind" Local V02 "string|null";
         "spec.web.editResources" Local V04 "boolean=false";
         "spec.web.editRules" Local V03 "boolean=false";
+        "spec.web.manageSync" Local V04 "boolean=false";
         "spec.web.protectedTransport" Local V02 "boolean|null";
         "spec.web.tokenFile" Secret V02 "string|null";
     }
