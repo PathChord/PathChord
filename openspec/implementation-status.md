@@ -499,6 +499,14 @@ a [sync client library](../crates/pathchord-sync-client/), and
   bootstrap access while preserving independent grants and signed history.
   Local SQLite and Miniflare D1 tests in QEMU covered concurrent rotations,
   refusal to replay credentials and preservation of frozen state.
+- **Cutover checks:** In local x86-64 QEMU the operator comparison fixture
+  transferred 2,048 resources (6,987,359 bytes in seven chunks) from SQLite
+  to Miniflare D1 in 5.35 seconds, checked both authorized views against the
+  reviewed archive, continued from Revision 4 to 5 and rejected the stale
+  comparison. This measures a single local run using in-process HTTP handlers.
+  It does not establish deployed D1 quotas or performance. The Rust workspace
+  QEMU run after polling, activation and private reference changes passed
+  1,688 tests with 126 ignored.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the
@@ -515,7 +523,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted Namespace deletion.
   A cross-Epoch recovery endpoint is still absent. Automatic transfer of secret values
   remains disabled. The host lacks an automated cross-host disaster
-  recovery cutover endpoint. Large-store measurements, live Cloudflare deployment,
+  recovery cutover endpoint. Live Cloudflare deployment,
   Docker sync releases, and hardware/external password manager evidence are
   not yet implemented or verified.
 

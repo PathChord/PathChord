@@ -136,6 +136,22 @@ revocations, and approve its own new origin, credential and sharing policy
 before releasing paused work. Pruned payloads cannot be reconstructed by
 migration. Preserve any conflicting evidence for separate recovery.
 
+### Verify both stores before cutover
+
+With both writers paused and read access available, compare the two services
+to the same reviewed archive. Use separate full-scope Admin Token files.
+The tool reads sensitive history after confirmation. It checks the head,
+every archive chunk and fresh manifests after the comparison. Keep both
+writers paused on any mismatch or connection failure.
+
+```sh
+node tools/verify-cutover.ts /private/backup.json https://old.example.invalid /private/old-admin https://new.example.invalid /private/new-admin
+```
+
+Keep the old writer offline after verification. Storage equality does not
+establish signer trust, switch device bindings or release local queues.
+If the old writer is gone, preserve surviving evidence for disaster recovery.
+
 The [OpenAPI document](openapi.yaml) describes the draft target surface.
 Consult the [implementation snapshot](../openspec/implementation-status.md#configuration-sync)
 for current coverage. Use disposable data for development. Shared payloads
