@@ -345,16 +345,22 @@ impl Complete {
     }
 }
 
+type ResourceEvidence = (u64, String, [u8; 32]);
+
 #[derive(Default)]
 struct Inventory {
     declared: bool,
     revision: u64,
     tip: Option<[u8; 32]>,
     checkpoint: Option<[u8; 32]>,
-    commits: BTreeSet<String>,
+    epoch: Option<String>,
+    epochs: BTreeSet<String>,
+    archived: BTreeMap<(String, String), ResourceEvidence>,
+    carried: BTreeMap<String, [u8; 32]>,
+    commits: BTreeSet<(String, String)>,
     receipts: BTreeSet<String>,
-    resources: BTreeMap<String, (u64, String, [u8; 32])>,
-    denials: BTreeMap<u64, (u64, String)>,
+    resources: BTreeMap<String, ResourceEvidence>,
+    denials: BTreeMap<u64, (String, u64, String)>,
     directory: Option<[u8; 32]>,
     position: u64,
     pruned: usize,
@@ -416,13 +422,18 @@ impl Inventory {
         let r = &row["record"];
         fields(r, SECTIONS[index].1)?;
         let h = &expected.version;
-        if r.get("epoch").is_some_and(|e| *e != h.epoch) {
+        if section != "publications"
+            && r.get("epoch").is_some_and(|e| {
+                *e != h.epoch && !e.as_str().is_some_and(|v| self.epochs.contains(v))
+            })
+        {
             return Err(Error::History);
         }
         match section {
             "namespace" => {
                 let head = parse(r, "head")?;
                 if self.declared
+                    || r["epoch"] != h.epoch
                     || r["id"] != h.namespace_id
                     || head["namespaceId"] != h.namespace_id
                     || head["epoch"] != h.epoch
@@ -442,20 +453,30 @@ impl Inventory {
                     string(r, "commit_id")?.to_owned(),
                     commitment(&parse(r, "change")?)?,
                 );
-                if self.resources.remove(string(r, "id")?) != Some(got) {
+                let id = string(r, "id")?;
+                let expected = if r["epoch"] == h.epoch {
+                    self.resources.remove(id)
+                } else {
+                    self.archived
+                        .remove(&(string(r, "epoch")?.to_owned(), id.to_owned()))
+                };
+                if expected != Some(got) {
                     return Err(Error::History);
                 }
             }
             "proposals" => {
                 let draft = parse(r, "body")?;
                 if draft["namespaceId"] != h.namespace_id
-                    || draft["epoch"] != h.epoch
+                    || draft["epoch"] != r["epoch"]
                     || draft["commitId"] != r["id"]
                 {
                     return Err(Error::History);
                 }
                 if draft["pruned"] == true {
-                    if !self.commits.contains(string(r, "id")?) {
+                    if !self
+                        .commits
+                        .contains(&(string(r, "epoch")?.to_owned(), string(r, "id")?.to_owned()))
+                    {
                         return Err(Error::History);
                     }
                 } else if hex(commitment(
@@ -468,7 +489,7 @@ impl Inventory {
                     let decision = parse(r, "decision")?;
                     if decision["commitId"] != r["id"]
                         || decision["digest"] != r["digest"]
-                        || decision["epoch"] != h.epoch
+                        || decision["epoch"] != r["epoch"]
                         || decision["namespaceId"] != h.namespace_id
                     {
                         return Err(Error::History);
@@ -478,8 +499,9 @@ impl Inventory {
             "receipts" => {
                 let result = parse(r, "result")?;
                 match string(r, "operation")? {
-                    "publish" | "genesis" | "recover" => {
-                        if r["fingerprint"] != result["digest"]
+                    "publish" | "genesis" | "recover" | "epoch" => {
+                        if result["epoch"] != r["epoch"]
+                            || r["fingerprint"] != result["digest"]
                             || !self.receipts.remove(&hex(commitment(&result)?))
                         {
                             return Err(Error::History);
@@ -497,12 +519,78 @@ impl Inventory {
             "denials" => {
                 let position = number(r, "position")?;
                 if self.denials.remove(&position)
-                    != Some((number(r, "revision")?, string(r, "digest")?.to_owned()))
+                    != Some((
+                        string(r, "epoch")?.to_owned(),
+                        number(r, "revision")?,
+                        string(r, "digest")?.to_owned(),
+                    ))
                 {
                     return Err(Error::History);
                 }
             }
             _ => (),
+        }
+        Ok(())
+    }
+
+    fn transition(&mut self, commit: &Value, epoch: &str, rev: u64) -> Result<()> {
+        let t = &commit["transition"];
+        fields(
+            t,
+            &[
+                "incomplete",
+                "previousEpoch",
+                "previousRevision",
+                "previousDigest",
+                "previousCheckpoint",
+                "covered",
+                "decisionDigest",
+                "revision",
+            ],
+        )?;
+        let old = self.epoch.as_ref().ok_or(Error::History)?;
+        let prior = self.tip.ok_or(Error::History)?;
+        let covered = t["covered"].as_array().ok_or(Error::History)?;
+        let valid_digest = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        };
+        if !self.epochs.insert(epoch.to_owned())
+            || t["incomplete"] != true
+            || t["previousEpoch"] != *old
+            || t["previousRevision"] != self.revision
+            || t["previousDigest"] != hex(prior)
+            || t["previousCheckpoint"] != json!(self.checkpoint.map(hex))
+            || !valid_digest(string(t, "decisionDigest")?)
+            || t["revision"] != rev
+            || !(1..=1024).contains(&covered.len())
+            || !covered.contains(
+                &json!({"revision":self.revision,"digest":hex(self.checkpoint.unwrap_or(prior))}),
+            )
+            || commit["changes"]
+                .as_array()
+                .is_none_or(|v| v.len() != self.resources.len())
+        {
+            return Err(Error::History);
+        }
+        let mut highest = 0;
+        let mut seen = BTreeSet::new();
+        for item in covered {
+            fields(item, &["revision", "digest"])?;
+            let revision = number(item, "revision")?;
+            let digest = string(item, "digest")?;
+            if revision == 0 || !valid_digest(digest) || !seen.insert((revision, digest)) {
+                return Err(Error::History);
+            }
+            highest = highest.max(revision);
+        }
+        if highest + 1 != rev {
+            return Err(Error::History);
+        }
+        for (id, record) in &self.resources {
+            self.archived
+                .insert((old.clone(), id.clone()), record.clone());
         }
         Ok(())
     }
@@ -519,17 +607,27 @@ impl Inventory {
         let (ns, epoch, rev) = identity(v)?;
         let c = &body["commit"];
         let id = string(c, "commitId")?;
-        if ns != h.namespace_id
-            || epoch != h.epoch
+        let transition = body["operation"] == "epoch";
+        if transition {
+            self.transition(c, &epoch, rev)?;
+        } else if c.get("transition").is_some()
+            || self.epoch.as_ref().is_some_and(|s| s != &epoch)
             || rev != self.revision + 1
+        {
+            return Err(Error::History);
+        }
+        self.epochs.insert(epoch.clone());
+        self.epoch = Some(epoch.clone());
+        if ns != h.namespace_id
+            || r["epoch"] != epoch
             || rev != number(r, "revision")?
-            || identity(&receipt)? != (ns, epoch, rev)
-            || c["epoch"] != h.epoch
+            || identity(&receipt)? != (ns, epoch.clone(), rev)
+            || c["epoch"] != epoch
             || c["namespaceId"] != h.namespace_id
             || r["commit_id"] != id
             || receipt["commitId"] != id
             || !uuid(id)
-            || !self.commits.insert(id.into())
+            || !self.commits.insert((epoch.clone(), id.into()))
         {
             return Err(Error::History);
         }
@@ -566,7 +664,11 @@ impl Inventory {
                 self.position += 1;
                 self.denials.insert(
                     self.position,
-                    (rev, hex(self.directory.ok_or(Error::History)?)),
+                    (
+                        epoch.clone(),
+                        rev,
+                        hex(self.directory.ok_or(Error::History)?),
+                    ),
                 );
             }
             if cp.is_object() {
@@ -574,7 +676,7 @@ impl Inventory {
                 if genesis != self.checkpoint.is_none()
                     || cp["root"] != statement["root"]
                     || cp["commitId"] != id
-                    || cp["epoch"] != h.epoch
+                    || cp["epoch"] != epoch
                     || cp["namespaceId"] != h.namespace_id
                     || cp["revision"] != rev
                     || cp["revocationVersion"] != self.position
@@ -590,16 +692,50 @@ impl Inventory {
                     .ok_or(Error::History)?
                     .remove("signatures");
                 self.checkpoint = Some(commitment(&message)?);
-            } else if !cp.is_null() || self.checkpoint.is_some() || body["operation"] != "publish" {
+            } else if !cp.is_null()
+                || self.checkpoint.is_some()
+                || (!transition && body["operation"] != "publish")
+            {
                 return Err(Error::History);
             }
         }
+        if transition
+            && (signature.is_empty() != cp.is_null()
+                || c.get("genesis").is_some()
+                || c.get("repair").is_some())
+        {
+            return Err(Error::History);
+        }
+        let mut members = BTreeSet::new();
         for ch in c["changes"].as_array().ok_or(Error::History)? {
             let rid = string(ch, "resourceId")?;
-            if !uuid(rid) {
+            if !uuid(rid) || !members.insert(rid) {
                 return Err(Error::History);
             }
+            let mut carried = ch.clone();
+            let obj = carried.as_object_mut().ok_or(Error::History)?;
+            obj.remove("nonce");
+            obj.remove("base");
+            if obj.get("operation") != Some(&json!("delete")) {
+                if transition && ch["operation"] != "update" {
+                    return Err(Error::History);
+                }
+                obj.insert("operation".into(), json!("update"));
+            }
+            let proof = commitment(&carried)?;
+            if transition && self.carried.get(rid) != Some(&proof) {
+                return Err(Error::History);
+            }
+            self.carried.insert(rid.into(), proof);
             let base = &ch["base"];
+            if transition
+                && !self
+                    .resources
+                    .get(rid)
+                    .is_some_and(|(_, parent, _)| base == &json!({"commitId":parent}))
+            {
+                return Err(Error::History);
+            }
             match self.resources.get(rid) {
                 Some((old, commit, _))
                     if base["revision"] == *old || base["commitId"] == *commit => {}
@@ -616,6 +752,11 @@ impl Inventory {
     }
     fn finish(&self, expected: &FinalHead) -> Result<()> {
         if !self.declared
+            || self
+                .epoch
+                .as_ref()
+                .is_some_and(|s| s != &expected.version.epoch)
+            || !self.archived.is_empty()
             || self.revision != expected.version.revision
             || self.tip != expected.publication
             || self.checkpoint != expected.checkpoint

@@ -76,7 +76,9 @@ async function receipt(c: Context<Env>, db: Database) {
     !uuid.test(commitId) ||
     !uuid.test(epoch) ||
     !uuid.test(id) ||
-    !["proposal", "review", "publish", "genesis", "recover"].includes(operation)
+    !["proposal", "review", "publish", "genesis", "recover", "epoch"].includes(
+      operation,
+    )
   )
     throw new Conflict("invalid receipt lookup", 400);
   const [record] = await db.read<{ result: string }>(

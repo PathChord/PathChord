@@ -237,3 +237,22 @@ compare the full authorized view. Retry only connectivity failures, 429 and
 transient 5xx responses, excluding quota exhaustion (507). Honor Retry-After,
 use jittered exponential backoff from 1 to 60 seconds and stop after five
 attempts per cycle. Retain unresolved work and check uncertain receipts first.
+
+### Epoch continuation
+
+Only incomplete history permits `POST /api/v1/namespaces/{namespaceId}/epochs`.
+The [EpochPublication schema](../../../sync/openapi.yaml) defines the closed
+envelope. Bind `previousEpoch`, `previousRevision`, `previousDigest` and
+`previousCheckpoint` to the selected storage head. Include that head in
+`covered` using its Checkpoint digest when signed and publication digest
+otherwise. Each entry belongs to the selected prior Epoch. Use a fresh UUID
+and set the candidate and transition Revision to one above the highest
+covered Revision. Reject duplicates, retired Epochs and numeric exhaustion.
+
+The Commit statement includes `transition` verbatim. Carry every current
+resource and tombstone exactly once, retaining identity, group, metadata,
+content and digest. Use a fresh nonce and reference the old Commit ID in
+`base`. Use `update` for live records and `delete` for tombstones. Compute the
+ordinary ordered Merkle root or, for an empty graph, the digest of the JCS
+object with the single property `transition`. The normal request and group
+limits apply to the whole continuation. No partial continuation is valid.

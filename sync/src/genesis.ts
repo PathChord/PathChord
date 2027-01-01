@@ -29,17 +29,17 @@ async function observe(db: Database, row: NamespaceRow) {
   // Read both original receipts independently of the candidate body. Even
   // malformed stored JSON must remain recoverable and available for audit.
   const records = await db.read<{
+    epoch: string;
     result: string;
     fingerprint: string;
     body: string;
     revision: number;
     commit_id: string;
   }>(
-    `SELECT r.result,r.fingerprint,p.revision,p.commit_id,p.body
+    `SELECT r.epoch,r.result,r.fingerprint,p.revision,p.commit_id,p.body
      FROM receipts r JOIN publications p ON r.ns=p.ns AND r.epoch=p.epoch AND r.result=p.receipt
-    WHERE r.ns=? AND r.epoch=? AND r.operation='genesis' LIMIT 2`,
+    WHERE r.ns=? AND r.operation='genesis' LIMIT 2`,
     row.id,
-    row.epoch,
   );
   if (records.length !== 1) throw new Conflict("unproven Genesis", 409);
   const record = records[0];
@@ -47,7 +47,7 @@ async function observe(db: Database, row: NamespaceRow) {
   if (
     !validators.PublicationReceipt(receipt) ||
     receipt.namespaceId !== row.id ||
-    receipt.epoch !== row.epoch ||
+    receipt.epoch !== record.epoch ||
     receipt.revision !== record.revision ||
     receipt.revision > head.revision ||
     receipt.digest !== record.fingerprint ||
@@ -110,7 +110,7 @@ export function genesisRecovery<P extends string>(
       throw new Conflict("different Genesis", 409);
     if (hash === observedDigest)
       throw new Conflict("original already present", 409);
-    const location = [row.id, row.epoch, receipt.revision];
+    const location = [row.id, receipt.epoch, receipt.revision];
     const emergency = row.used + bytes > row.quota;
     try {
       await db.batch([
@@ -130,7 +130,7 @@ export function genesisRecovery<P extends string>(
             receipt.commitId,
             record.result,
             row.id,
-            row.epoch,
+            receipt.epoch,
             hash,
             record.result,
           ],

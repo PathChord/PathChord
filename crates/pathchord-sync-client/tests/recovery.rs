@@ -720,3 +720,45 @@ fn migration_requires_matching_old_writer_inventory_local_trust_and_fresh_creden
             .is_err()
     );
 }
+
+#[test]
+fn epoch_archive_retains_previous_resource_identity_and_rejects_skipped_history() {
+    let (mut head, mut rows) = legacy_archive();
+    let previous = legacy();
+    let mut change = previous["commit"]["changes"][0].clone();
+    change["operation"] = json!("update");
+    change["base"] = json!({"commitId":commit_id(&previous)});
+    change["nonce"] = json!("ab".repeat(16));
+    let id = "11111111-1111-4111-8111-111111111111";
+    let old = hex(hash(&previous));
+    let ns = head.version.namespace_id.clone();
+    let transition = json!({"previousEpoch":head.version.epoch,"previousRevision":1,"previousDigest":old,
+      "previousCheckpoint":null,"incomplete":true,"covered":[{"revision":1,"digest":old},{"revision":100,"digest":"22".repeat(32)}],
+      "revision":101,"decisionDigest":"33".repeat(32)});
+    head.version.epoch = OTHER.into();
+    head.version.revision = 101;
+    let body = json!({"operation":"epoch","candidate":head.version,"checkpoint":null,
+       "commit":{"namespaceId":ns,"epoch":OTHER,"commitId":id,"changes":[change],"signatures":[],"transition":transition}});
+    let statement = pathchord_sync_protocol::merkle::commit_statement(&body["commit"]).unwrap();
+    assert_eq!(statement["transition"], transition);
+    head.publication = Some(hash(&body));
+    let digest = hex(hash(&body));
+    let receipt =
+        json!({"namespaceId":ns,"epoch":OTHER,"revision":101,"commitId":id,"digest":digest});
+    rows[0]["record"]["epoch"] = json!(OTHER);
+    rows[0]["record"]["head"]=json!(json!({"namespaceId":ns,"epoch":OTHER,"revision":101,"digest":digest,"checkpoint":null,"frozen":false}).to_string());
+    rows.insert(2,json!({"section":"publications","record":{"epoch":OTHER,"revision":101,"commit_id":id,"body":body.to_string(),"receipt":receipt.to_string()}}));
+    rows.insert(4,json!({"section":"resources","record":{"epoch":OTHER,"id":change["resourceId"],"revision":101,"commit_id":id,"change":change.to_string()}}));
+    rows.push(json!({"section":"receipts","record":{"epoch":OTHER,"actor":OTHER,"operation":"epoch","request":OTHER,"fingerprint":digest,"result":receipt.to_string()}}));
+    let verify = |rows: &[Value]| {
+        Complete::verify(&archive(rows, &head.version), &head, |v| {
+            v == &previous || v == &body
+        })
+    };
+    verify(&rows).unwrap();
+    for idx in [1, 2, 3, 4, 5, 6] {
+        let mut partial = rows.clone();
+        partial.remove(idx);
+        assert!(verify(&partial).is_err());
+    }
+}

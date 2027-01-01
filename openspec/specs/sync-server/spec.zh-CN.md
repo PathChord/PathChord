@@ -417,7 +417,7 @@ Sync Server 必须支持实例保留默认值、Namespace 覆盖和存储配额�
 | 节 | 字段 | 顺序 |
 | --- | --- | --- |
 | `namespace` | `id,name,epoch,head` | `id` |
-| `publications` | `epoch,revision,commit_id,body,receipt` | `epoch,revision` |
+| `publications` | `epoch,revision,commit_id,body,receipt` | `revision` |
 | `resources` | `epoch,id,revision,commit_id,change` | `epoch,id` |
 | `proposals` | `epoch,id,body,digest,decision` | `epoch,id` |
 | `receipts` | `epoch,actor,operation,request,fingerprint,result` | `epoch,actor,operation,request` |
@@ -427,3 +427,12 @@ Sync Server 必须支持实例保留默认值、Namespace 覆盖和存储配额�
 | `retired` | `epoch,id` | `epoch,id` |
 | `denials` | `epoch,revision,position,digest` | `position` |
 | `audit` | `seq,actor,operation,target,recorded` | `seq` |
+
+### 恢复存储
+
+全范围 Admin 须为 Epoch 转换提供观察到的发布 ETag 和请求身份。新 Epoch、发布、
+资源索引、回执、配额使用及审计必须在同一事务中提交。旧 Epoch 行按原键保留。
+按延续顺序导出发布，在这一条存储谱系内即为 Revision 递增顺序。
+不同 Epoch 的独立分支不得按数值比较。查询旧回执时须重查当前授权。
+`GET /api/v1/namespaces/{namespaceId}/epochs/{epochId}` 仅返回公开声明、签名封装、
+候选及 Checkpoint。

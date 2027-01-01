@@ -209,3 +209,17 @@ API 必须支持条件清单、游标增量、有界分页及通过授权全量�
 结构化摘要均对无末尾换行的 RFC 8785 JCS UTF-8 使用 SHA-256，以小写十六进制编码。内容摘要包括墓碑的 null。按顺序对每项完整规范 Change（含内容摘要及新生成的 16 字节小写十六进制随机数）前置字节 0 后哈希。成对时对字节 1 后依次拼接两个原始 32 字节子摘要做哈希。末尾未配对节点原样提升，单叶即根。对 1–1024 片叶，按零起索引奇偶和计数自底向上核验兄弟节点，跳过未配对层。拒绝多余或缺失的兄弟及超过十步的路径。专用证据 Commit 无普通变更，对仅含该证据一个属性的对象做哈希。
 
 提案回执标识未签名 Commit 声明的摘要。正式回执标识完整发布正文摘要及其 Revision。按主体、操作、Namespace、Epoch 和 Idempotency-Key 处理重试。重放前复查权限，在检查当前已过期的前提之前返回已接受结果。改变输入复用标识返回 409。缺少必需条件返回 428，过期返回 412。游标到期（410）时比较完整授权视图。仅对连接失败、429 和临时 5xx 响应重试，配额耗尽（507）除外。遵守 Retry-After，采用 1 到 60 秒的带抖动指数退避，每周期最多五次尝试。保留未解决工作，优先查询不确定的回执。
+
+### Epoch 延续
+
+仅在历史不完整时允许 `POST /api/v1/namespaces/{namespaceId}/epochs`。
+[EpochPublication 模式](../../../sync/openapi.yaml)定义封闭封装。
+将 `previousEpoch`、`previousRevision`、`previousDigest` 和 `previousCheckpoint`
+绑定到所选存储头部。在 `covered` 中包含该头部，已签名时使用 Checkpoint 摘要，
+否则使用发布摘要。各条目均属于所选旧 Epoch。使用全新 UUID，将候选与转换的 Revision
+设为最高覆盖 Revision 加一。拒绝重复项、已退役 Epoch 和数值耗尽。
+
+Commit 声明原样包含 `transition`。每个当前资源和墓碑恰好延续一次，保留身份、组、
+元数据、内容和摘要。使用新随机数并在 `base` 中引用旧 Commit ID。
+活动记录用 `update`，墓碑用 `delete`。计算普通有序 Merkle 根，空图则对仅含
+`transition` 属性的 JCS 对象计算摘要。整个延续受普通请求及组限制约束，不允许部分延续。

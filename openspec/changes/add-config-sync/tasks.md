@@ -118,4 +118,4 @@ Depends on integrated phases 2 through 5. Record each evidence category separate
 - [x] 7.3 Bind private credentials through the role provider. Verify missing references, reuse confirmation, rollback and non-disclosure.
 - [x] 7.4 Rotate the instance-issued Namespace administrator with a conditional transaction. Check replay, concurrent resets, signing continuity, independent grants and pending invitations.
 - [x] 7.5 Exercise explicit cross-host recovery cutover and large-store limits with retained evidence.
-- [ ] 7.6 Integrate Epoch recovery with durable authority and history checks.
+- [x] 7.6 Integrate Epoch recovery with durable authority and history checks.

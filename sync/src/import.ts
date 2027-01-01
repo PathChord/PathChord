@@ -1,5 +1,6 @@
 // A Root-provisioned empty UUID stays isolated until a full Namespace Admin
 // has staged every chunk and the complete inventory commits in one batch.
+import { planEpoch, type EpochPublication } from "./epochs.ts";
 import type { Hono } from "hono";
 import validators from "../dist/validate.js";
 import { fullAdmin } from "./grants.ts";
@@ -140,6 +141,10 @@ async function inventory(db: Database, m: Manifest) {
   const writes: Statement[] = [];
   const resources = new Map<string, ResourceHead>();
   const current = new Map<string, string>();
+  const epochs = new Set<string>();
+  const historical = new Map<string, string>();
+  const publications = new Set<string>();
+  const coordinate = (epoch: Bind, id: Bind) => canonicalize([epoch, id]);
   const receipts = new Map<string, string>();
   const drafts = new Map<string, string>();
   const retired = new Map<string, string>();
@@ -166,10 +171,23 @@ async function inventory(db: Database, m: Manifest) {
   let name = "";
   for await (const { section, record: r } of records(db, m)) {
     const order = sections.indexOf(section);
-    if (order < prior || ("epoch" in r && r.epoch !== m.epoch)) throw invalid();
+    if (order < prior) throw invalid();
+    if (
+      "epoch" in r &&
+      section !== "publications" &&
+      r.epoch !== m.epoch &&
+      !epochs.has(text(r.epoch))
+    )
+      throw invalid();
     prior = order;
     if (section === "namespace") {
-      if (expected || r.id !== ns || !text(r.name) || text(r.name).length > 128)
+      if (
+        expected ||
+        r.epoch !== m.epoch ||
+        r.id !== ns ||
+        !text(r.name) ||
+        text(r.name).length > 128
+      )
         throw invalid();
       expected = parse(r.head) as Head;
       name = text(r.name);
@@ -177,7 +195,17 @@ async function inventory(db: Database, m: Manifest) {
     }
     if (!expected) throw invalid();
     if (section === "publications") {
-      const body = parse(r.body) as Publication;
+      const body = parse(r.body) as Publication | EpochPublication;
+      if (!head.revision) {
+        head.epoch = text(r.epoch);
+        epochs.add(head.epoch);
+      }
+      if (
+        body.candidate.epoch !== r.epoch ||
+        (body.operation !== "epoch" && r.epoch !== head.epoch)
+      )
+        throw invalid();
+      publications.add(coordinate(r.epoch, r.revision));
       const receipt = parse(r.receipt) as Receipt;
       if ((body as Publication & { pruned?: boolean }).pruned === true) {
         const { commit } = body;
@@ -187,7 +215,7 @@ async function inventory(db: Database, m: Manifest) {
           !validators.PublicationReceipt(receipt) ||
           head.checkpoint ||
           commit.namespaceId !== ns ||
-          commit.epoch !== m.epoch ||
+          commit.epoch !== head.epoch ||
           commit.commitId !== r.commit_id ||
           version.revision !== r.revision ||
           canonicalize(body) !==
@@ -227,23 +255,58 @@ async function inventory(db: Database, m: Manifest) {
         head = { ...head, ...version, digest: receipt.digest };
         receipts.set(canonicalize(receipt), "publish");
         through = version.revision;
-        pruned.set(commit.commitId, canonicalize({ ...commit, pruned: true }));
+        pruned.set(
+          coordinate(r.epoch, commit.commitId),
+          canonicalize({ ...commit, pruned: true }),
+        );
         writes.push({
           sql: "INSERT INTO publications(ns,epoch,revision,commit_id,body,receipt) VALUES(?,?,?,?,?,?)",
-          args: [ns, m.epoch, r.revision, r.commit_id, r.body, r.receipt],
+          args: [ns, r.epoch, r.revision, r.commit_id, r.body, r.receipt],
         });
         continue;
       }
       if (
-        !validators.Publication(body) ||
+        !(body.operation === "epoch"
+          ? validators.EpochPublication(body)
+          : validators.Publication(body)) ||
         !validators.PublicationReceipt(receipt) ||
         body.commit.commitId !== r.commit_id ||
         body.candidate.revision !== r.revision
       )
         throw invalid();
-      const plan = await planPublication({ head, resources }, body, true);
-      if (plan.replay || canonicalize(plan.receipt) !== canonicalize(receipt))
-        throw invalid();
+      let plan;
+      if (body.operation === "epoch") {
+        if (epochs.has(text(r.epoch))) throw invalid();
+        const previous = new Map<
+          string,
+          { commitId: string; change: import("./protocol.ts").Change }
+        >();
+        for (const [id, resource] of resources) {
+          const change = current.get(id);
+          if (!change) throw invalid();
+          previous.set(id, {
+            commitId: resource.commitId,
+            change: JSON.parse(change),
+          });
+          historical.set(
+            coordinate(head.epoch, id),
+            canonicalize([resource.revision, resource.commitId, change]),
+          );
+        }
+        plan = await planEpoch(head, body, previous, {
+          position,
+          digest: directory,
+        });
+        epochs.add(text(r.epoch));
+        checkpoints.clear();
+        current.clear();
+        resources.clear();
+        through = 0;
+      } else {
+        plan = await planPublication({ head, resources }, body, true);
+        if (plan.replay) throw invalid();
+      }
+      if (canonicalize(plan.receipt) !== canonicalize(receipt)) throw invalid();
       if (
         body.commit.repair &&
         checkpoints.get(body.commit.repair.parentRevision) !==
@@ -258,7 +321,7 @@ async function inventory(db: Database, m: Manifest) {
           commitId,
           revocation,
         });
-        denials.set(++position, canonicalize([r.revision, directory]));
+        denials.set(++position, canonicalize([r.epoch, r.revision, directory]));
       }
       if (body.checkpoint) {
         if (
@@ -271,34 +334,51 @@ async function inventory(db: Database, m: Manifest) {
       if (body.operation === "genesis") genesis = receipt;
       head = plan.head;
       receipts.set(canonicalize(receipt), body.operation);
-      for (const [id, resource] of plan.updates) resources.set(id, resource);
+      for (const c of body.commit.changes)
+        resources.set(c.resourceId, {
+          revision: head.revision,
+          commitId,
+          deleted: c.operation === "delete",
+        });
       for (const change of body.commit.changes)
         current.set(change.resourceId, canonicalize(change));
     } else if (section === "resources") {
-      const id = text(r.id),
-        owner = resources.get(id);
-      if (
-        !owner ||
-        owner.revision !== r.revision ||
-        owner.commitId !== r.commit_id ||
-        current.get(id) !== canonicalize(parse(r.change))
-      )
-        throw invalid();
-      current.delete(id);
+      const id = text(r.id);
+      if (r.epoch !== head.epoch) {
+        const key = coordinate(r.epoch, id);
+        if (
+          historical.get(key) !==
+          canonicalize([r.revision, r.commit_id, canonicalize(parse(r.change))])
+        )
+          throw invalid();
+        historical.delete(key);
+      } else {
+        const owner = resources.get(id);
+        if (
+          !owner ||
+          owner.revision !== r.revision ||
+          owner.commitId !== r.commit_id ||
+          current.get(id) !== canonicalize(parse(r.change))
+        )
+          throw invalid();
+        current.delete(id);
+      }
     } else if (section === "proposals") {
       const proposal = parse(r.body) as Commit;
       if (
         !hex.test(text(r.digest)) ||
-        (pruned.get(text(r.id)) !== canonicalize(proposal) &&
+        (pruned.get(coordinate(r.epoch, text(r.id))) !==
+          canonicalize(proposal) &&
           (!validators.Proposal(proposal) ||
             proposal.commitId !== r.id ||
-            (await propose(head, proposal)).digest !== r.digest))
+            (await propose({ ...head, epoch: text(r.epoch) }, proposal))
+              .digest !== r.digest))
       )
         throw invalid();
       drafts.set(
         canonicalize({
           namespaceId: ns,
-          epoch: m.epoch,
+          epoch: r.epoch,
           commitId: r.id,
           digest: r.digest,
         }),
@@ -309,7 +389,7 @@ async function inventory(db: Database, m: Manifest) {
         if (
           !validators.ReviewReceipt(decision) ||
           decision.namespaceId !== ns ||
-          decision.epoch !== m.epoch ||
+          decision.epoch !== r.epoch ||
           decision.commitId !== r.id ||
           decision.digest !== r.digest
         )
@@ -324,8 +404,11 @@ async function inventory(db: Database, m: Manifest) {
         !hex.test(text(r.fingerprint))
       )
         throw invalid();
-      if (["publish", "genesis", "recover"].includes(text(r.operation))) {
+      if (
+        ["publish", "genesis", "recover", "epoch"].includes(text(r.operation))
+      ) {
         if (
+          outcome.epoch !== r.epoch ||
           r.fingerprint !== outcome.digest ||
           receipts.get(canonicalize(outcome)) !== r.operation ||
           !receipts.delete(canonicalize(outcome))
@@ -336,7 +419,7 @@ async function inventory(db: Database, m: Manifest) {
           throw invalid();
         repairs.add(canonicalize([r.actor, r.request]));
       } else if (r.operation === "proposal" || r.operation === "review") {
-        if (outcome.namespaceId !== ns || outcome.epoch !== m.epoch)
+        if (outcome.namespaceId !== ns || outcome.epoch !== r.epoch)
           throw invalid();
         const key = canonicalize(outcome);
         if (drafts.get(key) === r.operation) drafts.delete(key);
@@ -350,7 +433,7 @@ async function inventory(db: Database, m: Manifest) {
                 outcome.decision !== "reject"
           )
             throw invalid();
-          const id = text(outcome.commitId as Bind);
+          const id = coordinate(r.epoch, text(outcome.commitId as Bind));
           if (map.has(id)) throw invalid();
           map.set(id, text(outcome.digest as Bind));
         }
@@ -363,7 +446,8 @@ async function inventory(db: Database, m: Manifest) {
       audits.set(auditKey, (audits.get(auditKey) ?? 0) + 1);
     } else if (section === "denials") {
       if (
-        denials.get(Number(r.position)) !== canonicalize([r.revision, r.digest])
+        denials.get(Number(r.position)) !==
+        canonicalize([r.epoch, r.revision, r.digest])
       )
         throw invalid();
       denials.delete(Number(r.position));
@@ -380,13 +464,14 @@ async function inventory(db: Database, m: Manifest) {
       )
         throw invalid();
       if (
+        !publications.has(coordinate(r.epoch, r.revision)) ||
         !Number.isSafeInteger(r.revision) ||
         Number(r.revision) < 1 ||
         Number(r.revision) > head.revision
       )
         throw invalid();
     } else if (section === "retired") {
-      const id = text(r.id);
+      const id = coordinate(r.epoch, text(r.id));
       if (!retired.has(id) || retired.get(id) !== rejected.get(id))
         throw invalid();
       retired.delete(id);
@@ -426,6 +511,8 @@ async function inventory(db: Database, m: Manifest) {
   if (
     !expected ||
     canonicalize(expected) !== canonicalize(head) ||
+    head.epoch !== m.epoch ||
+    historical.size ||
     current.size ||
     receipts.size ||
     drafts.size ||

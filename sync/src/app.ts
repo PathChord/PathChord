@@ -1,3 +1,4 @@
+import { epochs } from "./epochs.ts";
 import { imports } from "./import.ts";
 import { archives } from "./archive.ts";
 import { genesisRecovery } from "./genesis.ts";
@@ -181,6 +182,7 @@ export function createApp(db: Database, root: string) {
   retention(app, db, rootDigest);
   evidence(app, db);
   genesisRecovery(app, db);
+  epochs(app, db);
   archives(app, db);
   imports(app, db);
   management(app, db);

@@ -213,6 +213,9 @@ async function pageItems(db: Database, access: Access, entries: IndexEntry[]) {
       truncated: ref.truncated,
       change,
       signatures: current.commit.signatures,
+      ...("transition" in current.commit
+        ? { transition: current.commit.transition }
+        : {}),
       ...(merkle ? { root: merkle.root, proof: merkle.proof(ref.index) } : {}),
     };
     bytes += new TextEncoder().encode(JSON.stringify(item)).length + 1;

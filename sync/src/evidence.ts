@@ -1,5 +1,6 @@
 // These views have a different authorization boundary from ordinary resources.
 // Keep each response to the minimum public material needed to verify a chain.
+import { epochStatement, type EpochPublication } from "./epochs.ts";
 import type { Hono } from "hono";
 import validators from "../dist/validate.js";
 import { commitStatement, digest } from "./merkle.ts";
@@ -16,6 +17,20 @@ type View = "revocations" | "checkpoints" | "trust-evidence";
 async function project(view: View, body: Publication) {
   // Older or damaged storage can carry fields that must never be disclosed
   // through the public projections, even if the full Admin can inspect them.
+  if (validators.EpochPublication(body)) {
+    const recovered = body as unknown as EpochPublication;
+    if (view === "checkpoints" && recovered.checkpoint)
+      return recovered.checkpoint;
+    if (view !== "trust-evidence") throw new Error("invalid transition");
+    return {
+      type: "epoch",
+      version: recovered.candidate,
+      commitId: recovered.commit.commitId,
+      signatures: recovered.commit.signatures,
+      digest: await digest(await epochStatement(recovered.commit)),
+      transition: recovered.commit.transition,
+    };
+  }
   if (!validators.Publication(body)) throw new Error("invalid evidence");
   const { commit, candidate: version, checkpoint } = body;
   if (view === "checkpoints") {
@@ -75,9 +90,8 @@ export function evidence<P extends string>(
         ? null
         : (
             await db.read<{ repairs: number }>(
-              "SELECT count(*) AS repairs FROM genesis_repairs WHERE ns=? AND epoch=?",
+              "SELECT count(*) AS repairs FROM genesis_repairs WHERE ns=?",
               namespaceId,
-              epoch,
             )
           )[0].repairs;
       const cursorFor = async (position: number) =>
@@ -107,10 +121,10 @@ export function evidence<P extends string>(
           ON d.ns=p.ns AND d.epoch=p.epoch AND d.revision=p.revision
           WHERE d.ns=? AND d.position>?`
         : `SELECT revision AS position,rowid AS id,length(CAST(body AS BLOB)) AS size FROM publications
-          WHERE ns=? AND epoch=? AND revision>? AND ${
+          WHERE ns=? AND revision>? AND ${
             view === "checkpoints"
               ? "json_type(body,'$.checkpoint')='object'"
-              : "(json_type(body,'$.commit.genesis')='object' OR json_type(body,'$.commit.repair')='object' OR json_type(body,'$.commit.authority')='object')"
+              : "(json_type(body,'$.commit.genesis')='object' OR json_type(body,'$.commit.repair')='object' OR json_type(body,'$.commit.authority')='object' OR json_type(body,'$.commit.transition')='object')"
           }`;
       const entries = await db.read<{
         position: number;
@@ -123,7 +137,7 @@ export function evidence<P extends string>(
           SELECT b.position,p.body,b.total FROM bounded b JOIN publications p ON p.rowid=b.id
           WHERE b.bytes<=? ORDER BY b.position LIMIT ?`,
         namespaceId,
-        ...(directory ? [] : [epoch]),
+
         after,
         Number(limit) + 1,
         maxChangePageBytes - 4096,

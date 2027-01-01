@@ -372,6 +372,44 @@ paths:
         '507': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
 
+  /namespaces/{namespaceId}/epochs:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    post:
+      operationId: recoverEpoch
+      summary: Publish an explicitly reviewed continuation after incomplete history
+      description: |
+        Require full Namespace Admin access and a consistent prior publication ETag.
+        Carry every retained current resource and tombstone into the fresh Epoch.
+        Each device independently verifies the recovery and confirms the switch.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EpochPublication'}
+      responses:
+        '201':
+          description: Atomic recovery receipt
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PublicationReceipt'}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/epochs/{epochId}:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/EpochId'
+    get:
+      operationId: readEpochTransition
+      summary: Read public recovery commitments without ordinary resource data
+      responses:
+        '200':
+          description: Recovery statement, signatures, candidate and Checkpoint
+        default: {$ref: '#/components/responses/Error'}
+
   /namespaces/{namespaceId}/receipts/{commitId}:
     parameters:
       - $ref: '#/components/parameters/NamespaceId'
@@ -905,6 +943,7 @@ components:
     CommitId: {in: path, name: commitId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     TokenId: {in: path, name: tokenId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     InvitationId: {in: path, name: invitationId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
+    EpochId: {in: path, name: epochId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     Epoch: {in: query, name: epoch, required: true, schema: {$ref: '#/components/schemas/UUID'}}
     ReceiptOperation: {in: query, name: operation, required: true, schema: {$ref: '#/components/schemas/ReceiptOperation'}}
     RequestId: {in: query, name: requestId, required: true, schema: {$ref: '#/components/schemas/UUID'}}
@@ -1305,6 +1344,57 @@ components:
       if: {required: [genesis]}
       then: {properties: {parentDigest: {type: 'null'}}}
       else: {properties: {parentDigest: {$ref: '#/components/schemas/Digest'}}}
+    EpochTransition:
+      type: object
+      additionalProperties: false
+      required: [incomplete, previousEpoch, previousRevision, previousDigest, previousCheckpoint, covered, decisionDigest, revision]
+      properties:
+        incomplete: {const: true}
+        previousEpoch: {$ref: '#/components/schemas/UUID'}
+        previousRevision: {$ref: '#/components/schemas/Revision'}
+        previousDigest: {$ref: '#/components/schemas/Digest'}
+        previousCheckpoint:
+          oneOf:
+            - {type: 'null'}
+            - {$ref: '#/components/schemas/Digest'}
+        covered:
+          type: array
+          minItems: 1
+          maxItems: 1024
+          items:
+            type: object
+            additionalProperties: false
+            required: [revision, digest]
+            properties:
+              revision: {$ref: '#/components/schemas/Revision'}
+              digest: {$ref: '#/components/schemas/Digest'}
+        decisionDigest: {$ref: '#/components/schemas/Digest'}
+        revision: {$ref: '#/components/schemas/Revision'}
+    EpochPublication:
+      type: object
+      additionalProperties: false
+      required: [operation, candidate, commit, checkpoint]
+      properties:
+        operation: {const: epoch}
+        candidate: {$ref: '#/components/schemas/Version'}
+        commit:
+          type: object
+          additionalProperties: false
+          required: [namespaceId, epoch, commitId, changes, signatures, transition]
+          properties:
+            namespaceId: {$ref: '#/components/schemas/UUID'}
+            epoch: {$ref: '#/components/schemas/UUID'}
+            commitId: {$ref: '#/components/schemas/UUID'}
+            transition: {$ref: '#/components/schemas/EpochTransition'}
+            signatures: {$ref: '#/components/schemas/CommitSignatures'}
+            changes:
+              type: array
+              maxItems: 1024
+              items: {$ref: '#/components/schemas/Change'}
+        checkpoint:
+          oneOf:
+            - {type: 'null'}
+            - {$ref: '#/components/schemas/Checkpoint'}
     Publication:
       description: |
         All statements must share the same Namespace, Epoch, Commit ID and candidate
@@ -1350,7 +1440,7 @@ components:
                 properties: {signatures: {type: array, minItems: 1}}
     ReceiptOperation:
       type: string
-      enum: [proposal, review, publish, genesis, recover]
+      enum: [proposal, review, publish, genesis, recover, epoch]
     Receipt:
       type: object
       description: Publication and draft receipts use different digests and never share a revision.
@@ -1432,6 +1522,7 @@ components:
         commitId: {$ref: '#/components/schemas/UUID'}
         change: {$ref: '#/components/schemas/Change'}
         groupEnd: {type: boolean}
+        transition: {$ref: '#/components/schemas/EpochTransition'}
         truncated: {type: boolean}
         signatures: {$ref: '#/components/schemas/CommitSignatures'}
         root: {$ref: '#/components/schemas/Digest'}
@@ -1459,6 +1550,7 @@ components:
       properties:
         commitId: {$ref: '#/components/schemas/UUID'}
         repair: {$ref: '#/components/schemas/Repair'}
+        transition: {$ref: '#/components/schemas/EpochTransition'}
         type: {enum: [genesis, grant, withdraw, rotate, recoverOwner, setRecovery, recovery, epoch]}
         authority: {$ref: '#/components/schemas/Authority'}
         version: {$ref: '#/components/schemas/Version'}

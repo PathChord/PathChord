@@ -745,6 +745,7 @@ impl BranchId {
 /// Only a locally verified or manually accepted branch can seed a decision.
 /// Do not serialize local authority as part of the portable recovery record.
 pub struct Branch {
+    storage: Digest,
     id: BranchId,
     trust: LocalTrust,
     genesis: Option<BranchId>,
@@ -851,6 +852,40 @@ impl RecoveryPlan {
         })
     }
 
+    /// Public commitment carried in the Epoch Commit. Keep raw branch
+    /// material, private mappings and local decisions off the wire.
+    pub fn epoch_transition(&self) -> Result<serde_json::Value> {
+        use serde_json::json;
+        use std::fmt::Write;
+        let hex = |bytes: Digest| {
+            bytes
+                .into_iter()
+                .fold(String::with_capacity(64), |mut s, b| {
+                    write!(s, "{b:02x}").unwrap();
+                    s
+                })
+        };
+        let observed_publication = self.selected.storage;
+        let selected = self.selected();
+        let signed = self.selected.trust.roots().is_some();
+        if self.candidate().epoch == selected.epoch
+            || self.covered().len() > 1024
+            || (!signed && observed_publication != selected.head.digest)
+        {
+            return Err(Error::Inconsistent);
+        }
+        let covered: Vec<_> = self
+            .covered()
+            .iter()
+            .map(|branch| json!({"revision":branch.head.revision,"digest":hex(branch.head.digest)}))
+            .collect();
+        Ok(
+            json!({"incomplete":true,"previousEpoch":selected.epoch,"previousRevision":selected.head.revision,
+            "previousDigest":hex(observed_publication),"previousCheckpoint":signed.then(||hex(selected.head.digest)),
+            "revision":self.candidate().revision,"decisionDigest":hex(self.digest()),"covered":covered}),
+        )
+    }
+
     pub fn candidate(&self) -> &Version {
         &self.statement.candidate
     }
@@ -890,6 +925,7 @@ impl TrustStore {
             return Err(TrustError::MissingHistory.into());
         }
         Ok(Branch {
+            storage: self.state.storage.ok_or(Error::Inconsistent)?,
             id: BranchId::from_trust(self.trust())?,
             trust: self.trust().clone(),
             genesis: self.state.genesis.clone(),
@@ -955,6 +991,67 @@ impl TrustStore {
         }
         next.denials.insert(denial);
         self.save(next, "confirm-report", None)
+    }
+
+    /// After schema validation and local graph reconciliation, bind the
+    /// received wire statements to the exact reviewed recovery plan. No
+    /// signer, authority or consent is accepted from the storage host.
+    pub fn accept_epoch(
+        &mut self,
+        plan: &RecoveryPlan,
+        publication: &serde_json::Value,
+        keys: &[crate::ssh::PublicKey],
+        policy: &crate::approval::Policy,
+        confirmation: Option<Digest>,
+    ) -> Result<()> {
+        use serde_json::json;
+        let commit = &publication["commit"];
+        let target = plan.candidate();
+        if publication["operation"] != "epoch"
+            || publication["candidate"] != json!(target)
+            || commit["transition"] != plan.epoch_transition()?
+            || commit["epoch"] != target.epoch
+            || commit["namespaceId"] != target.namespace_id
+            || crate::merkle::commit_statement(commit).is_none()
+        {
+            return Err(Error::Inconsistent);
+        }
+        let cp = &publication["checkpoint"];
+        let link = if plan.selected.trust.roots().is_some() {
+            let verifier = crate::approval::Verifier {
+                trust: &plan.selected.trust,
+                keys,
+                policy,
+            };
+            let link = verifier.epoch(publication, target)?;
+            if decode(&cp["stateDigest"])? != plan.resolution().state
+                || decode(&cp["authorityDigest"])?
+                    != crate::evidence::commitment(&plan.selected.trust, keys)
+                        .map_err(|_| TrustError::MissingHistory)?
+                || cp["revocationVersion"] != plan.statement.directory.version
+                || decode(&cp["revocationDigest"])? != plan.statement.directory.digest
+            {
+                return Err(Error::Inconsistent);
+            }
+            Some(link)
+        } else {
+            if publication.get("checkpoint") != Some(&serde_json::Value::Null)
+                || commit["signatures"] != json!([])
+            {
+                return Err(TrustError::Downgrade.into());
+            }
+            None
+        };
+        let evidence = link.as_ref().map(|link| link.evidence());
+        let decision = Decision {
+            digest: plan.digest(),
+            publication: Sha256::digest(
+                crate::jcs::canonicalize(publication).map_err(|_| Error::Inconsistent)?,
+            )
+            .into(),
+            evidence: evidence.as_ref(),
+        };
+        self.reconcile(plan, &decision, confirmation)
     }
 
     /// The review digest covers the selected and divergent heads, resulting

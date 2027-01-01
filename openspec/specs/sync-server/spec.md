@@ -434,7 +434,7 @@ active content. A successful storage transaction confers no local trust.
 | Section | Fields | Order |
 | --- | --- | --- |
 | `namespace` | `id,name,epoch,head` | `id` |
-| `publications` | `epoch,revision,commit_id,body,receipt` | `epoch,revision` |
+| `publications` | `epoch,revision,commit_id,body,receipt` | `revision` |
 | `resources` | `epoch,id,revision,commit_id,change` | `epoch,id` |
 | `proposals` | `epoch,id,body,digest,decision` | `epoch,id` |
 | `receipts` | `epoch,actor,operation,request,fingerprint,result` | `epoch,actor,operation,request` |
@@ -444,3 +444,14 @@ active content. A successful storage transaction confers no local trust.
 | `retired` | `epoch,id` | `epoch,id` |
 | `denials` | `epoch,revision,position,digest` | `position` |
 | `audit` | `seq,actor,operation,target,recorded` | `seq` |
+
+### Recovery storage
+
+A full-scope Admin supplies the observed publication ETag and request identity
+for an Epoch transition. Commit the new Epoch, publication, resource index,
+receipt, quota usage and audit in one transaction. Retain earlier Epoch rows
+under their original keys. Export publications in continuation order, which
+is increasing Revision for this single stored lineage. Never compare independent
+branches from different Epochs by number. Recheck the current grant on old
+receipt lookup. `GET /api/v1/namespaces/{namespaceId}/epochs/{epochId}` returns
+only the public statement, signature envelopes, candidate and Checkpoint.

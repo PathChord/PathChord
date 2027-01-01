@@ -375,8 +375,47 @@ impl Verifier<'_> {
         checkpoint: &Value,
         operation: Operation,
     ) -> Result<VerifiedLink, Error> {
+        self.link_in_epoch(
+            statement,
+            signatures,
+            checkpoint,
+            operation,
+            self.trust.epoch(),
+        )
+    }
+
+    /// Only recovery can authenticate signatures for a different Epoch.
+    pub(crate) fn epoch(&self, body: &Value, target: &Version) -> Result<VerifiedLink, Error> {
+        let commit = &body["commit"];
+        let cp = &body["checkpoint"];
+        if body["operation"] != "epoch"
+            || commit["transition"]["previousEpoch"] != self.trust.epoch()
+            || cp.get("genesis").is_some()
+            || cp["revision"] != target.revision
+            || body["candidate"] != json!(target)
+        {
+            return Err(Error::Binding);
+        }
+        let statement = commit_statement(commit).ok_or(Error::Statement)?;
+        self.link_in_epoch(
+            &statement,
+            &commit["signatures"],
+            cp,
+            Operation::Approve(Scope::Both),
+            &target.epoch,
+        )
+    }
+
+    fn link_in_epoch(
+        &self,
+        statement: &Value,
+        signatures: &Value,
+        checkpoint: &Value,
+        operation: Operation,
+        epoch: &str,
+    ) -> Result<VerifiedLink, Error> {
         if statement["namespaceId"] != self.trust.namespace_id()
-            || statement["epoch"] != self.trust.epoch()
+            || statement["epoch"] != epoch
             || ["namespaceId", "epoch", "commitId", "root", "genesis"]
                 .iter()
                 .any(|key| statement.get(*key) != checkpoint.get(*key))

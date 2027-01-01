@@ -259,3 +259,16 @@ current generation policy. A timestamp alone cannot establish that order.
 | --- | --- |
 | `pathchord-sync-commit-v1` | `version=1`, `hash=sha256`, `namespaceId`, `epoch`, `commitId`, `count`, `root` and exactly the applicable evidence field, if present |
 | `pathchord-sync-checkpoint-v1` | Complete Checkpoint excluding only `signatures`. Its digest identifies the next trusted parent. |
+
+### Epoch approval
+
+The `decisionDigest` binds the local recovery plan, including the candidate,
+original Genesis when present, selected and covered heads, denial set,
+directory commitment and the digests of the reconciled state and differences.
+A verifier must match the complete transition to its independently prepared
+plan. Signed transitions require both SSHSIG purposes under the selected
+predecessor authority, covering configuration and devices. Check the parent,
+state, authority and revocation commitments before recording a decision.
+Unsigned transitions require empty signatures and a null Checkpoint.
+Every device must confirm the exact plan digest before switching. Preserve
+the previous Epoch and all local denials if confirmation or verification fails.

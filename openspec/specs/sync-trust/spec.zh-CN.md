@@ -255,3 +255,11 @@ Genesis 必须保留原配置、授权、永久拒绝、待审提案和未签名
 | --- | --- |
 | `pathchord-sync-commit-v1` | `version=1`, `hash=sha256`, `namespaceId`, `epoch`, `commitId`, `count`, `root` 及适用的单个证据字段（若有） |
 | `pathchord-sync-checkpoint-v1` | 仅排除 `signatures` 的完整 Checkpoint。其摘要标识下一可信父项。 |
+
+### Epoch 批准
+
+`decisionDigest` 绑定本地恢复方案，包括候选、原 Genesis（若有）、所选和覆盖的头部、
+拒绝集合、目录承诺，以及协调后的状态和差异的摘要。验证方须将完整转换与独立准备的方案比对。
+已签名转换须在所选前任权限下具备两种 SSHSIG 用途的签名，覆盖配置和设备。
+记录决定前核验父项、状态、权限及撤销承诺。未签名转换须使用空签名列表和空 Checkpoint。
+每台设备切换前须确认精确的方案摘要。确认或验证失败时保留原 Epoch 及全部本地拒绝。

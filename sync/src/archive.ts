@@ -20,7 +20,7 @@ const sections = [
   ["namespace", "SELECT id,name,epoch,head FROM namespaces WHERE id=?", 1],
   [
     "publications",
-    "SELECT epoch,revision,commit_id,body,receipt FROM publications WHERE ns=? ORDER BY epoch,revision",
+    "SELECT epoch,revision,commit_id,body,receipt FROM publications WHERE ns=? ORDER BY revision",
     4,
   ],
   [
@@ -35,7 +35,7 @@ const sections = [
   ],
   [
     "receipts",
-    "SELECT epoch,actor,operation,request,fingerprint,result FROM receipts WHERE ns=? AND operation IN ('proposal','review','publish','genesis','recover','restore-genesis') ORDER BY epoch,actor,operation,request",
+    "SELECT epoch,actor,operation,request,fingerprint,result FROM receipts WHERE ns=? AND operation IN ('proposal','review','publish','genesis','recover','epoch','restore-genesis') ORDER BY epoch,actor,operation,request",
     4,
   ],
   [
@@ -59,7 +59,7 @@ const sections = [
     "audit",
     `WITH selected AS (SELECT ? AS id) SELECT seq,actor,operation,target,recorded FROM imported_audit WHERE ns=(SELECT id FROM selected)
       UNION ALL SELECT seq+COALESCE((SELECT MAX(seq) FROM imported_audit WHERE ns=(SELECT id FROM selected)),0),actor,operation,target,recorded
-      FROM audit WHERE ns=(SELECT id FROM selected) AND operation IN ('proposal','review','publish','genesis','recover','freeze','repair','restore-genesis') ORDER BY 1`,
+      FROM audit WHERE ns=(SELECT id FROM selected) AND operation IN ('proposal','review','publish','genesis','recover','epoch','freeze','repair','restore-genesis') ORDER BY 1`,
     256,
   ],
 ] as const;

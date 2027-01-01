@@ -507,6 +507,16 @@ a [sync client library](../crates/pathchord-sync-client/), and
   It does not establish deployed D1 quotas or performance. The Rust workspace
   QEMU run after polling, activation and private reference changes passed
   1,688 tests with 126 ignored.
+- **Epoch recovery:** The conditional API carries an intact current resource
+  set into a new Epoch within one ordinary request (1 MiB and 1,024 changes).
+  Larger continuations fail closed. Earlier publications, receipts, Genesis
+  and denial evidence remain addressable. The Rust trust library verifies
+  the exact reviewed transition and both signature purposes before device
+  confirmation. QEMU passed 92 Node tests and 17 Rust recovery tests, including
+  SQL rollback, signed and unsigned cross-store archives, omitted history,
+  independently generated SSHSIG approvals and rejection of altered decisions.
+  Role controls still pause on an unfamiliar Epoch. There is no end-to-end
+  device recovery wizard or automatic rebinding.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the
@@ -521,7 +531,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
   passed on the same revision.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted Namespace deletion.
-  A cross-Epoch recovery endpoint is still absent. Automatic transfer of secret values
+  Automatic transfer of secret values
   remains disabled. The host lacks an automated cross-host disaster
   recovery cutover endpoint. Live Cloudflare deployment,
   Docker sync releases, and hardware/external password manager evidence are

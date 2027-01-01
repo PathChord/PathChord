@@ -571,6 +571,11 @@ fn reconstruction_changes_epoch_on_confirmation_and_never_compares_late_equal_nu
         )
         .is_err()
     );
+    let wire = plan.epoch_transition().unwrap();
+    assert_eq!(wire["previousEpoch"], "A");
+    assert_eq!(wire["previousCheckpoint"], "64".repeat(32));
+    assert_eq!(wire["previousDigest"], "63".repeat(32));
+    assert_eq!(wire["revision"], 101);
     assert_eq!(plan.candidate().epoch, "B");
     assert_eq!(plan.candidate().revision, 101);
     let e = Evidence {
@@ -786,5 +791,63 @@ fn signed_wire_repairs_bind_the_observed_publication_and_the_trusted_parent() {
         .receive(&repair, &keys, &policy, [0; 32], None, |_| None)
         .unwrap();
     assert_eq!(device.trust().head().unwrap().revision, 4);
+    assert!(device.automatic().unwrap());
+    let next = "ed0e0c44-4900-4b81-8257-315c326ead58";
+    let plan = RecoveryPlan::initiate(
+        Access::FullAdmin,
+        History::Incomplete {
+            new_epoch: next.into(),
+        },
+        device.branch().unwrap(),
+        &[],
+        Resolution {
+            state: [0; 32],
+            differences: [3; 32],
+        },
+    )
+    .unwrap();
+    let mut transition = repair.clone();
+    transition["operation"] = json!("epoch");
+    transition["candidate"] = json!(plan.candidate());
+    transition["commit"]
+        .as_object_mut()
+        .unwrap()
+        .remove("repair");
+    transition["commit"]["transition"] = plan.epoch_transition().unwrap();
+    let mut parent = repair["checkpoint"].clone();
+    parent.as_object_mut().unwrap().remove("signatures");
+    transition["checkpoint"]["parentDigest"] = json!(hash(&parent));
+    transition["checkpoint"]["revision"] = json!(plan.candidate().revision);
+    for part in ["commit", "checkpoint"] {
+        transition[part]["epoch"] = json!(next);
+        transition[part]["commitId"] = json!("1a332cf2-cd04-4955-b825-d1c09bc13446");
+    }
+    issue(&mut transition);
+    let mut altered = transition.clone();
+    altered["commit"]["transition"]["decisionDigest"] = json!("99".repeat(32));
+    assert!(
+        device
+            .accept_epoch(&plan, &altered, &keys, &policy, Some(plan.digest()))
+            .is_err()
+    );
+    for part in ["commit", "checkpoint"] {
+        let mut unsigned = transition.clone();
+        unsigned[part]["signatures"] = json!([]);
+        assert!(
+            device
+                .accept_epoch(&plan, &unsigned, &keys, &policy, Some(plan.digest()))
+                .is_err()
+        );
+    }
+    assert!(
+        device
+            .accept_epoch(&plan, &transition, &keys, &policy, None)
+            .is_err()
+    );
+    assert_eq!(device.trust().epoch(), scope.epoch);
+    device
+        .accept_epoch(&plan, &transition, &keys, &policy, Some(plan.digest()))
+        .unwrap();
+    assert_eq!(device.trust().epoch(), next);
     assert!(device.automatic().unwrap());
 }

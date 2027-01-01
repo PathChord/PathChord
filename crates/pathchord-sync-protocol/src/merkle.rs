@@ -114,15 +114,28 @@ pub fn commit_statement(commit: &Value) -> Option<Value> {
         "epoch":commit.get("epoch")?.as_str()?, "commitId":commit.get("commitId")?.as_str()?,
         "count":changes.len()
     });
+    let transition = commit.get("transition");
+    if let Some(t) = transition {
+        if !t.is_object() {
+            return None;
+        }
+        statement["transition"] = t.clone();
+    }
     let mut evidence = ["genesis", "revocation", "repair", "authority"]
         .into_iter()
         .filter_map(|key| commit.get(key).map(|value| (key, value)));
     let root = if let Some((key, value)) = evidence.next() {
-        if !changes.is_empty() || !value.is_object() || evidence.next().is_some() {
+        if transition.is_some()
+            || !changes.is_empty()
+            || !value.is_object()
+            || evidence.next().is_some()
+        {
             return None;
         }
         statement[key] = value.clone();
         Sha256::digest(canonicalize(&json!({(key):value})).ok()?).into()
+    } else if changes.is_empty() && transition.is_some() {
+        Sha256::digest(canonicalize(&json!({"transition":transition})).ok()?).into()
     } else {
         if !(1..=MAX_CHANGES).contains(&changes.len()) {
             return None;

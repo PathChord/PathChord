@@ -54,7 +54,10 @@ export function revocationName(fingerprint: string) {
 
 export function requireEvidenceAccess(actor: TokenInfo, commit: Commit) {
   if (
-    (commit.genesis || commit.repair || commit.authority) &&
+    (commit.genesis ||
+      commit.repair ||
+      commit.authority ||
+      "transition" in commit) &&
     !fullAdmin(actor)
   )
     throw new Conflict("full Admin required", 403);
