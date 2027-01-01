@@ -377,14 +377,14 @@ a [sync client library](../crates/pathchord-sync-client/), and
 [peer review](../crates/pathchord-peer-trust/).
 
 - **Server & console:** Builds a Node.js loopback upstream, a Worker bundle,
-  and three ordered SQL migrations. Shared Hono handlers implement explicit
+  and four ordered SQL migrations. Shared Hono handlers implement explicit
   Namespace creation, scoped Tokens and invitations, proposals/reviews,
   conditional publication, receipts, manifests, scoped history/diffs/exports,
   permanent revocations, Checkpoints, Genesis/repair evidence, quotas, and
   emergency reserve accounting. SQLite and local Miniflare D1 tests cover
   restarts, races, 1 MiB publication limits, rollback, and schema upgrades;
   Chromium loopback tests exercised the shared console at 390 px.
-  The local x86-64 QEMU run passed 86 Node tests with SQLite, Miniflare D1,
+  The local x86-64 QEMU run passed 88 Node tests with SQLite, Miniflare D1,
   the Worker bundle and loopback HTTP. Chromium passed the shared Hono
   console and both role console fixtures in the VM. These runs provide
   local evidence only. Cloud and native device validation remain open.
@@ -435,6 +435,18 @@ a [sync client library](../crates/pathchord-sync-client/), and
   Local QEMU tests rejected incomplete exports, divergent receipt inventories,
   stale writer heads and missing destination credentials. These fixtures
   did not perform a live cross-host migration.
+  Separate QEMU tests moved complete archives from SQLite to Miniflare D1
+  and back, including sensitive subscriptions, pending proposals, retained
+  metadata after pruning, receipt and audit continuity, new credentials,
+  activation rollback and stale-write refusal. A signed Genesis fixture
+  exercised cancellation before transfer and before activation. Removing
+  receipts failed even with new chunk and manifest digests. The server checks
+  structure and the device retains signer verification and cutover authority.
+  Surviving-client reconstruction keeps conflicting records separate. Pruned
+  payloads and history absent from all surviving copies remain unavailable.
+  Offline delivery tests preserved pending work across restart and role traffic
+  passed without the sync service. Large imports still depend on available
+  memory and a single destination transaction within host limits.
   The Rust gates passed with isolated role and CLI builds, workspace Clippy,
   formatting and feature checks. Local x86-64 QEMU ran 86 Rust test binaries
   including control without default features, CLI and cross-role processes
@@ -452,8 +464,8 @@ a [sync client library](../crates/pathchord-sync-client/), and
   browser tests, the role Web suites and 29 Android emulator tests. Android
   debug assembly and lint and desktop Rust Clippy passed on the build host.
 - **Known limits (partial implementation):** The
-  [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations (archive
-  import, Epoch recovery, Namespace reset). The host lacks a private credential
+  [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations
+  (Epoch recovery and Namespace reset). The host lacks a private credential
   adapter for automatic application and an automated cross-host disaster
   recovery cutover endpoint. Automatic directory polling, large-store measurements, live Cloudflare deployment,
   Docker sync releases, and hardware/external password manager evidence are

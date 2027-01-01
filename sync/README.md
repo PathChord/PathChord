@@ -10,7 +10,7 @@ npm test
 ```
 
 The test command builds `dist/node.mjs`, `dist/worker.mjs` and
-the ordered migrations `dist/0001.sql` through `dist/0003.sql`.
+the ordered migrations `dist/0001.sql` through `dist/0004.sql`.
 Tests use temporary SQLite files and local Miniflare D1.
 The Worker expects a `DB` binding and a `SYNC_ROOT_TOKEN` secret. Apply all
 migrations in order on a new D1 database. For an existing database apply each
@@ -96,6 +96,34 @@ For a complete backup, use a full-scope Admin Token, pause edits and confirm
 the sensitive-data warning in Exports. The console checks each chunk before
 saving the archive. If the snapshot expires, start a new export. Protect the
 download like a credential store. A partial export cannot restore a Namespace.
+
+### Complete migration
+
+Stop writes on the source. Record the final Epoch, Revision, manifest digest
+and any trusted Checkpoint independently. Verify signed history on a trusted
+client and keep the old writer stopped. An older backup or surviving client
+observations alone cannot establish the final Revision.
+
+On a fresh destination, use the Root Token with `POST /api/v1/namespaces`
+and a fresh UUID `Idempotency-Key`. Supply `name`, the original `namespaceId`
+and a `quotaBytes` large enough for all decoded archive bytes. This reserves
+an isolated destination. Store the returned `admin.token` alone in a private
+file. Run the following from the built source checkout on the sending host.
+
+```sh
+node tools/import.ts https://sync.example.invalid /private/backup.json /private/admin-token
+```
+
+Compare the displayed origin, UUID, Epoch and digest with the intended
+transfer. Declining the first prompt sends nothing. Declining the second
+leaves the sensitive chunks staged without making the Namespace available.
+Rerun with identical inputs to resume. After an uncertain activation, inspect
+the destination before retrying. Protect staging storage like the backup.
+Only a complete archive can activate. The service checks structural continuity
+and receipts. Each device must verify signer trust, inspect history and
+revocations, and approve its own new origin, credential and sharing policy
+before releasing paused work. Pruned payloads cannot be reconstructed by
+migration. Preserve any conflicting evidence for separate recovery.
 
 The [OpenAPI document](openapi.yaml) describes the draft target surface.
 Consult the [implementation snapshot](../openspec/implementation-status.md#configuration-sync)

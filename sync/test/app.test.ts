@@ -28,7 +28,7 @@ test("Worker bundle opens an explicitly provisioned local D1 binding", async (t)
   const endpoint = "https://sync.example.invalid/api/v1";
   assert.equal((await mf.dispatchFetch(endpoint + "/health")).status, 503);
   const db = await mf.getD1Database("DB");
-  for (const file of ["0001", "0002", "0003"])
+  for (const file of ["0001", "0002", "0003", "0004"])
     await db.exec(readFileSync("dist/" + file + ".sql", "utf8").trim());
   assert.equal((await mf.dispatchFetch(endpoint + "/health")).status, 200);
   const response = await mf.dispatchFetch(endpoint + "/namespaces", {

@@ -37,7 +37,14 @@ export const recovery = [
   "CREATE TABLE genesis_repairs(ns TEXT NOT NULL,epoch TEXT NOT NULL,revision INTEGER NOT NULL,actor TEXT NOT NULL,request TEXT NOT NULL,observed TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(ns,epoch,actor,request),FOREIGN KEY(ns,epoch,revision) REFERENCES publications(ns,epoch,revision))",
   "UPDATE sync_schema SET version=3 WHERE version=2",
 ];
-export const migrations = [initial, upgrade, recovery];
+export const imports = [
+  "INSERT INTO sync_guard SELECT 0 WHERE (SELECT count(*) FROM sync_schema)<>1 OR NOT EXISTS(SELECT 1 FROM sync_schema WHERE version=3)",
+  "CREATE TABLE import_targets(ns TEXT PRIMARY KEY,actor TEXT NOT NULL,request TEXT,manifest TEXT,digest TEXT,generation INTEGER,bytes INTEGER NOT NULL DEFAULT 0,activated TEXT,FOREIGN KEY(ns) REFERENCES namespaces(id))",
+  "CREATE TABLE import_chunks(ns TEXT NOT NULL,part INTEGER NOT NULL,request TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(ns,part),UNIQUE(ns,request),FOREIGN KEY(ns) REFERENCES import_targets(ns))",
+  "CREATE TABLE imported_audit(ns TEXT NOT NULL,seq INTEGER NOT NULL,actor TEXT NOT NULL,operation TEXT NOT NULL,target TEXT NOT NULL,recorded INTEGER NOT NULL,PRIMARY KEY(ns,seq))",
+  "UPDATE sync_schema SET version=4 WHERE version=3",
+];
+export const migrations = [initial, upgrade, recovery, imports];
 export const schema = migrations.flat();
 export const schemaVersion = migrations.length;
 export async function checkSchema(db: Database) {

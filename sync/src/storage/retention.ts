@@ -76,7 +76,7 @@ SELECT p.revision,p.commit_id,p.body FROM publications p JOIN scope USING(ns,epo
    SELECT 1 FROM proposals d WHERE d.ns=p.ns AND d.epoch=p.epoch AND d.id=p.commit_id
    AND (json_array_length(d.body,'$.signatures')>0 OR json_array_length(d.decision,'$.signatures')>0)
  )
- AND EXISTS(SELECT 1 FROM audit a WHERE a.ns=p.ns AND a.operation='publish' AND a.target=p.commit_id AND a.recorded<=?)
+ AND EXISTS(SELECT 1 FROM (SELECT ns,operation,target,recorded FROM audit UNION ALL SELECT ns,operation,target,recorded FROM imported_audit) a WHERE a.ns=p.ns AND a.operation='publish' AND a.target=p.commit_id AND a.recorded<=?)
  ORDER BY p.revision LIMIT ?`;
 
 // Retain enough immutable metadata for scope checks on receipt lookup,
@@ -100,7 +100,7 @@ const rejected = `
 SELECT p.id, length(CAST(p.body AS BLOB))+length(CAST(p.decision AS BLOB)) bytes
 FROM proposals p WHERE p.ns=? AND p.epoch=?
  AND json_extract(p.decision,'$.decision')='reject'
- AND EXISTS(SELECT 1 FROM audit a WHERE a.ns=p.ns AND a.operation='review' AND a.target=p.id AND a.recorded<=?)
+ AND EXISTS(SELECT 1 FROM (SELECT ns,operation,target,recorded FROM audit UNION ALL SELECT ns,operation,target,recorded FROM imported_audit) a WHERE a.ns=p.ns AND a.operation='review' AND a.target=p.id AND a.recorded<=?)
  AND NOT EXISTS (
    SELECT 1 FROM proposals d JOIN json_each(d.body,'$.changes') item
    WHERE d.ns=p.ns AND d.epoch=p.epoch AND json_extract(item.value,'$.base.commitId')=p.id

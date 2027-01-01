@@ -55,6 +55,7 @@ export async function createNamespace(
   db: Database,
   input: { name: string; namespaceId?: string; quotaBytes?: number },
   request: string,
+  reserveForImport = false,
 ) {
   const id = input.namespaceId ?? crypto.randomUUID();
   const epoch = crypto.randomUUID();
@@ -94,6 +95,14 @@ export async function createNamespace(
     },
     insert,
     audit(id, "root", "create", response.info.tokenId),
+    ...(reserveForImport
+      ? [
+          {
+            sql: "INSERT INTO import_targets(ns,actor) VALUES(?,?)",
+            args: [id, response.info.tokenId],
+          },
+        ]
+      : []),
   ]);
   return { namespace: describe(row), admin: response };
 }

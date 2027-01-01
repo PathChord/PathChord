@@ -1,3 +1,4 @@
+import { imports } from "./import.ts";
 import { archives } from "./archive.ts";
 import { genesisRecovery } from "./genesis.ts";
 import { evidence } from "./evidence.ts";
@@ -100,9 +101,11 @@ export function createApp(db: Database, root: string) {
       quotaBytes?: number;
       namespaceId?: string;
     }>(c, "NewNamespace");
-    // Migration provisioning needs an isolated staging area.
-    if (body.namespaceId !== undefined) return failure(409);
-    return c.json(await createNamespace(db, body, id), 201);
+    // An explicit UUID creates an empty, isolated migration destination.
+    return c.json(
+      await createNamespace(db, body, id, body.namespaceId !== undefined),
+      201,
+    );
   });
   app.post("/invitations/redeem", async (c) =>
     c.json(await exchange(db, requestId(c), await input(c, "Redemption")), 201),
@@ -111,7 +114,18 @@ export function createApp(db: Database, root: string) {
   app.use("/namespaces/:ns/*", async (c, next) => {
     const ns = c.req.param("ns");
     if (!ns || !uuid.test(ns)) return failure(404);
-    c.set("access", await authenticate(db, ns, bearer(c)));
+    const access = await authenticate(db, ns, bearer(c));
+    if (
+      !c.req.path.startsWith("/api/v1/namespaces/" + ns + "/imports/") &&
+      (
+        await db.read(
+          "SELECT 1 FROM import_targets WHERE ns=? AND activated IS NULL",
+          ns,
+        )
+      ).length
+    )
+      return failure(409);
+    c.set("access", access);
     await next();
   });
   app.get("/namespaces/:ns", async (c) => {
@@ -168,6 +182,7 @@ export function createApp(db: Database, root: string) {
   evidence(app, db);
   genesisRecovery(app, db);
   archives(app, db);
+  imports(app, db);
   management(app, db);
   proposals(app, db);
   reads(app, db);

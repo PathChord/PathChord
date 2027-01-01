@@ -57,7 +57,9 @@ const sections = [
   ],
   [
     "audit",
-    "SELECT seq,actor,operation,target,recorded FROM audit WHERE ns=? AND operation IN ('proposal','review','publish','genesis','recover','freeze','repair','restore-genesis') ORDER BY seq",
+    `WITH selected AS (SELECT ? AS id) SELECT seq,actor,operation,target,recorded FROM imported_audit WHERE ns=(SELECT id FROM selected)
+      UNION ALL SELECT seq+COALESCE((SELECT MAX(seq) FROM imported_audit WHERE ns=(SELECT id FROM selected)),0),actor,operation,target,recorded
+      FROM audit WHERE ns=(SELECT id FROM selected) AND operation IN ('proposal','review','publish','genesis','recover','freeze','repair','restore-genesis') ORDER BY 1`,
     256,
   ],
 ] as const;

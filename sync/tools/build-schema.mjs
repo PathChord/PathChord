@@ -22,6 +22,35 @@ const defs = JSON.parse(
     "#/$defs/",
   ),
 );
+// Retention removes payloads only from superseded unsigned changes.
+const retained = ["resourceId", "kind", "metadata", "base"];
+defs.RetainedCommit = {
+  type: "object",
+  additionalProperties: false,
+  required: defs.Commit.required,
+  properties: {
+    ...Object.fromEntries(
+      ["namespaceId", "epoch", "commitId"].map((k) => [
+        k,
+        defs.Commit.properties[k],
+      ]),
+    ),
+    signatures: { const: [] },
+    changes: {
+      type: "array",
+      minItems: 1,
+      maxItems: 1024,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: retained,
+        properties: Object.fromEntries(
+          retained.map((k) => [k, defs.Change.properties[k]]),
+        ),
+      },
+    },
+  },
+};
 ajv.addSchema({ $defs: defs }, id);
 const schemaNames = [
   "NewNamespace",
@@ -33,12 +62,16 @@ const schemaNames = [
   "Review",
   "Publication",
   "PublicationReceipt",
+  "ProposalReceipt",
+  "ReviewReceipt",
   "Selector",
   "Freeze",
   "Quota",
   "Retention",
   "RevisionPin",
   "ExportRequest",
+  "ImportRequest",
+  "RetainedCommit",
 ];
 const formats = await import("ajv/dist/compile/codegen/index.js");
 ajv.opts.code.formats = formats._`require("ajv-formats/dist/formats").fullFormats`;
