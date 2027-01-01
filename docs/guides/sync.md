@@ -21,6 +21,15 @@ pathchordctl sync fetch --source "$source_id"
 pathchordctl sync diff --source "$source_id"
 ```
 
+To check automatically, add `--direction pull` or `--direction bidirectional`
+when configuring a new source. Checks run at startup and every five minutes.
+Override the interval with `--interval-seconds 90`. A `push` source checks access,
+revocations and the manifest without fetching resource changes. Polling stages
+changes for review. It does not sign, publish or approve peers. Inspect
+`sync status -o json` for the polling outcome and Unix timestamps for the
+last successful check and next attempt. After access loss, restore permission
+and run a manual fetch on a pull-capable source.
+
 For desktop, Android or role Web access, see
 [review configuration sync](configuration.md#review-configuration-sync).
 Compare fingerprints over an independent channel before approving a peer.

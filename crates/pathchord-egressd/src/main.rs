@@ -249,7 +249,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
             .is_some_and(|db| matches!(db.has_source_grants(ns), Ok(false)))
     });
     let dispatcher = AuthorizationControlDispatcher::new(authorizations)
-        .with_sync_dispatcher(Arc::new(sync))
+        .with_sync_dispatcher(Arc::new(sync.clone()))
         .with_invitation_exchange(pairing_exchange_url.is_some())
         .with_cleanup_hook(move |_| {
             let node = Arc::clone(&cleanup_node);
@@ -423,6 +423,7 @@ async fn run(args: EgressArgs) -> Result<(), ServiceError> {
     tokio::pin!(server_future);
     tokio::pin!(web_future);
     let result = tokio::select! {
+        _ = sync.run_polling::<()>(None) => unreachable!(),
         result = &mut node_future => result.map(|_| ()).map_err(ServiceError::from),
         result = &mut server_future => result.map_err(ServiceError::from),
         result = &mut web_future => result,

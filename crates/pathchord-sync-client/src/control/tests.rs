@@ -806,3 +806,166 @@ async fn embedded_peer_approval_binds_target_fingerprint_and_authority_without_y
     assert!(!manual.exists());
     assert!(!c.config.join("ingress.yaml").exists());
 }
+
+async fn automatic_source(c: &Controller, direction: &str) {
+    let settings = json!({"namespaceId":NS,"origin":"https://sync.invalid","direction":direction});
+    assert!(
+        send(
+            c,
+            request(Op::Configure, json!({"settings":settings,"token":TOKEN}), 0)
+        )
+        .await
+        .ok
+    );
+}
+
+async fn wait_poll(c: &Controller, expected: &str) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let status = send(c, request(Op::Status, json!({}), 0))
+                .await
+                .result
+                .unwrap();
+            if status["sources"][0]["polling"]["status"] == expected {
+                return status["sources"][0].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("scheduled refresh")
+}
+
+#[tokio::test]
+async fn startup_and_reconnect_stage_without_applying_or_invalidating_unchanged_previews() {
+    let (_dir, c, host) = setup();
+    automatic_source(&c, "pull").await;
+    let (network, rx) = tokio::sync::watch::channel(());
+    let monitor = c.clone();
+    let task = tokio::spawn(async move { monitor.run_polling(Some(rx)).await });
+    let status = wait_poll(&c, "ready").await;
+    assert_eq!(status["staged"], 1);
+    assert_eq!(status["head"], 0);
+    assert_eq!(
+        status["polling"]["next_attempt"].as_i64().unwrap()
+            - status["polling"]["last_success"].as_i64().unwrap(),
+        300
+    );
+    let calls = host.calls.load(Ordering::Relaxed);
+    assert_eq!(generation(&c.open().unwrap()).unwrap(), 2);
+    network.send_replace(());
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while host.calls.load(Ordering::Relaxed) < calls + 5 {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+    host.frozen.store(true, Ordering::Relaxed);
+    network.send_replace(());
+    let paused = wait_poll(&c, "blocked").await;
+    assert_eq!(paused["uploads_paused"], true);
+    assert_eq!(generation(&c.open().unwrap()).unwrap(), 3);
+    assert_eq!(host.publications.load(Ordering::Relaxed), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn manual_sources_do_not_poll_and_push_only_does_not_fetch_changes() {
+    let (_dir, c, host) = setup();
+    configure(&c).await;
+    let monitor = c.clone();
+    let (network, rx) = tokio::sync::watch::channel(());
+    let task = tokio::spawn(async move { monitor.run_polling(Some(rx)).await });
+    network.send_replace(());
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    task.abort();
+
+    let (_dir, c, host) = setup();
+    let monitor = c.clone();
+    let task = tokio::spawn(async move { monitor.run_polling::<()>(None).await });
+    automatic_source(&c, "push").await;
+    let status = wait_poll(&c, "ready").await;
+    assert_eq!(status["staged"], 0);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 5);
+    assert_eq!(host.publications.load(Ordering::Relaxed), 0);
+    task.abort();
+}
+
+struct Throttled;
+#[async_trait::async_trait]
+impl Remote for Throttled {
+    async fn call(&self, _: &Binding, _: Call<'_>) -> Result<Document> {
+        Err(source::Error::Transient(Some(std::time::Duration::from_secs(120))).into())
+    }
+}
+
+#[tokio::test]
+async fn scheduled_network_retry_respects_service_delay() {
+    let (_dir, mut c, _) = setup();
+    automatic_source(&c, "bidirectional").await;
+    c.remote = Arc::new(Throttled);
+    let monitor = c.clone();
+    let task = tokio::spawn(async move { monitor.run_polling::<()>(None).await });
+    let status = wait_poll(&c, "backoff").await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(status["polling"]["next_attempt"].as_u64().unwrap() >= now + 118);
+    assert!(status["polling"]["last_success"].is_null());
+    assert_eq!(generation(&c.open().unwrap()).unwrap(), 1);
+    task.abort();
+}
+
+struct BlockFirst {
+    base: Arc<Host>,
+    arrived: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    blocked: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Remote for BlockFirst {
+    async fn call(&self, b: &Binding, call: Call<'_>) -> Result<Document> {
+        if matches!(call, Call::Get(Read::Access, _)) && !self.blocked.swap(true, Ordering::Relaxed)
+        {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
+        self.base.call(b, call).await
+    }
+}
+
+#[tokio::test]
+async fn migration_cancels_slow_poll_without_blocking_controls_or_staging_old_history() {
+    let (_dir, mut c, base) = setup();
+    automatic_source(&c, "pull").await;
+    let remote = Arc::new(BlockFirst {
+        base,
+        arrived: Default::default(),
+        release: Default::default(),
+        blocked: Default::default(),
+    });
+    c.remote = remote.clone();
+    let monitor = c.clone();
+    let task = tokio::spawn(async move { monitor.run_polling::<()>(None).await });
+    tokio::time::timeout(std::time::Duration::from_secs(3),async{
+        remote.arrived.notified().await;
+        let mut input=json!({"source":NS,"settings":{"namespaceId":NS,"origin":"https://new.invalid","direction":"pull"},"token":SECRET});
+        let preview=send(&c,request(Op::Preview,json!({"operation":"sync.migrate","body":input}),1)).await;
+        input["preview_id"]=preview.result.unwrap()["preview_id"].clone();
+        assert!(send(&c,request(Op::Migrate,input,1)).await.ok);
+        remote.release.notify_one();
+    }).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    let reply = send(&c, request(Op::Status, json!({}), 0)).await;
+    assert_eq!(reply.observed_generation.value, 2);
+    let status = &reply.result.unwrap()["sources"][0];
+    assert_eq!(status["origin"], "https://new.invalid");
+    assert_eq!(status["staged"], 0);
+    assert!(status["polling"].is_null());
+    assert_eq!(status["uploads_paused"], true);
+    task.abort();
+}

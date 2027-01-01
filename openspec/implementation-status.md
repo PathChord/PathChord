@@ -43,7 +43,7 @@ PathChord currently uses a 17-crate Rust workspace pinned to Rust 1.100.1
 | Desktop client & MCP | Implemented | Linux X11/WebKitGTK, Windows Server 2025/11 WebView2, Chromium mock-bridge suites, and stdio/HTTPS MCP |
 | Android Ingress client | Implemented | `arm64-v8a`/`x86_64` debug APK; API 28/34 emulators, Lenovo TB-X606F (API 29), Pixel 7 (API 37) |
 | Docker & native packages | Implemented | Debian, RPM, Arch, Alpine, FreeBSD, Windows NSIS, portable archives, and GHCR candidate images |
-| Configuration sync | Partial (`add-config-sync`) | Standalone Node/Worker service, Rust protocol/client crates, peer trust, role-local controls, CLI, desktop, Android and role Web controls; no automatic polling |
+| Configuration sync | Partial (`add-config-sync`) | Standalone Node/Worker service, Rust protocol/client crates, peer trust, role-local controls, CLI, desktop, Android and role Web controls; scheduled reads with manual review |
 
 The role executables (`pathchord-ingressd`, `pathchord-egressd`, `pathchordctl`)
 build independently. `pathchord-control`'s default `web-gateway` feature is
@@ -470,6 +470,15 @@ a [sync client library](../crates/pathchord-sync-client/), and
   Local QEMU ran 86 Rust test binaries (1,679 passed, 126 ignored), 38 desktop
   browser tests, the role Web suites and 29 Android emulator tests. Android
   debug assembly and lint and desktop Rust Clippy passed on the build host.
+- **Scheduled reads:** Both role hosts start independent checks for automatic
+  sources. Managed Ingress network notifications also wake polling. Hosts
+  without a network monitor rely on timers. Push-only checks exclude change
+  bodies. No poll grants trust, signs or uploads queued changes. Local QEMU
+  covered 15 coordinator tests, including cancellation during migration,
+  stable generation on unchanged reads, server retry hints and manual sources.
+  A separate QEMU Linux desktop bridge fixture configured a real Ingress
+  against a private HTTPS Node service and observed three scheduled reads at
+  one-second intervals. The CLI flag and Token redaction test also passed.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the
@@ -525,7 +534,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
   diagnostics pending protocol-specific interoperability fixtures.
 - Third-party policy groups, rules, scripts, and sing-box `detour`/route graphs
   are intentionally excluded from PathChord policy import.
-- Automatic background sync polling and configuration reactivation remain deferred.
+- Automatic reactivation of synchronized configuration remains deferred.
 
 ## Validation evidence
 

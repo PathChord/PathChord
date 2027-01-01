@@ -16,6 +16,8 @@ pathchordctl sync fetch --source "$source_id"
 pathchordctl sync diff --source "$source_id"
 ```
 
+如需自动检查，在配置新来源时增加 `--direction pull` 或 `--direction bidirectional`。启动时立即检查，之后默认每五分钟检查一次。可用 `--interval-seconds 90` 覆盖间隔。`push` 来源检查访问权、撤销及清单，不获取资源变更。轮询将变更暂存供审核，不签名、发布或批准对端。用 `sync status -o json` 查看轮询结果、最近成功检查及下次尝试的 Unix 时间戳。失去权限后先恢复访问，再对允许拉取的来源手动执行获取。
+
 桌面、Android 和角色 Web 操作见[审核配置同步](configuration.zh-CN.md#审核配置同步)。批准对端前通过独立渠道比对指纹。邀请到期或兑换之前须保密。各设备分别确认初始 Owner 和可选 Recovery Key。
 
 合并前审核整个组。缺少依赖时查看当前 Token 范围及本地过滤规则。验证通过前保留先前有效的配置图。检查角色是否需要重启。只提交预期变更，推送前审核目标。响应不确定时先查原回执再重试。代次冲突时获取当前状态并重新预览。

@@ -10,9 +10,15 @@ const KIND: &str = "pathchord-sync-invitation";
 pub(crate) struct Configure {
     #[command(flatten)]
     pub(super) input: Input,
-    /// HTTPS origin for a manual source, with --source and --token-file.
+    /// HTTPS origin for a source, with --source and --token-file.
     #[arg(long,requires_all=["source","token_file"],conflicts_with="file")]
     origin: Option<String>,
+    /// Select automatic checks. No change is signed or pushed by polling.
+    #[arg(long,requires="origin",value_parser=["manual","pull","push","bidirectional"])]
+    direction: Option<String>,
+    /// Automatic polling interval in seconds (default 300).
+    #[arg(long, requires = "direction")]
+    interval_seconds: Option<std::num::NonZeroU64>,
     /// Read a device Token without placing it on the command line.
     #[arg(long)]
     token_file: Option<PathBuf>,
@@ -118,11 +124,16 @@ impl Configure {
         let mut body = self.input.body()?;
         let selection = body.as_object_mut().unwrap().remove("source");
         if let Some(origin) = &self.origin {
-            insert(
-                &mut body,
-                "settings",
-                json!({"origin":origin,"namespaceId":self.input.source,"direction":"manual"}),
-            )?;
+            let direction = self.direction.as_deref().unwrap_or("manual");
+            let mut settings =
+                json!({"origin":origin,"namespaceId":self.input.source,"direction":direction});
+            if let Some(seconds) = self.interval_seconds {
+                if direction == "manual" {
+                    return Err(invalid("manual sources have no polling interval"));
+                }
+                settings["intervalSeconds"] = json!(seconds);
+            }
+            insert(&mut body, "settings", settings)?;
         }
         if let Some(path) = &self.token_file {
             insert(&mut body, "token", json!(secret(path)?))?;

@@ -3,6 +3,12 @@ use crate::source::{Document, Network, Read, Trigger};
 use pathchord_sync_protocol::{merkle::commit_statement, offline::ResourceHead, ssh::PublicKey};
 use std::{collections::HashMap, time::Duration};
 
+pub(super) struct Download {
+    pub mode: String,
+    pub directory: String,
+    pub records: Vec<Value>,
+}
+
 pub(super) struct Binding {
     pub settings: Settings,
     pub token: Zeroizing<String>,
@@ -548,6 +554,7 @@ impl Controller {
                 return Err(INVALID);
             }
             recovery::begin_migration(tx, &b.settings, &next.settings, &b.epoch, &next.token)?;
+            tx.execute("DELETE FROM sync_poll WHERE ns=?", [ns])?;
             tx.execute(
                 "UPDATE sync_bindings SET settings=?,token=? WHERE ns=?",
                 params![
@@ -569,7 +576,7 @@ impl Controller {
 
     // A queued push may be the first contact after an administrator froze
     // the Namespace. Persist that decision even if no pull was requested.
-    async fn active_manifest(&self, db: &Connection, b: &Binding) -> Result<Value> {
+    async fn manifest(&self, b: &Binding) -> Result<Option<Value>> {
         let manifest = self
             .remote
             .call(b, Call::Get(Read::Manifest, None))
@@ -580,24 +587,35 @@ impl Controller {
             return Err(STALE);
         }
         if manifest["frozen"] == true {
-            recovery::freeze(db, ns, &b.epoch)?;
-            return Err(REVIEW);
+            return Ok(None);
         }
-        if manifest["frozen"] != false || b.mode == "signed" && manifest["mode"] != "signed" {
+        if !matches!(manifest["mode"].as_str(), Some("unsigned" | "signed"))
+            || manifest["frozen"] != false
+            || b.mode == "signed" && manifest["mode"] != "signed"
+        {
             return Err(STALE);
         }
-        Ok(manifest)
+        Ok(Some(manifest))
     }
 
-    async fn fetch_snapshot(&self, db: &Connection, b: &Binding) -> Result<Vec<Value>> {
-        b.allow(db, Transfer::Refresh)?;
+    // No local database or controller lock is held by a scheduled download.
+    // A frozen manifest is a durable pause even when returned by the final check.
+    pub(super) async fn download(&self, b: &Binding) -> Result<Option<Download>> {
         let access = self.remote.call(b, Call::Get(Read::Access, None)).await?;
         let grant = source::Access::from_api(&access.body)?;
         let ns = &b.settings.namespace_id;
         let directory = self.pages(b, Read::Revocations).await?;
-        let manifest = self.active_manifest(db, b).await?;
-        let pages = self.pages(b, Read::Changes).await?;
-        let check = self.active_manifest(db, b).await?;
+        let Some(manifest) = self.manifest(b).await? else {
+            return Ok(None);
+        };
+        let pages = if b.settings.direction == Direction::Push {
+            vec![]
+        } else {
+            self.pages(b, Read::Changes).await?
+        };
+        let Some(check) = self.manifest(b).await? else {
+            return Ok(None);
+        };
         if check != manifest {
             return Err(STALE);
         }
@@ -636,11 +654,22 @@ impl Controller {
                 item["truncated"] = json!(true)
             }
         }
-        crate::selection::stage(ns, &b.epoch, &pages, |_| (false, Default::default()))
-            .map_err(|_| STALE)?;
-        let tx = db.unchecked_transaction()?;
-        tx.execute("DELETE FROM sync_inbox WHERE ns=?", [ns])?;
-        for item in &records {
+        if b.settings.direction != Direction::Push {
+            crate::selection::stage(ns, &b.epoch, &pages, |_| (false, Default::default()))
+                .map_err(|_| STALE)?;
+        }
+        Ok(Some(Download {
+            mode: field(&manifest, "mode")?.into(),
+            directory: serde_json::to_string(&directory)?,
+            records,
+        }))
+    }
+    pub(super) fn stage(tx: &Connection, b: &Binding, download: &Download) -> Result<()> {
+        let ns = &b.settings.namespace_id;
+        if b.settings.direction != Direction::Push {
+            tx.execute("DELETE FROM sync_inbox WHERE ns=?", [ns])?;
+        }
+        for item in &download.records {
             let c = &item["change"];
             tx.execute(
                 "INSERT INTO sync_inbox VALUES(?,?,?,?,?)",
@@ -655,14 +684,13 @@ impl Controller {
         }
         tx.execute(
             "UPDATE sync_bindings SET mode=? WHERE ns=?",
-            params![field(&manifest, "mode")?, ns],
+            params![download.mode, ns],
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO sync_directory(ns,pages) VALUES(?,?)",
-            params![ns, serde_json::to_string(&directory)?],
+            params![ns, download.directory],
         )?;
-        tx.commit()?;
-        Ok(records)
+        Ok(())
     }
     pub(super) async fn fetch(
         &self,
@@ -671,7 +699,19 @@ impl Controller {
         source: &ConfigurationSource,
         pull: bool,
     ) -> Result<Value> {
-        let records = self.fetch_snapshot(db, b).await?;
+        b.allow(db, Transfer::Refresh)?;
+        if b.settings.direction == Direction::Push {
+            return Err(DENIED);
+        }
+        let Some(download) = self.download(b).await? else {
+            recovery::freeze(db, &b.settings.namespace_id, &b.epoch)?;
+            return Err(REVIEW);
+        };
+        let tx = db.transaction()?;
+        Self::stage(&tx, b, &download)?;
+        tx.execute("INSERT INTO sync_poll(ns,serial) VALUES(?,1) ON CONFLICT(ns) DO UPDATE SET serial=serial+1",[&b.settings.namespace_id])?;
+        tx.commit()?;
+        let records = download.records;
         let count = records.len();
         let applied = if pull {
             self.apply_reviewed(db, b, source, &records).await?
@@ -705,7 +745,10 @@ impl Controller {
         if b.settings.direction == Direction::Pull {
             return Err(DENIED);
         }
-        self.active_manifest(db, b).await?;
+        if self.manifest(b).await?.is_none() {
+            recovery::freeze(db, ns, &b.epoch)?;
+            return Err(REVIEW);
+        }
         let access = self.remote.call(b, Call::Get(Read::Access, None)).await?;
         let access = source::Access::from_api(&access.body)?;
         if !access.writable {
@@ -806,7 +849,7 @@ impl Controller {
                     "published"
                 }
             }
-            Err(Failure(Code::GenerationConflict | Code::CapabilityDenied, _)) => {
+            Err(Failure(Code::GenerationConflict | Code::CapabilityDenied, _, _)) => {
                 queue.refused(db, request)?;
                 "refused"
             }

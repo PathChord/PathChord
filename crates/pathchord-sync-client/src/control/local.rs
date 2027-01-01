@@ -37,7 +37,8 @@ pub(super) fn read(db: &Connection, op: Op, body: &Value) -> Result<Value> {
                 db.query_row("SELECT count(*) FROM sync_inbox WHERE ns=?", [&ns], |r| {
                     r.get(0)
                 })?;
-            sources.push(json!({"source":ns,"origin":b.settings.origin,"direction":b.settings.direction,
+            let polling=db.query_row("SELECT status,last_success,next_attempt FROM sync_poll WHERE ns=? AND status IS NOT NULL",[&ns],|r| Ok(json!({"status":r.get::<_,String>(0)?,"last_success":r.get::<_,Option<i64>>(1)?,"next_attempt":r.get::<_,Option<i64>>(2)?}))).optional()?;
+            sources.push(json!({"polling":polling,"source":ns,"origin":b.settings.origin,"direction":b.settings.direction,
                 "epoch":epoch,"mode":mode,"staged":count,"deliveries":deliveries,"head":queue.head().revision,
                 "uploads_paused":b.allow(db,Transfer::Payload).is_err()}));
         }

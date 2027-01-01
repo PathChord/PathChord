@@ -11,7 +11,7 @@ description = "Source routing, projection and reconciliation for PathChord confi
 pathchord-core = { path = "../pathchord-core" }
 base64.workspace = true
 async-trait.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
 zeroize.workspace = true
 pathchord-peer-trust = { path = "../pathchord-peer-trust" }
 getrandom.workspace = true

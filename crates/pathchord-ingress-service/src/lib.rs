@@ -775,7 +775,7 @@ async fn run(
     if let Some(profile) = sync_profile {
         sync_controller = sync_controller.with_embedded_profile(profile);
     }
-    dispatcher.set_sync_dispatcher(Arc::new(sync_controller));
+    dispatcher.set_sync_dispatcher(Arc::new(sync_controller.clone()));
     dispatcher.set_subscription_data_plane(Arc::clone(&data_plane));
     dispatcher.set_protected_endpoints(protected_endpoints.clone());
     for listener in &policy_config.listeners {
@@ -1182,10 +1182,19 @@ async fn run(
     };
     // Worker futures retain substantial protocol state. Keep that state off
     // the host thread stack, including in unoptimized Android debug builds.
+    let poll_shutdown = shutdown.subscribe();
+    let sync_poll = async {
+        tokio::select! {
+            _=wait_for_shutdown(poll_shutdown)=>{},
+            _=sync_controller.run_polling(pathchord_transit::outbound::network_changes())=>{}
+        }
+        Ok(())
+    };
     let mut combined = Box::pin(async {
         let _ = tokio::try_join!(
             Box::pin(network),
             Box::pin(maintenance_future),
+            Box::pin(sync_poll),
             Box::pin(observation_future),
             async {
                 Box::pin(protection_future).await;

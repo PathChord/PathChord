@@ -21,24 +21,39 @@ use zeroize::Zeroizing;
 
 mod identity;
 mod local;
+mod polling;
 mod remote;
 use remote::{Binding, Endpoint, Remote};
 
 type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug)]
-struct Failure(Code, &'static str);
-const INVALID: Failure = Failure(Code::ValidationFailed, "invalid synchronization request");
-const STALE: Failure = Failure(Code::GenerationConflict, "preview or generation changed");
+struct Failure(Code, &'static str, Option<source::Error>);
+const INVALID: Failure = Failure(
+    Code::ValidationFailed,
+    "invalid synchronization request",
+    None,
+);
+const STALE: Failure = Failure(
+    Code::GenerationConflict,
+    "preview or generation changed",
+    None,
+);
 const STORE: Failure = Failure(
     Code::PersistenceUnavailable,
     "local synchronization state unavailable",
+    None,
 );
 const DENIED: Failure = Failure(
     Code::CapabilityDenied,
     "operation outside current authority",
+    None,
 );
-const MISSING: Failure = Failure(Code::NotFound, "synchronization record unavailable");
-const REVIEW: Failure = Failure(Code::ValidationFailed, "independent local review required");
+const MISSING: Failure = Failure(Code::NotFound, "synchronization record unavailable", None);
+const REVIEW: Failure = Failure(
+    Code::ValidationFailed,
+    "independent local review required",
+    None,
+);
 impl From<rusqlite::Error> for Failure {
     fn from(_: rusqlite::Error) -> Self {
         STORE
@@ -58,6 +73,7 @@ impl From<source::Error> for Failure {
             _ => Failure(
                 Code::PersistenceUnavailable,
                 "synchronization service unavailable",
+                Some(e),
             ),
         }
     }
@@ -156,6 +172,7 @@ pub struct Controller {
     grants_clear: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     remote: Arc<dyn Remote>,
     peer: Option<Arc<identity::Owner>>,
+    bindings: tokio::sync::watch::Sender<()>,
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 impl Controller {
@@ -174,6 +191,7 @@ impl Controller {
             grants_clear: Arc::new(|_| false),
             remote: Arc::new(Endpoint),
             peer: None,
+            bindings: tokio::sync::watch::channel(()).0,
             gate: Default::default(),
         }
     }
@@ -242,6 +260,8 @@ impl Controller {
         CREATE TABLE IF NOT EXISTS local_sync(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL);
         INSERT OR IGNORE INTO local_sync VALUES(1,0);
         CREATE TABLE IF NOT EXISTS sync_bindings(ns TEXT PRIMARY KEY,settings TEXT NOT NULL,epoch TEXT NOT NULL,token TEXT NOT NULL,baseline TEXT,mode TEXT NOT NULL,owner TEXT);
+        CREATE TABLE IF NOT EXISTS sync_poll(ns TEXT PRIMARY KEY, serial INTEGER NOT NULL DEFAULT 0, status TEXT, last_success INTEGER, next_attempt INTEGER);
+        CREATE TRIGGER IF NOT EXISTS sync_poll_cleanup AFTER DELETE ON sync_bindings BEGIN DELETE FROM sync_poll WHERE ns=OLD.ns; END;
         CREATE TABLE IF NOT EXISTS sync_directory(ns TEXT PRIMARY KEY,pages TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sync_inbox(ns TEXT NOT NULL,epoch TEXT NOT NULL,revision INTEGER NOT NULL,resource TEXT NOT NULL,record TEXT NOT NULL,PRIMARY KEY(ns,epoch,revision,resource));
         CREATE TABLE IF NOT EXISTS sync_previews(id TEXT PRIMARY KEY,actor TEXT NOT NULL,operation TEXT NOT NULL,body TEXT NOT NULL,stamp TEXT NOT NULL,detail TEXT NOT NULL);
@@ -414,6 +434,7 @@ impl Controller {
                     return Err(Failure(
                         Code::IdempotencyConflict,
                         "request ID reused with different inputs",
+                        None,
                     ));
                 }
                 let mut saved = serde_json::from_str(&result)?;
@@ -564,6 +585,22 @@ impl Controller {
                 .await?;
         }
         let result = self.execute(request, channel, &mut db, &source).await;
+        if result.is_ok()
+            && matches!(
+                Op::parse(&request.operation),
+                Some(
+                    Op::Configure
+                        | Op::Join
+                        | Op::Migrate
+                        | Op::Recover
+                        | Op::Detach
+                        | Op::Fetch
+                        | Op::Pull
+                )
+            )
+        {
+            self.bindings.send_replace(());
+        }
         db.execute(
             "INSERT INTO sync_audit(actor,operation,outcome) VALUES(?,?,?)",
             params![
@@ -610,7 +647,7 @@ impl SyncDispatcher for Controller {
             Ok((generation, value)) => {
                 ResponseEnvelope::success(request.request_id, scope(generation), value)
             }
-            Err(Failure(code, message)) => failure(ErrorBody {
+            Err(Failure(code, message, _)) => failure(ErrorBody {
                 code,
                 message: message.into(),
                 details: None,

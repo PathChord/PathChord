@@ -196,6 +196,49 @@ async fn manual_configuration_uses_current_sync_generation_and_redacts_private_i
 }
 
 #[tokio::test]
+async fn automatic_polling_keeps_the_device_token_private() {
+    let f = Fixture::new();
+    private(&f, "token", SECRET);
+    let (o, requests) = serve(
+        &f,
+        &[
+            "sync",
+            "configure",
+            "--source",
+            NS,
+            "--direction",
+            "pull",
+            "--interval-seconds",
+            "90",
+            "--origin",
+            "https://sync.invalid",
+            "--token-file",
+            "token",
+            "-o",
+            "json",
+        ],
+        &[
+            ("sync.status", "sync", json!({})),
+            (
+                "sync.configure",
+                "sync",
+                json!({"source":NS,"token":SECRET}),
+            ),
+        ],
+    )
+    .await;
+    success(&o);
+    redacted(&o);
+    let request = &requests[1];
+    assert_eq!(request.expected_generation.as_ref().unwrap().value, 3);
+    assert_eq!(
+        request.body["settings"],
+        json!({"origin":"https://sync.invalid","direction":"pull","intervalSeconds":90,"namespaceId":NS})
+    );
+    assert_eq!(request.body["token"], SECRET);
+}
+
+#[tokio::test]
 async fn invitation_file_is_private_single_use_output_and_only_redacted_status_is_printed() {
     let f = Fixture::new();
     let input = json!({"grant":invitation()["grant"],"expires_at":"2099-01-01T00:00:00Z"});
