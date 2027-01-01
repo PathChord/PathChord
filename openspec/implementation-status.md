@@ -396,6 +396,13 @@ a [sync client library](../crates/pathchord-sync-client/), and
   passed the bundle and both image architecture checks. All seven downloaded
   package checksums matched. Publication was skipped. Registry publication
   and the hosted deployment entry have no live validation evidence yet.
+  The [native image tests on 56c37b7](https://github.com/PathChord/PathChord/actions/runs/53096778213)
+  ran both amd64 and arm64 candidates on matching Ubuntu hosts. Both passed
+  SQLite schema 3 to 4 migration, UID 1000 operation, authenticated writes
+  over Caddy HTTPS with a private test CA, service recreation and cold restore
+  into a new volume. Local amd64 QEMU independently passed the same checks
+  with Docker on an isolated network. No public certificate or registry
+  publication was exercised.
 - **Signing, protocol & client:** Rust and TypeScript share JCS, publication,
   and selective proof vectors. OpenSSH checks covered Ed25519, RSA size limits,
   ECDSA P-256/384/521, encrypted keys, and SSH Agent acceptance/refusal.
@@ -435,8 +442,8 @@ a [sync client library](../crates/pathchord-sync-client/), and
   Local QEMU tests rejected incomplete exports, divergent receipt inventories,
   stale writer heads and missing destination credentials. These fixtures
   did not perform a live cross-host migration.
-  Separate QEMU tests moved complete archives from SQLite to Miniflare D1
-  and back, including sensitive subscriptions, pending proposals, retained
+  Separate QEMU tests moved complete archives between SQLite and Miniflare D1
+  in both directions on schema 4, including sensitive subscriptions, pending proposals, retained
   metadata after pruning, receipt and audit continuity, new credentials,
   activation rollback and stale-write refusal. A signed Genesis fixture
   exercised cancellation before transfer and before activation. Removing
