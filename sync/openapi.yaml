@@ -103,6 +103,12 @@ paths:
       - $ref: '#/components/parameters/NamespaceId'
     post:
       operationId: resetAdmin
+      description: |
+        Use the Namespace inventory ETag. Rotate the instance-issued bootstrap
+        Admin, revoke its dependent descendants and cancel their pending invitations.
+        Independent grants and all signing and publication evidence survive.
+        An unactivated import must be staged again by the new administrator.
+        A repeated request returns 409 and never discloses the replacement secret.
       summary: Reset administrator access without restoring trust or downgrading signing
       security: [{RootToken: []}]
       parameters:

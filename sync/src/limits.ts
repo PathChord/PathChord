@@ -6,7 +6,7 @@ import { Conflict } from "./publication.ts";
 import type { Access } from "./storage/access.ts";
 import { assertChanged, type Database } from "./storage/db.ts";
 import { reserveBytes } from "./storage/evidence.ts";
-import { audit, verifier } from "./storage/namespaces.ts";
+import { audit, issue, verifier } from "./storage/namespaces.ts";
 
 type Env = { Variables: { access: Access } };
 type Quota = { quotaBytes: number; reserveBytes: number };
@@ -46,6 +46,82 @@ export function limits<P extends string>(
   app.get("/namespaces", async (c) => {
     await authorize(bearer(c));
     return c.json({ namespaces: await inventory(db) });
+  });
+  app.post("/namespaces/:ns/admin-reset", async (c) => {
+    await authorize(bearer(c));
+    const ns = c.req.param("ns")!;
+    const request = requestId(c);
+    const match = c.req.header("if-match");
+    if (!match) throw new Conflict("condition required", 428);
+    const [current] = await inventory(db, ns);
+    if (!current) throw new Conflict("missing namespace", 404);
+    const key = [ns, current.epoch, "root", "admin-reset", request];
+    if (
+      (
+        await db.read(
+          "SELECT 1 FROM receipts WHERE ns=? AND epoch=? AND actor=? AND operation=? AND request=?",
+          ...key,
+        )
+      ).length
+    )
+      throw new Conflict("one-time credential already issued", 409);
+    if (match !== current.etag) throw new Conflict("stale target", 412);
+    const tokenId = crypto.randomUUID();
+    const { insert, response } = await issue(ns, {
+      tokenId,
+      state: "active",
+      grant: {
+        name: "replacement admin",
+        permission: "admin",
+        expiresAt: null,
+      },
+    });
+    // Rotate the instance-issued bootstrap grant. Follow mandatory dependencies
+    // only, including those created after the original grant was narrowed.
+    const branch = `WITH RECURSIVE affected(id) AS (
+      SELECT id FROM tokens WHERE ns=? AND json_extract(info,'$.issuerId') IS NULL
+      UNION SELECT t.id FROM tokens t JOIN affected a ON json_extract(t.info,'$.issuerId')=a.id
+      WHERE t.ns=? AND json_extract(t.info,'$.dependency')='dependent'
+    ) `;
+    await db.batch([
+      {
+        sql: "UPDATE namespaces SET generation=generation+1 WHERE id=? AND epoch=? AND generation=?",
+        args: [ns, current.epoch, current.generation],
+      },
+      assertChanged(),
+      {
+        sql:
+          branch +
+          `UPDATE invitations SET info=json_set(info,'$.state','cancelled')
+        WHERE ns=? AND json_extract(info,'$.issuerId') IN (SELECT id FROM affected)
+        AND json_extract(info,'$.state')='pending'`,
+        args: [ns, ns, ns],
+      },
+      {
+        sql:
+          branch +
+          `UPDATE tokens SET info=json_set(info,'$.state','revoked')
+        WHERE ns=? AND id IN (SELECT id FROM affected) AND json_extract(info,'$.state')='active'`,
+        args: [ns, ns, ns],
+      },
+      insert,
+      // A lost provisioning response must not lock an empty import target.
+      // Abandon unactivated staged bytes. A new Admin must consent afresh.
+      {
+        sql: "DELETE FROM import_chunks WHERE ns=? AND EXISTS(SELECT 1 FROM import_targets WHERE ns=? AND activated IS NULL)",
+        args: [ns, ns],
+      },
+      {
+        sql: "UPDATE import_targets SET actor=?,request=NULL,manifest=NULL,digest=NULL,generation=NULL,bytes=0 WHERE ns=? AND activated IS NULL",
+        args: [tokenId, ns],
+      },
+      {
+        sql: "INSERT INTO receipts VALUES(?,?,?,?,?,?,?)",
+        args: [...key, await digest({ match }), tokenId],
+      },
+      audit(ns, "root", "admin-reset", tokenId),
+    ]);
+    return c.json(response, 201);
   });
   app.put("/namespaces/:ns/quota", async (c) => {
     await authorize(bearer(c));

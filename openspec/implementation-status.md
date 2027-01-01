@@ -495,6 +495,10 @@ a [sync client library](../crates/pathchord-sync-client/), and
   changed targets, capability checks, Web rejection, rollback and redaction.
   Android retains its self-contained profile policy. Importing raw secrets
   from a remote payload is outside this reference-only workflow.
+- **Administrator recovery:** A Root-authorized conditional reset replaces
+  bootstrap access while preserving independent grants and signed history.
+  Local SQLite and Miniflare D1 tests in QEMU covered concurrent rotations,
+  refusal to replay credentials and preservation of frozen state.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the
@@ -508,8 +512,8 @@ a [sync client library](../crates/pathchord-sync-client/), and
   and [sync interoperability](https://github.com/PathChord/PathChord/actions/runs/53096778226)
   passed on the same revision.
 - **Known limits (partial implementation):** The
-  [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations
-  (Epoch recovery and Namespace reset). Automatic transfer of secret values
+  [OpenAPI draft](../sync/openapi.yaml) includes unmounted Namespace deletion.
+  A cross-Epoch recovery endpoint is still absent. Automatic transfer of secret values
   remains disabled. The host lacks an automated cross-host disaster
   recovery cutover endpoint. Large-store measurements, live Cloudflare deployment,
   Docker sync releases, and hardware/external password manager evidence are

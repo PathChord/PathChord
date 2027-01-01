@@ -1,3 +1,5 @@
+import { createApp } from "../src/app.ts";
+import { secret } from "../src/storage/namespaces.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Hono } from "hono";
@@ -523,5 +525,84 @@ test("revoked delegation stays denied across restarts with redacted audit", asyn
     } finally {
       await second.close();
     }
+  }
+});
+
+test("Root reset rotates only bootstrap authority, preserves signing history and never replays secrets", async (t) => {
+  for (const db of await hosts(t)) {
+    const { ns, root: old, device, access, invitation } = await setup(db);
+    const independent = await device(old, scoped);
+    const child = await device(independent.token, phone);
+    const pending = await invitation(old);
+    const root = secret();
+    const app = createApp(db, root);
+    const before = (await access(old)).row;
+    const signed = JSON.stringify({
+      ...JSON.parse(before.head),
+      revision: 12,
+      checkpoint: "12".repeat(32),
+      digest: "13".repeat(32),
+      frozen: true,
+    });
+    await db.batch([
+      { sql: "UPDATE namespaces SET head=? WHERE id=?", args: [signed, ns] },
+    ]);
+    const url = "/api/v1/namespaces";
+    const tag = async () =>
+      (
+        await (
+          await app.request(url, {
+            headers: { Authorization: "Bearer " + root },
+          })
+        ).json()
+      ).namespaces[0].etag;
+    const run = (token: string, key: string, match?: string) =>
+      app.request(url + "/" + ns + "/admin-reset", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + token,
+          "Idempotency-Key": key,
+          ...(match ? { "If-Match": match } : {}),
+        },
+      });
+    const observed = await tag();
+    assert.equal((await run(old, fresh(), observed)).status, 401);
+    assert.equal((await run(root, fresh())).status, 428);
+    assert.equal((await run(root, fresh(), "stale")).status, 412);
+    const keys = [fresh(), fresh()];
+    const race = await Promise.all(keys.map((key) => run(root, key, observed)));
+    assert.deepEqual(race.map((r) => r.status).sort(), [201, 412]);
+    const i = race.findIndex((r) => r.status === 201);
+    const issued = await race[i].json();
+    assert.equal((await access(issued.token)).row.head, signed);
+    assert.equal((await access(issued.token)).row.epoch, before.epoch);
+    assert.equal((await access(issued.token)).actor.grant.permission, "admin");
+    await assert.rejects(access(old));
+    await access(independent.token);
+    await access(child.token);
+    assert.equal((await run(root, keys[i], await tag())).status, 409);
+    assert.deepEqual(
+      await db.read(
+        "SELECT json_extract(info,'$.state') state FROM invitations WHERE ns=? AND id=?",
+        ns,
+        pending.info.invitationId,
+      ),
+      [{ state: "cancelled" }],
+    );
+    const rows = await db.read(
+      "SELECT * FROM receipts WHERE ns=? AND operation='admin-reset'",
+      ns,
+    );
+    assert.equal(rows.length, 1);
+    assert(!JSON.stringify(rows).includes(issued.token));
+    assert.equal(
+      (
+        await db.read(
+          "SELECT target FROM audit WHERE ns=? AND operation='admin-reset'",
+          ns,
+        )
+      ).length,
+      1,
+    );
   }
 });

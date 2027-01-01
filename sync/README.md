@@ -97,6 +97,17 @@ the sensitive-data warning in Exports. The console checks each chunk before
 saving the archive. If the snapshot expires, start a new export. Protect the
 download like a credential store. A partial export cannot restore a Namespace.
 
+### Replace a lost bootstrap Admin Token
+
+Read the Namespace inventory with the instance Root Token and check the
+Namespace UUID and ETag. Send `POST /api/v1/namespaces/{namespaceId}/admin-reset`
+with that Root Token, the inventory entry's ETag in `If-Match` and a new
+UUID in `Idempotency-Key`. Save the replacement Token privately. The previous
+bootstrap Token, dependent grants and their pending invitations lose access.
+Independent grants remain valid. Any unactivated import loses its staged
+chunks and must start again. The reset preserves history, signing mode and
+any freeze. A lost response requires another reviewed rotation.
+
 ### Complete migration
 
 Stop writes on the source. Record the final Epoch, Revision, manifest digest
