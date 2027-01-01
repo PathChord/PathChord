@@ -337,3 +337,11 @@ TUN 的接管范围限于与选定应用共享的网络命名空间。宿主机�
 Ingress 从 Ingress 配置根读取完整策略资源图。Egress 从 Egress 配置根读取恰好一个
 `EgressService`，不会加载 listener、Transit Proxy、subscription、routing、DNS、fallback 或 geodata 资源。
 Egress 不包含 TUN、TPROXY、eBPF 或 system-proxy 运行时依赖，打包时不授予网络管理 capability。Egress 启动字段发生变化时报告需要重启，活动运行时继续使用原配置。
+
+## 13. 可选配置同步
+
+角色依靠自身已验证的资源图和登记存储运行。Sync Server 保存可移植变更和公开证据，不承载 Session 流量，也不通过租约授予建立 Path 的权利。连接中断会推迟获知新撤销，角色继续执行所有已知拒绝。
+
+客户端将本地决定与远程发布分开。获取将授权视图暂存。应用组按已有重载规则改变本地期望状态。提交为工作分配不可变身份。仅在条件事务成功后，发布才推进远程 Revision。签名授权特定声明，不能替代发布或本地登记。
+
+每台设备为每个 Namespace 绑定唯一活动来源。迁移转移完整留存历史，本地信任、私有绑定、解除关联决定及发件箱状态保留在设备上。各设备须先核验连续性并批准新目标再发送数据。存储损坏时不能依靠服务器响应初始化信任。参见[协议](../../openspec/specs/sync-protocol/spec.zh-CN.md)、[服务端](../../openspec/specs/sync-server/spec.zh-CN.md)及[信任](../../openspec/specs/sync-trust/spec.zh-CN.md)契约。

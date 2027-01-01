@@ -213,6 +213,7 @@ The workspace disables rustc incremental artifacts in dev/test profiles so a con
 
 For the standalone TypeScript configuration sync service developed under the
 active `add-config-sync` change, see [sync/README.md](sync/README.md).
+See [Operate a configuration sync source](docs/guides/sync.md) for device setup and migration.
 
 ## License
 

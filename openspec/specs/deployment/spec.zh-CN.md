@@ -527,51 +527,76 @@ Ingress、Egress 和 `pathchordctl` 必须对配置资源、运行 socket、状�
 
 ### Requirement: Declarative resource editing
 
-资源编辑命令必须先校验完整资源图，再更新受管 YAML。运行状态由 daemon 管理。
+资源编辑命令写入前必须解析所有权并验证完整对象图。本地文件托管编辑须更新托管 YAML，同步所有的编辑须使用同步工作区，不隐式签名或发布。本地数据库编辑须使用所属本地事务，无需接管。任何编辑不得直接改变运行时状态。
 
 #### Scenario: Create a managed resource
 
-- **WHEN** 操作者对目录来源运行 `config create`，且候选有效
-- **THEN** 校验完整候选后原子更新 `managed.yaml`，并报告文件变更和重启或重载要求
+- **WHEN** 操作者针对目录来源执行 `config create` 创建有效资源
+- **THEN** 客户端验证完整候选，原子更新 `managed.yaml`，报告文件变化及重启或重载要求。
 
 #### Scenario: Patch or delete a resource
 
-- **WHEN** 操作者按资源身份运行 `config patch` 或 `config delete`
-- **THEN** 客户端修改 `managed.yaml` 中的对应资源，拒绝未解析引用和重复资源，校验失败时保留原文件
+- **WHEN** 操作者对本地 YAML 托管资源执行 `config patch` 或 `config delete`
+- **THEN** 客户端按身份修改 `managed.yaml`，拒绝未解析引用或重复项，验证失败时所有文件不变。
+
+#### Scenario: Edit a sync-owned resource
+
+- **WHEN** 操作者修改同步所有的资源或明确确认删除
+- **THEN** 客户端在所属工作区暂存未提交变更，单独报告激活情况，不在 `managed.yaml` 中创建副本。
 
 #### Scenario: Single-file source is read-only for resource editing
 
-- **WHEN** 操作者尝试编辑单文件配置来源
-- **THEN** 客户端拒绝编辑，并提示先迁移到目录来源
+- **WHEN** 操作者请求编辑选定单一配置文件中的声明
+- **THEN** 客户端拒绝并提示先迁移到目录来源。
+
+#### Scenario: Database resource beside a single user file
+
+- **WHEN** 同步所有的资源位于所选单一用户文件旁的托管存储中
+- **THEN** 仍允许经验证的工作区编辑，不改变该文件或重复创建托管 YAML 声明。
+
+#### Scenario: Editing after localization
+
+- **WHEN** 操作者修改已本地化的数据库资源或确认删除
+- **THEN** 本地事务保留解除关联决定，一致更新物化副本，不写入选定单一用户文件，不要求接管或将同步加入队列。
 
 ### Requirement: User-resource adoption
 
-客户端必须支持将用户手写资源显式迁移到受管 YAML，并保留来源中的其他内容。
+客户端须支持显式接管用户编写的资源到托管 YAML 文件，保留无关源内容。显式 `sync localize` 转移所有权前，须拒绝直接接管同步所有的条目。
+
+#### Scenario: File contains a sync-owned resource
+
+- **WHEN** 单项或批量接管包含同步所有的声明
+- **THEN** 任何文件变化前停止整个接管并指明需要本地化的资源。
+
+#### Scenario: User-owned declaration with sync associations
+
+- **WHEN** 其他条件合格的用户文件也包含与远程来源共享的内容
+- **THEN** 按普通本地文件流程接管，保留关联，不生成第二份声明。
 
 #### Scenario: Adopt one resource
 
-- **WHEN** 操作者运行 `config adopt <kind>/<name>`
-- **THEN** 客户端预览受管文件的新增内容和来源文件的移除内容，经二次确认和完整校验后提交两项变更
+- **WHEN** 操作者对合格本地声明执行 `config adopt <kind>/<name>`
+- **THEN** 客户端预览托管新增和来源移除，要求二次确认，完整验证后才提交双方变化。
 
 #### Scenario: Adopt all resources from one file
 
-- **WHEN** 操作者运行 `config adopt --all-from <file>`
-- **THEN** 客户端预览全部选中资源，经显式确认后迁移到 `managed.yaml`
+- **WHEN** 操作者对合格本地声明执行 `config adopt --all-from <file>`
+- **THEN** 客户端预览所有选中资源，明确确认后才移入 `managed.yaml`。
 
 #### Scenario: Adoption preserves source organization
 
-- **WHEN** 从手写文件迁移选中资源
-- **THEN** 仅移除相应资源，保留无关文档、注释和空来源文件
+- **WHEN** 从用户编写的文件接管所选资源
+- **THEN** 仅移除相应资源文档，保留无关文档、注释及空源文件。
 
 #### Scenario: Adoption failure is atomic
 
-- **WHEN** 校验、权限、来源指纹或替换检查失败
-- **THEN** 客户端报告失败的检查项，保留受管文件和来源文件的原内容
+- **WHEN** 验证、权限、指纹或替换检查失败
+- **THEN** 托管文件和源文件均不变化，客户端报告失败的检查。
 
 #### Scenario: Interrupted adoption is recovered
 
-- **WHEN** 迁移在替换文件时中断
-- **THEN** 下次 PathChord 读取或编辑前，恢复迁移前或迁移后的完整资源包
+- **WHEN** 替换文件时接管中断
+- **THEN** 下一次 PathChord 配置加载或编辑在使用前恢复完整的接管前或接管后集合。
 
 ### Requirement: Static configuration activation reporting
 
@@ -1010,6 +1035,141 @@ Ingress 客户端 SHALL 展示当前公开设备请求以及可独立核验的 W
 - **WHEN** 操作员为 Egress 指定本地名称
 - **THEN** 已认证的 ID 和已保存的指纹保持不变，路由继续引用该 ID
 
+### Requirement: Optional synchronization and independent delivery
+
+PathChord 必须支持角色独立运行，无需依赖或发现 Sync Server，也无强制租约。独立版本化的 TypeScript 和 Hono 服务 `pathchord-sync` 须在 Docker 内的 Node.js 与 SQLite 以及 Cloudflare Workers 与 D1 上提供相同 API 行为和 Web 资源。Rust 守护进程构建须独立于服务端工具链。发布须提供 linux/amd64 和 linux/arm64 的 GHCR 镜像、Workers 包和一键部署入口、迁移及 OpenAPI。
+
+#### Scenario: No reachable Sync Server
+
+- **WHEN** 设备启动或重启时各来源离线
+- **THEN** 独立有效的本地配置及授权仍允许转发、新建 Path 和 Session，无需续期或在线管理检查。
+
+#### Scenario: Equivalent deployments
+
+- **WHEN** 相同授权客户端使用任一受支持部署
+- **THEN** 邀请登记、增量读取、冲突结果及恢复采用相同协议，无需特定部署的客户端设置。
+
+### Requirement: Per-source reachability and scheduling
+
+每个来源默认 HTTPS 直连并允许手动检查。自动来源默认每五分钟轮询，启动和网络恢复时立即检查，按带抖动的指数退避重试。客户端须支持系统代理和显式 HTTP 或 SOCKS5 代理，Ingress 还须支持活动路由策略。须防止环路、禁止静默回退直连，连接设置仅保存在本地。
+
+#### Scenario: Configured proxy unavailable
+
+- **WHEN** 来源需要不可用的代理或递归依赖同一同步请求的路由
+- **THEN** 客户端报告该来源不可用，退避重试，不发送直连回退请求。
+
+#### Scenario: Multiple sources after reconnection
+
+- **WHEN** 网络恢复时有两个已启用的自动来源及离线队列
+- **THEN** 各来源处理队列前独立检查当前状态，一个失败不阻塞另一个。
+
+### Requirement: Single active binding and portable migration
+
+客户端须将每个稳定 Namespace UUID 绑定到唯一活动服务器，支持平台无关的导出、导入及从多个设备副本重建。迁移须保留可验证历史、签名、信任连续性和永久撤销，要求新 Token 及本地明确确认端点，报告证据缺失或冲突。禁止自动故障切换和隐式信任恢复状态。
+
+#### Scenario: Divergent old server
+
+- **WHEN** 手动切换后旧实例提供更晚的独立变化
+- **THEN** 客户端进入恢复审核，不静默改变活动端点或接受分叉。
+
+#### Scenario: Partial device reconstruction
+
+- **WHEN** 恢复的设备持有不同的 Namespace 子集
+- **THEN** 不得因缺失删除资源，不可验证内容等待审核，不确定的身份权限保持禁用。
+
+### Requirement: Local recovery mode
+
+客户端须独立于普通同步数据持久化并备份信任决定。数据库损坏时须保留原文件，暂停自动同步和签名，保留可独立验证配置，拒绝不确定授权，并提供待处理工作恢复。不得自动初始化信任或清除撤销。
+
+#### Scenario: Corruption at restart
+
+- **WHEN** 工作区数据库不可读但部分本地配置独立有效
+- **THEN** 角色在对象图验证通过时保留该配置，报告恢复模式，拒绝从远程快照推断缺失信任。
+
+### Requirement: Destination-specific migration consent
+
+经验证迁移须保留 Namespace 信任历史、授权、拒绝、资源映射、本地策略和待处理工作。客户端必须暂停投递，在本地确认端点、联网模式、敏感上传权限、自动提交、推送和签名。须使用新 Token，不得静默复用代理凭据。
+
+#### Scenario: Same Namespace on a different host
+
+- **WHEN** 客户端确认新服务器具有相同 Namespace 和可信历史
+- **THEN** 原授权、本地信任及过滤器继续有效，目标审核前不发送包括草稿和重试在内的任何客户端内容，先前归档传输许可不改变此限制。
+
+#### Scenario: Sensitive uploads declined after migration
+
+- **WHEN** 用户恢复普通投递但拒绝订阅共享或自动签名
+- **THEN** 发送前按当前访问权和许可检查队列，禁止内容保持待处理，拒绝的自动化不运行。
+
+#### Scenario: Unrelated target still reachable
+
+- **WHEN** 多目标待处理变更含迁移中的 Namespace
+- **THEN** 仅该目标暂停，已确认投递保持确认，其他目标保留独立设置。
+
+### Requirement: Complete transfer and independent device approval
+
+正常迁移须保留完整留存的 Namespace、Epoch 和最高已分配 Revision。备份导出前以及向导入目标传输任何数据前操作者须分别确认敏感数据警告。客户端须独立处理后续设备发布许可。过滤导出不得用于迁移。证据不完整的重建须与普通归档导入隔离。
+
+#### Scenario: Archive includes a former credential
+
+- **WHEN** 当前配置没有凭据但留存的历史或待处理变更中含凭据
+- **THEN** 操作者仍收到两次警告，拒绝导入即不向目标传输任何归档内容。
+
+#### Scenario: Publication after migration
+
+- **WHEN** 完整归档已接受，本地投递仍暂停
+- **THEN** 服务端保留既有 Revision 下限，目标审核及协调完成前设备不发送队列内容。
+
+### Requirement: Original Genesis restoration
+
+只有可信留存副本中完全相同的原始已签名初始化 Commit 和 Genesis Checkpoint 才能修复损坏的 Genesis 存储。客户端须独立核验首任 Owner 的两项批准及原发布身份。修复须保留证据、审计、权限、Epoch、Revision 和后续历史，拒绝重新签名的替代品。
+
+#### Scenario: Verified original recovered
+
+- **WHEN** 独立备份提供完全相同的原签名声明和发布引用
+- **THEN** 存储修复不消耗 Revision，客户端恢复前验证连续性及本地根确认。
+
+#### Scenario: Same Owner submits a replacement
+
+- **WHEN** 全范围 Admin 提供由原 Owner 签署的重新生成的 Genesis
+- **THEN** 即使密钥和拟议设置相同也拒绝替换。
+
+### Requirement: Recovery without an original trust root
+
+审核后无法恢复完全相同且有效的 Genesis 时须冻结旧 Namespace。恢复须使用新 Namespace UUID、全新初始化、各设备独立确认并重新审核抢救数据。客户端须保留有效本地配置、永久拒绝及显式解除关联决定。Token、Epoch 切换或恢复均不得重置原根。
+
+#### Scenario: Reconstruct under a fresh identity
+
+- **WHEN** 任何可信副本都无法验证原签名初始化
+- **THEN** 旧历史保持冻结，新 Namespace 不继承信任或排队上传，恢复资源仍受审核及本地排除约束。
+
+### Requirement: Recovery Epoch confirmation
+
+只有历史不完整的恢复可替换已有 Epoch。签名恢复须有可验证的原根。每台设备恢复来源前须明确确认变更。客户端须保留 Namespace UUID、信任决定、授权、永久拒绝、资源映射、解除关联标记及待处理工作。旧 Epoch 写入不得自动转移。
+
+#### Scenario: Complete migration
+
+- **WHEN** 操作者将已静止且历史经验证完整的 Namespace 移至另一主机
+- **THEN** Epoch 不变，下一次成功发布继续高于保留的头部。
+
+#### Scenario: Missing final history
+
+- **WHEN** 恢复设备持有所选历史但无法确定旧最终 Revision
+- **THEN** 即使恢复签名有效也须本地明确批准新 Epoch，暂停时维持当前有效运行。
+
+### Requirement: Epoch-aware reconstruction
+
+重建须通过 Namespace UUID、Epoch 和 Revision 区分正式发布，另加资源 UUID 区分资源记录。摘要相同可复用载荷，但不得合并不同历史、祖先、回执、签名或 Checkpoint。同一身份的冲突证据须保留供审核。
+
+#### Scenario: Same content in different Epochs
+
+- **WHEN** 两台设备为同一 Namespace 在 A/101 和 B/101 提供相同资源 UUID 和摘要
+- **THEN** 两条历史各自保留父项、回执和验证证据。
+
+#### Scenario: Competing evidence under one version
+
+- **WHEN** 两份副本对同一 Namespace、Epoch、Revision 及资源 UUID 提供不同载荷或冲突祖先
+- **THEN** 重建保留双方供审核，不按到达次序选择。
+
 ## Detailed contract
 
 ### MCP 进程边界
@@ -1057,3 +1217,7 @@ Activity 重建时读取活动代。进程死亡后，仅凭持久化的配置�
 紧凑模式占 S 列、ceil(S/2) 行，未使用的半格为浅色。保留行尾空格。反色交换深浅模块。
 终端尺寸已知时须另留一列和一行。输出任何字节前先检查容量和尺寸。
 符号容纳不下时公开文档可改用文件导出，邀请不得使用此公开回退方式。
+
+### 同步部署边界
+
+可选服务独立版本化，稳定标签 `sync-vX.Y.Z` 须匹配包版本。精确版本、次版本及 latest 稳定镜像标签与 `nightly` 及其含提交标识的标签分开发布。Docker 在镜像外持久化 SQLite，Worker 将 D1 绑定为 `DB`。两者应用相同有序迁移并提供相同[归档契约](../sync-server/spec.zh-CN.md#detailed-contract)。升级不得替换新存储。兼容代码和状态须一起恢复，验证连续性后再恢复写入。

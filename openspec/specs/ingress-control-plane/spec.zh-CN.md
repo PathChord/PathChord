@@ -749,6 +749,249 @@ Web 规则编辑器 SHALL 通过 `pathchord.io/display-name` 注解接受 Unicod
 - **WHEN** 用户在已有规则上保存新的显示名
 - **THEN** 资源 ID、私有注解和标签保持不变
 
+### Requirement: Shared role-local management
+
+CLI 必须通过角色本地控制提供完整管理。桌面、Android 及角色 Web 界面须提供适用的日常来源管理、同步、公开身份审核、差异和冲突解决。Android 须能独立完成。所有界面必须执行已有本地主体、能力、代次、脱敏和重试控制。Web 不得读取主机私钥或调用任意 Agent 操作。
+
+#### Scenario: Independent Android review
+
+- **WHEN** Android 操作者加入来源并选择未签名 Egress 公钥
+- **THEN** 设备无需其他管理客户端即可检查指纹、本地批准、审核资源冲突并同步。
+
+#### Scenario: Browser requests a signature
+
+- **WHEN** 角色 Web 操作者提交需签名的变更
+- **THEN** 浏览器可向可信签名客户端展示审核请求，但不能访问主机密钥或无限制签名。
+
+### Requirement: Explicit invitation and trust bootstrap
+
+客户端须支持手动设置、含终端可打印输出的二维码、深链接及邀请文件。须将短期一次性邀请兑换为受签发者依赖约束、可单独撤销的设备 Token，要求独立本地确认初始 Owner 和可选 Recovery Key 指纹。邀请不得启用自动信任。根未经验证时允许手动审核，禁止自动信任。
+
+#### Scenario: Valid invite with unconfirmed root
+
+- **WHEN** 客户端兑换含陌生 Owner 及已知 Checkpoint 的邀请
+- **THEN** 保留 Checkpoint 作为拟议基线，要求本地验证，单凭兑换不授予设备权限或自动接受签名。
+
+### Requirement: Independent local operations
+
+客户端须区分应用、提交、签名和推送，支持带唯一 ID 的离线提交、对可用内容离线签名、持久且可取消的未发送队列及显式差异审核。重连时须先获取，发布前协调，内容有变须重新签名。自动签名默认关闭，只可按来源和类型为用户明确编辑的普通配置启用。
+
+#### Scenario: Unsaved remote progress
+
+- **WHEN** 待处理本地提交跨重启保留，远程基线已前进
+- **THEN** 推送前获取新状态并解决冲突，不得静默复用旧签名。
+
+#### Scenario: Agent refuses a request
+
+- **WHEN** 选定签名 Agent 拒绝或不可用
+- **THEN** 请求保持待处理，不静默发布签名结果或改为未签名发布。
+
+#### Scenario: Background change
+
+- **WHEN** API、MCP、文件监视、合并或入站更新改变资源
+- **THEN** 不自动签名，身份或管理签名始终须由人明确批准。
+
+### Requirement: Source-local policy and ownership
+
+各来源须在本地独立持久化过滤器、方向、传输、间隔、凭据类别、签名及信任策略。获取的编辑默认不传播至其他来源。分离时须预览影响，分别选择配置与授权处置，并保留永久撤销。
+
+#### Scenario: Two writable sources
+
+- **WHEN** 本地资源匹配两个可写来源且无已保存的目标决定
+- **THEN** 操作者可选一个或多个目标并在本地记住选择，不增加 Token 权限。
+
+#### Scenario: Detach defaults
+
+- **WHEN** 操作者按默认选择确认移除
+- **THEN** 独占配置及凭据转为本地，该来源授权消失，其他来源不变，不发起上传。
+
+### Requirement: Direction and publication controls
+
+各来源须支持拉取、推送、双向及手动操作。仅推送模式的协调不得向活动图导入远程资源。手动来源须显式传输。每次发布须重查目标和 Token 范围。CLI 须区分获取、合并、恢复、提交、签名及推送。
+
+#### Scenario: Restored remembered destination
+
+- **WHEN** 记住的上传目标不再允许写入
+- **THEN** 保留排队变更并报告限制，不重定向到其他来源。
+
+### Requirement: Local synchronization capabilities
+
+两个角色均须对脱敏检查要求 `sync:read`，传输及队列编辑要求 `sync:write`，来源管理要求 `sync:admin`，信任根及批准决定要求 `sync:trust`。仍须具有底层资源权限。Egress 必须提供要求 `authorization:write` 的 `authorizations.remove_source`，用于移除单项授权而保留来源。
+
+#### Scenario: Operator can transfer but cannot delegate trust
+
+- **WHEN** 仅有同步写权限的调用者请求自动批准对端或新增签名根
+- **THEN** 即使有远程 Admin Token，角色也拒绝请求且不改策略。
+
+#### Scenario: Remove one grant
+
+- **WHEN** 获授权 Egress 操作者以当前授权代次对一项授权执行 `remove-source`
+- **THEN** Egress 审计变更，报告有效状态及清理情况，保留无关授权和来源绑定。
+
+### Requirement: Revocation target selection
+
+Egress 对 `authorizations.revoke` 和 `authorizations.revoke_key` 必须要求 `authorization:write`。前者针对设备记录，后者须指定与设备关联的精确指纹。两者都须按授权代次核验已审核目标集并报告持久审计及清理结果。
+
+#### Scenario: Rotation changed after preview
+
+- **WHEN** 设备级或单密钥撤销的批准和执行之间暂存指纹发生变化
+- **THEN** 过期变更失败，不拒绝新暂存身份，要求重新审核。
+
+### Requirement: Generation-checked synchronization mutations
+
+来源、信任策略、审核及队列变更必须采用持久 `sync` 代次和已有主体绑定幂等规则。跨存储操作在既有封装中携带一个 `sync` 预期值，在正文携带绑定主体的 `preview_id`，精确引用动作和所有相关代次。须持久化可跨存储恢复的决定，所有受影响所有者持久确认后才报告完成。
+
+#### Scenario: Grant changed after detach preview
+
+- **WHEN** 分离开始前相关授权代次推进
+- **THEN** 角色拒绝过期预览，不改变来源所有权、配置或授权。
+
+#### Scenario: Configuration changed after localization preview
+
+- **WHEN** 本地化请求的同步代次正确但预览捕获的配置代次过期
+- **THEN** 角色报告 `GENERATION_CONFLICT`，REST 返回 HTTP 409，各存储不变，须重新预览。
+
+#### Scenario: Retry after a lost response
+
+- **WHEN** 授权调用者用原预览 ID 和请求 ID 重复相同已提交动作
+- **THEN** 返回记录结果，不重复执行，同一结果无需重新预览。
+
+#### Scenario: Interrupted detach
+
+- **WHEN** 一个所有者提交后重启打断分离
+- **THEN** 角色隔离受影响记录，直到幂等完成已记录操作或进入恢复审核，不恢复已撤销访问。
+
+### Requirement: Persisted source preconditions
+
+影响配置的预览必须把持久来源修订、文件成员及相关文件摘要绑定到 `preview_id`。角色提交任何变更前须在来源事务锁下重查，包括等待重载或重启的编辑。过期预览须失败，不得部分写入。
+
+#### Scenario: Persisted edit awaiting activation
+
+- **WHEN** 分离或本地化预览后源文件被外部编辑，活动代次未变
+- **THEN** 写入前报告 `GENERATION_CONFLICT`，保留编辑并要求重新预览。
+
+### Requirement: Sync invitation isolation
+
+同步邀请必须携带区别于 Egress 登记的版本化类型，提供签发者已知的可信 Checkpoint（若有），标明未经验证的基线。导入方须在兑换前拒绝错误类型。深链接仅携带非秘密定位信息，一次性秘密另行提供。终端二维码须在签发前确认可交互显示。
+
+#### Scenario: Invitation misrouted or redirected
+
+- **WHEN** 同步导入方收到配对邀请，或创建终端二维码邀请时 CLI 输出被重定向
+- **THEN** 兑换或签发前拒绝，不泄露秘密。
+
+#### Scenario: Server-only invitation without a verified baseline
+
+- **WHEN** 仅由服务器发出的邀请无独立验证的基线
+- **THEN** 接收方显示该限制并保留本地已接受的任何更高 Checkpoint。
+
+### Requirement: Independent destination outcomes
+
+客户端须按目标跟踪投递和审核，部分成功返回非零 CLI 退出码并保留成功回执。只能取消未发送工作。结果不确定时，重试或报告取消前须协调。
+
+#### Scenario: Mixed delivery outcomes
+
+- **WHEN** 一个 Namespace 接受提交，一个拒绝访问，第三个超时
+- **THEN** 保留已接受发布，分别报告结果，只协调未解决目标，不跨服务器回滚。
+
+### Requirement: Ownership-aware configuration commands
+
+既有配置命令须在编辑前解析所有权。客户端须拒绝重复创建及直接接管同步所有的资源。对这类资源，修改及确认删除须创建未提交编辑，不隐式发布。`sync.localize` 要求 `sync:write` 及底层资源权限，将所选资源转为本地所有，不改变身份信任或删除远程数据。
+
+#### Scenario: Synchronized patch and delete
+
+- **WHEN** 客户端修改同步所有的资源后拒绝拟议删除
+- **THEN** 修改保持未提交，资源仍存在，二者均未发布。
+
+#### Scenario: Explicit deletion
+
+- **WHEN** 用户确认已验证的同步所有资源删除
+- **THEN** 工作区记录未提交删除，仅编辑不发布远程墓碑。
+
+#### Scenario: Bulk adoption contains a sync-owned entry
+
+- **WHEN** 操作者直接或通过 `config adopt --all-from` 接管同步所有的资源
+- **THEN** 命令在改文件前拒绝并提示使用 `sync localize`。
+
+#### Scenario: Localize shared configuration
+
+- **WHEN** 授权操作者显式本地化同步所有的 Egress
+- **THEN** 保留内容和本地凭据，移除同步链接，不转换授权，永久拒绝持续有效，其他资源保留来源绑定。
+
+#### Scenario: User file associated with a remote source
+
+- **WHEN** 用户接管同时匹配远程资源的合格用户声明
+- **THEN** 客户端保留来源关联，按普通接管规则处理，无需本地化。
+
+#### Scenario: Managed resource beside a single file
+
+- **WHEN** 操作者在选定单一用户配置文件时修改同步所有的数据库资源
+- **THEN** 客户端验证并暂存数据库编辑，所选文件保持只读。
+
+### Requirement: Explicit link control
+
+客户端须按 Namespace UUID 和资源 UUID 在本地持久化每次显式解除关联，跨迁移和 Epoch 变化保留。匹配时须抑制自动关联和投递。仅经人工审核、具有 `sync:write` 及相应资源权限的 `sync.link` 可重新绑定所选对。须完整暂停相关未发送 Commit，不确定投递只可查回执。
+
+#### Scenario: Localized member of a pending batch
+
+- **WHEN** 操作者本地化未发送原子 Commit 的一个成员，另一包含它的提交结果尚未确认
+- **THEN** 暂停整个未发送 Commit，只能查询回执来解决不确定提交，不重发内容。
+
+#### Scenario: Explicit rebind after migration
+
+- **WHEN** 迁移后新 Epoch 中的来源匹配先前解除关联的资源
+- **THEN** 客户端保留解除决定直到人工比较和确认，不静默释放已暂停工作。
+
+### Requirement: Device recovery confirmation
+
+每台设备必须明确确认任何 Epoch 切换及未签名 Namespace 恢复。审核须展示旧历史、拟议历史及永久拒绝。未确认设备须维持独立有效的本地运行，同时暂停相关同步。Admin Token 不得代替设备批准信任决定。
+
+#### Scenario: Recovery offered to an unsigned device
+
+- **WHEN** 用户推迟审核由全范围 Namespace Admin Token 发起的服务器恢复
+- **THEN** 设备保留现有有效配置及本地拒绝，不引入签名密钥，保持同步暂停。
+
+### Requirement: Destination review before sending data
+
+本地目标审核完成前，客户端须阻止向迁移目标发送资源数据，包括草稿、审核附件、签名、重试和手动推送。独立授权的归档传输不赋予持续许可。可在不发送资源内容时执行必要的端点检查、历史及撤销读取和回执查询。
+
+#### Scenario: Draft upload pending at cutover
+
+- **WHEN** 待处理订阅 Commit 即将在新目标批准前自动上传
+- **THEN** 即使草稿存储不占正式 Revision，客户端也不发送草稿或重试正文。
+
+### Requirement: Local signing initialization review
+
+`sync.initialize_signing` 须同时具备 `sync:admin`、`sync:trust`、全范围 Namespace Admin API 权限及首任 Owner 对两项声明的批准。客户端须显示未签名头部及拟议指纹，区分服务器模式和本地根确认。未确认设备保留本地运行，不启用自动接受或向签名 Namespace 正式发布未签名内容。
+
+#### Scenario: Device defers Genesis confirmation
+
+- **WHEN** 设备观察到转换时自身提案在队列中
+- **THEN** 报告等待根确认，允许按既有策略手动审核或提交草稿，不将旧提案视为已批准。
+
+#### Scenario: Only one local permission
+
+- **WHEN** 调用者仅有 `sync:admin` 和 `sync:trust` 之一，即使远程凭据及首任 Owner 批准有效
+- **THEN** 角色在请求签名或发送变更前拒绝初始化并审计拒绝。
+
+### Requirement: Reviewed initialization execution
+
+初始化须采用检查代次、绑定主体的预览，覆盖 Namespace、Epoch、未签名头部、候选 Revision 及拟议根。角色须审计操作并确保请求幂等，不泄露秘密。本地权限不得替代远程访问或 Owner 的任一签名。
+
+#### Scenario: Initialization loses local authority
+
+- **WHEN** 预览后主体失去任一必需本地权限
+- **THEN** 执行在发布前失败，要求重新授权审核。
+
+#### Scenario: Changed initialization preview
+
+- **WHEN** 同步代次或拟议密钥与已批准预览不同
+- **THEN** 角色拒绝过期或不匹配请求，不提交 Genesis 事务。
+
+#### Scenario: Initialization response lost
+
+- **WHEN** 获授权调用者在响应不确定后重试相同初始化请求
+- **THEN** 角色协调原回执，返回已记录成功，不再分配 Revision。
+
 ## Detailed contract
 
 ### MCP 传输与恢复契约
@@ -1007,6 +1250,7 @@ authorizations.enroll  authorizations.enable
 authorizations.stage_key  authorizations.promote_key  authorizations.cancel_key
 invite.create  invite.list  invite.approve  invite.reject  invite.cancel
 authorizations.disable authorizations.revoke
+authorizations.revoke_key authorizations.remove_source
 authorizations.delete
 metrics.snapshot       metrics.paths
 metrics.streams         events.subscribe
@@ -1145,8 +1389,8 @@ Association 及 Egress 目标连接。Revoke 对该记录身份是终态；delet
 
 ### 代次、幂等性和错误
 
-可变代次有三个作用域：`configuration` 表示静态/动态策略快照，`observation` 表示运行时
-快照，`authorization` 表示 Egress 授权存储。变更必须携带所属作用域的
+可变代次的作用域包括 `configuration` 表示静态/动态策略快照，`observation` 表示运行时
+快照，`authorization` 表示 Egress 授权存储，`sync` 表示本地工作区。变更必须携带所属作用域的
 `expected_generation`，或显式授权的 `force` capability。冲突不得发布部分变更。
 
 所有变更按 `(actor.id, request_id)` 幂等。重放相同请求返回原响应；相同 request ID 携带不同
@@ -1175,7 +1419,7 @@ REST 按情况映射为 `400`、`401/403`、`404`、`409`、`429` 和 `500/503`�
 
 本地 socket/pipe 使用操作系统所有权和 ACL 作为主要边界。服务为每个请求分配 actor 和
 capability。标准 capability 为 `status:read`、`metrics:read`、`nodes:read`、`nodes:write`、
-`listeners:read`、`subscriptions:write`、`authorization:write`、`rules:read`、`rules:write` 和 `system_proxy:write`。
+`listeners:read`、`subscriptions:write`、`authorization:write`、`rules:read`、`rules:write`、`sync:read`、`sync:write`、`sync:admin`、`sync:trust` 和 `system_proxy:write`。
 显式授予的 `force` capability 可以在调用方无法提供期望代次时满足 mutation 的代次前置条件；
 默认 Web actor 不会获得它。
 
@@ -1264,3 +1508,34 @@ SSE 连接使用独立的有界 client 预算。producer MUST 施加背压，不
 每分钟最多 120 次请求，并发最多 8 个，网关配置更严格时采用较低限制。
 回执只允许读取相应请求的状态。批准时必须核对待审批记录的 `ingress_id` 和
 `public_key`，提交和回执均不授予管理能力。
+
+### 本地同步操作登记表
+
+沿用 v1 封装、主体身份及脱敏规则。预览要求提供目标操作和正文。将 `preview_id` 绑定主体、精确参数和相关代次。跨存储操作提供一个作用域为 `sync` 的 `expected_generation`。写入前在锁内核验所有相关所有者。输入过期返回 `GENERATION_CONFLICT`。重放不得再次披露秘密。签名在可信客户端执行，仅传递公开证据。对端变更还需所属角色的登记或授权权限。
+
+| 操作 | 必需能力 |
+| --- | --- |
+| `sync.status` | `sync:read` |
+| `sync.diff` | `sync:read` |
+| `sync.history` | `sync:read` |
+| `sync.preview` | `sync:read` |
+| `sync.fetch` | `sync:write` |
+| `sync.pull` | `sync:write`, `config:apply` |
+| `sync.commit` | `sync:write`, `config:read` |
+| `sync.merge` | `sync:write`, `config:apply` |
+| `sync.restore` | `sync:write`, `config:apply` |
+| `sync.cancel` | `sync:write` |
+| `sync.push` | `sync:write` |
+| `sync.export` | `sync:write`, `config:read` |
+| `sync.localize` | `sync:write`, `config:apply` |
+| `sync.link` | `sync:write`, `config:apply` |
+| `sync.configure` | `sync:admin` |
+| `sync.invite` | `sync:admin` |
+| `sync.join` | `sync:admin` |
+| `sync.detach` | `sync:admin`, `config:apply` |
+| `sync.migrate` | `sync:admin` |
+| `sync.recover` | `sync:admin` |
+| `sync.trust` | `sync:trust` |
+| `sync.review` | `sync:trust` |
+| `sync.sign` | `sync:trust`, `sync:write` |
+| `sync.initialize_signing` | `sync:admin`, `sync:trust` |

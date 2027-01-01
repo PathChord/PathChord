@@ -1,0 +1,29 @@
+# 管理配置同步来源
+
+[English](sync.md) | **简体中文**
+
+每个客户端使用独立的设备 Token。自托管时按[服务部署说明](../../sync/README.md#service-packages)配置 Docker 或 Workers。实例 Root Token 仅保留在管理主机上。通过私密渠道取得 HTTPS 来源地址、Namespace UUID 和限定范围的设备 Token。
+
+## 连接与审核
+
+启动角色，使用其本地控制套接字。将设备 Token 单独存入配置发现范围外的私有文件。替换示例 UUID、来源地址和路径。手动设置时默认使用手动同步。
+
+```sh
+source_id=673b8b39-c5a4-4e90-8175-9e3ab6b4e560
+pathchordctl sync configure --source "$source_id" --origin https://sync.example.invalid --token-file /private/device-token
+pathchordctl sync status --source "$source_id"
+pathchordctl sync fetch --source "$source_id"
+pathchordctl sync diff --source "$source_id"
+```
+
+桌面、Android 和角色 Web 操作见[审核配置同步](configuration.zh-CN.md#审核配置同步)。批准对端前通过独立渠道比对指纹。邀请到期或兑换之前须保密。各设备分别确认初始 Owner 和可选 Recovery Key。
+
+合并前审核整个组。缺少依赖时查看当前 Token 范围及本地过滤规则。验证通过前保留先前有效的配置图。检查角色是否需要重启。只提交预期变更，推送前审核目标。响应不确定时先查原回执再重试。代次冲突时获取当前状态并重新预览。
+
+## 迁移 Namespace
+
+1. 暂停写入者和本地队列。独立保存信任和发件箱状态。记录最终 Epoch、Revision 及已验证 Checkpoint。无法确定最终头部时继续暂停来源，进入恢复审核。
+2. 按[完整迁移步骤](../../sync/README.md#complete-migration)操作。通过独立渠道比对清单摘要。留存历史中可能仍有旧订阅 URL、凭据及待处理变更，须相应保护归档、暂存存储及备份。
+3. 恢复写入前比较恢复后的头部及撤销。旧写入者保持离线。重新签发设备 Token，各客户端独立确认新来源、联网模式、共享和自动化选项。按新范围审核暂停的变更后再放行。
+
+部分导出无法填补历史缺口。保留有冲突的副本供审核。参见[归档格式](../../openspec/specs/sync-server/spec.zh-CN.md#detailed-contract)及[恢复规则](../../openspec/specs/sync-trust/spec.zh-CN.md)。

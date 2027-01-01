@@ -172,6 +172,7 @@ openspec validate --all --strict --no-interactive
 工作区在 dev/test profile 中关闭 rustc 增量产物，以便已配置的 `RUSTC_WRAPPER=sccache` 复用完整编译单元。仓库不强制机器专属 wrapper；是否使用 sccache 由本地 Cargo 配置决定。
 
 进行中的 `add-config-sync` 变更对应的独立 TypeScript 配置同步服务见 [sync/README.md](sync/README.md)。
+设备设置和迁移见[管理配置同步来源](docs/guides/sync.zh-CN.md)。
 
 ## 许可证
 

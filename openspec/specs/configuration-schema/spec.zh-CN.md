@@ -63,7 +63,7 @@ Listener interface 的 `address`、CIDR、socket address 字符串和字面 HTTP
 不得作为远端 endpoint 主机来重命名。
 
 EgressService 的 `web` 可选，只接受 `bind`、`tokenFile`、`allowedOrigins`、
-`protectedTransport` 和 `pairingExchangeUrl`。省略后仍保持 Web Gateway 默认禁用；子字段默认值、校验限制、origin/token
+`protectedTransport`、`manageSync` 和 `pairingExchangeUrl`。省略后仍保持 Web Gateway 默认禁用；子字段默认值、校验限制、origin/token
 检查和受保护传输要求不变。相对的 `web.tokenFile` 路径按现有私有路径规则相对于选定配置来源解析。
 Web Gateway 沿用已有密钥存储和受保护传输边界。
 
@@ -580,6 +580,387 @@ IngressService.spec.web.editResources SHALL 默认为 false，启用时必须同
 - **WHEN** 仅启用了 editRules
 - **THEN** 操作员无法添加 Egress
 
+### Requirement: Role Web synchronization management
+
+两个角色服务规范均须接受可选本地布尔值 `spec.web.manageSync`，默认为 false。启用须有 `web.bind` 和 `web.tokenFile`。变更要求重启。此字段仅限本地，不得出现在同步资源投影中。
+
+#### Scenario: Existing bearer-authenticated gateway
+
+- **WHEN** 省略该选项
+- **THEN** 网关仅允许脱敏同步检查。
+
+#### Scenario: Explicit management access
+
+- **WHEN** 已认证 Web 操作者使用启用管理的网关
+- **THEN** 角色按对应本地能力允许经审核的来源、配置、队列及对端操作，私钥、Agent 访问和涉及秘密的设置仅限可信客户端。
+
+### Requirement: Portable field allowlist
+
+客户端须同时分类字段及特性所需的最低版本。仅所选可移植声明字段和明确许可的敏感值可跨同步边界。未知字段双向默认拒绝。本地设置、秘密、运行时状态及用户偏好保留在所属端。同步封装不改变用户编写的 YAML 模式。
+
+#### Scenario: Subscription with imported nodes
+
+- **WHEN** Ingress 发布明确许可的订阅和独立编写的手动节点
+- **THEN** 按字段策略投影订阅定义和手动节点，排除原始响应、解析节点、缓存、固定项、运行时选择和观测。
+
+#### Scenario: Incoming local settings
+
+- **WHEN** 签名更新含监听器设置、TUN 或接口绑定、主机路径、系统 DNS 拦截、强制禁用、同步选项或本地信任策略
+- **THEN** 不能改变这些本地字段或使不完整的无效图运行。
+
+#### Scenario: Missing field classification
+
+- **WHEN** 新模式字段无分类
+- **THEN** 覆盖验证报告遗漏，该字段不可同步。
+
+### Requirement: Whole subscription consent
+
+每个 Subscription 须整体归为敏感资源，默认 `skip`，不提供 `reference`。仅按来源明确许可后才可同步完整可移植定义和必要认证数据。仍须执行已有 URL 验证、私有存储、主机本地字段和禁止秘密排除规则。
+
+#### Scenario: Subscription excluded despite reference mode
+
+- **WHEN** 其他资源启用凭据引用但订阅共享关闭
+- **THEN** 不发布任何 Subscription 条目、名称、URL、策略、占位符或墓碑，依赖方遵循已配置的依赖策略。
+
+#### Scenario: Subscription accepted in directory mode
+
+- **WHEN** 批准的定义可按当前模式物化
+- **THEN** Ingress 使用既有 URL 和私有凭据模型，不新增 URL 引用字段，自行获取订阅内容。
+
+### Requirement: Credential sharing and reuse boundaries
+
+共享须按来源和凭据类型默认关闭，首次使用提示风险。设备及管理员私钥、同步 Token 和本地管理凭据必须保密。其他敏感资源须支持默认 `reference` 和可选 `skip`。使用范围及确认仅限本地。主机、端口、协议、认证或 TLS 验证发生变化时，即使有签名也须在复用前重新本地确认。
+
+#### Scenario: Reference without a local value
+
+- **WHEN** 资源在引用模式下省略敏感值
+- **THEN** 保留兼容本地绑定，或将候选标为不完整且不活动，等待本地输入，不自动上传输入值。
+
+#### Scenario: Excluded credentials
+
+- **WHEN** 跳过模式中出现被拒凭据，或任一模式无法可靠分离凭据
+- **THEN** 跳过整个资源，不发布凭据、不削弱认证、不生成删除。
+
+#### Scenario: Signed endpoint change
+
+- **WHEN** 可信修订更改本地凭据的 TLS 验证条件
+- **THEN** 原有效配置继续运行，等待本地批准后才对变化的目标使用凭据。
+
+### Requirement: Egress descriptor provenance
+
+客户端须在 YAML 外保留每个同步 Egress 密钥的来源，跨重载、本地化、分离和重启有效。同步工作区来源未知时不得推断本地登记。已有用户显式声明保留本地语义，受永久拒绝及强制禁用约束。
+
+#### Scenario: Missing workspace provenance
+
+- **WHEN** 物化的 Egress 描述符仍在磁盘但来源元数据无法恢复
+- **THEN** 保留描述符供审核，不将其存在视为手动授权。
+
+### Requirement: Stable resource identity and independent sources
+
+同步资源须在确认的重命名及移动中保留 UUID。运行时身份仍为配置命名空间、类型和名称。相关引用须原子变更。相同键和内容的合格已关联来源共享一个有效声明，保留不同来源 UUID 及出处。不同定义须解决冲突，不得按最后文件覆盖。
+
+#### Scenario: Ambiguous external rename
+
+- **WHEN** 外部编辑移除一个声明并新增另一个，无法可靠匹配身份
+- **THEN** 连接历史前询问用户，发布前检查全部依赖引用。
+
+#### Scenario: Source divergence
+
+- **WHEN** 原相同定义分化且本地无已记住的选择
+- **THEN** 保留活动图，可保留本地内容、选择来源或另存资源，并可在本地绑定所选来源。
+
+### Requirement: Compatible revision selection
+
+客户端须从实际字段及功能推导按角色区分的最低 SemVer 要求，不确定时保守限制，用户只能收窄已知边界。须选择最新兼容原子组，不得拆分、低于已确认 Epoch 内任一成员已应用的 Revision 或绕过删除及撤销。缺失范围不增加限制，仍须本地验证。
+
+#### Scenario: Revision number reused in a recovered Epoch
+
+- **WHEN** 同一 Namespace 提供不同 Epoch 且数字 Revision 曾出现
+- **THEN** 显式本地确认和协调之前暂缓切换，保留永久拒绝，只在已确认 Epoch 内比较应用下限。
+
+#### Scenario: Older client with an eligible history
+
+- **WHEN** 最新修订要求更新客户端，较早可信兼容修订高于本地下限
+- **THEN** 在图验证通过后选择后者，升级后重新检查资格。
+
+#### Scenario: Mixed compatibility in one commit
+
+- **WHEN** 原子组包含 A2 和 B2，仅 A2 兼容，同一提交另一组合格
+- **THEN** 可一起使用合格的 A1 和 B1，绝不混用 A2 和 B1，独立更新另一组。
+
+#### Scenario: History below the floor
+
+- **WHEN** 所有兼容候选都早于已应用修订或有效删除
+- **THEN** 报告无合格修订，保留仍有效的活动配置，不恢复已删除内容。
+
+### Requirement: Scoped dependency resolution and atomic activation
+
+各来源选择器须在 Token 权限内支持类型、名称、配置命名空间和标签。优先使用合适的本地依赖。缺失依赖按来源策略处理，默认 `prompt`，另有 `strict` 或 `include`。自动包含须遵守显式排除，绝不跨来源获取。关联变更须遵循完整图、所有权和重启规则一起激活。
+
+#### Scenario: Missing dependency while unattended
+
+- **WHEN** 提示模式下所选资源缺少本地依赖
+- **THEN** 该组等待决定，无关组可继续正常验证。
+
+#### Scenario: Excluded dependency
+
+- **WHEN** 包含模式遇到被显式排除的缺失依赖
+- **THEN** 该组保持待处理，不覆盖选择或披露受限元数据。
+
+#### Scenario: Strict dependency policy
+
+- **WHEN** 严格模式无法从所选数据和有效本地图解析依赖
+- **THEN** 拒绝该组，不扩大选择。
+
+#### Scenario: Mixed restart requirements
+
+- **WHEN** 已接受候选同时含动态规则和所引用 TrafficPolicy 的内容变化
+- **THEN** 报告需要重启，成功重启之前保留整个先前活动代次。
+
+### Requirement: Three-way reconciliation and deletion
+
+自动三方合并仅限有共同基线且能证明兼容的普通变更。客户端须重新验证并产生新的未签名结果。身份、授权和管理员冲突须手动审核。普通删除须有显式墓碑，按来源独立控制自动接受可信签名删除，默认关闭。未签名删除必须手动确认。
+
+#### Scenario: Ambiguous concurrent changes
+
+- **WHEN** 基线已清理、有序规则变化有歧义或删除与本地修改竞争
+- **THEN** 保留竞争版本供手动解决，不覆盖本地变化。
+
+#### Scenario: Independent edits
+
+- **WHEN** 已验证共同基线允许安全合并互相兼容的独立映射编辑
+- **THEN** 验证完整结果，以新 Commit ID 创建未签名候选，不继承任一签名。
+
+#### Scenario: Source-specific deletion
+
+- **WHEN** 已接受删除影响另一来源也提供的相同资源
+- **THEN** 仅移除离开的关联，资源仍可用。
+
+#### Scenario: Restoring ordinary data
+
+- **WHEN** 用户恢复已删除配置或显式重新创建
+- **THEN** 恢复使用新的前进修订，须重新签名才获信任，重新创建则使用新身份，二者均不解除永久撤销。
+
+### Requirement: Directory and managed storage
+
+有可写配置目录时客户端默认使用目录模式，为 Android 等受管环境提供托管模式。两者须共用验证和同步逻辑，在数据目录使用专用同步数据库。已有用户文件保留原所有权。目录中接受的同步所有资源须物化为 YAML 并由正常发现机制加载。托管资源须与本地声明组成同一经验证的图。
+
+#### Scenario: Managed startup
+
+- **WHEN** Android 带已接受的托管资源离线启动
+- **THEN** 构图时只合并一次数据库资源和本地声明，激活前验证结果。
+
+### Requirement: Resource files in the sync workspace
+
+目录客户端必须按 `synced/<metadata.namespace>/<kind>/<metadata.name>.yaml` 为每个同步所有资源物化一个 YAML 文件，类型采用小写连字符形式并保留 `default`。数据库须将单个共享文件映射到所有贡献 UUID。已修改文件仅阻塞其资源及关联原子组。用户所有的发布文件可含多个资源。
+
+#### Scenario: Two sources share a default Egress
+
+- **WHEN** 两个 Namespace 在默认配置命名空间提供相同的 `hongkong` Egress 定义且无既有用户声明
+- **THEN** 工作区仅有 `synced/default/egress/hongkong.yaml`，两个来源关联存于 YAML 外。
+
+#### Scenario: Interrupted directory update
+
+- **WHEN** 相关文件集只写入一部分就停止发布
+- **THEN** 不激活部分代次，重启时在加载前协调整批。
+
+### Requirement: Source detachment and permission loss
+
+客户端必须区分主动分离与失去权限。须允许独立选择授权和配置处置，保留资源时保留本地凭据绑定。仅失去来源不得触发清理。
+
+#### Scenario: Explicit localization
+
+- **WHEN** 用户按默认选择移除来源
+- **THEN** 将配置及凭据绑定保存在本地存储并转为本地所有，移除该来源授权，保留永久撤销，提供单独 YAML 导出，不自动转发。
+
+#### Scenario: Lost access
+
+- **WHEN** Token 过期或失去权限
+- **THEN** 保留已有本地数据，暂停相关传输并报告，权限恢复后先检查当前修订再恢复传输。
+
+### Requirement: Ownership-aware publication
+
+用户所有的 YAML 须支持单向手动发布和验证后的可选自动提交及推送，两项自动操作默认关闭。远程变更不得改写这些文件。外部编辑按实际所有权处理，不依赖路径。同步所有的编辑推送前须显式提交。两类文件均不得自动签署编辑或传播文件删除。应用、提交、签名、推送各自独立。
+
+#### Scenario: Edited workspace file
+
+- **WHEN** 外部编辑同步所有的声明并通过本地验证
+- **THEN** 遵循正常重载规则，内容保持未提交，不继承签名。
+
+#### Scenario: Background fetch during editing
+
+- **WHEN** 远程更新涉及已修改文件和无关的干净资源
+- **THEN** 将更新存入数据库，保护已修改文件直到显式合并、提交或丢弃，继续独立更新及永久撤销处理。
+
+#### Scenario: Publishing device with several destinations
+
+- **WHEN** 本地资源匹配多个可写来源
+- **THEN** 无适用已记住选择时须显式选目标，支持多目标，默认阻止自动转发远程编辑。
+
+#### Scenario: Automated publication of user YAML
+
+- **WHEN** 已启用的自动化观察到经验证的本地更新和外部文件移除
+- **THEN** 按字段及凭据策略过滤更新，保持未签名，等待显式删除确认。
+
+### Requirement: Local declaration ownership
+
+匹配的用户 YAML 声明须作为相同资源的唯一载体。单独保留合格来源关联，同步不得改写用户文件，工作区物化前须显式转移所有权。本地声明消失须在转移和解除关联间选择，不自动重建或远程删除。
+
+#### Scenario: Local and remote declarations match
+
+- **WHEN** 用户 YAML 和两个远程来源定义相同 Egress
+- **THEN** 记录两个远程关联，不写第二份声明，后续分化报告冲突。
+
+#### Scenario: User removes the original declaration
+
+- **WHEN** 本地声明消失而远程关联仍在
+- **THEN** 提示转移至工作区或解除关联，复查依赖和授权，不自动重建文件或上传墓碑。
+
+### Requirement: Directory publication limits
+
+写入线上文件前须按已有发现限制验证包括未变文件在内的完整投影树。超限时拒绝候选，保留活动文件，报告当前用量、预计用量及限制。
+
+#### Scenario: One additional file exceeds the directory budget
+
+- **WHEN** 合并候选超过 1024 个资源文件、4 MiB 或 16 层子目录
+- **THEN** 不改变线上文件或活动代次，诊断指明超出的限制。
+
+### Requirement: Editing by ownership
+
+配置命令变更前须解析资源所有权，拒绝重复创建，展示同步状态，验证完整图。修改同步所有的资源须形成未提交编辑。删除须确认并暂存本地变化。拒绝直接接管同步所有的资源，包括批量接管。单凭来源关联不得阻止接管。
+
+#### Scenario: Patch then delete
+
+- **WHEN** 操作者修改同步所有的资源后拒绝随后的删除确认
+- **THEN** 工作区保留未提交修改，无墓碑、继承签名或推送。
+
+#### Scenario: Localize before adoption
+
+- **WHEN** 操作者请求接管同步所有的文件
+- **THEN** 拒绝且不移动任何声明，提示先显式本地化再普通接管。
+
+#### Scenario: User YAML with a matching source
+
+- **WHEN** 接管具有远程关联的合格用户所有目录声明
+- **THEN** 保留关联和出处，仍只有一个有效声明。
+
+#### Scenario: Managed edits alongside a read-only file
+
+- **WHEN** 选中单一用户配置文件时操作者修改同步所有的数据库资源
+- **THEN** 客户端验证合并图并暂存托管编辑，拒绝修改所选文件本身。
+
+### Requirement: Explicit resource localization
+
+`sync localize` 须在本地数据库所有权下保留所选内容和私有绑定，解除其配置来源关联。不得删除远程资源、创建本地授权、清除永久拒绝或发起转发。目录模式转换及后续接管中须维持单一本地声明。
+
+#### Scenario: Localizing a shared Egress
+
+- **WHEN** 操作者本地化有两个贡献来源的 Egress
+- **THEN** 移除配置关联，独立身份策略继续生效，两台服务器均不收到删除。
+
+### Requirement: Editing localized database resources
+
+客户端须对本地数据库所有资源执行 `config patch` 和已确认的 `config delete`，无需接管。须验证完整图，提交可恢复的本地事务，保留出处及解除关联决定。不得写入选定的单一用户文件、创建授权、排队同步变更或释放暂停工作。
+
+#### Scenario: Local database edit after localization
+
+- **WHEN** 操作者本地化只读用户文件旁的资源并修改它
+- **THEN** 经验证编辑跨重启保存在本地数据库，不修改文件、授予信任或创建待处理 Commit。
+
+#### Scenario: Directory deletion after localization
+
+- **WHEN** 已确认的本地化数据库资源删除通过完整目录验证
+- **THEN** 数据库记录及唯一物化声明作为一个可恢复操作一起移除，无远程墓碑，原解除关联决定仍有效。
+
+#### Scenario: External edit of a localized YAML file
+
+- **WHEN** 用户编辑 `synced/` 下已本地化数据库资源的物化 YAML 且完整图验证通过
+- **THEN** 本地事务跨重启保留编辑，无未提交同步变化、排队传输或自动关联。
+
+### Requirement: Persistent unlink decisions
+
+客户端须按 Namespace UUID 及资源 UUID 在本地持久化每个显式解除关联决定。跨重启、迁移和 Epoch 变化，该决定优先于自动关联、过滤及转发。只有手动审核的重新绑定可恢复该对。解除配置关联不得阻止处理永久身份撤销。
+
+#### Scenario: Localized resource appears again
+
+- **WHEN** 迁移或确认 Epoch 变化后全量刷新，已解除关联的资源原样、改名或修改后返回
+- **THEN** 即使本地副本已删除或匹配选择规则，也保持解除关联。
+
+#### Scenario: New resource uses the old name
+
+- **WHEN** 原名下出现新 UUID
+- **THEN** 独立评估，名称冲突时提示，不恢复旧关联。
+
+#### Scenario: Explicitly rebind one source
+
+- **WHEN** 用户审核范围、差异及冲突后对两个已解除来源之一批准 `sync link`
+- **THEN** 仅审核的关联对可重新协调，其他解除决定及本地信任控制不变。
+
+### Requirement: Local exclusion continuity across Namespace replacement
+
+Genesis 无法恢复时，客户端须保留原解除关联决定，激活前审核到替代资源的本地映射。已确认的解除条目映射须在两对 UUID 下均保留排除。映射不得赋予信任、创建关联或重定向排队工作。未解决映射保持暂停。
+
+#### Scenario: Unlinked resource restored under a new Namespace UUID
+
+- **WHEN** 操作者确认将先前解除关联的资源在本地映射到已审核替代项
+- **THEN** 两对均保持排除，替代项须显式手动关联，不继承原信任或投递。
+
+#### Scenario: Ambiguous restored identity
+
+- **WHEN** 恢复资源匹配已排除本地名称但 UUID 映射不确定
+- **THEN** 等待显式本地审核，不推断关联或发布本地内容。
+
+### Requirement: Delivery protection after unlink
+
+客户端须完整暂停包含已解除关联的未发送 Commit，阻止依赖投递。结果不确定时仅允许查询回执，禁止重传载荷。已接受结果及无关工作保持不变。不得静默拆分、改写或恢复暂停的 Commit。
+
+#### Scenario: Mixed Commit awaiting transfer
+
+- **WHEN** 操作者本地化排队原子提交的一个成员
+- **THEN** 整项暂停等待显式解决，移除成员须创建经验证的新 Commit，并按需重新签名。
+
+#### Scenario: Previous delivery is uncertain
+
+- **WHEN** 相关 Commit 在本地化前丢失确认
+- **THEN** 可查询回执，不重发正文，无法确认时保留未解决证据。
+
+### Requirement: Recovery of local ownership and delivery decisions
+
+客户端须在普通同步数据库外独立持久化并备份本地所有权、解除关联决定、队列暂停及回执证据。恢复后刷新或发送前须将证据与恢复工作协调。证据不完整或过期时，相关自动关联和投递须保持暂停等待本地审核。
+
+#### Scenario: Full refresh after restoring an older workspace
+
+- **WHEN** 恢复的工作区早于已确认的解除关联，全量刷新返回相同 UUID
+- **THEN** 独立解除决定和队列暂停优先，不自动建立关联，不确定传输仍限回执查询。
+
+#### Scenario: Missing ownership evidence
+
+- **WHEN** 数据库损坏，无法可靠证明某资源有同步资格
+- **THEN** 保留独立有效的本地运行，要求手动审核，不从匹配远程对象推断许可。
+
+### Requirement: Selection within authorized groups
+
+客户端须先确定 Token 授权组，再本地过滤。本地截断该组须阻止激活直到解决。Token 范围限制的组可使用范围外现有兼容依赖。两种情况均不得披露隐藏对象详情。
+
+#### Scenario: Same visible member under different filters
+
+- **WHEN** A、B 组中客户端仅看到 A 且本地有适用的 B
+- **THEN** Token 仅允许 A 时可在验证后激活，但若本地排除了获授权的 B，则暂缓该组。
+
+### Requirement: Pending workspace and ancestry recovery
+
+手动应用待处理 Commit 须保留为工作区编辑，不提高已应用 Revision 下限。未解决离线工作的本地内容及历史须保留。前任缺失或被拒时，依赖发布须等显式协调、验证及必要重签后才能继续。
+
+#### Scenario: Another candidate becomes official
+
+- **WHEN** 用户本地应用待处理 B，随后同基线的待处理 A 成为正式 Revision
+- **THEN** 以保留基线比较 A 和本地工作，保护已修改内容，不将 B 当成更晚正式 Revision。
+
+#### Scenario: Pruned offline predecessor
+
+- **WHEN** 离线队列引用被拒或已清理的祖先
+- **THEN** 保留原工作供审核，允许基于当前状态创建新 Commit，不恢复缺失祖先或将签名沿用至改变的祖先关系。
+
 ## Detailed contract
 
 本文档是人工编写 YAML 配置的规范性版本化 schema。[配置规范](../configuration/spec.zh-CN.md)
@@ -696,7 +1077,7 @@ mutation 写入。导入的 source、observed、quota 和 billing 值均由运�
 每个 Ingress 资源包最多可声明一个 `IngressService`，其 `spec` 接受
 `ingressId`、`identity`、`dataDir`、`credentialsDir`、`controlSocket` 和 `web`。
 默认 Ingress ID 为 `local-ingress`。`web` 接受 `bind`、`tokenFile`、
-`allowedOrigins`、`protectedTransport`、`editRules` 和 `editResources`。相对路径以所选配置来源为基准解析。
+`allowedOrigins`、`protectedTransport`、`editRules`、`editResources` 和 `manageSync`。相对路径以所选配置来源为基准解析。
 私有文件和状态保存在扫描目录之外。这些设置变更后需重启。
 
 ### EgressService 和 NodeProbePolicy
@@ -707,7 +1088,7 @@ EgressService 可选字段 `previousIdentityFingerprint` 是原 TLS 身份的 32
 `controlSocket`、`maxWireBandwidthBps`、`maxInboundTargetConnections`、
 `quotaRemaining`、`trafficMultiplierBasisPoints`、
 `remoteDnsOnly` 和可选的 `web` 设置。`web` 接受 `bind`、`tokenFile`、`allowedOrigins`、
-`protectedTransport` 和 `pairingExchangeUrl`。`bind` 是单项简写，
+`protectedTransport`、`manageSync` 和 `pairingExchangeUrl`。`bind` 是单项简写，
 `binds` 是 1..=32 个唯一 SocketAddr 的有序列表，两种形式互斥。
 Ingress Path-pool 数量、per-Ingress stream 配额和 Path 安全上限不属于 EgressService 字段，不得写入
 该资源。
@@ -943,3 +1324,7 @@ HTTPS 来源相同，末尾最多允许一个可选斜杠。必须提供主机�
 该来源标识公开交换服务，与监听地址分开。必须同时配置 `web.bind`、`web.tokenFile`
 和 `web.protectedTransport: true`。该断言不提供 TLS 终止。Ingress 无对应字段。
 省略时无法创建或交换邀请。
+
+### 同步字段登记表
+
+[角色字段登记表](../../../crates/pathchord-config/src/sync_fields.rs)给模式路径分配 `Portable`、`Sensitive`、`Local` 或 `Secret` 分类和最低配置版本。逐项检查所有后代，包括数组元素及变体字段。允许容器不隐式授权子项。采用各角色适用最低版本的最大值，与声明的更窄范围取交集。未知字段或变体阻止投影。两个角色均将 `web.manageSync` 作为仅本地、需重启的布尔值，默认 false，须同时配置绑定和 Token 文件才能显式启用。

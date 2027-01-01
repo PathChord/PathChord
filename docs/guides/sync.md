@@ -1,0 +1,53 @@
+# Operate a configuration sync source
+
+**English** | [简体中文](sync.zh-CN.md)
+
+Use a separate device Token for each client. For self-hosting, follow the
+[service setup](../../sync/README.md#service-packages) for Docker or Workers.
+Keep the instance Root Token on the administration host. Obtain the HTTPS
+origin, Namespace UUID and a scoped device Token through a private channel.
+
+## Connect and review
+
+Start the role and use its local control socket. Save just the device Token
+in a private file outside configuration discovery. Replace the example UUID,
+origin and path. The default direction for manual setup is manual.
+
+```sh
+source_id=673b8b39-c5a4-4e90-8175-9e3ab6b4e560
+pathchordctl sync configure --source "$source_id" --origin https://sync.example.invalid --token-file /private/device-token
+pathchordctl sync status --source "$source_id"
+pathchordctl sync fetch --source "$source_id"
+pathchordctl sync diff --source "$source_id"
+```
+
+For desktop, Android or role Web access, see
+[review configuration sync](configuration.md#review-configuration-sync).
+Compare fingerprints over an independent channel before approving a peer.
+Treat an invitation as a secret until it expires or is redeemed. Confirm
+the initial Owner and optional Recovery Key separately on each device.
+
+Review the entire group before merging. If a dependency is missing, check
+the current Token scope and local filters. Keep the prior valid graph until
+validation succeeds. Check whether the role requires a restart. Commit only
+the intended changes and review the destination before pushing. After an
+uncertain response, check the original receipt before retrying. For a
+generation conflict, fetch current state and repeat the preview.
+
+## Move a Namespace
+
+1. Pause writers and local queues. Save trust and outbox state independently.
+   Record the final Epoch, Revision and verified Checkpoint. If the final head
+   cannot be established, keep the source paused for recovery review.
+2. Use the [complete migration procedure](../../sync/README.md#complete-migration).
+   Compare the manifest digest out of band. Old subscription URLs, credentials
+   and pending changes can remain in retained history. Protect the archive,
+   staging storage and backups accordingly.
+3. Compare the restored head and revocations before enabling writes. Keep the
+   old writer offline. Reissue device Tokens and confirm the new origin,
+   network mode, sharing and automation choices independently on each client.
+   Review held changes against the new scope before release.
+
+A partial export cannot fill a history gap. Keep conflicting copies for review.
+See the [archive format](../../openspec/specs/sync-server/spec.md#detailed-contract)
+and [recovery rules](../../openspec/specs/sync-trust/spec.md).

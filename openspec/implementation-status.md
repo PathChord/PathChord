@@ -470,6 +470,18 @@ a [sync client library](../crates/pathchord-sync-client/), and
   Local QEMU ran 86 Rust test binaries (1,679 passed, 126 ignored), 38 desktop
   browser tests, the role Web suites and 29 Android emulator tests. Android
   debug assembly and lint and desktop Rust Clippy passed on the build host.
+- **Contract integration:** The seven sync deltas are reconciled across 119
+  requirements in paired English and Simplified Chinese main specifications.
+  The [operator guide](../docs/guides/sync.md) and architecture link the
+  protocol, server and trust contracts. Local checks matched all delta
+  requirements, paired identities, changed code fences, operation capabilities,
+  archive record fields and local links and anchors. Markdown lint, role
+  examples and strict validation passed for 14 capabilities and two changes.
+  The hosted [workspace run](https://github.com/PathChord/PathChord/actions/runs/53096778198)
+  passed on retry after one sing-box HTTPUpgrade UDP truncation. Its cause
+  remains unconfirmed. [Android](https://github.com/PathChord/PathChord/actions/runs/53096778243)
+  and [sync interoperability](https://github.com/PathChord/PathChord/actions/runs/53096778226)
+  passed on the same revision.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations
   (Epoch recovery and Namespace reset). The host lacks a private credential

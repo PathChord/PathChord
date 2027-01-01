@@ -461,3 +461,24 @@ geodata resources. Egress has no TUN, TPROXY, eBPF, or system-proxy runtime
 dependency and is packaged without network-administration capabilities. A
 change to Egress startup fields is reported as restart required while the
 active runtime keeps its original configuration.
+
+## 13. Optional configuration synchronization
+
+A role runs from its own validated graph and enrollment store. A Sync Server
+holds portable changes and public evidence. It never carries Session traffic
+or leases the right to open a Path. Losing connectivity delays observation of
+new revocations. A role continues enforcing every denial it already knows.
+
+The client separates local decisions from remote publication. Fetching stages an authorized view.
+Applying a group changes local desired state under the existing reload rules.
+Committing assigns an immutable work identity. Publication advances a remote
+Revision only after a conditional transaction. Signing authorizes a specific
+statement and never substitutes for publication or local enrollment.
+
+Each Namespace has one active origin per device. Migration moves the complete
+retained history while local trust, private bindings, unlink decisions and
+outbox state remain on the device. Each device checks continuity and approves
+the new destination before sending. A damaged store cannot bootstrap trust
+from a server response. See the [protocol](../../openspec/specs/sync-protocol/spec.md),
+[server](../../openspec/specs/sync-server/spec.md) and
+[trust](../../openspec/specs/sync-trust/spec.md) contracts.

@@ -445,6 +445,161 @@ Android Ingress SHALL 在可移植 YAML 之外按配置保存覆盖规则。常�
 - **WHEN** 规则指定 IP 地址或 CIDR、精确域名或域名后缀、协议、端口或导入的地理集合
 - **THEN** 条件使用原始目的地及可用的域名证据，不改变拨号目标
 
+### Requirement: Local enrollment from a shared directory
+
+角色必须支持手动核验公开目录项，私钥保留在本机。每个来源分别设置是否自动信任已签名的 Ingress 和 Egress 密钥，两项默认关闭，且各自需要授权相应操作的有效管理员签名。成员身份、显示名称和 Token 权限均不足以授权流量。仍须检查对端 ID、目标、凭据持有证明及每条 Path 的 TLS。
+
+#### Scenario: Only one peer enables automatic acceptance
+
+- **WHEN** 已签名关联到达已启用自动接受的 Ingress 和手动审核的 Egress
+- **THEN** 只有 Ingress 可以自动接受，Egress 仍需显式批准登记。
+
+#### Scenario: Device selects an unsigned entry
+
+- **WHEN** 操作者核验显示的指纹并在本机明确接受对端及目标
+- **THEN** 角色记录该关联，其他对端和设备不因此获得批准。
+
+### Requirement: Independent grant provenance
+
+角色必须共享指纹身份并分别保留本地及各来源授权。同一对端与目标只需任一有效授权即可满足登记要求，全局泄露或本地强制禁用阻止准入。强制禁用仅限本地，须显式解除。Egress 必须按观察到的授权代次协调。有效授权丧失时必须关闭相关 Session 并使票据失效。
+
+#### Scenario: One source removes access
+
+- **WHEN** 一个 Namespace 撤回授权，另一来源仍有有效授权
+- **THEN** 访问继续，原来源以后仍可明确重新授权。
+
+#### Scenario: Synchronized approval follows a local block
+
+- **WHEN** 另一来源授权本地已禁用的对端
+- **THEN** 对端保持禁用，直到本地显式解除。
+
+### Requirement: Credential continuity and forced replacement
+
+正常同步轮换必须验证从有效前任密钥延续的证明，保留已有的有限暂存和提升规则。无连续性证明的替换必须由本地明确批准，或同时具备可信替换签名及该来源独立的本地许可，后者默认关闭。同名不得覆盖不同指纹。
+
+#### Scenario: Revoked predecessor signs a rotation
+
+- **WHEN** 已泄露的前任密钥尝试授权后继密钥
+- **THEN** 角色拒绝连续性声明，要求用新密钥明确替换或登记，名称可复用。
+
+### Requirement: Permanent fingerprint revocation
+
+一旦确认泄露，必须移除该指纹的现有信任并在相应范围永久禁止复用。客户端必须区分此决定与可逆的授权移除。未签名撤回须手动确认，自动执行签名撤回须有对该来源的本地委托。
+
+#### Scenario: Unsigned withdrawal request
+
+- **WHEN** 对端收到针对有效授权的未签名撤回
+- **THEN** 移除前须在本地确认。
+
+### Requirement: Local control of global revocation
+
+扩大到全部来源及本地手动授权，必须由本地明确批准或独立委托该来源执行已签名的全局撤销，默认不委托。永久拒绝必须经受分离、恢复和后续批准尝试。
+
+#### Scenario: Global request without global delegation
+
+- **WHEN** 已接受来源内的泄露声明，但没有扩大范围的本地委托
+- **THEN** 角色在来源内拒绝该指纹，影响其他授权前请求确认。
+
+#### Scenario: Offline peer catches up
+
+- **WHEN** 离线角色再次获取适用的永久撤销，普通配置编辑仍未解决
+- **THEN** 独立执行已接受的拒绝，并阻止该指纹在范围内重新登记。
+
+#### Scenario: Missing directory entry
+
+- **WHEN** 记录消失、Token 失去访问权或服务不可达
+- **THEN** 保留已有本地授权，不推定撤回，也不要求联网续期。
+
+### Requirement: Distinct local authorization operations
+
+现有授权必须原样迁移到 `Local`。`remove-source` 只移除所选来源。本地 `revoke` 必须终止设备记录并在本机所有来源永久拒绝全部当前关联指纹。`delete` 须等待清理并保留永久拒绝。同一逻辑 ID 的其他密钥须经过轮换或替换，不得增设主密钥。
+
+#### Scenario: Final grant removed without compromise
+
+- **WHEN** 操作者移除某指纹的唯一来源
+- **THEN** 角色停止准入并清理活动连接，忽略已移除授权的重放，允许后续显式登记。
+
+#### Scenario: Terminal local revocation
+
+- **WHEN** 删除并重启后，本地撤销的指纹通过另一来源返回
+- **THEN** 本机继续拒绝，其他设备不会自动收到撤回。
+
+#### Scenario: Conflicting key for a legacy enrollment
+
+- **WHEN** 来源为已迁移本地记录的同一 Ingress ID 提议新主密钥
+- **THEN** Egress 保留本地记录并报告冲突，不扩大允许暂存的集合。
+
+### Requirement: Device and fingerprint revocation
+
+设备级 `revoke` 必须覆盖主密钥和暂存密钥。`revoke-key` 只在本机全部关联中永久拒绝指定指纹。二者都须停止相关准入，使票据失效并关闭匹配的 Session，不自动远程发布。撤销主密钥不得自动提升其他密钥。迁移时须在本地永久拒绝旧撤销记录中所有可识别指纹。
+
+#### Scenario: Device lost during rotation
+
+- **WHEN** 操作者撤销同时具有主指纹与暂存指纹的设备
+- **THEN** 两个指纹在本机全部来源中永久被拒绝，清理、删除和重启后依然有效，不自动向远程发布撤回。
+
+#### Scenario: Primary alone compromised
+
+- **WHEN** 操作者仅撤销主指纹
+- **THEN** 暂存密钥仅保留原有资格，经显式审核后才能提升为主密钥。
+
+#### Scenario: Staged key withdrawn
+
+- **WHEN** 操作者对暂存指纹执行 `revoke-key`
+- **THEN** 主密钥保留独立授权，暂存指纹永久被拒绝，普通取消则不记录泄露。
+
+#### Scenario: Upgrade with legacy revocations
+
+- **WHEN** 迁移遇到可恢复主指纹和暂存指纹的旧撤销记录
+- **THEN** 准入或记录清理前持久化两项本地拒绝，重复迁移不能恢复访问或触发同步。
+
+### Requirement: Independent eligibility of configured Egress keys
+
+Ingress 必须保留同步的 Egress 描述符，按本地身份策略独立评估 `publicKey` 和 `nextPublicKey`。失去有效授权时必须立即停止相关连接。生成的 YAML、本地化、重载和重启均不得建立信任。用户编写的本地 YAML 保留显式登记语义，仍受本地禁用和永久指纹拒绝约束。
+
+#### Scenario: Retained descriptor after detach
+
+- **WHEN** 分离后保留配置但移除主密钥最后一项授权
+- **THEN** 其连接停止，重启后仍可见但不可用，直到明确重新授权。
+
+#### Scenario: Secondary fingerprint in a signed configuration
+
+- **WHEN** 已签名配置在没有已批准身份操作时添加第二把 Egress 密钥
+- **THEN** 新增密钥不可用，独立获授权的主密钥可继续运行。
+
+#### Scenario: Local configuration follows revocation
+
+- **WHEN** 用户编写的 YAML 指定本机已撤销的指纹
+- **THEN** 本地拒绝优先。
+
+### Requirement: Priority of compromise processing
+
+在获授权的同步中，客户端必须先于普通配置处理独立永久撤销目录，不受资源过滤和工作文件冲突影响。必须按本地策略验证并执行适用记录。普通撤回仅影响对应授权关系。
+
+#### Scenario: Changed labels after enrollment
+
+- **WHEN** 已登记密钥不再匹配设备资源选择器，但仍可读取所在 Namespace
+- **THEN** 仍可取得永久撤销记录并在本地核验执行，无需访问被排除资源。
+
+#### Scenario: Revocation history incomplete during enrollment
+
+- **WHEN** 客户端无法验证拟自动授权所需的撤销历史
+- **THEN** 暂缓该自动授权，保留独立有效的现有授权及全部已知拒绝。
+
+### Requirement: Checkpoint coverage for automatic trust
+
+可信 Checkpoint 必须绑定 Namespace 所需的撤销水位。授予新的自动身份信任（包括替换）前，客户端须验证目录连续覆盖至该水位。读取过期、证据缺失或历史分叉时须暂缓决定直到协调完成。独立有效的已有授权、已知拒绝和无关配置继续有效。
+
+#### Scenario: Concurrent withdrawal between reads
+
+- **WHEN** 客户端读取目录到版本 100，候选 Checkpoint 要求版本 101
+- **THEN** 信任候选身份前补取并核验缺失记录，先执行适用撤回。
+
+#### Scenario: Numerically newer but divergent directory
+
+- **WHEN** 数值更高的目录版本无法证明与候选 Checkpoint 连续
+- **THEN** 客户端暂缓自动信任并保留已知永久拒绝。
+
 ## Detailed contract
 
 本文档说明 Kubernetes 风格配置对象和求值顺序。规范性的字段、类型、默认值和验证契约见[版本化配置 schema](../configuration-schema/spec.zh-CN.md)；平台监听器和独立 DNS 见[平台与 DNS 规范](../platform-and-dns/spec.zh-CN.md)。配置使用 `apiVersion: pathchord.io/v1`、`kind`、`metadata` 和 `spec` 对象；多资源通常使用 `kind: List`。下文片段会明确标注是完整对象还是 `spec` 片段。配置适配器必须验证完整对象图，并在发布前将其转换为不可变类型化快照。运行时观测以只读 `status` 视图暴露，不能混入期望的 `spec`。管理操作使用[协议规范](../protocol/spec.zh-CN.md)定义的 JSON 封装；配置 YAML 不作为管理消息或 data Path 的线编码。
@@ -845,3 +1000,7 @@ Egress 每个已登记逻辑 ID 可暂存一个替换 Ingress 指纹。提升保
 ### Android 覆盖规则限制
 
 Android 每份配置最多接受 128 条规则，每个列表字段最多 64 项。当前规则集在 VPN 重新激活前保持不变。
+
+### 有效对端授权
+
+对每个对端、目标和指纹，先评估永久本地或全局拒绝以及强制禁用。排除来源内拒绝覆盖的授权后，至少须有一个剩余有效授权。准入和协调时分别检查当前及暂存密钥。同步描述符不提供登记证明。本地授权及已确认拒绝独立于[来源工作区](../configuration-schema/spec.zh-CN.md#detailed-contract)保留。
