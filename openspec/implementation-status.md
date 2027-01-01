@@ -489,6 +489,12 @@ a [sync client library](../crates/pathchord-sync-client/), and
   database symlink refusal and Android private-parent alias resolution. Ingress
   service tests passed (40 passed, 4 ignored), as did the dual-ABI Android build,
   lint and 29 emulator tests. Android profile restrictions still apply.
+- **Private references:** Standalone Ingress can bind an existing local
+  TransitProxy credential during an actor-bound CLI review. Reference-only
+  projection omits slot names and values. QEMU tests covered absent files,
+  changed targets, capability checks, Web rejection, rollback and redaction.
+  Android retains its self-contained profile policy. Importing raw secrets
+  from a remote payload is outside this reference-only workflow.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the
@@ -503,8 +509,8 @@ a [sync client library](../crates/pathchord-sync-client/), and
   passed on the same revision.
 - **Known limits (partial implementation):** The
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations
-  (Epoch recovery and Namespace reset). The host lacks a private credential
-  adapter for automatic application and an automated cross-host disaster
+  (Epoch recovery and Namespace reset). Automatic transfer of secret values
+  remains disabled. The host lacks an automated cross-host disaster
   recovery cutover endpoint. Large-store measurements, live Cloudflare deployment,
   Docker sync releases, and hardware/external password manager evidence are
   not yet implemented or verified.

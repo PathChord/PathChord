@@ -969,3 +969,102 @@ async fn migration_cancels_slow_poll_without_blocking_controls_or_staging_old_hi
     assert_eq!(status["uploads_paused"], true);
     task.abort();
 }
+
+#[tokio::test]
+async fn local_credential_review_binds_target_and_slot_without_disclosing_or_uploading_it() {
+    use std::sync::atomic::AtomicBool;
+    let (_dir, c, host) = setup();
+    let present = Arc::new(AtomicBool::new(false));
+    let exists = present.clone();
+    let c = c.with_private_references(move |slot| {
+        slot == "private-slot" && exists.load(Ordering::Relaxed)
+    });
+    configure(&c).await;
+    let mut input =
+        json!({"source":NS,"commit_id":NS,"group_id":EPOCH,"credentials":{(NS):"private-slot"}});
+    let db = c.open().unwrap();
+    let stage = |host: &str, n: i64| {
+        let doc = json!({"apiVersion":"pathchord.io/v1","kind":"TransitProxy","metadata":{"name":"secure","namespace":"default"},"spec":{"protocol":"socks5","host":host,"port":1080}});
+        let content = json!({"resource":doc,"requires":["spec.credentialsRef"]});
+        let item = json!({"revision":n,"commitId":NS,"groupEnd":true,"truncated":false,
+            "change":{"groupId":EPOCH,"resourceId":NS,"kind":"TransitProxy","operation":if n==1{"create"}else{"update"},
+            "metadata":doc["metadata"],"digest":hash(&content).unwrap(),"content":content}});
+        db.execute("DELETE FROM sync_inbox", []).unwrap();
+        db.execute(
+            "INSERT INTO sync_inbox VALUES(?,?,?,?,?)",
+            params![NS, EPOCH, n, NS, item.to_string()],
+        )
+        .unwrap();
+    };
+    let preview = |input: &Value| {
+        request(
+            Op::Preview,
+            json!({"operation":"sync.review","body":input}),
+            0,
+        )
+    };
+    stage("first.invalid", 1);
+    assert!(!send(&c, preview(&input)).await.ok);
+    present.store(true, Ordering::Relaxed);
+    let mut limited = preview(&input);
+    limited.actor.capabilities.retain(|s| s != "sync:write");
+    assert!(!send(&c, limited).await.ok);
+    assert!(
+        !c.dispatch_sync(preview(&input), ManagementSource::Web)
+            .await
+            .ok
+    );
+    let first = send(&c, preview(&input)).await.result.unwrap();
+    assert_eq!(first["binding_targets"][0]["host"], "first.invalid");
+    assert!(!first.to_string().contains("private-slot"));
+    input["preview_id"] = first["preview_id"].clone();
+    let run = request(Op::Review, input.clone(), 1);
+    let mut altered = run.clone();
+    altered.body["credentials"][NS] = json!("different");
+    assert!(!send(&c, altered).await.ok);
+    present.store(false, Ordering::Relaxed);
+    assert!(!send(&c, run.clone()).await.ok);
+    let file = c.config.join("synced/default/transit-proxy/secure.yaml");
+    assert!(!file.exists());
+    present.store(true, Ordering::Relaxed);
+    db.execute_batch("CREATE TRIGGER reject_bound BEFORE INSERT ON sync_receipts BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+    assert!(!send(&c, run.clone()).await.ok);
+    assert!(!file.exists());
+    db.execute_batch("DROP TRIGGER reject_bound").unwrap();
+    let reply = send(&c, run).await;
+    assert!(reply.ok, "{reply:?}");
+    let doc = std::fs::read_to_string(&file).unwrap();
+    assert!(doc.contains("private-slot"));
+    stage("other.invalid", 2);
+    let mut no_binding = input.clone();
+    no_binding.as_object_mut().unwrap().remove("credentials");
+    no_binding.as_object_mut().unwrap().remove("preview_id");
+    no_binding["preview_id"] =
+        send(&c, preview(&no_binding)).await.result.unwrap()["preview_id"].clone();
+    assert!(!send(&c, request(Op::Review, no_binding, 2)).await.ok);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), doc);
+    input.as_object_mut().unwrap().remove("preview_id");
+    let second = send(&c, preview(&input)).await.result.unwrap();
+    assert_eq!(second["binding_targets"][0]["host"], "other.invalid");
+    input["preview_id"] = second["preview_id"].clone();
+    assert!(send(&c, request(Op::Review, input, 2)).await.ok);
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("other.invalid")
+    );
+    for table in ["sync_receipts", "sync_previews", "sync_inbox", "sync_audit"] {
+        let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..row.as_ref().column_count() {
+                assert!(
+                    !row.get::<_, String>(i)
+                        .unwrap_or_default()
+                        .contains("private-slot")
+                );
+            }
+        }
+    }
+    assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+}

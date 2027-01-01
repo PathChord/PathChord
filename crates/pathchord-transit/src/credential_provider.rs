@@ -43,6 +43,11 @@ impl FileTransitCredentialProvider {
         &self.root
     }
 
+    /// Validate a host-local reference without returning its secret fields.
+    pub fn has_private_credential(&self, reference: &str) -> bool {
+        matches!(self.read_credential(reference), Ok(Some(_)))
+    }
+
     fn read_credential(
         &self,
         reference: &str,
@@ -199,6 +204,9 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let provider = FileTransitCredentialProvider::new(&root).unwrap();
+        assert!(provider.has_private_credential("proxy-a"));
+        assert!(!provider.has_private_credential("missing"));
+        assert!(!provider.has_private_credential("../outside"));
         let credential = provider.resolve("proxy-a").await.unwrap().unwrap();
         assert_eq!(credential.field("username"), Some("user"));
         assert!(!format!("{credential:?}").contains("secret"));

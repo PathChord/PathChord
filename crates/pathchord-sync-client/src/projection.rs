@@ -397,7 +397,7 @@ fn validate_subscription(spec: &Value) -> Result<()> {
     Ok(())
 }
 
-fn valid_slot(name: &str) -> bool {
+pub(crate) fn valid_slot(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
         && name.len() <= 128
         && name

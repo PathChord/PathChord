@@ -22,6 +22,30 @@ pathchordctl sync diff --source "$source_id"
 
 合并前审核整个组。缺少依赖时查看当前 Token 范围及本地过滤规则。验证通过前保留先前有效的配置图。检查角色是否需要重启。只提交预期变更，推送前审核目标。响应不确定时先查原回执再重试。代次冲突时获取当前状态并重新预览。
 
+## 绑定本地代理凭据
+
+独立 Ingress 收到的 TransitProxy 可要求提供 `spec.credentialsRef`。将凭据放入已有私有凭据目录。
+使用 `sync diff` 中的标识创建私有 JSON 文件 `review.json`。将每个需要绑定的资源 UUID
+映射至已有本地凭据名称，不得包含凭据值或路径。
+
+```json
+{
+  "commit_id": "6d5d0fbc-fc37-45a1-b14b-2a11701f49d9",
+  "group_id": "444018a0-6084-4dc6-98f4-03d9db563843",
+  "credentials": {
+    "4a99cf25-ba6a-4d29-98ba-1d0daba15342": "office-proxy"
+  }
+}
+```
+
+```sh
+pathchordctl sync preview --operation review --source "$source_id" --file review.json
+```
+
+逐项检查 `binding_targets` 中的主机、端口、协议及 TLS 策略。确认目标后，使用相同的
+`--source` 和 `--file`，加上响应中的 `--preview-id`，运行 `pathchordctl sync review`。
+发生变更时重新审核。缺少凭据或目标未经审核时整组保持待处理。凭据名称及内容均不会发送到服务器。
+
 ## 迁移 Namespace
 
 1. 暂停写入者和本地队列。独立保存信任和发件箱状态。记录最终 Epoch、Revision 及已验证 Checkpoint。无法确定最终头部时继续暂停来源，进入恢复审核。

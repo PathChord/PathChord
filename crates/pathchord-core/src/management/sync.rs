@@ -200,6 +200,20 @@ impl SyncOperation {
                 .ok_or_else(|| error(ErrorCode::ValidationFailed, "invalid sync preview target"))?;
             return target.authorize_body(actor, role, source, &body["body"]);
         }
+        if body.get("credentials").is_some() {
+            if self != Self::Review
+                || role != SyncRole::Ingress
+                || source != ManagementSource::Local
+                || body.get("identity").is_some()
+                || body.get("group_id").is_none()
+            {
+                return Err(error(
+                    ErrorCode::CapabilityDenied,
+                    "private bindings require local configuration review",
+                ));
+            }
+            require(actor, "sync:write")?;
+        }
         if self == Self::Review && body.get("group_id").is_some() {
             require(actor, "config:apply")?;
         }

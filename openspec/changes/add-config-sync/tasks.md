@@ -115,6 +115,6 @@ Depends on integrated phases 2 through 5. Record each evidence category separate
 
 - [x] 7.1 Connect source scheduling to role lifetimes. Verify manual isolation, startup, network recovery, backoff, cancellation during migration and repeated HTTPS reads without automatic publication.
 - [x] 7.2 Reconcile approved workspace generations with role activation, including restart-only changes and managed storage.
-- [ ] 7.3 Bind private credentials through the role provider. Verify missing references, reuse confirmation, rollback and non-disclosure.
+- [x] 7.3 Bind private credentials through the role provider. Verify missing references, reuse confirmation, rollback and non-disclosure.
 - [ ] 7.4 Integrate Epoch recovery and Namespace reset with durable authority and history checks.
 - [ ] 7.5 Exercise explicit cross-host recovery cutover and large-store limits with retained evidence.

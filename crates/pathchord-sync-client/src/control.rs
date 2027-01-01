@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{fmt::Write, fs::OpenOptions, path::PathBuf, sync::Arc};
 use zeroize::Zeroizing;
 
+mod credentials;
 mod identity;
 mod local;
 mod polling;
@@ -171,6 +172,7 @@ pub struct Controller {
     owners: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
     grants_clear: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     remote: Arc<dyn Remote>,
+    references: credentials::References,
     peer: Option<Arc<identity::Owner>>,
     activation: tokio::sync::watch::Sender<()>,
     bindings: tokio::sync::watch::Sender<()>,
@@ -191,6 +193,7 @@ impl Controller {
             owners: Arc::new(owners),
             grants_clear: Arc::new(|_| false),
             remote: Arc::new(Endpoint),
+            references: Default::default(),
             peer: None,
             activation: tokio::sync::watch::channel(()).0,
             bindings: tokio::sync::watch::channel(()).0,

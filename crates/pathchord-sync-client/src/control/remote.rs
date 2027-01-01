@@ -421,6 +421,23 @@ impl Controller {
                 }
                 result["discarded_edits"] = json!(discarded);
             }
+            let mut selected = credentials::selections(input)?;
+            if !selected.is_empty() {
+                let mut destinations = Vec::new();
+                for item in &items {
+                    let change = &item["change"];
+                    let rid = id(change, "resourceId")?;
+                    if let Some(slot) = selected.remove(rid) {
+                        credentials::check(change, &slot, &self.references)?;
+                        let spec = &change["content"]["resource"]["spec"];
+                        destinations.push(json!({"resource_id":rid,"host":spec["host"],"port":spec["port"],"protocol":spec["protocol"],"tls":spec["options"]["tls"],"digest":change["digest"]}));
+                    }
+                }
+                if !selected.is_empty() {
+                    return Err(INVALID);
+                }
+                result["binding_targets"] = json!(destinations);
+            }
             result["group_digest"] = json!(hash(&json!(items))?);
             result["changes"] = json!(
                 items

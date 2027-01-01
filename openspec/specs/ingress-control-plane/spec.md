@@ -1714,3 +1714,10 @@ Peer changes also require the owning role's enrollment or authorization rights.
 | `sync.review` | `sync:trust` |
 | `sync.sign` | `sync:trust`, `sync:write` |
 | `sync.initialize_signing` | `sync:admin`, `sync:trust` |
+
+For a TransitProxy with `requires` equal to `["spec.credentialsRef"]`, a local
+Ingress `sync.review` may supply `credentials` mapping resource UUIDs to existing
+private slots. Both preview and execution require `sync:trust`, `sync:write` and
+`config:apply`. Reject Web requests and missing or extraneous bindings.
+Bind the approval to the entire group, target and slot. Never return slot
+names or credential values in the preview, receipt or synchronized payload.

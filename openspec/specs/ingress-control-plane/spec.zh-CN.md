@@ -1539,3 +1539,8 @@ SSE 连接使用独立的有界 client 预算。producer MUST 施加背压，不
 | `sync.review` | `sync:trust` |
 | `sync.sign` | `sync:trust`, `sync:write` |
 | `sync.initialize_signing` | `sync:admin`, `sync:trust` |
+
+当 TransitProxy 的 `requires` 为 `["spec.credentialsRef"]` 时，本地 Ingress 的 `sync.review`
+可通过 `credentials` 将资源 UUID 映射到已有私有凭据。预览和执行均要求 `sync:trust`、`sync:write`
+及 `config:apply`。拒绝 Web 请求和缺失或多余的绑定。批准须绑定整个组、目标及凭据名称。
+预览、回执和同步载荷不得返回凭据名称或值。

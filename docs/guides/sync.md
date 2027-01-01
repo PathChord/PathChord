@@ -43,6 +43,34 @@ the intended changes and review the destination before pushing. After an
 uncertain response, check the original receipt before retrying. For a
 generation conflict, fetch current state and repeat the preview.
 
+## Bind a local proxy credential
+
+On standalone Ingress, an incoming TransitProxy can request
+`spec.credentialsRef`. Put the credential in the existing private credentials
+directory. In a private JSON file named `review.json`, use the identifiers
+from `sync diff`. Map each resource UUID requiring a binding to the existing
+local slot name. Never include the credential value or a path.
+
+```json
+{
+  "commit_id": "6d5d0fbc-fc37-45a1-b14b-2a11701f49d9",
+  "group_id": "444018a0-6084-4dc6-98f4-03d9db563843",
+  "credentials": {
+    "4a99cf25-ba6a-4d29-98ba-1d0daba15342": "office-proxy"
+  }
+}
+```
+
+```sh
+pathchordctl sync preview --operation review --source "$source_id" --file review.json
+```
+
+Check each host, port, protocol and TLS policy in `binding_targets`. Only
+after confirming those targets, run `pathchordctl sync review` with the same
+`--source` and `--file` plus `--preview-id` from the response. Repeat the review
+for changes. A missing credential or an unreviewed target keeps the group
+pending. Neither the slot name nor its contents are sent to the server.
+
 ## Move a Namespace
 
 1. Pause writers and local queues. Save trust and outbox state independently.

@@ -6,11 +6,11 @@ use crate::{
     workspace::Workspace,
 };
 use pathchord_sync_protocol::ssh::PublicKey;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn metadata(change: &Value) -> Value {
     json!({"group_id":change["groupId"],"resource_id":change["resourceId"],"kind":change["kind"],"name":change["metadata"]["name"],
-        "namespace":change["metadata"]["namespace"],"operation":change["operation"],"digest":change["digest"]})
+        "namespace":change["metadata"]["namespace"],"operation":change["operation"],"digest":change["digest"],"needs_private_binding":change["content"].get("requires").is_some()})
 }
 
 pub(super) fn read(db: &Connection, op: Op, body: &Value) -> Result<Value> {
@@ -110,15 +110,6 @@ fn workspace_result(version: i64, affected: usize) -> Value {
     json!({"workspace_generation":version,"affected":affected,"activation":"pending_reload"})
 }
 
-struct NoSecrets;
-impl PrivateStore for NoSecrets {
-    fn resolve(&self, _: &str) -> Option<projection::Credential> {
-        None
-    }
-    fn stage(&mut self, _: projection::Credential) -> Option<String> {
-        None
-    }
-}
 fn resource(body: &Value) -> Result<Key> {
     Ok(serde_json::from_value(body["resource"].clone())?)
 }
@@ -234,6 +225,8 @@ impl Controller {
         let review = receipt.review.ok_or(STALE)?;
         let catalog = Catalog::load(db)?;
         let mut changes = vec![];
+        let mut selected = credentials::selections(body)?;
+        let mut bindings = BTreeMap::new();
         match op {
             Op::Localize => {
                 let key = resource(body)?;
@@ -277,10 +270,20 @@ impl Controller {
                         });
                         continue;
                     }
-                    if !projection::plain_update(self.role, &change["content"]) {
-                        return Err(REVIEW);
-                    }
-                    let definition = Definition::projected(&change["content"], None)?;
+                    let definition = if let Some(slot) = selected.remove(&incoming.pair.resource_id)
+                    {
+                        let (definition, doc) =
+                            credentials::materialize(b, change, &slot, &self.references)?;
+                        if bindings.insert(key.clone(), doc).is_some() {
+                            return Err(INVALID);
+                        }
+                        definition
+                    } else {
+                        if !projection::plain_update(self.role, &change["content"]) {
+                            return Err(REVIEW);
+                        }
+                        Definition::projected(&change["content"], None)?
+                    };
                     if definition.key()? != key {
                         return Err(INVALID);
                     }
@@ -311,8 +314,11 @@ impl Controller {
             }
             _ => return Err(INVALID),
         }
+        if !selected.is_empty() {
+            return Err(REVIEW);
+        }
         let version = self
-            .apply_changes(db, source, &changes, &review.stamp, Some(receipt))
+            .apply_changes(db, source, &changes, &review.stamp, Some(receipt), bindings)
             .await?;
         if op == Op::Detach {
             let saved = db.query_row(
@@ -372,11 +378,13 @@ impl Controller {
         changes: &[Change],
         stamp: &str,
         receipt: Option<&Receipt<'_>>,
+        bindings: BTreeMap<Key, Value>,
     ) -> Result<i64> {
         let current = generation(db)?;
         let mut w = Workspace::open(db, source, self.role, None)?;
         let generation = w.generations()?.persisted;
-        let bound = w.bound_resources()?;
+        let mut bound = w.bound_resources()?;
+        bound.extend(bindings);
         let published = w
             .apply_fenced(
                 generation,
@@ -455,7 +463,8 @@ impl Controller {
         }
         if !ops.is_empty() {
             let stamp = self.stamp(db, source, generation(db)?).await?;
-            self.apply_changes(db, source, &ops, &stamp, None).await?;
+            self.apply_changes(db, source, &ops, &stamp, None, BTreeMap::new())
+                .await?;
         }
         Ok(ops.len())
     }
@@ -489,12 +498,19 @@ impl Controller {
                 let key = Key::from_resource(&value)?;
                 if keys.contains(&key) && catalog.entry(&key).is_none() {
                     let projected = projection
-                        .project(Origin::Declaration, &value, &NoSecrets)
+                        .project(Origin::Declaration, &value, &self.references)
                         .map_err(|_| REVIEW)?;
-                    users.push(Change::User(Definition::projected(
-                        projected.content(&projection).map_err(|_| REVIEW)?,
-                        None,
-                    )?));
+                    let content = projected.content(&projection).map_err(|_| REVIEW)?;
+                    let binding = if content["requires"] == json!(["spec.credentialsRef"])
+                        && key.kind == "TransitProxy"
+                    {
+                        let slot = field(&value["spec"], "credentialsRef")?;
+                        self.references.resolve(slot).ok_or(REVIEW)?;
+                        Some(credentials::binding(slot))
+                    } else {
+                        None
+                    };
+                    users.push(Change::User(Definition::projected(content, binding)?));
                 }
             }
         }
@@ -520,7 +536,7 @@ impl Controller {
             items: &items,
         };
         let draft = Publisher::new(self.role, &src)
-            .commit(db, group, &NoSecrets)
+            .commit(db, group, &self.references)
             .map_err(|_| REVIEW)?;
         Ok(
             json!({"commit_id":draft.commit["commitId"],"schedule_push":draft.schedule_push,"signed":false}),
