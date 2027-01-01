@@ -110,13 +110,41 @@ jobs:
           overwrite: true
           retention-days: 2
 
+  runtime:
+    needs: [bundle, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: internal-sync-image
+      - uses: actions/download-artifact@v8
+        with:
+          name: pathchord-sync-${{ needs.bundle.outputs.version }}
+          path: sync/dist/migrations
+      - name: Exercise the native candidate with persistent storage and HTTPS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          skopeo copy oci-archive:sync-image.tar docker-daemon:pathchord-sync:check
+          cd sync
+          (cd dist/migrations && sha256sum --strict -c SHA256SUMS)
+          bash tools/test-image.sh pathchord-sync:check
+
   publish:
     if: >-
       github.repository == 'PathChord/PathChord' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sync-v')) ||
       (github.ref == 'refs/heads/main' && (inputs.publish_nightly ||
       (github.event_name == 'schedule' && vars.SYNC_NIGHTLY_ENABLED == 'true'))))
-    needs: [bundle, image]
+    needs: [bundle, image, runtime]
     runs-on: ubuntu-24.04
     permissions:
       packages: write
