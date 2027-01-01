@@ -50,6 +50,7 @@ use pathchord_transit::{
 };
 use thiserror::Error;
 use tokio::sync::oneshot;
+mod activation;
 mod android_profile;
 #[cfg(all(feature = "standalone", any(windows, target_os = "linux")))]
 mod desktop_capture;
@@ -331,14 +332,16 @@ async fn run_host(
 async fn generated_egresses(
     source: &ConfigurationSource,
     expected: &[pathchord_policy::EgressConfig],
+    managed: &[String],
 ) -> Result<BTreeSet<String>, ServiceError> {
     if expected.is_empty() {
         return Ok(BTreeSet::new());
     }
     let loaded = source.load().await?;
-    let current =
-        pathchord_policy::KubeConfig::from_documents(loaded.documents.iter().map(String::as_str))?
-            .into_policy_config()?;
+    let current = pathchord_policy::KubeConfig::from_documents(
+        loaded.documents.iter().chain(managed).map(String::as_str),
+    )?
+    .into_policy_config()?;
     if current.egresses != expected {
         return Err(pathchord_config::ConfigurationError::Transaction(
             "Egress declarations changed while checking provenance",
@@ -347,10 +350,13 @@ async fn generated_egresses(
     }
     let mut generated = BTreeSet::new();
     let root = source.base_directory().join("synced");
-    for (file, text) in loaded.files.iter().zip(&loaded.documents) {
-        if !file.starts_with(&root) {
-            continue;
-        }
+    let generated_files = loaded
+        .files
+        .iter()
+        .zip(&loaded.documents)
+        .filter(|(file, _)| file.starts_with(&root))
+        .map(|(_, text)| text);
+    for text in generated_files.chain(managed) {
         for resource in pathchord_policy::resource_objects(text)? {
             if resource.get("kind").and_then(|v| v.as_str()) != Some("Egress") {
                 continue;
@@ -385,16 +391,23 @@ async fn run(
 ) -> Result<(), ServiceError> {
     #[cfg(feature = "standalone")]
     let mut reloader = None;
+    let embedded = managed.is_some();
+    let workspace = activation::workspace(&source, &host, embedded).await?;
     let (reload_handle, mut management, embedded_identity, sync_profile) = match managed {
         Some((receiver, profile)) => {
-            let handle = profile.handle()?;
+            let handle = profile.with_managed(activation::managed(&workspace)?)?;
+            handle.enable_runtime_commit()?;
             (handle, Some(receiver), profile.identity, Some(profile.yaml))
         }
         #[cfg(not(feature = "standalone"))]
         None => return Err(ServiceError::InvalidEmbeddedProfile),
         #[cfg(feature = "standalone")]
         None => {
-            let watcher = ConfigHotReloader::bind(source.path().to_owned(), 1)
+            let storage = workspace.clone();
+            let watcher =
+                ConfigHotReloader::bind_with_managed(source.path().to_owned(), 1, move || {
+                    activation::managed(&storage)
+                })
                 .await
                 .map_err(|error| ServiceError::ConfigurationLoad {
                     path: source.path().to_owned(),
@@ -405,6 +418,13 @@ async fn run(
             reloader = Some(watcher);
             (handle, None, None, None)
         }
+    };
+    let activation_source = ConfigurationSource::bind(source.path().to_owned()).await?;
+    let sync_profile = sync_profile.map(Arc::new);
+    let activation_source = if let Some(profile) = &sync_profile {
+        activation_source.embedded_profile(profile.clone())?
+    } else {
+        activation_source
     };
     let initial_snapshot = reload_handle.snapshot()?;
     let policy_config = (*initial_snapshot.config).clone();
@@ -496,13 +516,12 @@ async fn run(
     }
     std::fs::create_dir_all(&data_dir)?;
     if !policy_config.egresses.is_empty() {
-        let generated = if management.is_some() {
-            // Current Android profiles are explicitly imported local input.
-            // Synced managed profiles must supply provenance separately.
-            BTreeSet::new()
-        } else {
-            generated_egresses(&source, &policy_config.egresses).await?
-        };
+        let generated = generated_egresses(
+            &activation_source,
+            &policy_config.egresses,
+            &activation::managed(&workspace)?,
+        )
+        .await?;
         let trust_path = data_dir.join("egress-trust.sqlite");
         source.validate_private_path("egress trust", &trust_path)?;
         data_plane = data_plane.with_egress_trust(&trust_path, &generated)?;
@@ -773,7 +792,7 @@ async fn run(
         })
     });
     if let Some(profile) = sync_profile {
-        sync_controller = sync_controller.with_embedded_profile(profile);
+        sync_controller = sync_controller.with_shared_profile(profile);
     }
     dispatcher.set_sync_dispatcher(Arc::new(sync_controller.clone()));
     dispatcher.set_subscription_data_plane(Arc::clone(&data_plane));
@@ -1127,22 +1146,44 @@ async fn run(
         }
         Ok::<(), ServiceError>(())
     };
+    let activation_changes = sync_controller.activation_changes();
     let reload_future = async {
-        #[cfg(feature = "standalone")]
-        if let Some(reloader) = reloader {
-            let watcher = reloader.run_until_shutdown(wait_for_shutdown(shutdown.subscribe()));
-            let apply = apply_reloaded_policies(
-                reload_handle,
-                Arc::clone(&data_plane),
-                control_dispatcher.clone(),
-                Arc::clone(&adapter_registry),
-                protection.clone(),
+        let watcher = async {
+            #[cfg(feature = "standalone")]
+            if let Some(reloader) = reloader {
+                reloader
+                    .run_until_shutdown(wait_for_shutdown(shutdown.subscribe()))
+                    .await?;
+            }
+            Ok::<(), ServiceError>(())
+        };
+        let watch_workspace = async {
+            cancellable_ingress_work(
                 shutdown.subscribe(),
-            );
-            tokio::try_join!(Box::pin(apply), async {
-                Box::pin(watcher).await.map_err(ServiceError::from)
-            })?;
-        }
+                activation::monitor(
+                    workspace,
+                    activation_source,
+                    embedded,
+                    reload_handle.clone(),
+                    activation_changes,
+                ),
+            )
+            .await;
+            Ok::<(), ServiceError>(())
+        };
+        let apply = apply_reloaded_policies(
+            reload_handle.clone(),
+            Arc::clone(&data_plane),
+            control_dispatcher.clone(),
+            Arc::clone(&adapter_registry),
+            protection.clone(),
+            shutdown.subscribe(),
+        );
+        tokio::try_join!(
+            Box::pin(apply),
+            Box::pin(watcher),
+            Box::pin(watch_workspace)
+        )?;
         Ok::<(), ServiceError>(())
     };
     let protection_future = protection.run(shutdown.subscribe());
@@ -1514,7 +1555,6 @@ async fn run_data_plane_maintenance(
     }
 }
 
-#[cfg(feature = "standalone")]
 #[allow(clippy::too_many_arguments)]
 async fn apply_reloaded_policies(
     handle: ConfigReloadHandle,

@@ -1220,7 +1220,7 @@ async fn only_explicit_user_declarations_get_legacy_egress_trust() {
         .unwrap()
         .egresses;
     assert!(
-        generated_egresses(&source, &expected)
+        generated_egresses(&source, &expected, &[])
             .await
             .unwrap()
             .is_empty()
@@ -1229,10 +1229,10 @@ async fn only_explicit_user_declarations_get_legacy_egress_trust() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::rename(&manual, dir.join("exit.yaml")).unwrap();
     assert_eq!(
-        generated_egresses(&source, &expected).await.unwrap(),
+        generated_egresses(&source, &expected, &[]).await.unwrap(),
         BTreeSet::from(["exit".to_string()])
     );
     let mut wrong = expected;
     wrong[0].public_key = "changed".into();
-    assert!(generated_egresses(&source, &wrong).await.is_err());
+    assert!(generated_egresses(&source, &wrong, &[]).await.is_err());
 }

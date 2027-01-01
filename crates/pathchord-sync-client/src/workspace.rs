@@ -1,11 +1,13 @@
 //! Host-local publication. Validation and activation are separate. A pending
 //! directory generation must be recovered before using its ownership records.
+mod runtime;
 use crate::ownership::{Catalog, Change, Key, Policy};
 use pathchord_config::{
     ConfigurationDocuments, ConfigurationError, ConfigurationSource, MAX_CONFIGURATION_BYTES,
     MAX_CONFIGURATION_DEPTH, MAX_CONFIGURATION_FILES, Role, SourceTransaction, WorkspaceChange,
 };
 use pathchord_policy::{Generation, KubeConfig};
+pub use runtime::RuntimeWorkspace;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::{
@@ -198,14 +200,7 @@ impl<'a> Workspace<'a> {
     /// Record only the host's explicit outcome for this generation. A
     /// restart-only change never advances the active generation.
     pub fn acknowledge(&self, generation: i64, outcome: Reload) -> Result<()> {
-        let sql = match outcome {
-            Reload::Active => "UPDATE workspace SET active=generation,restart=NULL",
-            Reload::NeedsRestart => "UPDATE workspace SET restart=generation",
-        };
-        if self.db.execute(&format!("{sql} WHERE id=1 AND generation=? AND previous IS NULL AND active IS NOT generation"),[generation])?!=1{
-            return Err(Error::Recovery)
-        }
-        Ok(())
+        runtime::acknowledge(self.db, generation, outcome)
     }
     pub fn generations(&self) -> Result<Generations> {
         Ok(self.db.query_row(

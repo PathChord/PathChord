@@ -479,6 +479,16 @@ a [sync client library](../crates/pathchord-sync-client/), and
   A separate QEMU Linux desktop bridge fixture configured a real Ingress
   against a private HTTPS Node service and observed three scheduled reads at
   one-second intervals. The CLI flag and Token redaction test also passed.
+- **Ingress activation:** The filesystem watcher and managed profiles include
+  approved workspace documents. The host acknowledges the exact workspace
+  generation after runtime acceptance or marks it as requiring restart.
+  Generated Egress records retain independent enrollment checks. A Linux
+  QEMU desktop bridge test fetched a TransitProxy from the Node service over
+  HTTPS, approved it and observed matching persisted and active generations.
+  QEMU also covered runtime rejection, restart-only changes, stale acknowledgements,
+  database symlink refusal and Android private-parent alias resolution. Ingress
+  service tests passed (40 passed, 4 ignored), as did the dual-ABI Android build,
+  lint and 29 emulator tests. Android profile restrictions still apply.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the
@@ -495,7 +505,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
   [OpenAPI draft](../sync/openapi.yaml) includes unmounted operations
   (Epoch recovery and Namespace reset). The host lacks a private credential
   adapter for automatic application and an automated cross-host disaster
-  recovery cutover endpoint. Automatic directory polling, large-store measurements, live Cloudflare deployment,
+  recovery cutover endpoint. Large-store measurements, live Cloudflare deployment,
   Docker sync releases, and hardware/external password manager evidence are
   not yet implemented or verified.
 
@@ -534,7 +544,6 @@ a [sync client library](../crates/pathchord-sync-client/), and
   diagnostics pending protocol-specific interoperability fixtures.
 - Third-party policy groups, rules, scripts, and sing-box `detour`/route graphs
   are intentionally excluded from PathChord policy import.
-- Automatic reactivation of synchronized configuration remains deferred.
 
 ## Validation evidence
 

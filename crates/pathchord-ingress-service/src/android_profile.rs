@@ -21,7 +21,16 @@ impl AndroidProfile {
             return Err(invalid());
         }
         let yaml = std::str::from_utf8(input).map_err(|_| invalid())?;
-        let graph = KubeConfig::from_documents([yaml])
+        let docs = [yaml.to_owned()];
+        let needs = Self::check_documents(&docs)?;
+        Ok((ConfigReloadHandle::from_yaml(yaml, 1)?, needs))
+    }
+    pub(super) fn check_documents(docs: &[String]) -> Result<bool, ServiceError> {
+        let invalid = || ServiceError::InvalidEmbeddedProfile;
+        if docs.iter().map(String::len).sum::<usize>() > 4 * 1024 * 1024 {
+            return Err(invalid());
+        }
+        let graph = KubeConfig::from_documents(docs.iter().map(String::as_str))
             .and_then(KubeConfig::into_policy_config)
             .map_err(|_| invalid())?;
         let tun = embedded_tun(&graph)?;
@@ -42,14 +51,30 @@ impl AndroidProfile {
         {
             return Err(invalid());
         }
-        Ok((
-            ConfigReloadHandle::from_yaml(yaml, 1)?,
-            !graph.egresses.is_empty(),
-        ))
+        Ok(!graph.egresses.is_empty())
     }
 
     pub fn preflight(input: &[u8]) -> Result<bool, ServiceError> {
         Self::validate(input).map(|(_, needs_identity)| needs_identity)
+    }
+
+    pub(super) fn with_managed(
+        &self,
+        mut docs: Vec<String>,
+    ) -> Result<ConfigReloadHandle, ServiceError> {
+        if docs.is_empty() {
+            return self.handle();
+        }
+        let yaml =
+            std::str::from_utf8(&self.yaml).map_err(|_| ServiceError::InvalidEmbeddedProfile)?;
+        docs.insert(0, yaml.to_owned());
+        if Self::check_documents(&docs)? && self.identity.is_none() {
+            return Err(ServiceError::InvalidEmbeddedProfile);
+        }
+        Ok(ConfigReloadHandle::from_documents(
+            docs.iter().map(String::as_str),
+            1,
+        )?)
     }
 
     pub fn handle(&self) -> Result<ConfigReloadHandle, ServiceError> {

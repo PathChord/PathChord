@@ -480,7 +480,11 @@ impl ConfigReloadHandle {
 }
 
 #[cfg(feature = "file-watch")]
+type ManagedDocuments = Arc<dyn Fn() -> Result<Vec<String>, ConfigurationError> + Send + Sync>;
+
+#[cfg(feature = "file-watch")]
 pub struct ConfigHotReloader {
+    managed: ManagedDocuments,
     source: ConfigurationSource,
     directories: BTreeSet<PathBuf>,
     geodata_paths: BTreeSet<PathBuf>,
@@ -504,6 +508,14 @@ impl std::fmt::Debug for ConfigHotReloader {
 #[cfg(feature = "file-watch")]
 impl ConfigHotReloader {
     pub async fn bind(path: impl Into<PathBuf>, generation: u64) -> Result<Self, ReloadError> {
+        Self::bind_with_managed(path, generation, || Ok(Vec::new())).await
+    }
+
+    pub async fn bind_with_managed(
+        path: impl Into<PathBuf>,
+        generation: u64,
+        managed: impl Fn() -> Result<Vec<String>, ConfigurationError> + Send + Sync + 'static,
+    ) -> Result<Self, ReloadError> {
         let source = ConfigurationSource::bind(path.into()).await?;
         let (sender, events) = mpsc::channel(MAX_WATCH_EVENTS);
         let event_overflow = Arc::new(tokio::sync::Notify::new());
@@ -532,7 +544,8 @@ impl ConfigHotReloader {
             // so both in-place writes and atomic replacements are observed.
             watch_existing_file(&mut watcher, source.path())?;
         }
-        let loaded = source.load().await?;
+        let mut loaded = source.load().await?;
+        loaded.documents.extend(managed()?);
         // Establish external parent watches before reading dataset bytes.
         // File replacements occurring while initial compilation runs are then
         // queued and re-evaluated when the watcher task starts.
@@ -575,6 +588,7 @@ impl ConfigHotReloader {
         )?;
         Ok(Self {
             source,
+            managed: Arc::new(managed),
             directories: loaded.directories,
             geodata_paths,
             geodata_watch_dirs,
@@ -651,6 +665,10 @@ impl ConfigHotReloader {
                         () = shutdown.as_mut() => return Ok(()),
                         loaded = self.source.load() => loaded,
                     };
+                    let loaded=loaded.and_then(|mut docs|{
+                        docs.documents.extend((self.managed)()?);
+                        Ok(docs)
+                    });
                     match loaded {
                         Ok(loaded) => {
                             self.directories = loaded.directories;

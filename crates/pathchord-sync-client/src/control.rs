@@ -172,6 +172,7 @@ pub struct Controller {
     grants_clear: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     remote: Arc<dyn Remote>,
     peer: Option<Arc<identity::Owner>>,
+    activation: tokio::sync::watch::Sender<()>,
     bindings: tokio::sync::watch::Sender<()>,
     gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -191,12 +192,17 @@ impl Controller {
             grants_clear: Arc::new(|_| false),
             remote: Arc::new(Endpoint),
             peer: None,
+            activation: tokio::sync::watch::channel(()).0,
             bindings: tokio::sync::watch::channel(()).0,
             gate: Default::default(),
         }
     }
-    pub fn with_embedded_profile(mut self, profile: Zeroizing<Vec<u8>>) -> Self {
-        self.embedded = Some(Arc::new(profile));
+    pub fn with_embedded_profile(self, profile: Zeroizing<Vec<u8>>) -> Self {
+        self.with_shared_profile(Arc::new(profile))
+    }
+
+    pub fn with_shared_profile(mut self, profile: Arc<Zeroizing<Vec<u8>>>) -> Self {
+        self.embedded = Some(profile);
         self
     }
 
@@ -209,6 +215,10 @@ impl Controller {
         self.grants_clear = Arc::new(clear);
         self
     }
+    pub fn activation_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.activation.subscribe()
+    }
+
     fn role(&self) -> SyncRole {
         match self.role {
             Role::Ingress => SyncRole::Ingress,
@@ -585,6 +595,22 @@ impl Controller {
                 .await?;
         }
         let result = self.execute(request, channel, &mut db, &source).await;
+        if result.is_ok()
+            && matches!(
+                Op::parse(&request.operation),
+                Some(
+                    Op::Review
+                        | Op::Merge
+                        | Op::Restore
+                        | Op::Pull
+                        | Op::Link
+                        | Op::Localize
+                        | Op::Detach
+                )
+            )
+        {
+            self.activation.send_replace(());
+        }
         if result.is_ok()
             && matches!(
                 Op::parse(&request.operation),
