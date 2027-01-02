@@ -317,3 +317,24 @@ test("partitions on either side of activation leave the old writer sealed in bot
     assert(await coordinate(a, b, ns, file, yes, send));
   }
 });
+test("missing old writer cannot be replaced by cached authority or archive consent", async (t) => {
+  const [from, to] = await hosts(t);
+  const { a, b, ns, send } = await pair(from, to);
+  const dir = mkdtempSync(join(tmpdir(), "unavailable-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  let targetRequests = 0;
+  const offline: typeof fetch = async (url, init) => {
+    if (new URL(String(url)).origin === a.origin)
+      throw Error("source unavailable");
+    targetRequests++;
+    return send(url, init);
+  };
+  await assert.rejects(
+    coordinate(a, b, ns, join(dir, "plan"), yes, offline),
+    /source unavailable/,
+  );
+  assert.equal(targetRequests, 0);
+  assert.deepEqual(await to.read("SELECT activated FROM import_targets"), [
+    { activated: null },
+  ]);
+});

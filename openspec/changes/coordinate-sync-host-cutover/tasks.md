@@ -10,7 +10,7 @@
 
 - [x] 2.1 Integrate transfer and comparison tools with a restartable operator journal. Verify separate credentials, no redirects, pre-transfer cancellation and redaction.
 - [x] 2.2 Exercise both adapter directions in QEMU with partitions before and after activation. Assert the old writer cannot resume while the outcome is uncertain.
-- [ ] 2.3 Test unavailable source recovery with an independently reviewed recovery record. Refuse ordinary handoff without seal evidence and verify separate device consent.
+- [x] 2.3 Test unavailable source recovery with an independently reviewed recovery record. Refuse ordinary handoff without seal evidence and verify separate device consent.
 
 ## 3. Integration evidence
 
