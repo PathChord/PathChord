@@ -123,3 +123,22 @@ pathchordctl sync trust --source "$source_id" --file sharing.json --preview-id "
 ```
 
 Use `receive` on the receiving device. Available classes are `proxy_credentials`, `subscription`, `headers`, `transport` and `authentication_identities`. Subscription consent covers the entire definition, including URLs. Include `"accept_sensitive": true` in both local review inputs to approve the actual group on a supported Ingress. Set `enabled` to false to stop future sharing. Rotate exposed credentials at their origin. Migration requires fresh consent.
+
+## Review recovery on one device
+
+Choose Review recovery for the source in desktop settings or the active Android VPN.
+Check both Epochs, held deliveries, differences and denials. Defer to pause the source.
+The equivalent CLI sequence uses the preview ID returned for the exact action.
+
+```sh
+pathchordctl sync recover --source "$source_id" --action inspect
+pathchordctl sync recover --source "$source_id" --action defer
+pathchordctl sync recover --source "$source_id" --action defer --preview-id "$preview_id"
+pathchordctl sync recover --source "$source_id" --action resume
+```
+
+Use `--page 1` for the second page. To accept, preview `--action confirm`, review
+the new digest, then repeat with its own `--preview-id`. Fetch a new baseline.
+If verification is pending, restore the independent device anchor first.
+A damaged Genesis requires its original signed bytes. For a frozen source,
+enroll a fresh UUID separately. Never release old submissions by retrying them.

@@ -518,8 +518,13 @@ a [sync client library](../crates/pathchord-sync-client/), and
   confirmation. QEMU passed 92 Node tests and 17 Rust recovery tests, including
   SQL rollback, signed and unsigned cross-store archives, omitted history,
   independently generated SSHSIG approvals and rejection of altered decisions.
-  Role controls still pause on an unfamiliar Epoch. There is no end-to-end
-  device recovery wizard or automatic rebinding.
+  Local CLI, desktop and Android controls expose recovery review. Signed
+  transitions require a separately verified trust store for the Namespace.
+  Missing anchors, original Genesis repair and replacement UUID enrollment
+  require separate recovery actions. QEMU covered independent device decisions,
+  interrupted confirmation and CLI previews. Desktop Chromium tested cancellation.
+  Android emulator checks covered activity recreation, VPN continuity and
+  rejection of unsolicited grants. Physical recovery remains unverified.
 - **Namespace retirement:** QEMU SQLite and Miniflare D1 tests covered
   conditional retirement, stale writers, invitation and archive denial,
   bounded cleanup and replay. Chromium exercised cancellation, changed

@@ -486,3 +486,5 @@ from a server response. See the [protocol](../../openspec/specs/sync-protocol/sp
 Namespace retirement invalidates access in one durable generation change. Bounded cleanup can continue after restart. Offline devices retain their own configuration and denials.
 
 A trusted operator coordinates host handoff across two independent HTTPS sessions. Each host durably records its local phase. The old writer remains sealed through uncertainty. Device review remains independent.
+
+The local recovery controller reads trusted evidence independently of remote storage. Binding, Epoch, catalog and outbox decisions share one transaction. An earlier Epoch retains its delivery identities for investigation.

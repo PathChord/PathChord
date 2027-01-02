@@ -85,3 +85,19 @@ pathchordctl sync trust --source "$source_id" --file sharing.json --preview-id "
 ```
 
 接收设备使用 `receive`。类别有 `proxy_credentials`、`subscription`、`headers`、`transport` 和 `authentication_identities`。订阅许可覆盖含 URL 的完整定义。在支持的 Ingress 上，两次本地审核输入均包含 `"accept_sensitive": true` 才能批准实际变更组。将 `enabled` 设为 false 停止后续共享。在原服务轮换已披露凭据。迁移后须重新许可。
+
+## 在单台设备审核恢复
+
+在桌面设置或活动 Android VPN 中选择来源的审核恢复。检查两个 Epoch、暂停投递、差异和拒绝记录。
+选择稍后恢复可暂停来源。等效 CLI 操作使用该操作对应的预览 ID。
+
+```sh
+pathchordctl sync recover --source "$source_id" --action inspect
+pathchordctl sync recover --source "$source_id" --action defer
+pathchordctl sync recover --source "$source_id" --action defer --preview-id "$preview_id"
+pathchordctl sync recover --source "$source_id" --action resume
+```
+
+用 `--page 1` 查看第二页。接受时先预览 `--action confirm`，审核新摘要，再携带对应的
+`--preview-id` 重复操作。重新获取基线。等待验证时先恢复设备独立信任锚。
+损坏的 Genesis 需要原始签名字节。对冻结的来源应另行登记新 UUID，不得重试发送旧提交。

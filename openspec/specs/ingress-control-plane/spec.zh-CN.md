@@ -992,6 +992,30 @@ Egress 对 `authorizations.revoke` 和 `authorizations.revoke_key` 必须要求 
 - **WHEN** 获授权调用者在响应不确定后重试相同初始化请求
 - **THEN** 角色协调原回执，返回已记录成功，不再分配 Revision。
 
+### Requirement: Resumable device recovery review
+
+本地恢复须展示所选来源、旧头部与拟议头部、验证缺口、拒绝记录、差异及暂停投递。每台设备须将确认绑定到准确的已审核方案和本地代次。推迟或失效的决定须保持相关同步暂停。
+
+#### Scenario: Interrupted review
+
+- **WHEN** 桌面用户推迟恢复后重启
+- **THEN** 客户端展示待审核项并保留有效本地运行及投递暂停。
+
+#### Scenario: Independent Android recovery review
+
+- **WHEN** 另一设备已接受 Epoch 转换
+- **THEN** Android 仍须独立核验并明确决定，无需依赖桌面端。
+
+#### Scenario: Changed evidence
+
+- **WHEN** 预览后 Epoch、覆盖头部或本地排除发生变化
+- **THEN** 拒绝过期决定，要求重新预览。
+
+#### Scenario: Replacement Namespace
+
+- **WHEN** 原 Genesis 无法恢复
+- **THEN** 客户端将全新登记与抢救区分开，不继承权限或排队上传。
+
 ## Detailed contract
 
 ### MCP 传输与恢复契约
@@ -1534,7 +1558,7 @@ SSE 连接使用独立的有界 client 预算。producer MUST 施加背压，不
 | `sync.join` | `sync:admin` |
 | `sync.detach` | `sync:admin`, `config:apply` |
 | `sync.migrate` | `sync:admin` |
-| `sync.recover` | `sync:admin` |
+| `sync.recover` | `sync:admin`, `sync:trust`, `config:apply` |
 | `sync.trust` | `sync:trust` |
 | `sync.review` | `sync:trust` |
 | `sync.sign` | `sync:trust`, `sync:write` |
@@ -1544,3 +1568,9 @@ SSE 连接使用独立的有界 client 预算。producer MUST 施加背压，不
 可通过 `credentials` 将资源 UUID 映射到已有私有凭据。预览和执行均要求 `sync:trust`、`sync:write`
 及 `config:apply`。拒绝 Web 请求和缺失或多余的绑定。批准须绑定整个组、目标及凭据名称。
 预览、回执和同步载荷不得返回凭据名称或值。
+
+### 恢复决定
+
+本地 `sync.recover` 支持 inspect、resume、defer 和 confirm。inspect 与 resume 只请求预览。
+每页最多返回 32 项变更身份。执行须绑定主体、操作、配置档案、本地代次及新证据。
+旧 Epoch 发件箱保持隔离。已签名转换要求设备独立验证的信任锚。

@@ -1055,6 +1055,30 @@ Initialization SHALL use a generation-checked actor-bound preview covering the N
 - **WHEN** an authorized caller repeats the same initialization request after an uncertain response
 - **THEN** the role reconciles the original receipt and returns a recorded success without allocating a second Revision.
 
+### Requirement: Resumable device recovery review
+
+Local recovery SHALL present the selected source, prior and proposed heads, verification gaps, denials, differences and delivery holds. Each device SHALL bind confirmation to the exact reviewed plan and local generations. A deferred or invalidated decision SHALL leave affected synchronization paused.
+
+#### Scenario: Interrupted review
+
+- **WHEN** a desktop user defers recovery and restarts
+- **THEN** the client exposes the pending review and preserves valid local operation and delivery holds.
+
+#### Scenario: Independent Android recovery review
+
+- **WHEN** another device has accepted an Epoch transition
+- **THEN** Android requires its own verification and explicit decision without a desktop dependency.
+
+#### Scenario: Changed evidence
+
+- **WHEN** the Epoch, covered heads or local exclusions change after preview
+- **THEN** execution rejects the stale decision and requests a fresh preview.
+
+#### Scenario: Replacement Namespace
+
+- **WHEN** the original Genesis cannot be recovered
+- **THEN** the client separates fresh enrollment from salvage and inherits no authority or pending uploads.
+
 ## Detailed contract
 
 ### MCP wire and recovery contract
@@ -1709,7 +1733,7 @@ Peer changes also require the owning role's enrollment or authorization rights.
 | `sync.join` | `sync:admin` |
 | `sync.detach` | `sync:admin`, `config:apply` |
 | `sync.migrate` | `sync:admin` |
-| `sync.recover` | `sync:admin` |
+| `sync.recover` | `sync:admin`, `sync:trust`, `config:apply` |
 | `sync.trust` | `sync:trust` |
 | `sync.review` | `sync:trust` |
 | `sync.sign` | `sync:trust`, `sync:write` |
@@ -1721,3 +1745,11 @@ private slots. Both preview and execution require `sync:trust`, `sync:write` and
 `config:apply`. Reject Web requests and missing or extraneous bindings.
 Bind the approval to the entire group, target and slot. Never return slot
 names or credential values in the preview, receipt or synchronized payload.
+
+### Recovery decisions
+
+Local `sync.recover` accepts inspect, resume, defer and confirm actions.
+Inspect and resume request previews only. Return up to 32 change identities
+per page. Bind execution to actor, action, profile, local generations and
+fresh evidence. Keep prior Epoch outboxes isolated. A signed transition
+requires an independently verified device anchor.

@@ -11,7 +11,7 @@ Local recovery SHALL present the selected source, prior and proposed heads, veri
 - **WHEN** a desktop user defers recovery and restarts
 - **THEN** the client exposes the pending review and preserves valid local operation and delivery holds.
 
-#### Scenario: Independent Android review
+#### Scenario: Independent Android recovery review
 
 - **WHEN** another device has accepted an Epoch transition
 - **THEN** Android requires its own verification and explicit decision without a desktop dependency.
