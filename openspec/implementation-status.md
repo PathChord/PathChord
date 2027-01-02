@@ -493,8 +493,11 @@ a [sync client library](../crates/pathchord-sync-client/), and
   TransitProxy credential during an actor-bound CLI review. Reference-only
   projection omits slot names and values. QEMU tests covered absent files,
   changed targets, capability checks, Web rejection, rollback and redaction.
-  Android retains its self-contained profile policy. Importing raw secrets
-  from a remote payload is outside this reference-only workflow.
+  Android retains its self-contained profile policy. Separate explicit sharing consent is required to receive values.
+  Linux QEMU exercised the real file provider with private files, insecure
+  modes, missing slots, traversal and symlinks. A separate controller fixture
+  rejected incoming credentials without a writable provider. These checks
+  do not establish physical Android or third-party credential store support.
 - **Administrator recovery:** A Root-authorized conditional reset replaces
   bootstrap access while preserving independent grants and signed history.
   Local SQLite and Miniflare D1 tests in QEMU covered concurrent rotations,

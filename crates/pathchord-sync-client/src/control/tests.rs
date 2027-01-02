@@ -1248,6 +1248,20 @@ async fn incoming_secret_uses_a_private_slot_and_rollback_keeps_the_previous_fil
     )
     .unwrap();
     let mut body = json!({"source":NS,"commit_id":NS,"group_id":EPOCH,"accept_sensitive":true});
+    let mut unsupported = c.clone();
+    unsupported.slots = None;
+    let refused = send(
+        &unsupported,
+        request(
+            Op::Preview,
+            json!({"operation":"sync.review","body":body}),
+            2,
+        ),
+    )
+    .await;
+    assert!(!refused.ok);
+    assert_eq!(generation(&db).unwrap(), 2);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
     let preview = send(
         &c,
         request(

@@ -38,6 +38,7 @@ type Source = {
 };
 type Body = Record<string, unknown>;
 type Detail = {
+  destinations?: { host: string; port?: number; protocol?: string }[];
   identity?: {
     peer: string;
     role: string;
@@ -326,6 +327,13 @@ export function syncSection(writable: boolean) {
                 "The server and authorized readers can see shared values, including old revisions. Signatures do not encrypt them.",
                 "服务端和授权读者可见共享值，包括历史版本。签名不会加密这些值。",
               ),
+            ),
+          );
+        for (const dest of detail?.destinations ?? [])
+          review.append(
+            node(
+              "code",
+              [dest.protocol, dest.host, dest.port].filter(Boolean).join(" · "),
             ),
           );
         if (body.confirm_delete)

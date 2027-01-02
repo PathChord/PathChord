@@ -432,6 +432,17 @@ impl Controller {
                 }
                 result["discarded_edits"] = json!(discarded);
             }
+            if input["accept_sensitive"] == true {
+                if self.slots.is_none() {
+                    return Err(REVIEW);
+                }
+                result["warning"] = json!(crate::projection::Disclosure::WARNING);
+                result["destinations"]=Value::Array(items.iter().filter_map(|item|{
+                    let spec=&item["change"]["content"]["resource"]["spec"];
+                    let host=spec["host"].as_str().map(str::to_owned).or_else(||url::Url::parse(spec["source"]["url"].as_str()?).ok()?.host_str().map(str::to_owned))?;
+                    Some(json!({"host":host,"port":spec["port"],"protocol":spec["protocol"]}))
+                }).collect());
+            }
             let mut selected = credentials::selections(input)?;
             if !selected.is_empty() {
                 let mut destinations = Vec::new();
