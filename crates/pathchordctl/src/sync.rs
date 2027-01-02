@@ -116,7 +116,15 @@ pub(super) enum Command {
     /// Review a change of Sync Server.
     Migrate(Input),
     /// Review source recovery evidence and Epoch changes.
-    Recover(Input),
+    Recover {
+        #[command(flatten)]
+        input: Input,
+        /// Without --preview-id, show the reviewed evidence before execution.
+        #[arg(long,value_parser=["inspect","resume","defer","confirm"],requires="source",conflicts_with="file")]
+        action: Option<String>,
+        #[arg(long, requires = "action")]
+        page: Option<u32>,
+    },
     /// Configure role-local trust and confirm fingerprints.
     Trust(Input),
     /// Review exact changes or device grants.
@@ -135,7 +143,14 @@ impl Command {
     pub(super) fn mutation(&self) -> bool {
         !matches!(
             self,
-            Self::Status(_)
+            Self::Recover {
+                action: Some(_),
+                input: Input {
+                    preview_id: None,
+                    ..
+                },
+                ..
+            } | Self::Status(_)
                 | Self::History(_)
                 | Self::Diff(_)
                 | Self::Preview(_)
@@ -471,7 +486,28 @@ pub(super) async fn run(
         Command::Link(i) => (Op::Link, i, None),
         Command::Detach(i) => (Op::Detach, i, None),
         Command::Migrate(i) => (Op::Migrate, i, None),
-        Command::Recover(i) => (Op::Recover, i, None),
+        Command::Recover {
+            input,
+            action,
+            page,
+        } => {
+            let mut body = input.body()?;
+            let mut op = Op::Recover;
+            if let Some(action) = action {
+                if matches!(action.as_str(), "inspect" | "resume") && input.preview_id.is_some() {
+                    return Err(invalid("inspection is read-only"));
+                }
+                body["action"] = json!(action);
+                if let Some(page) = page {
+                    body["page"] = json!(page)
+                }
+                if input.preview_id.is_none() {
+                    preview = Some(Op::Recover);
+                    op = Op::Preview;
+                }
+            }
+            (op, input, Some(body))
+        }
         Command::Trust(i) => (Op::Trust, i, None),
         Command::Review(i) => (Op::Review, i, None),
     };

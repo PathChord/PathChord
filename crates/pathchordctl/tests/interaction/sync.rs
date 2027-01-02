@@ -635,3 +635,44 @@ async fn review_and_restore_submit_the_exact_previewed_group_and_hide_payloads()
         assert_eq!(generation.value, 3);
     }
 }
+
+#[tokio::test]
+async fn recovery_actions_are_previewed_before_generation_bound_execution() {
+    let f = Fixture::new();
+    for action in ["inspect", "defer", "resume", "confirm"] {
+        let (o, r) = serve(
+            &f,
+            &[
+                "sync", "recover", "--action", action, "--source", NS, "-o", "json",
+            ],
+            &[(
+                "sync.preview",
+                "sync",
+                json!({"preview_id":NS,"decision":"review_epoch","held":1}),
+            )],
+        )
+        .await;
+        success(&o);
+        assert_eq!(r[0].body["body"]["action"], action);
+        assert!(r[0].actor.capabilities.iter().any(|v| v == "config:apply"));
+    }
+    let (o, r) = serve(
+        &f,
+        &[
+            "sync",
+            "recover",
+            "--action",
+            "confirm",
+            "--source",
+            NS,
+            "--expected-generation",
+            "3",
+            "--preview-id",
+            NS,
+        ],
+        &[("sync.recover", "sync", json!({"phase":"confirmed"}))],
+    )
+    .await;
+    success(&o);
+    assert_eq!(r[0].expected_generation.as_ref().unwrap().value, 3);
+}
