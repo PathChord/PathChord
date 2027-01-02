@@ -224,3 +224,56 @@ test("target needs a matching seal, activation is replayable and cancellation re
     }
   }
 });
+import { coordinate } from "../tools/handoff.ts";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Database } from "../src/storage/db.ts";
+async function pair(from: Database, to: Database) {
+  const created = await createNamespace(from, { name: "origin" }, id());
+  const ns = created.namespace.namespaceId;
+  const dest = await createNamespace(
+    to,
+    { name: "isolated", namespaceId: ns },
+    id(),
+    true,
+  );
+  const a = { origin: "https://old.invalid", token: created.admin.token },
+    b = { origin: "https://new.invalid", token: dest.admin.token };
+  const send: typeof fetch = async (url, init) => {
+    const origin = new URL(String(url)).origin;
+    assert([a.origin, b.origin].includes(origin));
+    const source = origin === a.origin;
+    assert.equal(
+      new Headers(init?.headers).get("Authorization"),
+      "Bearer " + (source ? a : b).token,
+    );
+    assert.equal(init?.redirect, "error");
+    return createApp(source ? from : to, secret()).request(String(url), init);
+  };
+  return { a, b, ns, send };
+}
+const yes = async () => true;
+test("operator confirmation precedes archive transmission and the journal holds no tokens", async (t) => {
+  const [from, to] = await hosts(t);
+  const { a, b, ns, send } = await pair(from, to);
+  const dir = mkdtempSync(join(tmpdir(), "journal-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const file = join(dir, "plan");
+  assert.equal(
+    await coordinate(
+      a,
+      b,
+      ns,
+      file,
+      async (prompt) => !prompt.startsWith("Send"),
+      send,
+    ),
+    false,
+  );
+  const log = readFileSync(file, "utf8");
+  assert(!log.includes(a.token) && !log.includes(b.token));
+  assert.deepEqual(await to.read("SELECT * FROM import_chunks"), []);
+  assert(await coordinate(a, b, ns, file, yes, send));
+  assert(await coordinate(a, b, ns, file, yes, send));
+});

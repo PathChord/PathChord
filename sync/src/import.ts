@@ -169,6 +169,7 @@ async function inventory(db: Database, m: Manifest) {
   let through = 0;
   let genesis: Receipt | undefined;
   let expected: Head | undefined;
+  let storedHead = "";
   let name = "";
   for await (const { section, record: r } of records(db, m)) {
     const order = sections.indexOf(section);
@@ -190,6 +191,7 @@ async function inventory(db: Database, m: Manifest) {
         text(r.name).length > 128
       )
         throw invalid();
+      storedHead = text(r.head);
       expected = parse(r.head) as Head;
       name = text(r.name);
       continue;
@@ -529,7 +531,7 @@ async function inventory(db: Database, m: Manifest) {
       sql: "INSERT INTO pruning(ns,through) VALUES(?,?)",
       args: [ns, through],
     });
-  return { head, name, writes };
+  return { head, storedHead, name, writes };
 }
 
 export function imports<P extends string>(app: Hono<Env, {}, P>, db: Database) {
@@ -667,9 +669,11 @@ export function imports<P extends string>(app: Hono<Env, {}, P>, db: Database) {
         throw invalid();
     } else if (proof) throw invalid();
     const m: Manifest = JSON.parse(t.manifest);
-    const { head, name, writes } = await inventory(db, m).catch(() => {
-      throw invalid();
-    });
+    const { head, storedHead, name, writes } = await inventory(db, m).catch(
+      () => {
+        throw invalid();
+      },
+    );
     await db.batch([
       ...guard(a.row, a.actor, t.bytes),
       ...(reservation
@@ -692,7 +696,7 @@ export function imports<P extends string>(app: Hono<Env, {}, P>, db: Database) {
       assertChanged(),
       {
         sql: "UPDATE namespaces SET name=?,epoch=?,head=? WHERE id=?",
-        args: [name, m.epoch, canonicalize(head), a.row.id],
+        args: [name, m.epoch, storedHead, a.row.id],
       },
       assertChanged(),
       ...writes,
