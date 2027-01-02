@@ -277,3 +277,43 @@ test("operator confirmation precedes archive transmission and the journal holds 
   assert(await coordinate(a, b, ns, file, yes, send));
   assert(await coordinate(a, b, ns, file, yes, send));
 });
+test("partitions on either side of activation leave the old writer sealed in both directions", async (t) => {
+  const adapters = await hosts(t);
+  for (const [from, to] of [adapters, [...adapters].reverse()]) {
+    const { a, b, ns, send } = await pair(from, to);
+    const dir = mkdtempSync(join(tmpdir(), "partition-"));
+    t.after(() => rmSync(dir, { recursive: true }));
+    const file = join(dir, "plan");
+    for (const after of [false, true]) {
+      const broken: typeof fetch = async (url, init) => {
+        if (String(url).endsWith("/activate")) {
+          if (after) await send(url, init);
+          throw Error("connection interrupted");
+        }
+        return send(url, init);
+      };
+      await assert.rejects(
+        coordinate(a, b, ns, file, yes, broken),
+        /interrupted/,
+      );
+      assert.deepEqual(
+        await from.read("SELECT phase FROM handoffs WHERE ns=?", ns),
+        [{ phase: "sealed" }],
+      );
+      assert.deepEqual(
+        await to.read("SELECT phase FROM handoffs WHERE ns=?", ns),
+        [{ phase: after ? "activated" : "prepared" }],
+      );
+      const offline: typeof fetch = async (url, init) => {
+        if (String(url).startsWith(b.origin)) throw Error("offline");
+        return send(url, init);
+      };
+      await assert.rejects(coordinate(a, b, ns, file, yes, offline, true));
+      assert.deepEqual(
+        await from.read("SELECT phase FROM handoffs WHERE ns=?", ns),
+        [{ phase: "sealed" }],
+      );
+    }
+    assert(await coordinate(a, b, ns, file, yes, send));
+  }
+});
