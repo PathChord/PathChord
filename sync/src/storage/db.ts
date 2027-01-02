@@ -44,7 +44,13 @@ export const imports = [
   "CREATE TABLE imported_audit(ns TEXT NOT NULL,seq INTEGER NOT NULL,actor TEXT NOT NULL,operation TEXT NOT NULL,target TEXT NOT NULL,recorded INTEGER NOT NULL,PRIMARY KEY(ns,seq))",
   "UPDATE sync_schema SET version=4 WHERE version=3",
 ];
-export const migrations = [initial, upgrade, recovery, imports];
+export const retirement = [
+  "INSERT INTO sync_guard SELECT 0 WHERE (SELECT count(*) FROM sync_schema)<>1 OR NOT EXISTS(SELECT 1 FROM sync_schema WHERE version=4)",
+  "CREATE TABLE retirements(ns TEXT PRIMARY KEY,request TEXT NOT NULL,fingerprint TEXT NOT NULL,recorded INTEGER NOT NULL,step INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TRIGGER retired_uuid BEFORE INSERT ON namespaces WHEN EXISTS(SELECT 1 FROM retirements WHERE ns=NEW.id) BEGIN SELECT RAISE(ABORT,'retired namespace'); END",
+  "UPDATE sync_schema SET version=5 WHERE version=4",
+];
+export const migrations = [initial, upgrade, recovery, imports, retirement];
 export const schema = migrations.flat();
 export const schemaVersion = migrations.length;
 export async function checkSchema(db: Database) {
