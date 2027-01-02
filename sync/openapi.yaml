@@ -821,6 +821,10 @@ paths:
         frozen targets, identity changes and any downgrade of signed mode.
         Device approval to resume uploads is outside this operation.
       parameters:
+        - in: header
+          name: X-Handoff-Seal
+          description: Required on a prepared target to prove the source seal
+          schema: {$ref: '#/components/schemas/Digest'}
         - $ref: '#/components/parameters/IdempotencyKey'
         - $ref: '#/components/parameters/IfMatch'
       responses:
@@ -1382,6 +1386,8 @@ components:
       properties:
         version: {const: 1}
         generation: {$ref: '#/components/schemas/Counter'}
+        side: {enum: [source, target]}
+        commitment: {$ref: '#/components/schemas/Digest'}
         phase: {enum: [idle, prepared, sealed, activated, cancelled]}
         plan: {$ref: '#/components/schemas/HandoffPlan'}
         proof: {$ref: '#/components/schemas/Digest'}

@@ -112,7 +112,45 @@ export function handoffs<P extends string>(
       return c.json(await view(db, a));
     }
     const writes: Statement[] = [];
-    if (body.action === "prepare") {
+    const [target] = await db.read<{ actor: string; request: string | null }>(
+      "SELECT actor,request FROM import_targets WHERE ns=? AND activated IS NULL",
+      ns,
+    );
+    if (target) {
+      if (target.actor !== a.actor.tokenId) throw conflict();
+      writes.push(...guard(a.row, a.actor));
+      if (
+        body.action === "prepare" &&
+        body.proof &&
+        !target.request &&
+        (!current ||
+          (current.phase === "cancelled" &&
+            JSON.parse(current.plan).id !== plan.id))
+      ) {
+        writes.push({
+          sql: "INSERT OR REPLACE INTO handoffs VALUES(?,?,'target','prepared',?,?)",
+          args: [ns, wire, nonce() + nonce(), body.proof],
+        });
+      } else if (
+        body.action === "cancel" &&
+        current?.plan === wire &&
+        current.phase === "prepared"
+      ) {
+        writes.push(
+          {
+            sql: "UPDATE handoffs SET phase='cancelled' WHERE ns=? AND phase='prepared'",
+            args: [ns],
+          },
+          assertChanged(),
+          { sql: "DELETE FROM import_chunks WHERE ns=?", args: [ns] },
+          {
+            sql: "UPDATE import_targets SET request=NULL,manifest=NULL,digest=NULL,generation=NULL,bytes=0 WHERE ns=? AND activated IS NULL",
+            args: [ns],
+          },
+          assertChanged(),
+        );
+      } else throw conflict();
+    } else if (body.action === "prepare") {
       if (
         current &&
         current.phase !== "cancelled" &&

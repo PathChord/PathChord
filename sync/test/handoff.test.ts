@@ -123,3 +123,104 @@ test("source seal fences writes across app recreation and racing issue invalidat
     );
   }
 });
+import { transfer } from "../tools/import.ts";
+test("target needs a matching seal, activation is replayable and cancellation releases only an unactivated source", async (t) => {
+  const adapters = await hosts(t);
+  for (const cancel of [false, true]) {
+    const [from, to] = cancel ? adapters.reverse() : adapters;
+    const {
+      namespace: { namespaceId, epoch },
+      admin,
+    } = await createNamespace(from, { name: "from" }, id());
+    const target = await createNamespace(
+      to,
+      { name: "to", namespaceId },
+      id(),
+      true,
+    );
+    const old = createApp(from, secret()),
+      next = createApp(to, secret());
+    const path = "/api/v1/namespaces/" + namespaceId;
+    const headers = (token: string) => ({
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json",
+      "Idempotency-Key": id(),
+    });
+    const original = await old.request(path, { headers: headers(admin.token) });
+    const head = original.headers.get("etag")!;
+    const archive = await (
+      await old.request(path + "/exports", {
+        method: "POST",
+        headers: headers(admin.token),
+        body: JSON.stringify({ epoch, confirmed: true }),
+      })
+    ).json();
+    const bytes = await (
+      await old.request(path + "/exports/" + archive.digest + "/chunks/0", {
+        headers: headers(admin.token),
+      })
+    ).arrayBuffer();
+    const plan = {
+      namespaceId,
+      epoch,
+      id: id(),
+      archive: archive.digest,
+      head,
+      generation: 0,
+      source: "https://source.invalid",
+      target: "https://target.invalid",
+    };
+    const move = async (source: boolean, action: string, proof?: string) => {
+      const app = source ? old : next,
+        h = headers(source ? admin.token : target.admin.token),
+        route = path + "/handoff";
+      const tag = (await app.request(route, { headers: h })).headers.get(
+        "etag",
+      )!;
+      return app.request(route, {
+        method: "POST",
+        headers: { ...h, "If-Match": tag },
+        body: JSON.stringify({ action, plan, proof }),
+      });
+    };
+    const prepared = await (await move(true, "prepare")).json();
+    const staged = await (
+      await move(false, "prepare", prepared.commitment)
+    ).json();
+    const sealed = await (await move(true, "seal", staged.commitment)).json();
+    assert.equal(sealed.phase, "sealed");
+    const activate = async (proof?: string) =>
+      transfer(
+        plan.target,
+        JSON.stringify({
+          archive,
+          chunks: [Buffer.from(bytes).toString("base64")],
+        }),
+        target.admin.token,
+        async () => true,
+        async (url, init) => {
+          const h = new Headers(init?.headers);
+          if (proof && String(url).endsWith("/activate"))
+            h.set("X-Handoff-Seal", proof);
+          return next.request(String(url), { ...init, headers: h });
+        },
+      );
+    await assert.rejects(activate());
+    await assert.rejects(activate("ab".repeat(32)));
+    if (cancel) {
+      const cancelled = await (await move(false, "cancel")).json();
+      assert.equal((await move(true, "release", cancelled.proof)).status, 200);
+      await assert.rejects(activate(sealed.proof));
+    } else {
+      assert(await activate(sealed.proof));
+      assert.equal((await move(false, "cancel")).status, 409);
+      assert.equal((await move(true, "release", sealed.proof)).status, 409);
+      assert.equal(
+        (
+          await next.request(path, { headers: headers(target.admin.token) })
+        ).headers.get("etag"),
+        head,
+      );
+    }
+  }
+});

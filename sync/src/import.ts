@@ -1,3 +1,4 @@
+import { state as handoff, type Plan } from "./handoff.ts";
 // A Root-provisioned empty UUID stays isolated until a full Namespace Admin
 // has staged every chunk and the complete inventory commits in one batch.
 import { planEpoch, type EpochPublication } from "./epochs.ts";
@@ -540,6 +541,17 @@ export function imports<P extends string>(app: Hono<Env, {}, P>, db: Database) {
     );
     const a = await authenticate(db, m.namespaceId, bearer(c));
     const t = await target(db, a);
+    const reservation = await handoff(db, m.namespaceId);
+    if (reservation) {
+      const plan: Plan = JSON.parse(reservation.plan);
+      if (
+        reservation.side !== "target" ||
+        reservation.phase !== "prepared" ||
+        plan.epoch !== m.epoch ||
+        plan.archive !== m.digest
+      )
+        throw invalid();
+    }
     const { digest: hash, ...unsigned } = m;
     if (hash !== (await digest(unsigned)) || t.activated) throw invalid();
     if (t.request) {
@@ -643,12 +655,36 @@ export function imports<P extends string>(app: Hono<Env, {}, P>, db: Database) {
       c.req.header("if-match") !== (await publicationTag(a.row))
     )
       throw new Conflict("stale target", 412);
+    const reservation = await handoff(db, a.row.id);
+    const proof = c.req.header("X-Handoff-Seal");
+    if (reservation) {
+      if (
+        !proof ||
+        reservation.phase !== "prepared" ||
+        reservation.side !== "target" ||
+        reservation.peer !== (await digest([reservation.plan, proof]))
+      )
+        throw invalid();
+    } else if (proof) throw invalid();
     const m: Manifest = JSON.parse(t.manifest);
     const { head, name, writes } = await inventory(db, m).catch(() => {
       throw invalid();
     });
     await db.batch([
       ...guard(a.row, a.actor, t.bytes),
+      ...(reservation
+        ? [
+            {
+              sql: "UPDATE handoffs SET phase='activated' WHERE ns=? AND phase='prepared' AND plan=? AND json_extract(plan,'$.head')=?",
+              args: [
+                a.row.id,
+                reservation.plan,
+                '"' + (await digest(head)) + '"',
+              ],
+            },
+            assertChanged(),
+          ]
+        : []),
       {
         sql: "UPDATE import_targets SET activated=? WHERE ns=? AND digest=? AND activated IS NULL AND bytes=?",
         args: [request, a.row.id, t.digest, t.bytes],
