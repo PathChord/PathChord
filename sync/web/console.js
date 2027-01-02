@@ -126,9 +126,10 @@ const messages = {
   413: "Request or response too large.",
   507: "Quota exhausted. No change was saved.",
 };
-async function request(path, method = "GET", payload, etag) {
+async function request(path, method = "GET", payload, etag, requestId) {
   const headers = { Authorization: "Bearer " + token };
-  if (method !== "GET") headers["Idempotency-Key"] = crypto.randomUUID();
+  if (method !== "GET")
+    headers["Idempotency-Key"] = requestId ?? crypto.randomUUID();
   if (payload) headers["Content-Type"] = "application/json";
   if (etag) headers["If-Match"] = etag;
   const response = await fetch("/api/v1/" + path, {
@@ -268,7 +269,8 @@ function usage(item) {
 }
 async function instance() {
   const list = block("card");
-  const { namespaces } = await get("namespaces");
+  const { namespaces, cleanup = [] } = await get("namespaces");
+  for (const item of cleanup) list.append(note("Cleanup pending · " + item.ns));
   content.append(
     block("card", button("Create Namespace", create, "primary")),
     list,
@@ -281,8 +283,33 @@ async function instance() {
         node("div", title(item.name), note(item.namespaceId)),
         usage(item),
         button("Edit quota", () => quota(item)),
+        button("Delete Namespace", () => retire(item)),
       ),
     );
+}
+function retire(item) {
+  const confirmation = field("Type the Namespace UUID");
+  const key = crypto.randomUUID();
+  show(
+    "Permanently delete Namespace",
+    text(item.name + " · " + item.namespaceId),
+    usage(item),
+    text(
+      "Back up the complete history first. This stops all access, discards staged imports and removes stored data. Local device copies and backups remain.",
+    ),
+    edit("Confirm deletion", [confirmation.label], async () => {
+      if (confirmation.control.value !== item.namespaceId)
+        throw Error("The UUID does not match.");
+      await request(
+        "namespaces/" + item.namespaceId,
+        "DELETE",
+        undefined,
+        item.etag,
+        key,
+      );
+      await refresh();
+    }),
+  );
 }
 function create() {
   const name = field("Namespace name");

@@ -75,6 +75,7 @@ try {
   const page = await browser.newPage();
   page.setDefaultTimeout(6000);
   page.on("pageerror", (error) => errors.push(error.message));
+  let lose = false;
   await page.route("**/*", async (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -86,6 +87,11 @@ try {
       body: req.postDataBuffer(),
       headers: req.headers(),
     });
+    if (lose && req.method() === "DELETE" && response.status === 204) {
+      lose = false;
+      await route.abort();
+      return;
+    }
     await route.fulfill({
       status: response.status,
       headers: Object.fromEntries(response.headers),
@@ -156,6 +162,37 @@ try {
   await page.getByText("New", { exact: true }).waitFor();
   await empty();
 
+  const [created] = await db.read("SELECT id FROM namespaces WHERE name='New'");
+  const retire = async () => {
+    await page
+      .locator(".entry")
+      .filter({ hasText: "New" })
+      .getByRole("button", { name: "Delete Namespace" })
+      .click();
+    await page.getByLabel("Type the Namespace UUID").fill(created.id);
+  };
+  const prior = mutations;
+  await retire();
+  await click("Close");
+  assert.equal(mutations, prior);
+  await retire();
+  await db.batch([
+    {
+      sql: "UPDATE namespaces SET generation=generation+1 WHERE id=?",
+      args: [created.id],
+    },
+  ]);
+  await click("Confirm deletion");
+  assert.match(await page.innerText("#message"), /Data changed/);
+  await click("Close");
+  await click("Refresh");
+  await retire();
+  lose = true;
+  await click("Confirm deletion");
+  assert(!lose);
+  await click("Confirm deletion");
+  await page.getByText("New", { exact: true }).waitFor({ state: "detached" });
+  assert.equal((await db.read("SELECT ns FROM retirements")).length, 1);
   await login(admin.token);
   await click("Storage");
   await click("Save override");
