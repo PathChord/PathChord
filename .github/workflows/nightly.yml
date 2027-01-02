@@ -157,6 +157,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release --target "$env:TARGET" -p pathchordctl --bin pathchordctl
 
+      - name: Verify packaged diagnostic versions on the native host
+        if: runner.os == 'macOS' || matrix.target == 'x86_64-pc-windows-msvc' || matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          for binary in pathchord-ingressd pathchord-egressd pathchordctl; do
+            actual=$("target/$TARGET/release/$binary$suffix" --version | tr -d '\r')
+            test "$actual" = "$binary $PATHCHORD_BUILD_VERSION"
+          done
+
       - name: Compile TLS v2 credential and provider tests
         if: matrix.builder == 'cross'
         shell: bash

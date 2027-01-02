@@ -28,7 +28,7 @@ const DEFAULT_MAX_CONCURRENT_PATHS: usize = 256;
 #[derive(Debug, Parser)]
 #[command(
     name = "pathchord-egressd",
-    version,
+    version = option_env!("PATHCHORD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     about = "PathChord Egress service"
 )]
 struct Cli {

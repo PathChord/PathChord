@@ -8,7 +8,7 @@ use pathchord_path::diagnostics::{DiagnosticLevel, DiagnosticRole, log_service_e
 #[derive(Debug, Parser)]
 #[command(
     name = "pathchord-ingressd",
-    version,
+    version = option_env!("PATHCHORD_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     about = "PathChord Ingress service"
 )]
 struct Cli {
