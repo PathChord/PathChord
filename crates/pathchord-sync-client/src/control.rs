@@ -24,6 +24,7 @@ mod identity;
 mod local;
 mod polling;
 mod remote;
+mod review;
 use remote::{Binding, Endpoint, Remote};
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -275,6 +276,8 @@ impl Controller {
         CREATE TABLE IF NOT EXISTS local_sync(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL);
         INSERT OR IGNORE INTO local_sync VALUES(1,0);
         CREATE TABLE IF NOT EXISTS sync_bindings(ns TEXT PRIMARY KEY,settings TEXT NOT NULL,epoch TEXT NOT NULL,token TEXT NOT NULL,baseline TEXT,mode TEXT NOT NULL,owner TEXT);
+        CREATE TABLE IF NOT EXISTS sync_recovery_reviews(ns TEXT PRIMARY KEY,actor TEXT NOT NULL,plan TEXT NOT NULL,detail TEXT NOT NULL,phase TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS clear_sync_review AFTER DELETE ON sync_bindings BEGIN DELETE FROM sync_recovery_reviews WHERE ns=OLD.ns; END;
         CREATE TABLE IF NOT EXISTS sync_slot_journal(slot TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS sync_sharing(ns TEXT,origin TEXT,direction TEXT,class TEXT,enabled INTEGER NOT NULL,PRIMARY KEY(ns,origin,direction,class));
         CREATE TRIGGER IF NOT EXISTS clear_sharing AFTER DELETE ON sync_bindings BEGIN DELETE FROM sync_sharing WHERE ns=OLD.ns; END;
@@ -557,6 +560,13 @@ impl Controller {
                     Op::InitializeSigning => {
                         self.initialize(db, &binding, body, review.as_ref().ok_or(STALE)?, &key)
                             .await?
+                    }
+                    Op::Recover if review::interactive(body) => {
+                        let detail = &review.as_ref().ok_or(STALE)?.detail;
+                        let result = self
+                            .recovery_decision(db, &binding, body, detail, &receipt)
+                            .await?;
+                        return Ok((current + 1, result));
                     }
                     Op::Migrate | Op::Recover => {
                         let tx = db.transaction()?;

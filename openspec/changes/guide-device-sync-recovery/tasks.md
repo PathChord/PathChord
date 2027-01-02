@@ -2,7 +2,7 @@
 
 ## 1. Recovery decisions
 
-- [ ] 1.1 Define role-local review and confirmation payloads against existing recovery fixtures. Verify capability denial, redaction and actor-bound replay before any state change.
+- [x] 1.1 Define role-local review and confirmation payloads against existing recovery fixtures. Verify capability denial, redaction and actor-bound replay before any state change.
 - [ ] 1.2 Build the review model for verified Epoch changes, exact Genesis repair and new UUID enrollment. Check missing heads, unresolved mappings and permanent denials.
 - [ ] 1.3 Journal trust, ownership, binding and queue decisions. Interrupt between owner commits and verify restart either completes the reviewed decision once or keeps delivery paused.
 

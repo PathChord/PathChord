@@ -387,6 +387,9 @@ impl Controller {
         let ns = id(input, "source")?;
         let b = Binding::load(db, ns)?;
         let mut result = json!({"source":ns,"epoch":b.epoch});
+        if target == Op::Recover && review::interactive(input) {
+            return self.recovery_preview(db, &b, input).await;
+        }
         if target == Op::Trust
             && let Some(input) = input.get("sharing")
         {

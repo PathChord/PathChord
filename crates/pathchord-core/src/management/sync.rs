@@ -66,7 +66,7 @@ operations! {
     Join => "sync.join", ["sync:admin"];
     Detach => "sync.detach", ["sync:admin", "config:apply"];
     Migrate => "sync.migrate", ["sync:admin"];
-    Recover => "sync.recover", ["sync:admin"];
+    Recover => "sync.recover", ["sync:admin","sync:trust","config:apply"];
     Trust => "sync.trust", ["sync:trust"];
     Review => "sync.review", ["sync:trust"];
     Sign => "sync.sign", ["sync:trust", "sync:write"];

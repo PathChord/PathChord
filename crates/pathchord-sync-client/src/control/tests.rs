@@ -1456,3 +1456,41 @@ async fn two_local_clients_require_independent_subscription_consent_and_keep_fet
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn device_recovery_is_actor_bound_local_and_redacted() {
+    let (_dir, c, _) = setup();
+    configure(&c).await;
+    let mut body = json!({"source":NS,"action":"defer"});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.recover","body":body}),
+        1,
+    );
+    for cap in ["sync:trust", "sync:admin", "config:apply"] {
+        let mut denied = preview.clone();
+        denied.actor.capabilities.retain(|v| v != cap);
+        assert!(!send(&c, denied).await.ok)
+    }
+    assert!(
+        !c.dispatch_sync(preview.clone(), ManagementSource::Web)
+            .await
+            .ok
+    );
+    let p = send(&c, preview).await.result.unwrap();
+    assert_eq!(p["previous"]["epoch"], EPOCH);
+    assert!(p.get("token").is_none());
+    body["preview_id"] = p["preview_id"].clone();
+    let execute = request(Op::Recover, body, 1);
+    let mut other = execute.clone();
+    other.actor.id = "other".into();
+    assert!(!send(&c, other).await.ok);
+    assert_eq!(generation(&c.open().unwrap()).unwrap(), 1);
+    let ok = send(&c, execute.clone()).await;
+    assert!(ok.ok, "{ok:?}");
+    assert_eq!(send(&c, execute).await, ok);
+    let db = c.open().unwrap();
+    let b = Binding::load(&db, NS).unwrap();
+    assert!(b.allow(&db, Transfer::Payload).is_err());
+    assert!(b.allow(&db, Transfer::Receipt).is_ok());
+}
