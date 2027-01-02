@@ -426,6 +426,25 @@ The service SHALL require instance Root authority, the current inventory ETag an
 - **WHEN** a reader, invitation holder or staged importer tries to continue after deletion
 - **THEN** the service denies access without changing another Namespace.
 
+### Requirement: Conditional host handoff
+
+A full-scope Namespace Admin SHALL be able to seal the old writer against a reviewed inventory and conditionally activate a staged destination. A durable handoff identity SHALL bind the Namespace, Epoch, source and target origins, final head and complete archive digest. Handoff SHALL preserve inspection, evidence and receipt lookup.
+
+#### Scenario: Old writer restarts
+
+- **WHEN** a sealed writer restarts before activation
+- **THEN** it rejects new mutations and still supplies authorized comparison evidence.
+
+#### Scenario: Inventory changes before sealing
+
+- **WHEN** a pending proposal changes without advancing the formal head
+- **THEN** the stale seal fails and the destination remains inactive.
+
+#### Scenario: Lost activation response
+
+- **WHEN** an authorized operator retries the same committed handoff
+- **THEN** the destination returns its durable outcome without allocating a Revision or reopening the source.
+
 ## Detailed contract
 
 ### Storage and archive format
@@ -487,3 +506,7 @@ only the public statement, signature envelopes, candidate and Checkpoint.
 An accepted deletion returns 204 once access is fenced. A conflicting retry
 returns 409. Retain only UUID, request ID, fingerprint, time and cleanup
 progress after reclamation. Never release retired UUIDs for provisioning.
+
+### Handoff version 1
+
+The Namespace `/handoff` resource returns the publication ETag and phase. Conditional POST accepts `prepare`, `seal`, `cancel` or `release`. Bind each proof to the canonical plan using the JCS digest of the array containing its canonical string and the private random proof. Expose the source proof only after sealing and target proof only after cancellation. Activation consumes `X-Handoff-Seal` in the import transaction. A sealed source rejects ordinary writes including Root retirement.

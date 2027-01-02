@@ -60,3 +60,13 @@ pathchordctl sync preview --operation review --source "$source_id" --file review
 关闭对话框可取消。响应丢失时在原对话框重试。遇到 412 时刷新并重新审核。访问立即停止。
 Node 在后台回收记录，Workers 使用定时清理触发器，清理完成前保持启用。备份及设备副本仍保留。
 此操作无法删除冻结历史。
+
+## 协调写入者切换
+
+当两端均可达且支持切换 v1 时，先在空目标预留相同 UUID。暂停客户端，在已构建的 `sync` 目录使用独立的全范围 Admin 文件执行。每个方案使用全新日志路径。
+
+```sh
+node tools/handoff.ts "$source_id" /private/plan.json https://old.example.invalid /private/old-admin https://new.example.invalid /private/new-admin resume
+```
+
+每次批准前核对地址和历史。中断后用相同参数恢复。激活前可将 `resume` 替换为 `abort` 取消。任一端不可达时保持旧写入者封存。丢失旧写入者时先隔离，最终历史不确定时执行灾难恢复。每台设备独立审核新目标。

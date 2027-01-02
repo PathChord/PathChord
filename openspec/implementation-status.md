@@ -377,7 +377,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
 [peer review](../crates/pathchord-peer-trust/).
 
 - **Server & console:** Builds a Node.js loopback upstream, a Worker bundle,
-  and five ordered SQL migrations. Shared Hono handlers implement explicit
+  and six ordered SQL migrations. Shared Hono handlers implement explicit
   Namespace creation, scoped Tokens and invitations, proposals/reviews,
   conditional publication, receipts, manifests, scoped history/diffs/exports,
   permanent revocations, Checkpoints, Genesis/repair evidence, quotas, and
@@ -522,6 +522,11 @@ a [sync client library](../crates/pathchord-sync-client/), and
   bounded cleanup and replay. Chromium exercised cancellation, changed
   inventory and a lost response. Rust tests preserved local denials and
   independent source access. Hosted cleanup scheduling remains unverified.
+- **Operator handoff:** SQLite and Miniflare D1 in QEMU exercised both
+  directions, connection loss before and after activation, retry, cancellation
+  and refusal when the old writer is unavailable. The local operator journal
+  stores commitments without bearer credentials. This requires trusted
+  operators and reachable hosts for ordinary migration.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the

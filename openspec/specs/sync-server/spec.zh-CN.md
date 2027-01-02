@@ -426,6 +426,25 @@ Sync Server 必须支持实例保留默认值、Namespace 覆盖和存储配额�
 - **WHEN** 删除后读取者、邀请持有者或暂存导入者尝试继续
 - **THEN** 服务拒绝访问，其他 Namespace 不受影响。
 
+### Requirement: Conditional host handoff
+
+全范围 Namespace Admin 必须能按已审核清单封存原写入者并有条件激活暂存目标。持久切换身份须绑定 Namespace、Epoch、源与目标地址、最终头部及完整归档摘要。切换期间须保留检查、证据及回执查询。
+
+#### Scenario: Old writer restarts
+
+- **WHEN** 已封存的写入者在目标激活前重启
+- **THEN** 拒绝新变更，仍提供已授权的比较证据。
+
+#### Scenario: Inventory changes before sealing
+
+- **WHEN** 待审提案改变而正式头部未推进
+- **THEN** 过期封存失败，目标保持未激活。
+
+#### Scenario: Lost activation response
+
+- **WHEN** 授权操作者重试同一已提交切换
+- **THEN** 目标返回持久结果，不分配 Revision 或重开来源。
+
 ## Detailed contract
 
 ### 存储与归档格式
@@ -466,3 +485,7 @@ Sync Server 必须支持实例保留默认值、Namespace 覆盖和存储配额�
 `DELETE /api/v1/namespaces/{namespaceId}` 要求使用 Root 清单条目的 `If-Match` 和 UUID
 `Idempotency-Key`。缺少条件返回 428。阻断访问后返回 204，冲突重试返回 409。回收后仅保留
 UUID、请求 ID、指纹、时间和清理进度。不得重新分配已停用 UUID。
+
+### 切换版本 1
+
+Namespace 的 `/handoff` 资源返回发布 ETag 和阶段。条件 POST 接受 `prepare`、`seal`、`cancel` 或 `release`。对含规范方案字符串和私有随机证明的数组计算 JCS 摘要，将证明绑定到方案。仅在来源封存后公开来源证明，目标取消后公开目标证明。激活在导入事务中消费 `X-Handoff-Seal`。封存来源拒绝普通写入，包括 Root 删除。

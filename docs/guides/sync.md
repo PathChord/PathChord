@@ -98,3 +98,13 @@ and review again on a 412. Access stops immediately. Node reclaims records
 in the background and Workers use the scheduled cleanup trigger. Keep that
 trigger enabled until cleanup completes. Backups and device copies survive.
 Frozen history cannot be deleted through this operation.
+
+## Coordinate a writer handoff
+
+For two reachable hosts supporting handoff v1, reserve the matching UUID on the empty target first. Pause clients and run from the built `sync` checkout with separate full Admin files. Use a fresh journal path for each plan.
+
+```sh
+node tools/handoff.ts "$source_id" /private/plan.json https://old.example.invalid /private/old-admin https://new.example.invalid /private/new-admin resume
+```
+
+Check the origins and history before approving each prompt. Resume with identical arguments after interruption. Replace `resume` with `abort` to cancel before activation. Keep the old writer sealed if either host is unreachable. Quarantine a lost writer and use disaster recovery if final history cannot be established. Review the new destination independently on each device.

@@ -1170,6 +1170,25 @@ PathChord 必须支持角色独立运行，无需依赖或发现 Sync Server，�
 - **WHEN** 两份副本对同一 Namespace、Epoch、Revision 及资源 UUID 提供不同载荷或冲突祖先
 - **THEN** 重建保留双方供审核，不按到达次序选择。
 
+### Requirement: Operator-controlled recovery cutover
+
+操作工具须分别确认传输与激活，每台设备仅保留唯一活动来源，拒绝未验证的延续。任一服务器不得接收对方凭据。普通切换须有原写入者已封存的证明。
+
+#### Scenario: Destination unavailable after seal
+
+- **WHEN** 封存来源后操作者失去与目标的联系
+- **THEN** 工具保持来源封存，直到可以核验结果。
+
+#### Scenario: Lost old writer
+
+- **WHEN** 工具无法确定最终历史
+- **THEN** 阻止普通切换，要求灾难恢复及各设备独立确认。
+
+#### Scenario: Destination activation succeeds
+
+- **WHEN** 客户端已许可归档传输
+- **THEN** 目标审核和协调完成前，客户端仍暂停队列。
+
 ## Detailed contract
 
 ### MCP 进程边界
@@ -1221,3 +1240,7 @@ Activity 重建时读取活动代。进程死亡后，仅凭持久化的配置�
 ### 同步部署边界
 
 可选服务独立版本化，稳定标签 `sync-vX.Y.Z` 须匹配包版本。精确版本、次版本及 latest 稳定镜像标签与 `nightly` 及其含提交标识的标签分开发布。Docker 在镜像外持久化 SQLite，Worker 将 D1 绑定为 `DB`。两者应用相同有序迁移并提供相同[归档契约](../sync-server/spec.zh-CN.md#detailed-contract)。升级不得替换新存储。兼容代码和状态须一起恢复，验证连续性后再恢复写入。
+
+### 切换顺序
+
+准备两端、封存来源、暂存已确认归档、核验双方预留，再显式激活一次。目标的持久取消允许解除匹配来源的封存。网络分区或激活成功均不得解除封存。

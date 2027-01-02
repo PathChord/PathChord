@@ -484,3 +484,5 @@ from a server response. See the [protocol](../../openspec/specs/sync-protocol/sp
 [trust](../../openspec/specs/sync-trust/spec.md) contracts.
 
 Namespace retirement invalidates access in one durable generation change. Bounded cleanup can continue after restart. Offline devices retain their own configuration and denials.
+
+A trusted operator coordinates host handoff across two independent HTTPS sessions. Each host durably records its local phase. The old writer remains sealed through uncertainty. Device review remains independent.

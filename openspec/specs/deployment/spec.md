@@ -1314,6 +1314,25 @@ Reconstruction SHALL distinguish formal publications by Namespace UUID, Epoch an
 - **WHEN** two copies identify the same Namespace, Epoch, Revision and Resource UUID with different payloads or conflicting ancestry
 - **THEN** reconstruction retains both for review without choosing by arrival order.
 
+### Requirement: Operator-controlled recovery cutover
+
+The operator coordinator SHALL require separate transfer and activation decisions, preserve one active origin per device and refuse an unverified continuation. No server SHALL receive the other server’s credentials. Ordinary cutover SHALL require proof of the previous writer’s seal.
+
+#### Scenario: Destination unavailable after seal
+
+- **WHEN** the operator loses contact with the target after sealing the source
+- **THEN** the coordinator holds the source sealed until it can verify the outcome.
+
+#### Scenario: Lost old writer
+
+- **WHEN** the coordinator cannot establish the final history
+- **THEN** it blocks ordinary cutover and requires disaster recovery and independent device confirmation.
+
+#### Scenario: Destination activation succeeds
+
+- **WHEN** a client previously consented to archive transfer
+- **THEN** the client still withholds its queue until destination review and reconciliation.
+
 ## Detailed contract
 
 ### MCP process boundaries
@@ -1387,3 +1406,7 @@ the image. Worker deployments bind D1 as `DB`. Both apply the same ordered
 migrations and serve the same [archive contract](../sync-server/spec.md#detailed-contract).
 Never substitute a new store during upgrade. Restore compatible code and
 state together, then verify continuity before resuming writes.
+
+### Handoff ordering
+
+Prepare both hosts, seal the source, stage the confirmed archive, verify both reservations and explicitly activate once. A durable target cancellation permits release of the matching source. A partition or a successful activation never permits release.
