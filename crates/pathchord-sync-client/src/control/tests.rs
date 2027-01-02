@@ -1077,6 +1077,7 @@ impl Remote for RetiredHost {
             return Err(source::Error::Access.into());
         }
         let mut proxy = Binding {
+            sharing: vec![],
             settings: b.settings.clone(),
             epoch: b.epoch.clone(),
             token: b.token.clone(),
@@ -1192,4 +1193,34 @@ async fn sharing_requires_local_approval_and_is_cleared_on_migration() {
     input["preview_id"] = p["preview_id"].clone();
     assert!(send(&c, request(Op::Migrate, input, 4)).await.ok);
     assert!(permissions().is_empty());
+}
+
+#[tokio::test]
+async fn consented_projection_resolves_only_allowed_fields_from_the_local_provider() {
+    use crate::projection::Origin;
+    let (_dir, c, _) = setup();
+    configure(&c).await;
+    let c = c.with_private_provider(|slot| match slot {
+        "good" => Some([("password".into(), "private-value".into())].into()),
+        "raw" => Some([("engine_document".into(), "raw".into())].into()),
+        _ => None,
+    });
+    let doc = |slot: &str| json!({"apiVersion":"pathchord.io/v1","kind":"TransitProxy","metadata":{"name":"office"},"spec":{"protocol":"socks5","host":"example.invalid","port":1080,"credentialsRef":slot}});
+    let projected = |slot: &str| {
+        let b = Binding::load(&c.open().unwrap(), NS).unwrap();
+        let p = b.projection(Role::Ingress, "send").unwrap();
+        p.project(Origin::Declaration, &doc(slot), &c.references)
+            .map(|v| v.content(&p).unwrap().clone())
+    };
+    assert_eq!(
+        projected("good").unwrap()["requires"],
+        json!(["spec.credentialsRef"])
+    );
+    assert!(send(&c, sharing(&c, "send", true, 1).await).await.ok);
+    assert_eq!(
+        projected("good").unwrap()["credentials"]["password"],
+        "private-value"
+    );
+    assert!(projected("raw").is_err());
+    assert!(projected("missing").is_err());
 }

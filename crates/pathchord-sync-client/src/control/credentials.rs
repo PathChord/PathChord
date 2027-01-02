@@ -7,14 +7,13 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-type Exists = dyn Fn(&str) -> bool + Send + Sync;
+type Resolve = dyn Fn(&str) -> Option<Credential> + Send + Sync;
 #[derive(Clone, Default)]
-pub(super) struct References(pub Option<Arc<Exists>>);
+pub(super) struct References(pub Option<Arc<Resolve>>);
 
 impl PrivateStore for References {
     fn resolve(&self, reference: &str) -> Option<Credential> {
-        // Reference-only projection needs existence, never the secret fields.
-        (self.0.as_ref()?)(reference).then(Credential::new)
+        (self.0.as_ref()?)(reference)
     }
     fn stage(&mut self, _: Credential) -> Option<String> {
         None
@@ -26,7 +25,16 @@ impl Controller {
         mut self,
         exists: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
-        self.references = References(Some(Arc::new(exists)));
+        self.references = References(Some(Arc::new(move |slot| {
+            exists(slot).then(Credential::new)
+        })));
+        self
+    }
+    pub fn with_private_provider(
+        mut self,
+        resolve: impl Fn(&str) -> Option<Credential> + Send + Sync + 'static,
+    ) -> Self {
+        self.references = References(Some(Arc::new(resolve)));
         self
     }
 }
@@ -135,4 +143,21 @@ pub(super) fn permissions(db: &Connection, settings: &Settings) -> Result<Vec<Sh
         });
     }
     Ok(result)
+}
+
+impl Binding {
+    pub(super) fn approved(&self, direction: &str) -> impl Iterator<Item = projection::Sensitive> {
+        self.sharing
+            .iter()
+            .filter(move |s| s.enabled && s.direction == direction)
+            .map(|s| s.class)
+    }
+    pub(super) fn projection(&self, role: Role, direction: &str) -> Result<projection::Policy> {
+        let src = Source::new(self.settings.clone())?;
+        let mut p = projection::Policy::new(role, &src);
+        for class in self.approved(direction) {
+            p.enable(class, |_| true);
+        }
+        Ok(p)
+    }
 }

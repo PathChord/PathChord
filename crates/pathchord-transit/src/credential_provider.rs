@@ -48,6 +48,12 @@ impl FileTransitCredentialProvider {
         matches!(self.read_credential(reference), Ok(Some(_)))
     }
 
+    /// For reviewed projection only. The caller still enforces the field allowlist.
+    pub fn private_fields(&self, reference: &str) -> Option<BTreeMap<String, String>> {
+        let mut secret = self.read_credential(reference).ok()??;
+        Some(std::mem::take(&mut secret.fields))
+    }
+
     fn read_credential(
         &self,
         reference: &str,

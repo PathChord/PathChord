@@ -10,6 +10,7 @@ pub(super) struct Download {
 }
 
 pub(super) struct Binding {
+    pub sharing: Vec<credentials::Sharing>,
     pub settings: Settings,
     pub token: Zeroizing<String>,
     pub epoch: String,
@@ -30,6 +31,7 @@ impl Binding {
             return Err(STORE);
         }
         Ok(Self {
+            sharing: credentials::permissions(db, &settings)?,
             settings,
             token: Zeroizing::new(token),
             epoch,
@@ -99,6 +101,7 @@ pub(super) fn registration(body: &Value, join: bool) -> Result<Binding> {
         return Err(INVALID);
     }
     let mut binding = Binding {
+        sharing: vec![],
         settings,
         token: Zeroizing::new(String::new()),
         epoch: String::new(),
@@ -646,6 +649,7 @@ impl Controller {
             return Err(STALE);
         }
         let mut records = vec![];
+        let receiving = b.projection(self.role, "receive")?;
         let mut withheld = std::collections::BTreeSet::new();
         for item in pages
             .iter()
@@ -663,7 +667,17 @@ impl Controller {
                 id(item, "commitId")?.to_owned(),
                 id(c, "groupId")?.to_owned(),
             );
-            if b.settings.exclude.iter().any(|s| s.matches(c)) || c["kind"] == "Subscription" {
+            if b.settings.exclude.iter().any(|s| s.matches(c))
+                || (c["kind"] == "Subscription"
+                    && !b
+                        .approved("receive")
+                        .any(|v| v == crate::projection::Sensitive::Subscription))
+                || (c["operation"] != "delete"
+                    && (c["content"].get("credentials").is_some() || c["kind"] == "Subscription")
+                    && receiving
+                        .receive(&c["content"], None, &self.references)
+                        .is_err())
+            {
                 withheld.insert(group);
                 continue;
             }

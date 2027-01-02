@@ -478,7 +478,7 @@ impl Controller {
     ) -> Result<Value> {
         b.allow(db, Transfer::Payload)?;
         let src = Source::new(b.settings.clone())?;
-        let projection = projection::Policy::new(self.role, &src);
+        let projection = b.projection(self.role, "send")?;
         let keys: Vec<Key> = serde_json::from_value(body["resources"].clone())?;
         let current = Workspace::open(db, source, self.role, None)?.load().await?;
         let _guard = if source.is_directory() {
@@ -506,6 +506,13 @@ impl Controller {
                     {
                         let slot = field(&value["spec"], "credentialsRef")?;
                         self.references.resolve(slot).ok_or(REVIEW)?;
+                        Some(credentials::binding(slot))
+                    } else if content.get("credentials").is_some() {
+                        let slot = if key.kind == "Subscription" {
+                            field(&value["spec"]["source"], "credentialsRef")?
+                        } else {
+                            field(&value["spec"], "credentialsRef")?
+                        };
                         Some(credentials::binding(slot))
                     } else {
                         None
@@ -535,7 +542,11 @@ impl Controller {
             epoch: &b.epoch,
             items: &items,
         };
-        let draft = Publisher::new(self.role, &src)
+        let mut publisher = Publisher::new(self.role, &src);
+        for class in b.approved("send") {
+            publisher.enable(class, |_| true);
+        }
+        let draft = publisher
             .commit(db, group, &self.references)
             .map_err(|_| REVIEW)?;
         Ok(

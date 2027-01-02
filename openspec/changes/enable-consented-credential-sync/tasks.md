@@ -3,7 +3,7 @@
 ## 1. Consent and private storage
 
 - [x] 1.1 Persist opt-in per origin, Namespace, credential class and direction. Test upgrades, first-use warning cancellation, permission withdrawal and migration with sharing off.
-- [ ] 1.2 Connect the private provider to eligible projection fields. Exercise missing references, forbidden secrets, opaque engine documents and default whole-Subscription exclusion.
+- [x] 1.2 Connect the private provider to eligible projection fields. Exercise missing references, forbidden secrets, opaque engine documents and default whole-Subscription exclusion.
 - [ ] 1.3 Allocate receiving slots transactionally and validate the complete configuration. Inject storage and activation failures and verify the previous binding survives without leaked slots.
 
 ## 2. Delivery and review
