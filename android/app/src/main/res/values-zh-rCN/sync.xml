@@ -29,4 +29,11 @@
     <string name="sync_localize">转为本地资源</string>
     <string name="sync_commit">提交修改</string>
     <string name="sync_verify">请独立核实指纹，再授予访问权限。</string>
+    <string name="sync_recover">审核恢复</string>
+    <string name="sync_defer">稍后恢复</string>
+    <string name="sync_accept_epoch">接受恢复</string>
+    <string name="sync_recovery_counts">暂停 %1$d · 拒绝 %2$d · 未解决映射 %3$d</string>
+    <string name="sync_new_uuid">保持旧来源冻结，单独登记新 Namespace。</string>
+    <string name="sync_previous">上一页</string>
+    <string name="sync_next">下一页</string>
 </resources>

@@ -130,6 +130,12 @@ class VpnSmokeTest {
 
             command(IngressVpnService.START)
             await { IngressVpnService.status == Status.ACTIVE }
+            val refusedRecovery = org.json.JSONObject(NativeBridge.manage(
+                """{"requestId":"recovery-1","sync":{"operation":"sync.recover","preview":true,"body":{"source":"11111111-1111-4111-8111-111111111111","action":"confirm","grants":["untrusted"]}}}"""
+            ))
+            assertFalse(refusedRecovery.getBoolean("ok"))
+            assertFalse(refusedRecovery.toString().contains("untrusted"))
+            assertTrue(NativeBridge.running())
             original.onRevoke()
             instrumentation.waitForIdleSync()
             assertTrue(NativeBridge.running())

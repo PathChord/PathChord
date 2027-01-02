@@ -29,4 +29,11 @@
     <string name="sync_localize">Keep locally</string>
     <string name="sync_commit">Commit edit</string>
     <string name="sync_verify">Confirm the fingerprint independently before granting access.</string>
+    <string name="sync_recover">Review recovery</string>
+    <string name="sync_defer">Defer recovery</string>
+    <string name="sync_accept_epoch">Accept recovery</string>
+    <string name="sync_recovery_counts">Held %1$d · Denials %2$d · Unresolved mappings %3$d</string>
+    <string name="sync_new_uuid">Keep the old source frozen. Enroll a new Namespace separately.</string>
+    <string name="sync_previous">Previous page</string>
+    <string name="sync_next">Next page</string>
 </resources>

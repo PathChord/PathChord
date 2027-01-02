@@ -10,7 +10,7 @@
 
 - [x] 2.1 Expose inspect, defer, confirm and resume through pathchordctl. Exercise stale generations and receipt-only lookup using isolated QEMU fixtures.
 - [x] 2.2 Add desktop review and recovery controls. Test a superseded preview, external read-only attachment and restart without a second approval.
-- [ ] 2.3 Implement independent Android recovery. Test process recreation, VPN continuity and refusal of inherited grants in the emulator. Record physical-device evidence separately.
+- [x] 2.3 Implement independent Android recovery. Test process recreation, VPN continuity and refusal of inherited grants in the emulator. Record physical-device evidence separately.
 - [x] 2.4 Exercise two devices accepting and deferring the same recovery. Verify a held old-Epoch Commit is never silently retransmitted.
 
 ## 3. Integration evidence

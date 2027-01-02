@@ -33,7 +33,7 @@ private fun JSONObject.identity() = listOf(
     optString("namespace", "default"), optString("kind"), optString("name"),
 ).joinToString("/")
 
-private class Decision(val action: String, val body: JSONObject, val generation: Long, val summary: String)
+private class Decision(val action: String, val body: JSONObject, val generation: Long, val summary: String, val recovery: JSONObject? = null)
 private class Stale : Exception()
 
 internal fun syncInvitation(bytes: ByteArray): JSONObject {
@@ -103,10 +103,24 @@ internal fun SyncDialog(close: () -> Unit) {
     fun prepare(action: String, body: JSONObject, description: String) = launch {
         val expected = checkNotNull(generation)
         val summary = StringBuilder(description)
-        if (action in setOf("review", "restore", "merge", "link", "localize", "detach")) {
+        var recovery: JSONObject? = null
+        if (action in setOf("recover", "review", "restore", "merge", "link", "localize", "detach")) {
             val detail = call(action, body, preview = true)
             check(detail.getString("source") == body.getString("source"))
             body.put("preview_id", detail.getString("preview_id"))
+            if (action == "recover") {
+                recovery = detail
+                summary.append("\n").append(detail.getString("decision"))
+                for (key in listOf("previous", "proposed")) {
+                    detail.optJSONObject(key)?.let {
+                        summary.append("\n").append(it.getString("epoch")).append(" #").append(it.getLong("revision"))
+                    }
+                }
+                summary.append("\n").append(resources.getString(R.string.sync_recovery_counts,
+                    detail.optInt("held"), detail.optInt("denial_count"), detail.optInt("unresolved_mappings")))
+                summary.append("\n").append(detail.getString("plan_digest"))
+                if (detail.optString("decision") == "enroll_new_uuid") summary.append("\n").append(resources.getString(R.string.sync_new_uuid))
+            }
             if (body.optBoolean("identity")) {
                 val peer=detail.getJSONObject("identity")
                 summary.append("\n").append(peer.getString("peer")).append(" → ").append(peer.getString("target"))
@@ -125,7 +139,7 @@ internal fun SyncDialog(close: () -> Unit) {
                 summary.append("\n").append(entry.getJSONObject("resource").identity())
             }
         }
-        decision = Decision(action, body, expected, summary.toString())
+        decision = Decision(action, body, expected, summary.toString(), recovery)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) launch {
@@ -157,7 +171,20 @@ internal fun SyncDialog(close: () -> Unit) {
                     Text(pending.summary)
                     Row {
                         TextButton(onClick = { decision = null }) { Text(stringResource(android.R.string.cancel)) }
-                        Button(enabled = !busy, onClick = { launch {
+                        if (pending.recovery != null && pending.body.optString("action") in listOf("inspect","resume")) {
+                            val page = pending.body.optInt("page")
+                            fun choose(action: String, title: Int, index: Int = 0) {
+                                val input = JSONObject().put("source",pending.body.getString("source")).put("action",action).put("page",index)
+                                prepare("recover",input,resources.getString(title)+"\n"+pending.recovery.optString("origin"))
+                            }
+                            Column {
+                                if (page > 0) TextButton(enabled=!busy,onClick={ choose("inspect",R.string.sync_previous,page-1) }) { Text(stringResource(R.string.sync_previous)) }
+                                if ((page+1)*32 < pending.recovery.optInt("total")) TextButton(enabled=!busy,onClick={ choose("inspect",R.string.sync_next,page+1) }) { Text(stringResource(R.string.sync_next)) }
+                                TextButton(enabled=!busy,onClick={ choose("defer",R.string.sync_defer) }) { Text(stringResource(R.string.sync_defer)) }
+                                if (pending.recovery.optString("decision") in listOf("review_epoch","review_current"))
+                                    Button(enabled=!busy,onClick={ choose("confirm",R.string.sync_accept_epoch) }) { Text(stringResource(R.string.sync_accept_epoch)) }
+                            }
+                        } else Button(enabled = !busy, onClick = { launch {
                             decision = null
                             if (generation != pending.generation) throw Stale()
                             val reply = call(pending.action, pending.body, expected = pending.generation)
@@ -195,6 +222,9 @@ internal fun SyncDialog(close: () -> Unit) {
                         Text(host, style = MaterialTheme.typography.titleMedium)
                         Text(source)
                         Text(listOf(item.optString("mode"),item.optString("direction"),"#"+item.optLong("head")).joinToString(" · "))
+                        TextButton(enabled=!busy,onClick={
+                            prepare("recover",input().put("action",if(item.optString("recovery")=="deferred") "resume" else "inspect"),host+"\n"+source)
+                        }) { Text(stringResource(R.string.sync_recover)) }
                         if (item.optBoolean("uploads_paused")) Text(stringResource(R.string.sync_paused))
                         FlowRow {
                             for ((op, title) in listOf("diff" to R.string.sync_diff,"history" to R.string.sync_history)) {
