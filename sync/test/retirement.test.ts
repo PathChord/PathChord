@@ -104,3 +104,57 @@ test("only Root can conditionally retire and replay the same deletion", async (t
     );
   }
 });
+import { authenticate, issueInvite, exchange } from "../src/storage/access.ts";
+import { guard } from "../src/storage/namespaces.ts";
+test("retirement fences invitations, stale writers, staged activation and archive downloads", async (t) => {
+  for (const db of await hosts(t)) {
+    const { ns, app, headers, admin, list, tag, remove, path } =
+      await fixture(db);
+    const access = await authenticate(db, ns, admin.token);
+    const pending = await issueInvite(db, access, id(), {
+      grant: { permission: "read", name: "reader", expiresAt: null },
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+    });
+    assert.equal((await remove(tag)).status, 412);
+    const current = await authenticate(db, ns, admin.token);
+    const root = path + "/" + ns;
+    const archive = await (
+      await app.request(root + "/exports", {
+        method: "POST",
+        headers: {
+          ...headers(admin.token),
+          "Idempotency-Key": id(),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ epoch: current.row.epoch, confirmed: true }),
+      })
+    ).json();
+    const next = (await list())[0].etag;
+    assert.equal((await remove(next)).status, 204);
+    await assert.rejects(db.batch(guard(current.row, current.actor)));
+    await assert.rejects(
+      exchange(db, id(), {
+        namespaceId: ns,
+        invitationId: pending.info.invitationId,
+        secret: pending.secret,
+      }),
+    );
+    for (const url of [
+      "/manifest",
+      "/exports/" + archive.digest + "/chunks/0",
+      "/imports/" + archive.digest + "/activate",
+    ]) {
+      assert.equal(
+        (
+          await app.request(root + url, {
+            headers: headers(admin.token),
+            method: url.endsWith("activate") ? "POST" : "GET",
+          })
+        ).status,
+        401,
+      );
+    }
+    const other = await createNamespace(db, { name: "active" }, id());
+    await authenticate(db, other.namespace.namespaceId, other.admin.token);
+  }
+});

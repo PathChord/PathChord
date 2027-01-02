@@ -129,6 +129,11 @@ export function createApp(db: Database, root: string) {
       return failure(409);
     c.set("access", access);
     await next();
+    if (
+      c.req.method === "GET" &&
+      (await db.read("SELECT 1 FROM retirements WHERE ns=?", ns)).length
+    )
+      c.res = failure(401);
   });
   app.get("/namespaces/:ns", async (c) => {
     const { row } = c.get("access");

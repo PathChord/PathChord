@@ -124,7 +124,7 @@ export function guard(
   return [
     {
       sql: `UPDATE namespaces SET generation=generation+1, used=used+?
-   WHERE id=? AND epoch=? AND generation=? AND (?<=0 OR used+?<=quota) AND used+?>=0
+   WHERE id=? AND epoch=? AND generation=? AND NOT EXISTS(SELECT 1 FROM retirements WHERE ns=namespaces.id) AND (?<=0 OR used+?<=quota) AND used+?>=0
    AND (julianday('now')-2440587.5)*86400000 < ?`,
       args: [
         bytes,
