@@ -124,6 +124,15 @@ pub fn commit_statement(commit: &Value) -> Option<Value> {
     let mut evidence = ["genesis", "revocation", "repair", "authority"]
         .into_iter()
         .filter_map(|key| commit.get(key).map(|value| (key, value)));
+    if let Some(manifest) = commit.get("manifest") {
+        if !changes.is_empty() || evidence.next().is_some() {
+            return None;
+        }
+        statement["root"] = json!(crate::segments::commitment(manifest, transition?)?);
+        statement["manifest"] = manifest.clone();
+        statement["count"] = manifest["count"].clone();
+        return Some(statement);
+    }
     let root = if let Some((key, value)) = evidence.next() {
         if transition.is_some()
             || !changes.is_empty()

@@ -64,6 +64,51 @@ pub fn manifest(ds: &[Descriptor]) -> Option<serde_json::Value> {
         json!({"format":"epoch-segments-v1","root":nodes[0],"segments":ds.len(),"bytes":ds.iter().map(|d|d.bytes).sum::<usize>(),"count":ds.iter().map(|d|d.count).sum::<usize>()}),
     )
 }
+pub fn verify_descriptor(
+    d: &Descriptor,
+    siblings: &[String],
+    manifest: &serde_json::Value,
+) -> bool {
+    fn verify(d: &Descriptor, siblings: &[String], m: &serde_json::Value) -> Option<bool> {
+        let mut width = usize::try_from(m["segments"].as_u64()?).ok()?;
+        let mut at = d.index;
+        if m["format"] != "epoch-segments-v1" || at >= width || width > 1024 || siblings.len() > 10
+        {
+            return None;
+        }
+        let mut node = leaf(d)?;
+        let mut path = siblings.iter();
+        while width > 1 {
+            if (at ^ 1) < width {
+                let sibling = path.next()?;
+                if !hex(sibling) {
+                    return None;
+                }
+                node = if at.is_multiple_of(2) {
+                    pair(&node, sibling)?
+                } else {
+                    pair(sibling, &node)?
+                };
+            }
+            at >>= 1;
+            width = width.div_ceil(2);
+        }
+        Some(path.next().is_none() && m["root"] == node)
+    }
+    verify(d, siblings, manifest) == Some(true)
+}
+pub fn commitment(m: &serde_json::Value, t: &serde_json::Value) -> Option<String> {
+    if m.as_object()?.len() != 5
+        || m["format"] != "epoch-segments-v1"
+        || !(1..=1024).contains(&m["segments"].as_u64()?)
+        || !(1..=1048576).contains(&m["count"].as_u64()?)
+        || !(1..=1073741824).contains(&m["bytes"].as_u64()?)
+        || !hex(m["root"].as_str()?)
+    {
+        return None;
+    }
+    hash(json!(["epoch-continuation-v1", m, t]))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

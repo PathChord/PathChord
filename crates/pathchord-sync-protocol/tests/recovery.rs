@@ -822,7 +822,22 @@ fn signed_wire_repairs_bind_the_observed_publication_and_the_trusted_parent() {
         transition[part]["epoch"] = json!(next);
         transition[part]["commitId"] = json!("1a332cf2-cd04-4955-b825-d1c09bc13446");
     }
+    transition["commit"]["manifest"] = json!({"format":"epoch-segments-v1","segments":3,"bytes":1100000,"count":1025,"root":"41".repeat(32)});
     issue(&mut transition);
+    let mut swapped = transition.clone();
+    swapped["commit"]["manifest"]["root"] = json!("44".repeat(32));
+    assert!(
+        device
+            .accept_epoch(&plan, &swapped, &keys, &policy, Some(plan.digest()))
+            .is_err()
+    );
+    let mut wrong = transition.clone();
+    wrong["commit"]["signatures"] = transition["checkpoint"]["signatures"].clone();
+    assert!(
+        device
+            .accept_epoch(&plan, &wrong, &keys, &policy, Some(plan.digest()))
+            .is_err()
+    );
     let mut altered = transition.clone();
     altered["commit"]["transition"]["decisionDigest"] = json!("99".repeat(32));
     assert!(

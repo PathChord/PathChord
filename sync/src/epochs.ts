@@ -1,3 +1,4 @@
+import { commitment, type Manifest } from "./segments.ts";
 // The previous storage tip is a conditional write fence. The recovery plan
 // and any required signer authority are independently verified on each device.
 import type { Hono } from "hono";
@@ -34,7 +35,7 @@ type Transition = {
 export type EpochPublication = {
   operation: "epoch";
   candidate: Version;
-  commit: Commit & { transition: Transition };
+  commit: Commit & { transition: Transition; manifest?: Manifest };
   checkpoint: Checkpoint | null;
 };
 const invalid = () => new Conflict("invalid recovery basis", 409);
@@ -45,17 +46,21 @@ export async function epochStatement({
   commitId,
   transition,
   changes,
+  manifest,
 }: EpochPublication["commit"]) {
-  const root = changes.length
-    ? (await tree(changes)).root
-    : await digest({ transition });
+  const root = manifest
+    ? await commitment(manifest, transition)
+    : changes.length
+      ? (await tree(changes)).root
+      : await digest({ transition });
   return {
     version: 1,
     hash: "sha256",
     namespaceId,
     epoch,
     commitId,
-    count: changes.length,
+    count: manifest?.count ?? changes.length,
+    ...(manifest ? { manifest } : {}),
     root,
     transition,
   };

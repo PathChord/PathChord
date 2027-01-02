@@ -83,3 +83,36 @@ export async function manifest(descriptors: Descriptor[]) {
     },
   };
 }
+
+export async function verifyDescriptor(
+  d: Descriptor,
+  siblings: string[],
+  m: Manifest,
+) {
+  if (
+    !validators.SegmentDescriptor(d) ||
+    m.format !== limits.format ||
+    !Number.isSafeInteger(m.segments) ||
+    m.segments > limits.maxSegments ||
+    d.index >= m.segments ||
+    siblings.length > 10
+  )
+    return false;
+  let at = d.index,
+    width = m.segments,
+    used = 0,
+    hash = await digest(["epoch-segment-v1", d]);
+  while (width > 1) {
+    if ((at ^ 1) < width) {
+      const sibling = siblings[used++];
+      if (typeof sibling !== "string" || !/^[0-9a-f]{64}$/.test(sibling))
+        return false;
+      hash = at % 2 ? await pair(sibling, hash) : await pair(hash, sibling);
+    }
+    at >>= 1;
+    width = Math.ceil(width / 2);
+  }
+  return used === siblings.length && hash === m.root;
+}
+export const commitment = (manifest: Manifest, transition: unknown) =>
+  digest(["epoch-continuation-v1", manifest, transition]);
