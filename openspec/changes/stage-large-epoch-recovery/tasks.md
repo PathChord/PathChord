@@ -15,7 +15,7 @@
 
 ## 3. Load and compatibility
 
-- [ ] 3.1 In QEMU exercise exactly 1 MiB, one byte over, 1,024 and 1,025 changes, and one oversized leaf. Measure peak memory, request counts and restart progress separately for SQLite and emulated D1.
+- [x] 3.1 In QEMU exercise exactly 1 MiB, one byte over, 1,024 and 1,025 changes, and one oversized leaf. Measure peak memory, request counts and restart progress separately for SQLite and emulated D1.
 - [ ] 3.2 Measure deployed Worker limits with an authorized disposable D1 database and record results separately from emulation.
 
 ## 4. Integration evidence

@@ -438,3 +438,52 @@ test("signed segment archives preserve Genesis and conditional approval evidence
     ["genesis", "epoch"],
   );
 });
+
+import { canonicalize } from "../src/jcs.ts";
+test("recovery limits are per segment and resumable on each host", async (t) => {
+  const adapters = await hosts(t);
+  for (const [index, db] of adapters.entries()) {
+    const start = performance.now();
+    const f = await fixture(db, [1024, 1], 500);
+    const tag = await f.stage();
+    const sample = f.parts[1][0];
+    const leaf = async (length: number) => {
+      const content = {
+        resource: { kind: "Test", spec: { padding: "x".repeat(length) } },
+      };
+      return { ...sample, content, digest: await digest(content) };
+    };
+    const overhead = Buffer.byteLength(canonicalize([await leaf(0)]));
+    const exact = await leaf(1048576 - overhead);
+    assert.equal((await describe(0, [exact])).bytes, 1048576);
+    const oversized = await leaf(1048577 - overhead);
+    await assert.rejects(describe(0, [oversized]));
+    assert.equal((await f.put(tag, 1, [oversized])).status, 413);
+    assert.equal((await f.put(tag, 1, [exact])).status, 409);
+    assert.equal((await f.put(tag, 0, [...f.parts[0], sample])).status, 400);
+    assert.equal((await f.put(tag, 0)).status, 200);
+    const resume = await f.send("/epoch-staging?page=0");
+    assert.equal(resume.headers.get("etag"), tag);
+    const status = await resume.json();
+    assert.equal(status.stage.parts.length, 1);
+    assert.equal(status.stage.parts[0].count, 1024);
+    assert.equal((await f.put(tag, 1)).status, 200);
+    assert.equal(
+      (await f.send("/epoch-staging/activate", "POST", undefined, tag)).status,
+      200,
+    );
+    assert.equal(
+      (
+        (await db.read(
+          "SELECT count(*) n FROM resources WHERE ns=? AND epoch=?",
+          f.namespaceId,
+          f.next,
+        )) as { n: number }[]
+      )[0].n,
+      1025,
+    );
+    t.diagnostic(
+      `${index ? "Miniflare D1" : "SQLite"} 1025 changes, 5 recovery requests including progress check, ${Math.round(performance.now() - start)} ms including setup and negative cases, process peak RSS ${process.resourceUsage().maxRSS} KiB`,
+    );
+  }
+});
