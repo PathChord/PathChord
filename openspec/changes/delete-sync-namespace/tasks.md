@@ -10,7 +10,7 @@
 
 - [x] 2.1 Implement bounded cleanup and restart recovery. Interrupt each batch and verify no private records remain after completion, with only the minimal retirement evidence retained.
 - [x] 2.2 Add the Root console preview and explicit UUID confirmation. Test cancellation, stale preview and lost response with disposable Namespaces in QEMU.
-- [ ] 2.3 Verify a disconnected client preserves local configuration and permanent denials after remote removal. Confirm other bindings continue syncing.
+- [x] 2.3 Verify a disconnected client preserves local configuration and permanent denials after remote removal. Confirm other bindings continue syncing.
 
 ## 3. Integration evidence
 

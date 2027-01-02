@@ -1068,3 +1068,78 @@ async fn local_credential_review_binds_target_and_slot_without_disclosing_or_upl
     }
     assert_eq!(host.calls.load(Ordering::Relaxed), 1);
 }
+
+struct RetiredHost(Arc<Host>);
+#[async_trait::async_trait]
+impl Remote for RetiredHost {
+    async fn call(&self, b: &Binding, call: Call<'_>) -> Result<Document> {
+        if b.settings.namespace_id == NS {
+            return Err(source::Error::Access.into());
+        }
+        let mut proxy = Binding {
+            settings: b.settings.clone(),
+            epoch: b.epoch.clone(),
+            token: b.token.clone(),
+            mode: b.mode.clone(),
+        };
+        proxy.settings.namespace_id = NS.into();
+        let mut doc = self.0.call(&proxy, call).await?;
+        if doc.body["namespaceId"] == NS {
+            doc.body["namespaceId"] = json!(b.settings.namespace_id);
+        }
+        Ok(doc)
+    }
+}
+
+#[tokio::test]
+async fn retired_source_preserves_private_state_while_another_source_fetches() {
+    use pathchord_sync_protocol::{
+        recovery::{Denial, DirectoryHead, Invitation, TrustStore},
+        trust::Fingerprint,
+    };
+    let (dir, mut c, host) = setup();
+    configure(&c).await;
+    let path = dir.path().join("trust");
+    let mut trust = TrustStore::enroll(&path, "device", NS, EPOCH, Invitation::Unverified).unwrap();
+    let denial = Denial::Namespace(Fingerprint([7; 32]));
+    trust
+        .record_revocation(
+            NS,
+            DirectoryHead::default(),
+            DirectoryHead {
+                version: 1,
+                digest: [8; 32],
+            },
+            denial,
+        )
+        .unwrap();
+    drop(trust);
+    let file = c.config.join("manual.yaml");
+    let before = std::fs::read(&file).unwrap();
+    c.remote = Arc::new(RetiredHost(host));
+    let failed = send(&c, request(Op::Fetch, json!({"source":NS}), 1)).await;
+    assert_eq!(failed.error.unwrap().code, Code::CapabilityDenied);
+    let settings =
+        json!({"namespaceId":EPOCH,"origin":"https://other.invalid","direction":"manual"});
+    assert!(
+        send(
+            &c,
+            request(Op::Configure, json!({"settings":settings,"token":TOKEN}), 1)
+        )
+        .await
+        .ok
+    );
+    assert!(
+        send(&c, request(Op::Fetch, json!({"source":EPOCH}), 2))
+            .await
+            .ok
+    );
+    assert!(Binding::load(&c.open().unwrap(), NS).is_ok());
+    assert_eq!(before, std::fs::read(file).unwrap());
+    assert!(
+        TrustStore::open(&path, "device", NS)
+            .unwrap()
+            .denials()
+            .contains(&denial)
+    );
+}
