@@ -116,3 +116,29 @@ export async function verifyDescriptor(
 }
 export const commitment = (manifest: Manifest, transition: unknown) =>
   digest(["epoch-continuation-v1", manifest, transition]);
+
+export async function negotiate(
+  origin: string,
+  namespaceId: string,
+  token: string,
+  send = fetch,
+) {
+  if (
+    new URL(origin).origin !== origin ||
+    !origin.startsWith("https://") ||
+    !/^[a-f0-9-]{36}$/.test(namespaceId) ||
+    !/^[a-zA-Z0-9_-]{43,128}$/.test(token)
+  )
+    throw Error("Invalid destination");
+  const r = await send(
+    origin + "/api/v1/namespaces/" + namespaceId + "/epoch-staging",
+    { headers: { Authorization: "Bearer " + token }, redirect: "error" },
+  );
+  if (
+    !r.ok ||
+    canonicalize(((await r.json()) as { limits?: unknown }).limits) !==
+      canonicalize(limits)
+  )
+    throw Error("Segmented recovery unsupported");
+  return limits;
+}

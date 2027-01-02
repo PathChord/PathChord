@@ -45,3 +45,44 @@ test("descriptor proofs bind order and the reviewed transition", async () => {
     await commitment(value, { decisionDigest: "b" }),
   );
 });
+import { negotiate } from "../src/segments.ts";
+import { epochStatement } from "../src/epochs.ts";
+import { digest } from "../src/merkle.ts";
+test("unsupported hosts receive no POST and legacy commit encoding is unchanged", async () => {
+  let calls = 0;
+  await assert.rejects(
+    negotiate(
+      "https://old.invalid",
+      crypto.randomUUID(),
+      "x".repeat(43),
+      async (_, init) => {
+        calls++;
+        assert(!init?.body);
+        assert.equal(init?.redirect, "error");
+        return new Response(null, { status: 404 });
+      },
+    ),
+  );
+  assert.equal(calls, 1);
+  const commit = JSON.parse(
+    readFileSync(
+      new URL("../fixtures/publications.json", import.meta.url),
+      "utf8",
+    ),
+  ).legacy.body.commit;
+  const transition = { decisionDigest: "aa".repeat(32) };
+  const { namespaceId, epoch, commitId } = commit;
+  assert.deepEqual(
+    await epochStatement({ ...commit, transition, changes: [] }),
+    {
+      version: 1,
+      hash: "sha256",
+      namespaceId,
+      epoch,
+      commitId,
+      count: 0,
+      transition,
+      root: await digest({ transition }),
+    },
+  );
+});

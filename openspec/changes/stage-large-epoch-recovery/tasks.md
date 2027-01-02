@@ -4,7 +4,7 @@
 
 - [x] 1.1 Define segmented recovery schemas, negotiated limits and canonical statement encoding. Compare Rust and TypeScript vectors for empty, odd and multi-page manifests.
 - [x] 1.2 Implement bounded membership proofs and signature verification. Reject swapped segments, wrong purposes, omitted denials and a changed reviewed digest.
-- [ ] 1.3 Verify legacy single-request recovery stays byte-compatible and unsupported clients fail closed without partial upload.
+- [x] 1.3 Verify legacy single-request recovery stays byte-compatible and unsupported clients fail closed without partial upload.
 
 ## 2. Storage and recovery
 
