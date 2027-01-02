@@ -749,9 +749,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
-            --jq '.artifacts[] | [.name, .id] | @tsv' > artifacts.tsv
-          python3 scripts/download_summary.py dist artifacts.tsv >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/download_summary.py dist >> "$GITHUB_STEP_SUMMARY"
 
       - name: Identify package set
         id: bundle

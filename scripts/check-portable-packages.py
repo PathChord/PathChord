@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from download_summary import summary
+from download_summary import hosted_inventory, summary
 from nightly_assets import obsolete
 
 SCRIPT = Path(__file__).with_name("portable-packages.py")
@@ -23,7 +23,18 @@ def check_downloads(output, version):
     files = {p.name for p in output.iterdir()}
     rows = [f"{name}\t{i}" for i, name in enumerate(sorted(files))]
     rows.extend(["internal-other\t50", "earlier.zip\t51", "SHA256SUMS\t99"])
-    links = "\n".join(summary(files, rows, "run"))
+    early = [row for row in rows if not row.startswith("SHA256SUMS\t")]
+    snapshots = iter([early, rows])
+    waits = []
+    actual = hosted_inventory(files, "test", lambda *a, **kw: "\n".join(next(snapshots)), waits.append)
+    assert actual == rows and waits == [2]
+    try:
+        hosted_inventory(files, "test", lambda *a, **kw: "\n".join(early), waits.append)
+    except SystemExit as error:
+        assert "SHA256SUMS" in str(error)
+    else:
+        raise AssertionError("incomplete artifact inventory accepted")
+    links = "\n".join(summary(files, actual, "run"))
     assert "internal-" not in links and "earlier" not in links
     assert "[SHA256SUMS](run/artifacts/99)" in links
     assert links.count("](run/artifacts/") == len(files)
