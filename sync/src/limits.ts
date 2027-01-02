@@ -1,3 +1,4 @@
+import { cleanupProgress } from "./storage/retirement.ts";
 import type { Hono } from "hono";
 import { active, fullAdmin } from "./grants.ts";
 import { bearer, input, requestId, uuid } from "./http.ts";
@@ -45,7 +46,10 @@ export function limits<P extends string>(
   }
   app.get("/namespaces", async (c) => {
     await authorize(bearer(c));
-    return c.json({ namespaces: await inventory(db) });
+    return c.json({
+      namespaces: await inventory(db),
+      cleanup: await cleanupProgress(db),
+    });
   });
   app.delete("/namespaces/:ns", async (c) => {
     await authorize(bearer(c));

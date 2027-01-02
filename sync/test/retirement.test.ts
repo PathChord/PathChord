@@ -158,3 +158,45 @@ test("retirement fences invitations, stale writers, staged activation and archiv
     await authenticate(db, other.namespace.namespaceId, other.admin.token);
   }
 });
+import { reclaim, cleanupProgress } from "../src/storage/retirement.ts";
+test("bounded cleanup resumes after each batch and only the retirement receipt remains", async (t) => {
+  for (const db of await hosts(t)) {
+    const { ns, remove } = await fixture(db);
+    const saved = await createNamespace(db, { name: "unaffected" }, id());
+    await db.batch(
+      Array.from({ length: 65 }, () => ({
+        sql: "INSERT INTO audit(ns,actor,operation,target,recorded) VALUES(?,?,?,?,?)",
+        args: [ns, "test", "read", "private", 1],
+      })),
+    );
+    assert.equal((await remove()).status, 204);
+    for (let i = 0; i < 30 && (await cleanupProgress(db)).length; i++) {
+      await reclaim(db);
+      assert.equal((await remove()).status, 204);
+    }
+    assert.deepEqual(await cleanupProgress(db), []);
+    await authenticate(db, saved.namespace.namespaceId, saved.admin.token);
+    for (const { name } of await db.read<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%'",
+    )) {
+      if (["sync_schema", "sync_guard", "retirements"].includes(name)) continue;
+      assert.equal(
+        (
+          await db.read(
+            `SELECT 1 FROM ${name} WHERE ${name === "namespaces" ? "id" : "ns"}=?`,
+            ns,
+          )
+        ).length,
+        0,
+        name,
+      );
+    }
+    assert.equal(
+      (await db.read("SELECT 1 FROM receipts WHERE result=?", ns)).length,
+      0,
+    );
+    await assert.rejects(
+      createNamespace(db, { namespaceId: ns, name: "reuse" }, id()),
+    );
+  }
+});

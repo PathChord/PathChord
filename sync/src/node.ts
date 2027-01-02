@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { serve } from "@hono/node-server";
 import { openSQLite } from "./storage/sqlite.ts";
 import { checkSchema, initialize } from "./storage/db.ts";
+import { reclaim } from "./storage/retirement.ts";
 import { createApp } from "./app.ts";
 const path = process.env.SYNC_DB;
 if (!path) throw new Error("Set SYNC_DB to the persistent SQLite file");
@@ -31,7 +32,13 @@ if (init) {
     },
     ({ port }) => console.log("http://127.0.0.1:" + port),
   );
-  const stop = () => server.close(() => db.close());
+  const cleanup = setInterval(() => {
+    void reclaim(db).catch(() => console.error("Namespace cleanup deferred"));
+  }, 1000);
+  const stop = () => {
+    clearInterval(cleanup);
+    server.close(() => db.close());
+  };
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
 }
