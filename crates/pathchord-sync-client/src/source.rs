@@ -514,6 +514,8 @@ pub struct ProxyAuth<'a> {
 
 #[derive(Clone, Copy)]
 pub enum Read {
+    Epoch,
+    Genesis,
     Access,
     Revocations,
     TrustEvidence,
@@ -587,7 +589,20 @@ impl Transport<'_> {
         view: Read,
         cursor: Option<&str>,
     ) -> Result<Document, Error> {
+        let transition;
+        let mut cursor = cursor;
         let path = match view {
+            Read::Epoch => {
+                let id = cursor
+                    .take()
+                    .filter(|s| {
+                        s.len() == 36 && s.bytes().all(|v| v.is_ascii_hexdigit() || v == b'-')
+                    })
+                    .ok_or(Error::Response)?;
+                transition = format!("epochs/{id}");
+                &transition
+            }
+            Read::Genesis => "genesis",
             Read::Access => "access",
             Read::Revocations => "revocations",
             Read::TrustEvidence => "trust-evidence",
@@ -632,6 +647,8 @@ impl Transport<'_> {
         let Document { body: value, etag } =
             Self::response(self.client.get(url).bearer_auth(token)).await?;
         let bound = match view {
+            Read::Epoch => value["candidate"]["namespaceId"] == config.namespace_id,
+            Read::Genesis => value["receipt"]["namespaceId"] == config.namespace_id,
             Read::Access => true,
             Read::Candidate => {
                 value["candidate"]["namespaceId"] == config.namespace_id && etag.is_some()

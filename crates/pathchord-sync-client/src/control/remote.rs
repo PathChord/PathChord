@@ -262,7 +262,7 @@ impl Controller {
         "baseline":baseline,"verification":if baseline.is_null(){"unverified"}else{"confirm-locally"}}}),
         )
     }
-    async fn pages(&self, b: &Binding, view: Read) -> Result<Vec<Value>> {
+    pub(super) async fn pages(&self, b: &Binding, view: Read) -> Result<Vec<Value>> {
         let mut result = Vec::new();
         let mut cursor = None;
         let mut seen = std::collections::BTreeSet::new();

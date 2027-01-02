@@ -1,5 +1,88 @@
 //! Recovery choices are bound to a local actor and a generation-stamped preview.
+use super::remote::Call;
 use super::*;
+use crate::source::Read;
+use pathchord_sync_protocol::recovery::TrustStore;
+fn epoch_status(
+    previous: &Version,
+    epoch: &str,
+    record: &Value,
+    mode: &str,
+    trust: Option<&TrustStore>,
+) -> Result<&'static str> {
+    let candidate: Version = serde_json::from_value(record["candidate"].clone())?;
+    let statement = &record["statement"];
+    let transition = &statement["transition"];
+    let covered = transition["covered"].as_array().ok_or(INVALID)?;
+    if candidate.namespace_id != previous.namespace_id
+        || candidate.epoch != epoch
+        || statement["epoch"] != epoch
+        || statement["namespaceId"] != previous.namespace_id
+        || transition["previousEpoch"] != previous.epoch
+        || transition["incomplete"] != true
+        || !digest_string(&transition["decisionDigest"])
+        || transition["revision"] != candidate.revision
+        || candidate.revision >= 1 << 53
+        || candidate.revision == 0
+        || covered.iter().filter_map(|v| v["revision"].as_u64()).max()
+            != Some(candidate.revision - 1)
+        || !covered.iter().any(|v| {
+            v["revision"] == transition["previousRevision"]
+                && &v["digest"]
+                    == if mode == "signed" {
+                        &transition["previousCheckpoint"]
+                    } else {
+                        &transition["previousDigest"]
+                    }
+        })
+    {
+        return Ok("missing_history");
+    }
+    if previous.revision > 0 && !covered.iter().any(|h| h["revision"] == previous.revision) {
+        return Ok("uncovered_head");
+    }
+    if mode == "signed" {
+        let Some(anchor) = trust else {
+            return Ok("verify_signed_history");
+        };
+        let cp = &record["checkpoint"];
+        if cp["epoch"] != epoch
+            || cp["namespaceId"] != previous.namespace_id
+            || cp["revision"] != candidate.revision
+            || cp["root"] != statement["root"]
+            || cp["commitId"] != statement["commitId"]
+            || cp["parentDigest"] != transition["previousCheckpoint"]
+        {
+            return Ok("missing_history");
+        }
+        let mut message = cp.clone();
+        message.as_object_mut().ok_or(INVALID)?.remove("signatures");
+        if anchor.trust().roots().is_none()
+            || anchor.trust().epoch() != epoch
+            || !anchor.trust().head().is_some_and(|h| {
+                h.revision == candidate.revision
+                    && Some(h.digest) == recovery::commitment(&message).ok()
+            })
+            || anchor.incident().is_some()
+        {
+            return Ok("verify_signed_history");
+        }
+    } else if mode != "unsigned"
+        || !record["checkpoint"].is_null()
+        || !transition["previousCheckpoint"].is_null()
+        || record["signatures"] != json!([])
+    {
+        return Ok("missing_history");
+    }
+    Ok("review_epoch")
+}
+fn digest_string(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
 
 pub(super) fn interactive(body: &Value) -> bool {
     matches!(
@@ -47,6 +130,115 @@ impl Controller {
             })
             .count();
         let mut detail = json!({"source":ns,"origin":b.settings.origin,"previous":previous,"phase":state.unwrap_or_else(||"inspect".into()),"held":held,"uploads_paused":true});
+        let page = input
+            .get("page")
+            .map_or(Some(0), Value::as_u64)
+            .filter(|n| *n <= 10000)
+            .ok_or(INVALID)?;
+        let trust = TrustStore::open(
+            &self.data.join(format!("trust-{ns}.sqlite")),
+            &b.settings.origin,
+            ns,
+        )
+        .ok();
+        detail["local_denials"] = json!(trust.as_ref().map(|t| t.denials()));
+        let unresolved: i64 = db.query_row(
+            "SELECT COUNT(*) FROM sync_salvage WHERE ns=? AND confirmed=0",
+            [ns],
+            |r| r.get(0),
+        )?;
+        detail["unresolved_mappings"] = json!(unresolved);
+        let remote = self.remote.call(b, Call::Get(Read::Manifest, None)).await;
+        detail["decision"] = json!("offline");
+        if let Ok(doc) = remote {
+            let manifest = doc.body;
+            if manifest["namespaceId"] != *ns {
+                return Err(STALE);
+            }
+            let epoch = id(&manifest, "epoch")?;
+            detail["proposed_epoch"] = json!(epoch);
+            detail["manifest_digest"] = json!(hash(&manifest)?);
+            if manifest["frozen"] == true {
+                detail["decision"] = json!("enroll_new_uuid");
+            } else if manifest["frozen"] != false || manifest["mode"] != b.mode {
+                detail["decision"] = json!("verify_root");
+            } else if epoch != b.epoch {
+                let proposal = self
+                    .remote
+                    .call(b, Call::Get(Read::Epoch, Some(epoch)))
+                    .await?
+                    .body;
+                let status = epoch_status(&previous, epoch, &proposal, &b.mode, trust.as_ref())?;
+                detail["decision"] = json!(if unresolved > 0 {
+                    "resolve_mappings"
+                } else {
+                    status
+                });
+                detail["proposed"] = proposal["candidate"].clone();
+                detail["evidence_digest"] = json!(hash(&proposal)?);
+                detail["decision_digest"] =
+                    proposal["statement"]["transition"]["decisionDigest"].clone();
+                detail["checkpoint"] = if b.mode == "signed" {
+                    let mut cp = proposal["checkpoint"].clone();
+                    cp.as_object_mut().ok_or(INVALID)?.remove("signatures");
+                    json!(hash(&cp)?)
+                } else {
+                    Value::Null
+                };
+                let candidate = Binding {
+                    settings: b.settings.clone(),
+                    epoch: epoch.to_owned(),
+                    mode: b.mode.clone(),
+                    token: b.token.clone(),
+                    sharing: vec![],
+                };
+                let denials = self.pages(&candidate, Read::Revocations).await?;
+                detail["denial_digest"] = json!(hash(&json!(denials))?);
+                detail["denial_count"] = json!(
+                    denials
+                        .iter()
+                        .filter_map(|v| v["items"].as_array())
+                        .map(Vec::len)
+                        .sum::<usize>()
+                );
+                let changes = self.pages(&candidate, Read::Changes).await?;
+                let all = changes
+                    .iter()
+                    .flat_map(|p| p["items"].as_array().into_iter().flatten())
+                    .map(|v| local::metadata(&v["change"]))
+                    .collect::<Vec<_>>();
+                detail["total"] = json!(all.len());
+                detail["changes"] = json!(
+                    all.into_iter()
+                        .skip(page as usize * 32)
+                        .take(32)
+                        .collect::<Vec<_>>()
+                );
+                if self
+                    .remote
+                    .call(b, Call::Get(Read::Manifest, None))
+                    .await?
+                    .body
+                    != manifest
+                {
+                    return Err(STALE);
+                }
+            } else if b.mode == "signed" {
+                detail["decision"] = json!("verify_root");
+                if let Ok(genesis) = self.remote.call(b, Call::Get(Read::Genesis, None)).await {
+                    let view = genesis.body;
+                    if view["receipt"]["namespaceId"] == *ns
+                        && digest_string(&view["receipt"]["digest"])
+                        && view["receipt"]["digest"] != view["observedDigest"]
+                    {
+                        detail["decision"] = json!("restore_original_genesis");
+                        detail["original_digest"] = view["receipt"]["digest"].clone();
+                    }
+                }
+            } else {
+                detail["decision"] = json!("review_current")
+            }
+        }
         detail["plan_digest"] = json!(hash(&detail)?);
         Ok(detail)
     }
@@ -79,5 +271,33 @@ impl Controller {
         let result = json!({"source":ns,"phase":"deferred","uploads_paused":true});
         receipt.commit(tx, &result)?;
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_heads_or_unverified_signatures_block_confirmation() {
+        let v = Version {
+            namespace_id: "test".into(),
+            epoch: "a".into(),
+            revision: 1,
+        };
+        let mut r = json!({"candidate":{"namespaceId":"test","epoch":"b","revision":2},"statement":{"namespaceId":"test","epoch":"b","transition":{"previousEpoch":"a","previousRevision":1,"previousDigest":"11".repeat(32),"revision":2,"incomplete":true,"decisionDigest":"22".repeat(32),"covered":[{"revision":1,"digest":"11".repeat(32)}]}},"checkpoint":null,"signatures":[]});
+        assert_eq!(
+            epoch_status(&v, "b", &r, "unsigned", None).unwrap(),
+            "review_epoch"
+        );
+        r["statement"]["transition"]["previousCheckpoint"] = json!("11".repeat(32));
+        assert_eq!(
+            epoch_status(&v, "b", &r, "signed", None).unwrap(),
+            "verify_signed_history"
+        );
+        r["statement"]["transition"]["covered"] = json!([]);
+        assert_eq!(
+            epoch_status(&v, "b", &r, "signed", None).unwrap(),
+            "missing_history"
+        );
     }
 }

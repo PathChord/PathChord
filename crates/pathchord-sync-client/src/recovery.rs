@@ -81,7 +81,7 @@ fn uuid(s: &str) -> bool {
 fn hash(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
-fn commitment(value: &Value) -> Result<[u8; 32]> {
+pub(crate) fn commitment(value: &Value) -> Result<[u8; 32]> {
     Ok(hash(&canonicalize(value).map_err(|_| Error::Archive)?))
 }
 
