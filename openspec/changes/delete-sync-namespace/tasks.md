@@ -3,7 +3,7 @@
 ## 1. Retirement boundary
 
 - [x] 1.1 Inventory Namespace-owned tables and implement the retirement ledger migration. Verify upgrade rollback and unchanged unrelated rows on SQLite and Miniflare D1.
-- [ ] 1.2 Mount Root DELETE and bind the inventory ETag and request identity. Test invalid credentials, missing and stale conditions, frozen state, duplicate requests and UUID reuse.
+- [x] 1.2 Mount Root DELETE and bind the inventory ETag and request identity. Test invalid credentials, missing and stale conditions, frozen state, duplicate requests and UUID reuse.
 - [ ] 1.3 Fence read and write paths including concurrent publication, invite redemption, archive reads and staged activation. Assert only one winning generation.
 
 ## 2. Cleanup and operator review

@@ -28,7 +28,7 @@ export async function authenticate(
   bearer: string,
 ): Promise<Access> {
   const [result] = await db.read<NamespaceRow & { info: string }>(
-    "SELECT n.*,t.info FROM namespaces n JOIN tokens t ON n.id=t.ns WHERE n.id=? AND t.verifier=?",
+    "SELECT n.*,t.info FROM namespaces n JOIN tokens t ON n.id=t.ns WHERE n.id=? AND t.verifier=? AND NOT EXISTS(SELECT 1 FROM retirements WHERE ns=n.id)",
     ns,
     await verifier(bearer),
   );
@@ -125,7 +125,7 @@ export async function exchange(
   >(
     `SELECT n.*,i.info invitation,t.info issuer FROM namespaces n
    JOIN invitations i ON n.id=i.ns JOIN tokens t ON t.ns=n.id AND t.id=json_extract(i.info,'$.issuerId')
-   WHERE n.id=? AND i.id=? AND i.verifier=?`,
+   WHERE n.id=? AND NOT EXISTS(SELECT 1 FROM retirements WHERE ns=n.id) AND i.id=? AND i.verifier=?`,
     ns,
     id,
     await verifier(payload.secret),

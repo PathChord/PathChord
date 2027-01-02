@@ -1,6 +1,6 @@
 import type { Hono } from "hono";
 import { active, fullAdmin } from "./grants.ts";
-import { bearer, input, requestId } from "./http.ts";
+import { bearer, input, requestId, uuid } from "./http.ts";
 import { digest } from "./merkle.ts";
 import { Conflict } from "./publication.ts";
 import type { Access } from "./storage/access.ts";
@@ -23,7 +23,7 @@ async function inventory(db: Database, ns?: string) {
   const rows = await db.read<Usage>(
     `SELECT n.id namespaceId,n.name,n.generation,n.epoch,n.quota quotaBytes,n.used usedBytes,
  COALESCE(e.capacity,?) reserveBytes, COALESCE(e.used,0) reserveUsedBytes
- FROM namespaces n LEFT JOIN emergency e ON e.ns=n.id ${ns === undefined ? "" : "WHERE n.id=?"} ORDER BY n.id`,
+ FROM namespaces n LEFT JOIN emergency e ON e.ns=n.id WHERE NOT EXISTS(SELECT 1 FROM retirements WHERE ns=n.id) ${ns === undefined ? "" : "AND n.id=?"} ORDER BY n.id`,
     reserveBytes,
     ...(ns === undefined ? [] : [ns]),
   );
@@ -46,6 +46,46 @@ export function limits<P extends string>(
   app.get("/namespaces", async (c) => {
     await authorize(bearer(c));
     return c.json({ namespaces: await inventory(db) });
+  });
+  app.delete("/namespaces/:ns", async (c) => {
+    await authorize(bearer(c));
+    const ns = c.req.param("ns")!;
+    if (!uuid.test(ns)) throw new Conflict("missing namespace", 404);
+    const request = requestId(c),
+      match = c.req.header("if-match");
+    if (!match) throw new Conflict("condition required", 428);
+    const fingerprint = await digest({ ns, request, match });
+    const [current] = await inventory(db, ns);
+    if (!current) {
+      const [prior] = await db.read<{ fingerprint: string }>(
+        "SELECT fingerprint FROM retirements WHERE ns=?",
+        ns,
+      );
+      if (!prior) throw new Conflict("missing namespace", 404);
+      if (prior.fingerprint !== fingerprint)
+        throw new Conflict("different deletion", 409);
+      return c.body(null, 204);
+    }
+    if (current.etag !== match) throw new Conflict("stale namespace", 412);
+    const [state] = await db.read<{ frozen: number }>(
+      "SELECT json_extract(head,'$.frozen') AS frozen FROM namespaces WHERE id=? AND generation=?",
+      ns,
+      current.generation,
+    );
+    if (!state) throw new Conflict("stale namespace", 412);
+    if (state.frozen !== 0) throw new Conflict("protected history", 409);
+    await db.batch([
+      {
+        sql: "UPDATE namespaces SET generation=generation+1 WHERE id=? AND epoch=? AND generation=? AND json_extract(head,'$.frozen')=0",
+        args: [ns, current.epoch, current.generation],
+      },
+      assertChanged(),
+      {
+        sql: "INSERT INTO retirements(ns,request,fingerprint,recorded) VALUES(?,?,?,?)",
+        args: [ns, request, fingerprint, Date.now()],
+      },
+    ]);
+    return c.body(null, 204);
   });
   app.post("/namespaces/:ns/admin-reset", async (c) => {
     await authorize(bearer(c));
