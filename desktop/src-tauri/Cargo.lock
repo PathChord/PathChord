@@ -2623,7 +2623,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-config"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "atomic-write-file",
  "nix 0.32.0",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-control"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "interprocess",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "serde",
@@ -2662,7 +2662,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-desktop"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-trait",
  "atomic-write-file",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "pathchord-policy"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aho-corasick",
  "base64 0.23.1",
