@@ -4,7 +4,7 @@ import { input, requestId } from "./http.ts";
 import { canonicalize } from "./jcs.ts";
 import { digest } from "./merkle.ts";
 import { Conflict, type Head } from "./publication.ts";
-import { type EpochPublication, planEpoch } from "./epochs.ts";
+import { type EpochPublication, planEpoch, validateCarry } from "./epochs.ts";
 import { limits, describe, type Descriptor, manifest } from "./segments.ts";
 import type { Change } from "./protocol.ts";
 import { assertChanged, type Database, type Statement } from "./storage/db.ts";
@@ -196,6 +196,35 @@ export function staging<P extends string>(app: Hono<Env, {}, P>, db: Database) {
       await verifySnapshot(db, a.row, a.actor);
     } else {
       if (s.used + d.bytes > m.bytes) throw conflict();
+      const ids = JSON.stringify(changes.map((c) => c.resourceId));
+      // Bound reads even for an adversarial list of very large predecessors.
+      const [size] = await db.read<{ total: number }>(
+        "SELECT COALESCE(SUM(length(CAST(change AS BLOB))),0) total FROM resources WHERE ns=? AND epoch=? AND id IN (SELECT value FROM json_each(?))",
+        s.ns,
+        a.row.epoch,
+        ids,
+      );
+      if (size.total > 2 * limits.maxBytes) throw conflict();
+      const rows = await db.read<{
+        id: string;
+        change: string;
+        commit_id: string;
+      }>(
+        "SELECT id,change,commit_id FROM resources WHERE ns=? AND epoch=? AND id IN (SELECT value FROM json_each(?))",
+        s.ns,
+        a.row.epoch,
+        ids,
+      );
+      validateCarry(
+        b.commit.commitId,
+        changes,
+        new Map(
+          rows.map((r) => [
+            r.id,
+            { commitId: r.commit_id, change: JSON.parse(r.change) },
+          ]),
+        ),
+      );
       const writes: Statement[] = [
         ...fence(s, a),
         {
@@ -208,8 +237,53 @@ export function staging<P extends string>(app: Hono<Env, {}, P>, db: Database) {
           args: [s.ns, s.epoch, part, canonicalize(d), canonicalize(changes)],
         },
       ];
+      // Rows under the reserved Epoch are invisible until the head switches.
+      // Its primary key prevents duplicate UUIDs even across racing requests.
+      writes.push({
+        sql: `INSERT INTO resources(ns,epoch,id,revision,commit_id,change)
+        SELECT ?,?,json_extract(value,'$.resourceId'),?,?,value FROM json_each((SELECT body FROM epoch_parts WHERE ns=? AND epoch=? AND part=?))`,
+        args: [
+          s.ns,
+          s.epoch,
+          b.candidate.revision,
+          b.commit.commitId,
+          s.ns,
+          s.epoch,
+          part,
+        ],
+      });
       await db.batch(writes);
     }
     return c.json(d);
   });
+}
+
+async function complete(
+  db: Database,
+  a: Access,
+  s: Stage,
+  b: EpochPublication,
+) {
+  const m = b.commit.manifest!;
+  if (m.bytes !== s.used) throw conflict();
+  const descriptors: Descriptor[] = [];
+  for (let offset = 0; offset < m.segments; offset += limits.pageSize) {
+    const rows = await db.read<{ descriptor: string }>(
+      "SELECT descriptor FROM epoch_parts WHERE ns=? AND epoch=? ORDER BY part LIMIT 128 OFFSET ?",
+      s.ns,
+      s.epoch,
+      offset,
+    );
+    for (const row of rows) descriptors.push(JSON.parse(row.descriptor));
+  }
+  if (canonicalize((await manifest(descriptors)).value) !== canonicalize(m))
+    throw conflict();
+  const [counts] = await db.read<{ old: number; next: number }>(
+    "SELECT (SELECT count(*) FROM resources WHERE ns=? AND epoch=?) old,(SELECT count(*) FROM resources WHERE ns=? AND epoch=?) next",
+    s.ns,
+    a.row.epoch,
+    s.ns,
+    s.epoch,
+  );
+  if (counts.old !== m.count || counts.next !== m.count) throw conflict();
 }

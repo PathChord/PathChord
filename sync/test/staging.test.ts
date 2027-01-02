@@ -152,3 +152,33 @@ test("staging survives restart, charges quota, accepts exact retries and expires
     assert.equal((await (await f.send("")).json()).epoch, f.epoch);
   }
 });
+
+test("uncommitted segments stay invisible and duplicate or substituted predecessors fail", async (t) => {
+  for (const db of await hosts(t)) {
+    const f = await fixture(db);
+    const before = await f.head();
+    const tag = await f.stage();
+    const change = f.parts[0][0];
+    assert.equal(
+      (await f.put(tag, 0, [{ ...change, base: { commitId: id() } }])).status,
+      409,
+    );
+    assert.equal(
+      (
+        await f.put(tag, 0, [
+          { ...change, metadata: { ...change.metadata, name: "substitute" } },
+        ])
+      ).status,
+      409,
+    );
+    assert.equal((await f.put(tag, 0)).status, 200);
+    assert.equal((await f.put(tag, 1, f.parts[0])).status, 409);
+    assert.equal(await f.head(), before);
+    assert.equal((await (await f.send("/changes")).json()).items.length, 2);
+    assert.equal((await f.put(tag, 1)).status, 200);
+    assert.equal(
+      (await (await f.send("/epoch-staging")).json()).stage.parts.length,
+      2,
+    );
+  }
+});

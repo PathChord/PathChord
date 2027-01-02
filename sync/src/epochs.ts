@@ -98,27 +98,7 @@ export async function planEpoch(
     prior.size !== commit.changes.length
   )
     throw invalid();
-  const seen = new Set<string>();
-  for (const c of commit.changes) {
-    const old = prior.get(c.resourceId);
-    if (
-      !old ||
-      seen.has(c.resourceId) ||
-      c.nonce === old.change.nonce ||
-      old.commitId === commit.commitId ||
-      canonicalize(c.base) !== canonicalize({ commitId: old.commitId }) ||
-      c.operation !==
-        (old.change.operation === "delete" ? "delete" : "update") ||
-      canonicalize({
-        ...c,
-        base: old.change.base,
-        operation: old.change.operation,
-        nonce: old.change.nonce,
-      }) !== canonicalize(old.change)
-    )
-      throw invalid();
-    seen.add(c.resourceId);
-  }
+  validateCarry(commit.commitId, commit.changes, prior);
   const statement = await epochStatement(commit);
   if (checkpoint) {
     if (
@@ -300,4 +280,32 @@ export function epochs<P extends string>(app: Hono<Env, {}, P>, db: Database) {
     ]);
     return c.json(result.receipt, 201);
   });
+}
+
+export function validateCarry(
+  commitId: string,
+  changes: Change[],
+  prior: Map<string, { commitId: string; change: Change }>,
+) {
+  const seen = new Set<string>();
+  for (const c of changes) {
+    const old = prior.get(c.resourceId);
+    if (
+      !old ||
+      seen.has(c.resourceId) ||
+      c.nonce === old.change.nonce ||
+      old.commitId === commitId ||
+      canonicalize(c.base) !== canonicalize({ commitId: old.commitId }) ||
+      c.operation !==
+        (old.change.operation === "delete" ? "delete" : "update") ||
+      canonicalize({
+        ...c,
+        base: old.change.base,
+        operation: old.change.operation,
+        nonce: old.change.nonce,
+      }) !== canonicalize(old.change)
+    )
+      throw invalid();
+    seen.add(c.resourceId);
+  }
 }

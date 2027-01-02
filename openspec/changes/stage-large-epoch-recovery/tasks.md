@@ -9,7 +9,7 @@
 ## 2. Storage and recovery
 
 - [x] 2.1 Add resumable staging on both adapters. Verify quota accounting, conflicting retries, expiry, cancellation and abandoned data reclamation.
-- [ ] 2.2 Validate complete predecessor and resource coverage across segment boundaries. Reject repeated UUIDs, missing tombstones and incomplete atomic groups.
+- [x] 2.2 Validate complete predecessor and resource coverage across segment boundaries. Reject repeated UUIDs, missing tombstones and incomplete atomic groups.
 - [ ] 2.3 Publish the prepared generation, receipt and audit atomically. Inject failures around the visibility switch and race finalization with access loss and concurrent publication.
 - [ ] 2.4 Extend history, scoped reads and archive codecs. Round-trip signed and unsigned multi-Epoch backups without hidden metadata or lost old receipts.
 
