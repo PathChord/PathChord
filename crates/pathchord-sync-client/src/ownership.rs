@@ -469,6 +469,10 @@ impl Catalog {
         Ok(next)
     }
 
+    pub(crate) fn pinned_epoch(&self, ns: &str) -> Option<&str> {
+        self.epochs.get(ns).map(String::as_str)
+    }
+
     fn check_version(&self, incoming: &Incoming) -> Result<()> {
         let Incoming { pair, version, .. } = incoming;
         if self.detached.contains_key(&pair.namespace_id) {

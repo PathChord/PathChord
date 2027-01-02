@@ -207,6 +207,7 @@ impl Controller {
                     .flat_map(|p| p["items"].as_array().into_iter().flatten())
                     .map(|v| local::metadata(&v["change"]))
                     .collect::<Vec<_>>();
+                detail["inventory_digest"] = json!(hash(&json!(all))?);
                 detail["total"] = json!(all.len());
                 detail["changes"] = json!(
                     all.into_iter()
@@ -253,6 +254,9 @@ impl Controller {
         if self.recovery_preview(db, b, body).await? != *detail {
             return Err(STALE);
         }
+        if body["action"] == "confirm" {
+            return confirm(db, b, detail, receipt);
+        }
         if body["action"] != "defer" {
             return Err(REVIEW);
         }
@@ -274,6 +278,73 @@ impl Controller {
     }
 }
 
+// Trust verification is an independent prerequisite. All remaining owners
+// share this SQLite transaction, including the actor's idempotent receipt.
+fn confirm(
+    db: &mut Connection,
+    b: &Binding,
+    detail: &Value,
+    receipt: &Receipt<'_>,
+) -> Result<Value> {
+    let ns = &b.settings.namespace_id;
+    let tx = db.transaction()?;
+    let decision = field(detail, "decision")?;
+    let plan = field(detail, "plan_digest")?;
+    if decision == "review_current" {
+        if tx.execute("UPDATE sync_destinations SET state='active',generation=generation+1 WHERE ns=? AND epoch=? AND state='recovery'",params![ns,b.epoch])?!=1{return Err(REVIEW)}
+    } else if decision == "review_epoch" {
+        let head: Version = serde_json::from_value(detail["proposed"].clone())?;
+        if head.namespace_id != *ns
+            || !valid_id(&head.epoch)
+            || head.epoch == b.epoch
+            || head.revision == 0
+        {
+            return Err(REVIEW);
+        }
+        if tx.execute("UPDATE sync_destinations SET state='active',epoch=?,floor=?,generation=generation+1 WHERE ns=? AND epoch=? AND state IN ('active','recovery')",params![head.epoch,head.revision as i64,ns,b.epoch])?!=1{return Err(REVIEW)}
+        if Catalog::load(&tx)?.pinned_epoch(ns).is_some() {
+            Catalog::apply_in(
+                &tx,
+                &[crate::ownership::Change::SwitchEpoch {
+                    namespace_id: ns.clone(),
+                    previous: b.epoch.clone(),
+                    next: head.epoch.clone(),
+                }],
+                &Default::default(),
+                |_| true,
+            )?;
+        }
+        if tx.execute(
+            "UPDATE sync_bindings SET epoch=?,baseline=NULL WHERE ns=? AND epoch=?",
+            params![head.epoch, ns, b.epoch],
+        )? != 1
+        {
+            return Err(STALE);
+        }
+        // Old outboxes remain keyed by their original Epoch. Never re-enqueue them.
+        Outbox::create_in(
+            &tx,
+            Snapshot {
+                head,
+                checkpoint: detail["checkpoint"].as_str().map(str::to_owned),
+                resources: Default::default(),
+            },
+        )?;
+        tx.execute("DELETE FROM sync_inbox WHERE ns=?", [ns])?;
+        tx.execute("DELETE FROM sync_poll WHERE ns=?", [ns])?;
+        tx.execute("DELETE FROM sync_directory WHERE ns=?", [ns])?;
+        tx.execute("DELETE FROM sync_sharing WHERE ns=?", [ns])?;
+    } else {
+        return Err(REVIEW);
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO sync_recovery_reviews VALUES(?,?,?,?,'confirmed')",
+        params![ns, receipt.actor, plan, detail.to_string()],
+    )?;
+    let result = json!({"source":ns,"phase":"confirmed","previous_epoch":b.epoch,"epoch":detail["proposed_epoch"],"held":detail["held"],"refresh_required":true});
+    receipt.commit(tx, &result)?;
+    Ok(result)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

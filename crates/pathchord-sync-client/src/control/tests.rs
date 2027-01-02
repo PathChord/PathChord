@@ -1494,3 +1494,72 @@ async fn device_recovery_is_actor_bound_local_and_redacted() {
     assert!(b.allow(&db, Transfer::Payload).is_err());
     assert!(b.allow(&db, Transfer::Receipt).is_ok());
 }
+
+const NEXT_EPOCH: &str = "33333333-3333-4333-8333-333333333333";
+struct RecoveredHost;
+#[async_trait::async_trait]
+impl Remote for RecoveredHost {
+    async fn call(&self, _: &Binding, call: Call<'_>) -> Result<Document> {
+        let body = match call {
+            Call::Get(Read::Manifest, None) => {
+                json!({"namespaceId":NS,"epoch":NEXT_EPOCH,"mode":"unsigned","frozen":false,"cursor":"recovery"})
+            }
+            Call::Get(Read::Epoch, Some(NEXT_EPOCH)) => {
+                json!({"candidate":{"namespaceId":NS,"epoch":NEXT_EPOCH,"revision":101},"statement":{"namespaceId":NS,"epoch":NEXT_EPOCH,"transition":{"incomplete":true,"revision":101,"previousEpoch":EPOCH,"previousRevision":100,"previousDigest":"11".repeat(32),"previousCheckpoint":null,"decisionDigest":"22".repeat(32),"covered":[{"revision":100,"digest":"11".repeat(32)}]}},"checkpoint":null,"signatures":[]})
+            }
+            Call::Get(Read::Revocations | Read::Changes, None) => {
+                json!({"namespaceId":NS,"epoch":NEXT_EPOCH,"items":[],"nextCursor":null})
+            }
+            _ => panic!("unexpected delivery during recovery"),
+        };
+        Ok(Document { body, etag: None })
+    }
+}
+async fn recovery_request(c: &Controller, action: &str, n: u64) -> RequestEnvelope {
+    let mut input = json!({"source":NS,"action":action});
+    let p = send(
+        c,
+        request(
+            Op::Preview,
+            json!({"operation":"sync.recover","body":input}),
+            n,
+        ),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(p["decision"], "review_epoch");
+    input["preview_id"] = p["preview_id"].clone();
+    request(Op::Recover, input, n)
+}
+#[tokio::test]
+async fn interrupted_confirmation_retains_the_old_outbox_until_one_atomic_retry() {
+    let (_dir, mut c, _) = setup();
+    configure(&c).await;
+    c.remote = Arc::new(RecoveredHost);
+    assert!(send(&c, recovery_request(&c, "defer", 1).await).await.ok);
+    let confirm = recovery_request(&c, "confirm", 2).await;
+    let db = c.open().unwrap();
+    db.execute_batch("CREATE TRIGGER interrupt BEFORE INSERT ON sync_receipts BEGIN SELECT RAISE(ABORT,'interrupt'); END;").unwrap();
+    assert!(!send(&c, confirm.clone()).await.ok);
+    assert_eq!(Binding::load(&db, NS).unwrap().epoch, EPOCH);
+    assert!(Outbox::open(&db, NS, NEXT_EPOCH).is_err());
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    let mut restart = Controller::new(Role::Ingress, c.data.clone(), c.config.clone(), || {
+        Some((1, 2))
+    });
+    restart.remote = Arc::new(RecoveredHost);
+    let reply = send(&restart, confirm.clone()).await;
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(send(&restart, confirm).await, reply);
+    assert_eq!(Binding::load(&db, NS).unwrap().epoch, NEXT_EPOCH);
+    assert_eq!(
+        Outbox::open(&db, NS, NEXT_EPOCH)
+            .unwrap()
+            .queue()
+            .head()
+            .revision,
+        101
+    );
+    assert!(Outbox::open(&db, NS, EPOCH).is_ok());
+}
