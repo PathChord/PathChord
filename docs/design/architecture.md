@@ -482,3 +482,5 @@ the new destination before sending. A damaged store cannot bootstrap trust
 from a server response. See the [protocol](../../openspec/specs/sync-protocol/spec.md),
 [server](../../openspec/specs/sync-server/spec.md) and
 [trust](../../openspec/specs/sync-trust/spec.md) contracts.
+
+Namespace retirement invalidates access in one durable generation change. Bounded cleanup can continue after restart. Offline devices retain their own configuration and denials.

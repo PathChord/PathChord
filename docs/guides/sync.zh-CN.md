@@ -53,3 +53,10 @@ pathchordctl sync preview --operation review --source "$source_id" --file review
 3. 恢复写入前比较恢复后的头部及撤销。旧写入者保持离线。重新签发设备 Token，各客户端独立确认新来源、联网模式、共享和自动化选项。按新范围审核暂停的变更后再放行。
 
 部分导出无法填补历史缺口。保留有冲突的副本供审核。参见[归档格式](../../openspec/specs/sync-server/spec.zh-CN.md#detailed-contract)及[恢复规则](../../openspec/specs/sync-trust/spec.zh-CN.md)。
+
+## 删除 Namespace
+
+先备份留存历史。在 Root 控制台选择 Delete Namespace，核对名称、UUID 和用量后输入 UUID 确认。
+关闭对话框可取消。响应丢失时在原对话框重试。遇到 412 时刷新并重新审核。访问立即停止。
+Node 在后台回收记录，Workers 使用定时清理触发器，清理完成前保持启用。备份及设备副本仍保留。
+此操作无法删除冻结历史。

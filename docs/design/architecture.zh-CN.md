@@ -345,3 +345,5 @@ Egress 不包含 TUN、TPROXY、eBPF 或 system-proxy 运行时依赖，打包�
 客户端将本地决定与远程发布分开。获取将授权视图暂存。应用组按已有重载规则改变本地期望状态。提交为工作分配不可变身份。仅在条件事务成功后，发布才推进远程 Revision。签名授权特定声明，不能替代发布或本地登记。
 
 每台设备为每个 Namespace 绑定唯一活动来源。迁移转移完整留存历史，本地信任、私有绑定、解除关联决定及发件箱状态保留在设备上。各设备须先核验连续性并批准新目标再发送数据。存储损坏时不能依靠服务器响应初始化信任。参见[协议](../../openspec/specs/sync-protocol/spec.zh-CN.md)、[服务端](../../openspec/specs/sync-server/spec.zh-CN.md)及[信任](../../openspec/specs/sync-trust/spec.zh-CN.md)契约。
+
+Namespace 删除通过一次持久代次变更阻断访问。分批回收可在重启后继续。离线设备保留自身配置和拒绝记录。

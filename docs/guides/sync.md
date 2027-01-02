@@ -88,3 +88,13 @@ pending. Neither the slot name nor its contents are sent to the server.
 A partial export cannot fill a history gap. Keep conflicting copies for review.
 See the [archive format](../../openspec/specs/sync-server/spec.md#detailed-contract)
 and [recovery rules](../../openspec/specs/sync-trust/spec.md).
+
+## Delete a Namespace
+
+Back up retained history first. In the Root console choose Delete Namespace,
+check the name, UUID and usage, then type the UUID to confirm. Close the
+dialog to cancel. After a lost response retry from the same dialog. Refresh
+and review again on a 412. Access stops immediately. Node reclaims records
+in the background and Workers use the scheduled cleanup trigger. Keep that
+trigger enabled until cleanup completes. Backups and device copies survive.
+Frozen history cannot be deleted through this operation.

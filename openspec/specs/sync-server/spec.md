@@ -402,6 +402,30 @@ A full-scope Namespace Admin SHALL be able to freeze an unrecoverable Namespace 
 - **WHEN** the freeze commits before a queued write reaches its durable commit boundary
 - **THEN** the write is rejected without allocating a Revision and the frozen history remains available to authorized reviewers after restart.
 
+### Requirement: Conditional Namespace retirement
+
+The service SHALL require instance Root authority, the current inventory ETag and a request ID for deletion. A successful deletion SHALL immediately deny all access to that UUID, preserve a redacted replay record and prevent reuse on that instance. Frozen history SHALL remain protected.
+
+#### Scenario: Deletion races a publication
+
+- **WHEN** a publication commits after the reviewed inventory snapshot
+- **THEN** deletion returns 412 and leaves the Namespace intact.
+
+#### Scenario: Uncertain deletion result
+
+- **WHEN** Root retries the accepted deletion with identical parameters after restart
+- **THEN** the service returns 204 without repeating cleanup or disclosing deleted data.
+
+#### Scenario: Frozen history
+
+- **WHEN** Root requests deletion of a frozen Namespace
+- **THEN** the service returns 409 and preserves protected inspection and export.
+
+#### Scenario: Previously issued credentials
+
+- **WHEN** a reader, invitation holder or staged importer tries to continue after deletion
+- **THEN** the service denies access without changing another Namespace.
+
 ## Detailed contract
 
 ### Storage and archive format
@@ -455,3 +479,11 @@ is increasing Revision for this single stored lineage. Never compare independent
 branches from different Epochs by number. Recheck the current grant on old
 receipt lookup. `GET /api/v1/namespaces/{namespaceId}/epochs/{epochId}` returns
 only the public statement, signature envelopes, candidate and Checkpoint.
+
+### Retirement
+
+`DELETE /api/v1/namespaces/{namespaceId}` requires the Root inventory entry's
+`If-Match` and a UUID `Idempotency-Key`. Missing conditions return 428.
+An accepted deletion returns 204 once access is fenced. A conflicting retry
+returns 409. Retain only UUID, request ID, fingerprint, time and cleanup
+progress after reclamation. Never release retired UUIDs for provisioning.

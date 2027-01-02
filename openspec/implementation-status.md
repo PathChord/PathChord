@@ -377,7 +377,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
 [peer review](../crates/pathchord-peer-trust/).
 
 - **Server & console:** Builds a Node.js loopback upstream, a Worker bundle,
-  and four ordered SQL migrations. Shared Hono handlers implement explicit
+  and five ordered SQL migrations. Shared Hono handlers implement explicit
   Namespace creation, scoped Tokens and invitations, proposals/reviews,
   conditional publication, receipts, manifests, scoped history/diffs/exports,
   permanent revocations, Checkpoints, Genesis/repair evidence, quotas, and
@@ -517,6 +517,11 @@ a [sync client library](../crates/pathchord-sync-client/), and
   independently generated SSHSIG approvals and rejection of altered decisions.
   Role controls still pause on an unfamiliar Epoch. There is no end-to-end
   device recovery wizard or automatic rebinding.
+- **Namespace retirement:** QEMU SQLite and Miniflare D1 tests covered
+  conditional retirement, stale writers, invitation and archive denial,
+  bounded cleanup and replay. Chromium exercised cancellation, changed
+  inventory and a lost response. Rust tests preserved local denials and
+  independent source access. Hosted cleanup scheduling remains unverified.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the
@@ -530,7 +535,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
   and [sync interoperability](https://github.com/PathChord/PathChord/actions/runs/53096778226)
   passed on the same revision.
 - **Known limits (partial implementation):** The
-  [OpenAPI draft](../sync/openapi.yaml) includes unmounted Namespace deletion.
+  [OpenAPI draft](../sync/openapi.yaml) covers Root retirement.
   Automatic transfer of secret values
   remains disabled. The host lacks an automated cross-host disaster
   recovery cutover endpoint. Live Cloudflare deployment,

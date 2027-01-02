@@ -402,6 +402,30 @@ Sync Server 必须支持实例保留默认值、Namespace 覆盖和存储配额�
 - **WHEN** 冻结在排队写入达到持久提交边界前提交
 - **THEN** 拒绝写入，不分配 Revision，重启后授权审核者仍可查看冻结历史。
 
+### Requirement: Conditional Namespace retirement
+
+删除须具备实例 Root 权限、当前清单 ETag 和请求 ID。删除成功后须立即拒绝对该 UUID 的所有访问，保留脱敏重放记录并禁止在本实例复用。冻结历史须继续受保护。
+
+#### Scenario: Deletion races a publication
+
+- **WHEN** 已审核清单快照之后有发布提交
+- **THEN** 删除返回 412，保留 Namespace。
+
+#### Scenario: Uncertain deletion result
+
+- **WHEN** 重启后 Root 以相同参数重试已接受的删除
+- **THEN** 服务返回 204，不重复清理或披露已删除数据。
+
+#### Scenario: Frozen history
+
+- **WHEN** Root 请求删除冻结的 Namespace
+- **THEN** 服务返回 409，保留受保护检查和导出。
+
+#### Scenario: Previously issued credentials
+
+- **WHEN** 删除后读取者、邀请持有者或暂存导入者尝试继续
+- **THEN** 服务拒绝访问，其他 Namespace 不受影响。
+
 ## Detailed contract
 
 ### 存储与归档格式
@@ -436,3 +460,9 @@ Sync Server 必须支持实例保留默认值、Namespace 覆盖和存储配额�
 不同 Epoch 的独立分支不得按数值比较。查询旧回执时须重查当前授权。
 `GET /api/v1/namespaces/{namespaceId}/epochs/{epochId}` 仅返回公开声明、签名封装、
 候选及 Checkpoint。
+
+### 停用与删除
+
+`DELETE /api/v1/namespaces/{namespaceId}` 要求使用 Root 清单条目的 `If-Match` 和 UUID
+`Idempotency-Key`。缺少条件返回 428。阻断访问后返回 204，冲突重试返回 409。回收后仅保留
+UUID、请求 ID、指纹、时间和清理进度。不得重新分配已停用 UUID。
