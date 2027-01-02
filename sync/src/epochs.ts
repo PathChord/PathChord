@@ -187,7 +187,17 @@ export function epochs<P extends string>(app: Hono<Env, {}, P>, db: Database) {
     const request = requestId(c);
     const body = await input<EpochPublication>(c, "EpochPublication");
     const { candidate: v, commit } = body;
-    if ("manifest" in commit) throw invalid();
+    if (
+      "manifest" in commit ||
+      (
+        await db.read(
+          "SELECT 1 FROM epoch_stages WHERE ns=? AND epoch=?",
+          row.id,
+          v.epoch,
+        )
+      ).length
+    )
+      throw invalid();
     const key = [row.id, v.epoch, actor.tokenId, "epoch", request];
     const [prior] = await db.read<{ result: string; fingerprint: string }>(
       "SELECT result,fingerprint FROM receipts WHERE ns=? AND epoch=? AND actor=? AND operation=? AND request=?",

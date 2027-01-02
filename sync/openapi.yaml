@@ -404,6 +404,71 @@ paths:
               schema: {$ref: '#/components/schemas/HandoffStatus'}
         default: {$ref: '#/components/responses/Error'}
 
+  /namespaces/{namespaceId}/epoch-staging:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: inspectEpochStage
+      summary: Full Admin segmented Epoch recovery
+      responses:
+        '200': {description: Recovery status or durable receipt}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: reserveEpochStage
+      summary: Full Admin segmented Epoch recovery
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EpochPublication'}
+      responses:
+        '200': {description: Recovery status or durable receipt}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      operationId: cancelEpochStage
+      summary: Full Admin segmented Epoch recovery
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200': {description: Recovery status or durable receipt}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/epoch-staging/{index}:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+      - $ref: '#/components/parameters/ChunkIndex'
+    put:
+      operationId: uploadEpochSegment
+      summary: Full Admin segmented Epoch recovery
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/EpochSegment'}
+      responses:
+        '200': {description: Recovery status or durable receipt}
+        default: {$ref: '#/components/responses/Error'}
+
+  /namespaces/{namespaceId}/epoch-staging/activate:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    post:
+      operationId: activateEpochStage
+      summary: Full Admin segmented Epoch recovery
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200': {description: Recovery status or durable receipt}
+        default: {$ref: '#/components/responses/Error'}
+
   /namespaces/{namespaceId}/epochs:
     parameters:
       - $ref: '#/components/parameters/NamespaceId'

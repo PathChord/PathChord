@@ -56,6 +56,12 @@ export const handoff = [
   "CREATE TRIGGER sealed_writer BEFORE UPDATE ON namespaces WHEN EXISTS(SELECT 1 FROM handoffs WHERE ns=OLD.id AND phase='sealed') BEGIN SELECT RAISE(ABORT,'sealed writer'); END",
   "UPDATE sync_schema SET version=6 WHERE version=5",
 ];
+export const segmented = [
+  "INSERT INTO sync_guard SELECT 0 WHERE (SELECT count(*) FROM sync_schema)<>1 OR NOT EXISTS(SELECT 1 FROM sync_schema WHERE version=6)",
+  "CREATE TABLE epoch_stages(ns TEXT PRIMARY KEY,epoch TEXT NOT NULL,actor TEXT NOT NULL,generation INTEGER NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,expires INTEGER NOT NULL,used INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE epoch_parts(ns TEXT NOT NULL,epoch TEXT NOT NULL,part INTEGER NOT NULL,descriptor TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(ns,epoch,part))",
+  "UPDATE sync_schema SET version=7 WHERE version=6",
+];
 export const migrations = [
   initial,
   upgrade,
@@ -63,6 +69,7 @@ export const migrations = [
   imports,
   retirement,
   handoff,
+  segmented,
 ];
 export const schema = migrations.flat();
 export const schemaVersion = migrations.length;

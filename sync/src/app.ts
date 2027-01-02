@@ -1,3 +1,4 @@
+import { staging } from "./staging.ts";
 import { handoffs } from "./handoff.ts";
 import { epochs } from "./epochs.ts";
 import { imports } from "./import.ts";
@@ -193,6 +194,7 @@ export function createApp(db: Database, root: string) {
   evidence(app, db);
   genesisRecovery(app, db);
   handoffs(app, db);
+  staging(app, db);
   epochs(app, db);
   archives(app, db);
   imports(app, db);

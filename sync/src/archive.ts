@@ -25,7 +25,7 @@ const sections = [
   ],
   [
     "resources",
-    "SELECT epoch,id,revision,commit_id,change FROM resources WHERE ns=? ORDER BY epoch,id",
+    "SELECT epoch,id,revision,commit_id,change FROM resources r WHERE ns=? AND NOT EXISTS(SELECT 1 FROM epoch_stages s WHERE s.ns=r.ns AND s.epoch=r.epoch) ORDER BY epoch,id",
     4,
   ],
   [

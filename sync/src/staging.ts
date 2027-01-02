@@ -1,0 +1,215 @@
+import type { Hono, Context } from "hono";
+import { fullAdmin } from "./grants.ts";
+import { input, requestId } from "./http.ts";
+import { canonicalize } from "./jcs.ts";
+import { digest } from "./merkle.ts";
+import { Conflict, type Head } from "./publication.ts";
+import { type EpochPublication, planEpoch } from "./epochs.ts";
+import { limits, describe, type Descriptor, manifest } from "./segments.ts";
+import type { Change } from "./protocol.ts";
+import { assertChanged, type Database, type Statement } from "./storage/db.ts";
+import type { Access } from "./storage/access.ts";
+import { guard, audit } from "./storage/namespaces.ts";
+import { directoryHead } from "./storage/evidence.ts";
+import { verifySnapshot, publicationTag } from "./storage/publish.ts";
+type Env = { Variables: { access: Access } };
+type Stage = {
+  ns: string;
+  actor: string;
+  epoch: string;
+  generation: number;
+  request: string;
+  body: string;
+  expires: number;
+  used: number;
+};
+const route = "/namespaces/:ns/epoch-staging";
+const conflict = () => new Conflict("recovery stage conflict", 409);
+const clock = "(julianday('now')-2440587.5)*86400000";
+function admin(c: Context<Env>) {
+  const a = c.get("access");
+  if (!fullAdmin(a.actor)) throw new Conflict("full Admin required", 403);
+  return a;
+}
+async function find(db: Database, ns: string) {
+  const [s] = await db.read<Stage>("SELECT * FROM epoch_stages WHERE ns=?", ns);
+  return s as Stage | undefined;
+}
+function condition(c: Context<Env>, tag: string) {
+  const match = c.req.header("if-match");
+  if (!match) throw new Conflict("missing condition", 428);
+  if (match !== tag) throw new Conflict("stale condition", 412);
+  return requestId(c);
+}
+async function load(db: Database, c: Context<Env>, a: Access) {
+  const s = await find(db, a.row.id);
+  if (
+    !s ||
+    s.actor !== a.actor.tokenId ||
+    s.generation !== a.row.generation ||
+    s.expires <= Date.now()
+  )
+    throw conflict();
+  condition(c, '"' + (await digest([s.request, s.body])) + '"');
+  return s;
+}
+function fence(s: Stage, a: Access): Statement[] {
+  const deadline =
+    a.actor.grant.expiresAt === null
+      ? Number.MAX_SAFE_INTEGER
+      : Date.parse(a.actor.grant.expiresAt);
+  return [
+    {
+      sql: `INSERT INTO sync_guard SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM epoch_stages s JOIN namespaces n ON n.id=s.ns WHERE s.ns=? AND s.actor=? AND s.request=? AND s.generation=n.generation AND s.generation=? AND min(s.expires,?)>${clock})`,
+      args: [s.ns, s.actor, s.request, s.generation, deadline],
+    },
+  ];
+}
+export function staging<P extends string>(app: Hono<Env, {}, P>, db: Database) {
+  app.get(route, async (c) => {
+    const a = admin(c),
+      s = await find(db, a.row.id);
+    const raw = c.req.query("page") ?? "0";
+    if (!/^[0-7]$/.test(raw)) throw conflict();
+    const parts = s
+      ? await db.read<{ part: number; descriptor: string }>(
+          "SELECT part,descriptor FROM epoch_parts WHERE ns=? AND epoch=? ORDER BY part LIMIT 128 OFFSET ?",
+          s.ns,
+          s.epoch,
+          Number(raw) * 128,
+        )
+      : [];
+    c.header(
+      "ETag",
+      s
+        ? '"' + (await digest([s.request, s.body])) + '"'
+        : await publicationTag(a.row),
+    );
+    await verifySnapshot(db, a.row, a.actor);
+    return c.json({
+      limits,
+      stage: s
+        ? {
+            epoch: s.epoch,
+            expires: s.expires,
+            used: s.used,
+            parts: parts.map((p) => JSON.parse(p.descriptor)),
+          }
+        : null,
+    });
+  });
+  app.post(route, async (c) => {
+    const a = admin(c),
+      { row, actor } = a;
+    const key = condition(c, await publicationTag(row));
+    const body = await input<EpochPublication>(c, "EpochPublication");
+    const m = body.commit.manifest;
+    if (!m || body.commit.changes.length) throw conflict();
+    const wire = canonicalize(body);
+    const previous = await find(db, row.id);
+    if (previous) {
+      if (
+        previous.actor !== actor.tokenId ||
+        previous.request !== key ||
+        previous.body !== wire ||
+        previous.generation !== row.generation ||
+        previous.expires <= Date.now()
+      )
+        throw conflict();
+      await verifySnapshot(db, row, actor);
+    } else {
+      const head: Head = JSON.parse(row.head);
+      await planEpoch(head, body, new Map(), await directoryHead(db, row.id));
+      if (
+        (
+          await db.read(
+            "SELECT 1 FROM publications WHERE ns=? AND (epoch=? OR commit_id=?) LIMIT 1",
+            row.id,
+            body.candidate.epoch,
+            body.commit.commitId,
+          )
+        ).length
+      )
+        throw conflict();
+      const size = m.bytes + new TextEncoder().encode(wire).length;
+      if (size + row.used > row.quota)
+        throw new Conflict("quota exhausted", 507);
+      await db.batch([
+        ...guard(row, actor),
+        {
+          sql: "INSERT INTO epoch_stages(ns,epoch,actor,generation,request,body,expires) VALUES(?,?,?,?,?,?,?)",
+          args: [
+            row.id,
+            body.candidate.epoch,
+            actor.tokenId,
+            row.generation + 1,
+            key,
+            wire,
+            Date.now() + 86400000,
+          ],
+        },
+      ]);
+    }
+    c.header("ETag", '"' + (await digest([key, wire])) + '"');
+    return c.json({ epoch: body.candidate.epoch });
+  });
+  app.delete(route, async (c) => {
+    const a = admin(c),
+      s = await find(db, a.row.id);
+    if (!s) throw conflict();
+    condition(c, '"' + (await digest([s.request, s.body])) + '"');
+    await db.batch([
+      ...guard(a.row, a.actor),
+      {
+        sql: "UPDATE epoch_stages SET expires=0 WHERE ns=? AND request=?",
+        args: [s.ns, s.request],
+      },
+      assertChanged(),
+    ]);
+    return c.json({ cancelled: true });
+  });
+  app.put(route + "/:part", async (c) => {
+    const a = admin(c),
+      s = await load(db, c, a);
+    const part = Number(c.req.param("part"));
+    const b: EpochPublication = JSON.parse(s.body),
+      m = b.commit.manifest!;
+    if (
+      !Number.isSafeInteger(part) ||
+      part < 0 ||
+      part >= m.segments ||
+      String(part) !== c.req.param("part")
+    )
+      throw conflict();
+    const changes = await input<Change[]>(c, "EpochSegment");
+    const d = await describe(part, changes).catch(() => {
+      throw conflict();
+    });
+    const [prior] = await db.read<{ descriptor: string }>(
+      "SELECT descriptor FROM epoch_parts WHERE ns=? AND epoch=? AND part=?",
+      s.ns,
+      s.epoch,
+      part,
+    );
+    if (prior) {
+      if (prior.descriptor !== canonicalize(d)) throw conflict();
+      await verifySnapshot(db, a.row, a.actor);
+    } else {
+      if (s.used + d.bytes > m.bytes) throw conflict();
+      const writes: Statement[] = [
+        ...fence(s, a),
+        {
+          sql: "UPDATE epoch_stages SET used=used+? WHERE ns=? AND used+?<=?",
+          args: [d.bytes, s.ns, d.bytes, m.bytes],
+        },
+        assertChanged(),
+        {
+          sql: "INSERT INTO epoch_parts VALUES(?,?,?,?,?)",
+          args: [s.ns, s.epoch, part, canonicalize(d), canonicalize(changes)],
+        },
+      ];
+      await db.batch(writes);
+    }
+    return c.json(d);
+  });
+}

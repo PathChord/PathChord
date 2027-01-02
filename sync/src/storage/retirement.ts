@@ -21,6 +21,8 @@ const tables = [
   "audit",
   "receipts",
   "handoffs",
+  "epoch_stages",
+  "epoch_parts",
   "namespaces",
 ];
 export async function reclaim(db: Database) {
@@ -29,7 +31,7 @@ export async function reclaim(db: Database) {
     "SELECT ns,step FROM retirements WHERE step<? ORDER BY recorded,ns LIMIT 1",
     tables.length,
   );
-  if (!entry) return false;
+  if (!entry) return expireStage(db);
   const { ns, step } = entry;
   const table = tables[step];
   const predicate =
@@ -56,4 +58,31 @@ export async function cleanupProgress(db: Database) {
     "SELECT ns,step FROM retirements WHERE step<? ORDER BY recorded,ns LIMIT 100",
     tables.length,
   );
+}
+
+export async function expireStage(db: Database) {
+  const [entry] = await db.read<{ ns: string; epoch: string }>(
+    "SELECT ns,epoch FROM epoch_stages WHERE expires<=? ORDER BY expires LIMIT 1",
+    Date.now(),
+  );
+  if (!entry) return false;
+  const args = [entry.ns, entry.epoch];
+  const eligible =
+    "ns=? AND epoch=? AND EXISTS(SELECT 1 FROM epoch_stages WHERE ns=? AND epoch=? AND expires<=?)";
+  const bound = [...args, ...args, Date.now()];
+  await db.batch([
+    {
+      sql: `DELETE FROM resources WHERE rowid IN (SELECT rowid FROM resources WHERE ${eligible} LIMIT 128)`,
+      args: bound,
+    },
+    {
+      sql: `DELETE FROM epoch_parts WHERE rowid IN (SELECT rowid FROM epoch_parts WHERE ${eligible} LIMIT 8)`,
+      args: bound,
+    },
+    {
+      sql: "DELETE FROM epoch_stages WHERE ns=? AND epoch=? AND expires<=? AND NOT EXISTS(SELECT 1 FROM epoch_parts WHERE ns=? AND epoch=?) AND NOT EXISTS(SELECT 1 FROM resources WHERE ns=? AND epoch=?)",
+      args: [...args, Date.now(), ...args, ...args],
+    },
+  ]);
+  return true;
 }
