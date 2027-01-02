@@ -1294,3 +1294,62 @@ async fn incoming_secret_uses_a_private_slot_and_rollback_keeps_the_previous_fil
             .contains("sensitive-value")
     );
 }
+
+#[tokio::test]
+async fn queued_disclosure_stops_on_revocation_rotation_or_changed_target() {
+    let (_dir, c, host) = setup();
+    let rotated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let live = rotated.clone();
+    let c = c.with_private_provider(move |_| {
+        Some(
+            [(
+                "password".into(),
+                if live.load(Ordering::Relaxed) {
+                    "changed"
+                } else {
+                    "test-value"
+                }
+                .into(),
+            )]
+            .into(),
+        )
+    });
+    configure(&c).await;
+    let yaml = "apiVersion: pathchord.io/v1\nkind: TransitProxy\nmetadata: {name: office}\nspec: {protocol: socks5, host: proxy.invalid, port: 1080, credentialsRef: local-slot}\n";
+    let file = c.config.join("proxy.yaml");
+    std::fs::write(&file, yaml).unwrap();
+    assert!(send(&c, sharing(&c, "send", true, 1).await).await.ok);
+    let mut db = c.open().unwrap();
+    let b = Binding::load(&db, NS).unwrap();
+    let src = ConfigurationSource::bind(c.config.clone()).await.unwrap();
+    let policy = b.projection(Role::Ingress, "send").unwrap();
+    let doc: Value = serde_yaml::from_str(yaml).unwrap();
+    let projected = policy
+        .project(crate::projection::Origin::Declaration, &doc, &c.references)
+        .unwrap();
+    let commit = json!({"changes":[{"kind":"TransitProxy","metadata":doc["metadata"],"operation":"create","content":projected.content(&policy).unwrap()}]});
+    c.recheck_delivery(&mut db, &src, &b, &commit)
+        .await
+        .unwrap();
+    std::fs::write(&file, yaml.replace("proxy.invalid", "moved.invalid")).unwrap();
+    assert!(
+        c.recheck_delivery(&mut db, &src, &b, &commit)
+            .await
+            .is_err()
+    );
+    std::fs::write(&file, yaml).unwrap();
+    rotated.store(true, Ordering::Relaxed);
+    assert!(
+        c.recheck_delivery(&mut db, &src, &b, &commit)
+            .await
+            .is_err()
+    );
+    rotated.store(false, Ordering::Relaxed);
+    assert!(send(&c, sharing(&c, "send", false, 2).await).await.ok);
+    assert!(
+        c.recheck_delivery(&mut db, &src, &b, &commit)
+            .await
+            .is_err()
+    );
+    assert_eq!(host.publications.load(Ordering::Relaxed), 0);
+}

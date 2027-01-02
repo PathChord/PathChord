@@ -241,3 +241,60 @@ impl PrivateStore for Slots<'_> {
         Some(slot)
     }
 }
+
+impl Controller {
+    /// Never re-use an old disclosure after a local edit, credential rotation
+    /// or origin change. Uncertain attempts use the separate receipt-only path.
+    pub(super) async fn recheck_delivery(
+        &self,
+        db: &mut Connection,
+        source: &ConfigurationSource,
+        b: &Binding,
+        commit: &Value,
+    ) -> Result<()> {
+        let fresh = Binding::load(db, &b.settings.namespace_id)?;
+        if fresh.settings.origin != b.settings.origin
+            || fresh.epoch != b.epoch
+            || fresh.token != b.token
+        {
+            return Err(STALE);
+        }
+        fresh.allow(db, Transfer::Payload)?;
+        let policy = fresh.projection(self.role, "send")?;
+        let changes = commit["changes"].as_array().ok_or(INVALID)?;
+        let selected = changes
+            .iter()
+            .filter(|c| {
+                c["operation"] != "delete"
+                    && (!projection::plain_update(self.role, &c["content"])
+                        || c["kind"] == "Subscription")
+            })
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let snapshot = crate::workspace::Workspace::open(db, source, self.role, None)?
+            .load()
+            .await?;
+        let mut docs = BTreeMap::new();
+        for yaml in &snapshot.documents {
+            for resource in pathchord_policy::resource_objects(yaml).map_err(|_| INVALID)? {
+                let doc = serde_json::to_value(resource)?;
+                let key = Key::from_resource(&doc)?;
+                if docs.insert(key, doc).is_some() {
+                    return Err(STALE);
+                }
+            }
+        }
+        for change in selected {
+            let doc = docs.get(&Key::from_resource(change)?).ok_or(REVIEW)?;
+            let projected = policy
+                .project(projection::Origin::Declaration, doc, &self.references)
+                .map_err(|_| REVIEW)?;
+            if projected.content(&policy).map_err(|_| REVIEW)? != &change["content"] {
+                return Err(REVIEW);
+            }
+        }
+        Ok(())
+    }
+}

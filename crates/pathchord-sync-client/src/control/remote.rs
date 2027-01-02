@@ -770,6 +770,7 @@ impl Controller {
         db: &mut Connection,
         b: &Binding,
         body: &Value,
+        source: &ConfigurationSource,
     ) -> Result<Value> {
         use crate::outbox::{Operation, Submission};
         let ns = &b.settings.namespace_id;
@@ -851,7 +852,7 @@ impl Controller {
                 return Err(REVIEW);
             }
             Submission::Publish {
-                body: json!({"operation":"publish","candidate":tip["candidate"],"commit":commit,"checkpoint":cp}),
+                body: json!({"operation":"publish","candidate":tip["candidate"],"commit":&commit,"checkpoint":cp}),
                 if_match: candidate.etag.ok_or(STALE)?,
             }
         } else {
@@ -862,6 +863,7 @@ impl Controller {
             checkpoint: tip["checkpointDigest"].as_str().map(str::to_owned),
             resources,
         };
+        self.recheck_delivery(db, source, b, &commit).await?;
         let dispatch = queue.prepare(db, cid, |_, _| Ok((snapshot, submission)))?;
         let request = &dispatch.lookup;
         let endpoint = match request.operation {
