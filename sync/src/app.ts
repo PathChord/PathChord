@@ -1,3 +1,4 @@
+import { handoffs } from "./handoff.ts";
 import { epochs } from "./epochs.ts";
 import { imports } from "./import.ts";
 import { archives } from "./archive.ts";
@@ -118,6 +119,7 @@ export function createApp(db: Database, root: string) {
     if (!ns || !uuid.test(ns)) return failure(404);
     const access = await authenticate(db, ns, bearer(c));
     if (
+      !c.req.path.endsWith("/handoff") &&
       !c.req.path.startsWith("/api/v1/namespaces/" + ns + "/imports/") &&
       (
         await db.read(
@@ -188,6 +190,7 @@ export function createApp(db: Database, root: string) {
   retention(app, db, rootDigest);
   evidence(app, db);
   genesisRecovery(app, db);
+  handoffs(app, db);
   epochs(app, db);
   archives(app, db);
   imports(app, db);

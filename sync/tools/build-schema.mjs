@@ -62,6 +62,7 @@ const schemaNames = [
   "Review",
   "Publication",
   "EpochPublication",
+  "HandoffRequest",
   "PublicationReceipt",
   "ProposalReceipt",
   "ReviewReceipt",

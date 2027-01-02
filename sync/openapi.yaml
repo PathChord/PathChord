@@ -372,6 +372,38 @@ paths:
         '507': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
 
+  /namespaces/{namespaceId}/handoff:
+    parameters:
+      - $ref: '#/components/parameters/NamespaceId'
+    get:
+      operationId: inspectHandoff
+      summary: Inspect local handoff support and current state as full Admin
+      responses:
+        '200':
+          description: Current state and local generation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HandoffStatus'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: advanceHandoff
+      summary: Prepare, seal or cancel a handoff as full Admin
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HandoffRequest'}
+      responses:
+        '200':
+          description: Durable state
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HandoffStatus'}
+        default: {$ref: '#/components/responses/Error'}
+
   /namespaces/{namespaceId}/epochs:
     parameters:
       - $ref: '#/components/parameters/NamespaceId'
@@ -1344,6 +1376,36 @@ components:
       if: {required: [genesis]}
       then: {properties: {parentDigest: {type: 'null'}}}
       else: {properties: {parentDigest: {$ref: '#/components/schemas/Digest'}}}
+    HandoffStatus:
+      type: object
+      required: [version, generation, phase]
+      properties:
+        version: {const: 1}
+        generation: {$ref: '#/components/schemas/Counter'}
+        phase: {enum: [idle, prepared, sealed, activated, cancelled]}
+        plan: {$ref: '#/components/schemas/HandoffPlan'}
+        proof: {$ref: '#/components/schemas/Digest'}
+    HandoffRequest:
+      type: object
+      additionalProperties: false
+      required: [action, plan]
+      properties:
+        action: {enum: [prepare, seal, cancel, release]}
+        plan: {$ref: '#/components/schemas/HandoffPlan'}
+        proof: {$ref: '#/components/schemas/Digest'}
+    HandoffPlan:
+      type: object
+      additionalProperties: false
+      required: [id, namespaceId, epoch, source, target, archive, head, generation]
+      properties:
+        id: {$ref: '#/components/schemas/UUID'}
+        namespaceId: {$ref: '#/components/schemas/UUID'}
+        epoch: {$ref: '#/components/schemas/UUID'}
+        source: {type: string, maxLength: 2048}
+        target: {type: string, maxLength: 2048}
+        archive: {$ref: '#/components/schemas/Digest'}
+        head: {$ref: '#/components/schemas/ETag'}
+        generation: {$ref: '#/components/schemas/Counter'}
     EpochTransition:
       type: object
       additionalProperties: false

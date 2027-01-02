@@ -2,7 +2,7 @@
 
 ## 1. Handoff state and endpoints
 
-- [ ] 1.1 Define OpenAPI handoff requests, receipts, capabilities and compatibility negotiation. Verify malformed inputs and unauthorized operations fail before staging.
+- [x] 1.1 Define OpenAPI handoff requests, receipts, capabilities and compatibility negotiation. Verify malformed inputs and unauthorized operations fail before staging.
 - [ ] 1.2 Persist reversible preparation and a durable source seal on both adapters. Race sealing against grants, proposals, retention and writes and verify restart keeps the fence.
 - [ ] 1.3 Implement target activation, inspection and cancellation against exact commitments. Test consumed reservations, replay and lost replies without advancing the Revision.
 
