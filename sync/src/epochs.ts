@@ -202,22 +202,7 @@ export function epochs<P extends string>(app: Hono<Env, {}, P>, db: Database) {
       ).length
     )
       throw invalid();
-    if (head.checkpoint) {
-      const genesis = await db.read<{ body: string; fingerprint: string }>(
-        `SELECT p.body,r.fingerprint
-         FROM receipts r JOIN publications p ON p.ns=r.ns AND p.epoch=r.epoch AND p.receipt=r.result
-         WHERE r.ns=? AND r.operation='genesis' LIMIT 2`,
-        row.id,
-      );
-      if (genesis.length !== 1) throw invalid();
-      const original = parseStrict(genesis[0].body) as { operation: string };
-      if (
-        !validators.Publication(original) ||
-        original.operation !== "genesis" ||
-        (await digest(original)) !== genesis[0].fingerprint
-      )
-        throw invalid();
-    }
+    await checkGenesis(db, row.id, head);
     const [size] = await db.read<{ total: number }>(
       "SELECT COALESCE(SUM(length(CAST(change AS BLOB))),0) total FROM resources WHERE ns=? AND epoch=?",
       row.id,
@@ -307,5 +292,24 @@ export function validateCarry(
     )
       throw invalid();
     seen.add(c.resourceId);
+  }
+}
+
+export async function checkGenesis(db: Database, ns: string, head: Head) {
+  if (head.checkpoint) {
+    const genesis = await db.read<{ body: string; fingerprint: string }>(
+      `SELECT p.body,r.fingerprint
+         FROM receipts r JOIN publications p ON p.ns=r.ns AND p.epoch=r.epoch AND p.receipt=r.result
+         WHERE r.ns=? AND r.operation='genesis' LIMIT 2`,
+      ns,
+    );
+    if (genesis.length !== 1) throw invalid();
+    const original = parseStrict(genesis[0].body) as { operation: string };
+    if (
+      !validators.Publication(original) ||
+      original.operation !== "genesis" ||
+      (await digest(original)) !== genesis[0].fingerprint
+    )
+      throw invalid();
   }
 }

@@ -4,7 +4,12 @@ import { input, requestId } from "./http.ts";
 import { canonicalize } from "./jcs.ts";
 import { digest } from "./merkle.ts";
 import { Conflict, type Head } from "./publication.ts";
-import { type EpochPublication, planEpoch, validateCarry } from "./epochs.ts";
+import {
+  checkGenesis,
+  type EpochPublication,
+  planEpoch,
+  validateCarry,
+} from "./epochs.ts";
 import { limits, describe, type Descriptor, manifest } from "./segments.ts";
 import type { Change } from "./protocol.ts";
 import { assertChanged, type Database, type Statement } from "./storage/db.ts";
@@ -167,6 +172,88 @@ export function staging<P extends string>(app: Hono<Env, {}, P>, db: Database) {
       assertChanged(),
     ]);
     return c.json({ cancelled: true });
+  });
+  app.post(route + "/activate", async (c) => {
+    const a = admin(c),
+      { row, actor } = a,
+      key = requestId(c);
+    const match = c.req.header("if-match");
+    if (!match) throw new Conflict("condition required", 428);
+    const [saved] = await db.read<{ fingerprint: string; result: string }>(
+      "SELECT fingerprint,result FROM receipts WHERE ns=? AND actor=? AND operation='stage-activation' AND request=?",
+      row.id,
+      actor.tokenId,
+      key,
+    );
+    if (saved) {
+      if (saved.fingerprint !== (await digest(match))) throw conflict();
+      await verifySnapshot(db, row, actor);
+      return c.json(JSON.parse(saved.result));
+    }
+    const s = await load(db, c, a),
+      b: EpochPublication = JSON.parse(s.body);
+    const prior: Head = JSON.parse(row.head);
+    await checkGenesis(db, row.id, prior);
+    await complete(db, a, s, b);
+    const { head, receipt } = await planEpoch(
+      prior,
+      b,
+      new Map(),
+      await directoryHead(db, row.id),
+    );
+    const value = canonicalize(receipt),
+      size = s.used + new TextEncoder().encode(s.body).length;
+    await db.batch([
+      ...fence(s, a),
+      ...guard(row, actor, size),
+      {
+        sql: "INSERT INTO publications VALUES(?,?,?,?,?,?)",
+        args: [
+          row.id,
+          s.epoch,
+          head.revision,
+          b.commit.commitId,
+          s.body,
+          value,
+        ],
+      },
+      {
+        sql: "UPDATE namespaces SET epoch=?,head=? WHERE id=? AND epoch=? AND head=?",
+        args: [s.epoch, canonicalize(head), row.id, row.epoch, row.head],
+      },
+      assertChanged(),
+      {
+        sql: "INSERT INTO receipts VALUES(?,?,?,?,?,?,?)",
+        args: [
+          row.id,
+          s.epoch,
+          actor.tokenId,
+          "epoch",
+          key,
+          receipt.digest,
+          value,
+        ],
+      },
+      {
+        sql: "INSERT INTO receipts VALUES(?,?,?,?,?,?,?)",
+        args: [
+          row.id,
+          s.epoch,
+          actor.tokenId,
+          "stage-activation",
+          key,
+          await digest(match),
+          value,
+        ],
+      },
+      {
+        sql: "DELETE FROM epoch_stages WHERE ns=? AND request=? AND used=?",
+        args: [s.ns, s.request, s.used],
+      },
+      assertChanged(),
+      audit(row.id, actor.tokenId, "epoch", b.commit.commitId),
+    ]);
+    return c.json(receipt);
   });
   app.put(route + "/:part", async (c) => {
     const a = admin(c),

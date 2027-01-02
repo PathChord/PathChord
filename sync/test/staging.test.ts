@@ -182,3 +182,48 @@ test("uncommitted segments stay invisible and duplicate or substituted predecess
     );
   }
 });
+
+test("final activation is atomic, conditional and replayable", async (t) => {
+  for (const db of await hosts(t)) {
+    const f = await fixture(db),
+      tag = await f.stage();
+    const path = "/epoch-staging/activate",
+      key = id();
+    const activate = () =>
+      createApp(db, secret()).request(f.path + path, {
+        method: "POST",
+        headers: { ...f.headers(tag), "Idempotency-Key": key },
+      });
+    await f.put(tag, 0);
+    assert.equal((await activate()).status, 409);
+    await f.put(tag, 1);
+    await db.batch([
+      {
+        sql: "CREATE TRIGGER fail_stage BEFORE INSERT ON receipts WHEN NEW.operation='stage-activation' BEGIN SELECT RAISE(ABORT,'sync_precondition'); END",
+      },
+    ]);
+    assert.equal((await activate()).status, 412);
+    assert.equal((await (await f.send("")).json()).epoch, f.epoch);
+    await db.batch([{ sql: "DROP TRIGGER fail_stage" }]);
+    const response = await activate();
+    assert.equal(response.status, 200);
+    assert.deepEqual(await (await activate()).json(), await response.json());
+    assert.equal((await (await f.send("")).json()).epoch, f.next);
+    assert.equal(await expireStage(db), false);
+    const race = await fixture(db),
+      stale = await race.stage();
+    for (const i of [0, 1]) await race.put(stale, i);
+    assert.equal(
+      (
+        await race.send("/tokens", "POST", {
+          permission: "read",
+          expiresAt: null,
+          name: "other",
+        })
+      ).status,
+      201,
+    );
+    assert.equal((await race.send(path, "POST", undefined, stale)).status, 409);
+    assert.equal((await (await race.send("")).json()).epoch, race.epoch);
+  }
+});
