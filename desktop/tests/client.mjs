@@ -1944,6 +1944,7 @@ test("sync reviews the whole group before restoring, and attached services stay 
       let result;
       if(q.operation==="sync.status")result={sources:[{source:"source-id",origin:"https://sync.invalid",direction:"manual",mode:"unsigned",head:3,staged:1,deliveries:[]}]};
       else if(q.operation==="sync.history")result={items:[{change,revision:3,applied:3,commit_id:"commit"}]};
+      else if(q.operation==="sync.recover"&&q.preview)result={source:"source-id",preview_id:"recovery",decision:"review_epoch",previous:{epoch:"old",revision:1},proposed:{epoch:"new",revision:101},held:2,unresolved_mappings:0};
       else if(q.preview)result={source:"source-id",preview_id:"approved",changes:[change,{...change,name:"second"}],discarded_edits:[{resource:change}]};
       else {window.syncWrites.push(q); result={activation:"pending_reload"};}
       return {generation:9,result};
@@ -1951,6 +1952,11 @@ test("sync reviews the whole group before restoring, and attached services stay 
   });
   await btn("Settings").click();
   await btn("Manage sync").click();
+  await btn("Review recovery").click();
+  await page.getByText(/Proposed Epoch.*101/).waitFor();
+  await btn("Accept recovery").click();
+  await btn("Cancel").click();
+  assert.deepEqual(await page.evaluate(()=>window.syncWrites),[]);
   await page.getByText("Sensitive data sharing").click();
   await btn("Change sharing").first().click();
   await page.getByText(/Signatures do not encrypt/).waitFor();
@@ -1970,5 +1976,5 @@ test("sync reviews the whole group before restoring, and attached services stay 
   await btn("Manage sync").click();
   await btn("History").click();
   await page.getByText("default/DNSPolicy/dns",{exact:true}).waitFor();
-  for(const name of ["Restore locally","Invite reader","Detach source","Add source"])assert.equal(await btn(name).count(),0);
+  for(const name of ["Restore locally","Invite reader","Detach source","Add source","Review recovery"])assert.equal(await btn(name).count(),0);
 });

@@ -34,6 +34,14 @@ impl NativeSync {
             Op::Invite => (&["source", "grant", "expires_at"], false),
             Op::Join => (&["invitation"], false),
             Op::Configure => (&["settings", "token"], false),
+            Op::Recover
+                if matches!(
+                    self.body["action"].as_str(),
+                    Some("inspect" | "resume" | "confirm" | "defer")
+                ) =>
+            {
+                (&["source", "action", "page"], true)
+            }
             Op::Detach => (&["source"], true),
             Op::Trust if fields.contains_key("sharing") => (&["source", "sharing"], true),
             Op::Review => (

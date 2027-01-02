@@ -25,6 +25,7 @@ type Item = {
   };
 };
 type Source = {
+  recovery?: string;
   sharing?: { class: string; direction: string; enabled: boolean }[];
   source: string;
   origin: string;
@@ -38,6 +39,17 @@ type Source = {
 };
 type Body = Record<string, unknown>;
 type Detail = {
+  previous?: { epoch: string; revision: number };
+  proposed?: { epoch: string; revision: number };
+  decision?: string;
+  decision_digest?: string;
+  plan_digest?: string;
+  original_digest?: string;
+  held?: number;
+  total?: number;
+  denial_count?: number;
+  local_denials?: unknown[];
+  unresolved_mappings?: number;
   destinations?: { host: string; port?: number; protocol?: string }[];
   identity?: {
     peer: string;
@@ -66,6 +78,7 @@ const identity = (k: Key) =>
 const label = (op: string) =>
   (
     ({
+      recover: t("Review recovery", "审核恢复"),
       trust: t("Change sharing", "更改共享许可"),
       diff: t("Pending changes", "待处理变更"),
       history: t("History", "历史记录"),
@@ -302,6 +315,7 @@ export function syncSection(writable: boolean) {
         if (op === "invite")
           body.expires_at = new Date(Date.now() + 600000).toISOString();
         const detail = [
+          "recover",
           "trust",
           "review",
           "merge",
@@ -393,6 +407,95 @@ export function syncSection(writable: boolean) {
                   (item.dirty ? t(" · Local edits", " · 本地修改") : ""),
               ),
             );
+        if (op === "recover" && detail) {
+          const phase = String(body.action);
+          review.append(
+            node("strong", detail.decision ?? "offline"),
+            node(
+              "p",
+              t("Previous Epoch", "原 Epoch") +
+                " · " +
+                detail.previous?.epoch +
+                " #" +
+                detail.previous?.revision,
+            ),
+            node(
+              "p",
+              t("Proposed Epoch", "拟议 Epoch") +
+                " · " +
+                (detail.proposed?.epoch ?? "—") +
+                " #" +
+                (detail.proposed?.revision ?? "—"),
+            ),
+            node(
+              "p",
+              t("Held deliveries", "暂停投递") +
+                " · " +
+                detail.held +
+                " · " +
+                t("Denials", "拒绝记录") +
+                " · " +
+                (detail.denial_count ?? "—") +
+                " · " +
+                t("Unresolved mappings", "未解决映射") +
+                " · " +
+                detail.unresolved_mappings,
+            ),
+            node(
+              "code",
+              detail.decision_digest ??
+                detail.original_digest ??
+                detail.plan_digest ??
+                "",
+            ),
+          );
+          if (phase === "inspect" || phase === "resume") {
+            const inspect = modal(label(op), review, t("Close", "关闭"), () =>
+              inspect.close(),
+            );
+            const choose = (actionName: string, title: string, page = 0) =>
+              button(title, () => {
+                inspect.close();
+                action(
+                  "recover",
+                  { source: body.source, action: actionName, page },
+                  subject,
+                ).click();
+              });
+            const page = Number(body.page ?? 0);
+            if (page > 0)
+              review.append(choose(phase, t("Previous", "上一页"), page - 1));
+            if ((page + 1) * 32 < (detail.total ?? 0))
+              review.append(choose(phase, t("Next", "下一页"), page + 1));
+            review.append(choose("defer", t("Defer recovery", "稍后恢复")));
+            if (
+              detail.decision === "review_epoch" ||
+              detail.decision === "review_current"
+            )
+              review.append(
+                choose("confirm", t("Accept recovery", "接受恢复")),
+              );
+            if (detail.decision === "enroll_new_uuid")
+              review.append(
+                node(
+                  "p",
+                  t(
+                    "Keep this source frozen. Enroll a new Namespace separately.",
+                    "保持此来源冻结，单独登记新 Namespace。",
+                  ),
+                ),
+              );
+            return;
+          }
+          review.append(
+            node(
+              "strong",
+              phase === "defer"
+                ? t("Pause synchronization", "暂停同步")
+                : t("Accept this reviewed recovery", "接受此恢复方案"),
+            ),
+          );
+        }
         const dialog = modal(label(op), review, t("Confirm", "确认"), () => {
           dialog.close();
           return task(() =>
@@ -536,6 +639,16 @@ export function syncSection(writable: boolean) {
       if (item.uploads_paused)
         card.append(node("p", t("Uploads paused", "上传已暂停")));
       if (writable) {
+        buttons.append(
+          action(
+            "recover",
+            {
+              ...src,
+              action: item.recovery === "deferred" ? "resume" : "inspect",
+            },
+            item.origin,
+          ),
+        );
         const sharing = document.createElement("details");
         sharing.append(
           node("summary", t("Sensitive data sharing", "敏感数据共享")),
