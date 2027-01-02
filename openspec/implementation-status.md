@@ -530,6 +530,10 @@ a [sync client library](../crates/pathchord-sync-client/), and
   and refusal when the old writer is unavailable. The local operator journal
   stores commitments without bearer credentials. This requires trusted
   operators and reachable hosts for ordinary migration.
+- **Consented sharing:** CLI and the desktop-owned Ingress review source,
+  direction and class. QEMU tests covered two isolated client stores, held
+  delivery after revocation, changed use and private slot rollback. Chromium
+  exercised cancelling the warning. Host-managed profile constraints remain.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the

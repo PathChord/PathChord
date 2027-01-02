@@ -108,3 +108,18 @@ node tools/handoff.ts "$source_id" /private/plan.json https://old.example.invali
 ```
 
 Check the origins and history before approving each prompt. Resume with identical arguments after interruption. Replace `resume` with `abort` to cancel before activation. Keep the old writer sealed if either host is unreachable. Quarantine a lost writer and use disaster recovery if final history cannot be established. Review the new destination independently on each device.
+
+## Share sensitive values
+
+The server, authorized readers and retained backups can contain every value you share. Signatures do not encrypt content. In desktop Settings open Manage sync and expand Sensitive data sharing. Review the exact origin, class and direction separately on each device. On the CLI put the following example in a private `sharing.json` and set `preview_id` from the preview only after checking the warning.
+
+```json
+{"sharing":{"class":"proxy_credentials","direction":"send","enabled":true}}
+```
+
+```sh
+pathchordctl sync preview --operation trust --source "$source_id" --file sharing.json
+pathchordctl sync trust --source "$source_id" --file sharing.json --preview-id "$preview_id"
+```
+
+Use `receive` on the receiving device. Available classes are `proxy_credentials`, `subscription`, `headers`, `transport` and `authentication_identities`. Subscription consent covers the entire definition, including URLs. Include `"accept_sensitive": true` in both local review inputs to approve the actual group on a supported Ingress. Set `enabled` to false to stop future sharing. Rotate exposed credentials at their origin. Migration requires fresh consent.

@@ -15,4 +15,4 @@
 
 ## 3. Integration evidence
 
-- [ ] 3.1 Update the paired operator guides and record implementation evidence. Check bilingual identities, local links, anchors, examples, Markdown, strict OpenSpec and whitespace.
+- [x] 3.1 Update the paired operator guides and record implementation evidence. Check bilingual identities, local links, anchors, examples, Markdown, strict OpenSpec and whitespace.

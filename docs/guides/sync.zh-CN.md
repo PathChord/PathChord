@@ -70,3 +70,18 @@ node tools/handoff.ts "$source_id" /private/plan.json https://old.example.invali
 ```
 
 每次批准前核对地址和历史。中断后用相同参数恢复。激活前可将 `resume` 替换为 `abort` 取消。任一端不可达时保持旧写入者封存。丢失旧写入者时先隔离，最终历史不确定时执行灾难恢复。每台设备独立审核新目标。
+
+## 共享敏感值
+
+服务器、获授权读取者和留存备份可能包含共享的全部值。签名不加密内容。在桌面设置的管理同步中展开敏感数据共享。各设备分别核对地址、类别及方向。使用 CLI 时将下例写入私有 `sharing.json`，核实警告后才用预览结果设置 `preview_id`。
+
+```json
+{"sharing":{"class":"proxy_credentials","direction":"send","enabled":true}}
+```
+
+```sh
+pathchordctl sync preview --operation trust --source "$source_id" --file sharing.json
+pathchordctl sync trust --source "$source_id" --file sharing.json --preview-id "$preview_id"
+```
+
+接收设备使用 `receive`。类别有 `proxy_credentials`、`subscription`、`headers`、`transport` 和 `authentication_identities`。订阅许可覆盖含 URL 的完整定义。在支持的 Ingress 上，两次本地审核输入均包含 `"accept_sensitive": true` 才能批准实际变更组。将 `enabled` 设为 false 停止后续共享。在原服务轮换已披露凭据。迁移后须重新许可。
