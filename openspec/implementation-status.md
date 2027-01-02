@@ -377,7 +377,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
 [peer review](../crates/pathchord-peer-trust/).
 
 - **Server & console:** Builds a Node.js loopback upstream, a Worker bundle,
-  and six ordered SQL migrations. Shared Hono handlers implement explicit
+  and seven ordered SQL migrations. Shared Hono handlers implement explicit
   Namespace creation, scoped Tokens and invitations, proposals/reviews,
   conditional publication, receipts, manifests, scoped history/diffs/exports,
   permanent revocations, Checkpoints, Genesis/repair evidence, quotas, and
@@ -512,7 +512,7 @@ a [sync client library](../crates/pathchord-sync-client/), and
   1,688 tests with 126 ignored.
 - **Epoch recovery:** The conditional API carries an intact current resource
   set into a new Epoch within one ordinary request (1 MiB and 1,024 changes).
-  Larger continuations fail closed. Earlier publications, receipts, Genesis
+  Larger graphs use negotiated segmented staging. Earlier publications, receipts, Genesis
   and denial evidence remain addressable. The Rust trust library verifies
   the exact reviewed transition and both signature purposes before device
   confirmation. QEMU passed 92 Node tests and 17 Rust recovery tests, including
@@ -539,6 +539,15 @@ a [sync client library](../crates/pathchord-sync-client/), and
   direction and class. QEMU tests covered two isolated client stores, held
   delivery after revocation, changed use and private slot rollback. Chromium
   exercised cancelling the warning. Host-managed profile constraints remain.
+- **Segmented Epoch tests:** QEMU exercised 1,025 changes over two segments,
+  interrupted upload, malformed predecessors, SQL rollback, scoped membership
+  proofs, signed and unsigned archive restore and the 1 MiB byte boundary.
+  Five successful recovery calls included a progress check. The SQLite run
+  took 510 ms and the Miniflare D1 run took 1,200 ms including setup and
+  negative cases. Cumulative test process peak RSS was 368,772 and 393,224
+  KiB respectively. These figures include the harness and do not establish
+  deployed Worker limits. Archive verification still materializes retained
+  records and may require more memory than incremental staging.
 - **Contract integration:** The seven sync deltas are reconciled across 119
   requirements in paired English and Simplified Chinese main specifications.
   The [operator guide](../docs/guides/sync.md) and architecture link the

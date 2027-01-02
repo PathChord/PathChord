@@ -445,6 +445,25 @@ Sync Server 必须支持实例保留默认值、Namespace 覆盖和存储配额�
 - **WHEN** 授权操作者重试同一已提交切换
 - **THEN** 目标返回持久结果，不分配 Revision 或重开来源。
 
+### Requirement: Isolated Epoch staging
+
+仅当前获授权的全范围 Namespace Admin 可暂存或完成延续。服务须计入临时存储、支持过期和取消，并在来源状态未变时原子发布唯一完整且通过验证的代次。
+
+#### Scenario: Interrupted upload
+
+- **WHEN** 发送者重试已存储分段
+- **THEN** 相同字节幂等成功，变更字节冲突。
+
+#### Scenario: Incomplete inventory
+
+- **WHEN** 资源或墓碑在各段中缺失或重复
+- **THEN** 激活失败，Epoch、Revision 和 Checkpoint 均不推进。
+
+#### Scenario: Expired or unauthorized staging
+
+- **WHEN** 暂存到期或签发者失去权限
+- **THEN** 拒绝后续写入，清理不得移除活动历史。
+
 ## Detailed contract
 
 ### 存储与归档格式
@@ -460,6 +479,7 @@ Sync Server 必须支持实例保留默认值、Namespace 覆盖和存储配额�
 | 节 | 字段 | 顺序 |
 | --- | --- | --- |
 | `namespace` | `id,name,epoch,head` | `id` |
+| `epoch_parts` | `epoch,part,descriptor,body` | `epoch,part` |
 | `publications` | `epoch,revision,commit_id,body,receipt` | `revision` |
 | `resources` | `epoch,id,revision,commit_id,change` | `epoch,id` |
 | `proposals` | `epoch,id,body,digest,decision` | `epoch,id` |
@@ -489,3 +509,10 @@ UUID、请求 ID、指纹、时间和清理进度。不得重新分配已停用 
 ### 切换版本 1
 
 Namespace 的 `/handoff` 资源返回发布 ETag 和阶段。条件 POST 接受 `prepare`、`seal`、`cancel` 或 `release`。对含规范方案字符串和私有随机证明的数组计算 JCS 摘要，将证明绑定到方案。仅在来源封存后公开来源证明，目标取消后公开目标证明。激活在导入事务中消费 `X-Handoff-Seal`。封存来源拒绝普通写入，包括 Root 删除。
+
+### 暂存生命周期
+
+Namespace 的 `/epoch-staging` GET 返回限制和每页最多 128 个描述符，页号从零起。
+条件 POST 为单一目标准备 24 小时预留。按索引向子路径 PUT 不可变分段，使用预留 ETag。
+DELETE 取消预留。向 `/activate` POST 时重查权限、代次、期限、清单、完整前任覆盖和配额。
+仅最终事务暴露预备索引。归档在发布节之前包含已提交分段，排除未提交分段和资源。

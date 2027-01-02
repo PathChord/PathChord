@@ -101,3 +101,10 @@ pathchordctl sync recover --source "$source_id" --action resume
 用 `--page 1` 查看第二页。接受时先预览 `--action confirm`，审核新摘要，再携带对应的
 `--preview-id` 重复操作。重新获取基线。等待验证时先恢复设备独立信任锚。
 损坏的 Genesis 需要原始签名字节。对冻结的来源应另行登记新 UUID，不得重试发送旧提交。
+
+## 恢复中断的大规模任务
+
+发送前使用全范围 Admin API 检查 Namespace 下的 `/epoch-staging`。
+核实支持的格式，按[协议](../../openspec/specs/sync-protocol/spec.zh-CN.md#分段延续编码)准备已审核清单。
+使用旧 ETag 预留，私下保存返回的暂存 ETag 和请求 ID。中断后逐页比较描述符和原方案，
+只上传缺失分段。遇到不匹配立即停止。激活一次后核验回执，各设备独立审核转换。重做前取消过期暂存。

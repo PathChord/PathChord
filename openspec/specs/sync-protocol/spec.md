@@ -196,6 +196,20 @@ The initialization operation SHALL require an unsigned Namespace and bind the cu
 - **WHEN** a write fails before all initialization state and evidence are durable
 - **THEN** the entire transaction rolls back, retaining the unsigned mode, original head and pending proposals.
 
+### Requirement: Segmented Epoch continuation
+
+A negotiated segmented format SHALL bind an ordered list of bounded segments to one recovery identity, candidate, previous head and decision digest. Every segment SHALL declare its index, length, member count and digest. Existing single-request limits SHALL remain unchanged.
+
+#### Scenario: Oversized continuation
+
+- **WHEN** a complete graph needs more than 1,024 changes or exceeds the request byte limit
+- **THEN** a supporting client can stage bounded segments for one continuation without dividing an activation group.
+
+#### Scenario: Unsupported peer
+
+- **WHEN** the receiver lacks segmented recovery support
+- **THEN** the client reports incompatibility without sending a partial substitute or downgrading signing.
+
 ## Detailed contract
 
 ### V1 encoding and limits
@@ -256,3 +270,14 @@ content and digest. Use a fresh nonce and reference the old Commit ID in
 ordinary ordered Merkle root or, for an empty graph, the digest of the JCS
 object with the single property `transition`. The normal request and group
 limits apply to the whole continuation. No partial continuation is valid.
+
+### Segmented continuation encoding
+
+Negotiate `epoch-segments-v1` before upload. A manifest covers 1–1,024
+nonempty segments. Each carries an ordered JCS Change array of at most
+1,024 items and 1,048,576 bytes. Each descriptor contains zero-based
+`index`, canonical `bytes`, `count`, SHA-256 `digest` and the ordinary Change
+tree `root`. The manifest contains `format`, `segments`, total `count`,
+total `bytes` and the ordered descriptor tree `root`. The compact Epoch
+Commit carries the manifest, the complete transition and an empty changes
+array. Existing nonsegmented messages retain their exact encoding.

@@ -20,4 +20,4 @@
 
 ## 4. Integration evidence
 
-- [ ] 4.1 Reconcile the detailed contract and paired main specs, architecture and operator guides. Record implementation evidence. Check bilingual identities, local links, anchors, examples, Markdown, strict OpenSpec and whitespace.
+- [x] 4.1 Reconcile the detailed contract and paired main specs, architecture and operator guides. Record implementation evidence. Check bilingual identities, local links, anchors, examples, Markdown, strict OpenSpec and whitespace.

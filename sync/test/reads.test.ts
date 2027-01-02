@@ -244,7 +244,11 @@ test("generation changes during projection discard both bodies and cached respon
       batch: db.batch.bind(db),
       async read<T>(sql: string, ...params: Bind[]) {
         const rows = await db.read<T>(sql, ...params);
-        if (race && sql.includes("json_each(p.body")) {
+        if (
+          race &&
+          sql.includes("FROM publications p") &&
+          sql.includes("AS position")
+        ) {
           race = false;
           await db.batch([
             {

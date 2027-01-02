@@ -196,6 +196,20 @@ API 必须支持条件清单、游标增量、有界分页及通过授权全量�
 - **WHEN** 全部初始化状态和证据持久化前写入失败
 - **THEN** 整个事务回滚，保留未签名模式、原头部和待审提案。
 
+### Requirement: Segmented Epoch continuation
+
+协商后的分段格式须将有序有界分段绑定到单个恢复身份、候选、旧头部和决定摘要。各段声明索引、长度、成员数和摘要。保留原有单请求上限。
+
+#### Scenario: Oversized continuation
+
+- **WHEN** 完整图超过 1,024 个变更或请求字节上限
+- **THEN** 支持的客户端可为同一延续暂存有界分段，不拆分激活组。
+
+#### Scenario: Unsupported peer
+
+- **WHEN** 接收方不支持分段恢复
+- **THEN** 客户端报告不兼容，不发送部分替代内容或降级签名。
+
 ## Detailed contract
 
 ### V1 编码与限制
@@ -223,3 +237,11 @@ Commit 声明原样包含 `transition`。每个当前资源和墓碑恰好延续
 元数据、内容和摘要。使用新随机数并在 `base` 中引用旧 Commit ID。
 活动记录用 `update`，墓碑用 `delete`。计算普通有序 Merkle 根，空图则对仅含
 `transition` 属性的 JCS 对象计算摘要。整个延续受普通请求及组限制约束，不允许部分延续。
+
+### 分段延续编码
+
+上传前协商 `epoch-segments-v1`。清单覆盖 1–1,024 个非空分段，每段包含有序 JCS Change 数组，
+最多 1,024 项、1,048,576 字节。描述符含从零起的 `index`、规范字节数 `bytes`、成员数 `count`、
+SHA-256 摘要 `digest` 和普通 Change 树根 `root`。清单包含 `format`、`segments`、总 `count`、
+总 `bytes` 和有序描述符树根 `root`。紧凑 Epoch Commit 携带清单、完整转换和空变更数组。
+非分段消息保持原编码。

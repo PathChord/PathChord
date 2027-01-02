@@ -343,3 +343,70 @@ fn migrating_algorithms_can_disable_creation_before_retiring_historical_verifica
     assert_eq!(result.diagnostics[0].problem, Problem::Unsupported);
     assert!(verify(&json!([historic]), &policy).signers.is_empty());
 }
+
+#[test]
+fn scoped_segment_proofs_bind_the_local_leaf_to_the_signed_recovery() {
+    use pathchord_sync_protocol::segments::{Descriptor, manifest};
+    use sha2::{Digest, Sha256};
+    let fixtures = fixtures();
+    let dir = tempfile::tempdir().unwrap();
+    let owner = key(&dir, "owner", KeyType::Ed25519);
+    let keys = [owner.public_key().clone()];
+    let policy = Policy::default();
+    let mut genesis = fixtures["populated"]["body"].clone();
+    for field in ["commit", "checkpoint"] {
+        genesis[field]["genesis"]["owner"] = json!(keys[0].as_str());
+    }
+    issue(&mut genesis, &owner);
+    let mut local = trust(&genesis);
+    let initial = Verifier {
+        trust: &local,
+        keys: &keys,
+        policy: &policy,
+    }
+    .publication(&genesis, |_| None)
+    .unwrap();
+    local
+        .accept(
+            &initial.evidence(),
+            Some(Roots {
+                owner: keys[0].fingerprint(),
+                recovery: None,
+            }),
+        )
+        .unwrap();
+    let mut batch = fixtures["history"][0]["body"].clone();
+    let commit = batch["commit"].clone();
+    let bytes = pathchord_sync_protocol::jcs::canonicalize(&commit["changes"]).unwrap();
+    let d = Descriptor {
+        index: 0,
+        count: commit["changes"].as_array().unwrap().len(),
+        bytes: bytes.len(),
+        digest: Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+        root: batch["checkpoint"]["root"].as_str().unwrap().into(),
+    };
+    let m = manifest(std::slice::from_ref(&d)).unwrap();
+    let transition = json!({"revision":batch["checkpoint"]["revision"],"incomplete":true,"decisionDigest":"42".repeat(32)});
+    batch["commit"]["changes"] = json!([]);
+    batch["commit"]["manifest"] = m.clone();
+    batch["commit"]["transition"] = transition.clone();
+    issue(&mut batch, &owner);
+    let mut item = json!({"commitId":commit["commitId"],"change":commit["changes"][0],"revision":batch["checkpoint"]["revision"],"root":d.root,"proof":fixtures["proofs"][0],"signatures":batch["commit"]["signatures"],"transition":transition,"segment":{"descriptor":d,"siblings":[],"manifest":m}});
+    let verifier = Verifier {
+        trust: &local,
+        keys: &keys,
+        policy: &policy,
+    };
+    verifier
+        .scoped(&item, &batch["checkpoint"], Scope::Configuration)
+        .unwrap();
+    item["segment"]["descriptor"]["index"] = json!(1);
+    assert!(
+        verifier
+            .scoped(&item, &batch["checkpoint"], Scope::Configuration)
+            .is_err()
+    );
+}

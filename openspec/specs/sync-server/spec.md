@@ -445,6 +445,25 @@ A full-scope Namespace Admin SHALL be able to seal the old writer against a revi
 - **WHEN** an authorized operator retries the same committed handoff
 - **THEN** the destination returns its durable outcome without allocating a Revision or reopening the source.
 
+### Requirement: Isolated Epoch staging
+
+Only a currently authorized full-scope Namespace Admin SHALL stage or finalize a continuation. The service SHALL account for temporary storage, support expiry and cancellation, and atomically publish exactly one complete verified generation against unchanged source state.
+
+#### Scenario: Interrupted upload
+
+- **WHEN** the sender retries a previously stored segment
+- **THEN** identical bytes succeed idempotently and changed bytes conflict.
+
+#### Scenario: Incomplete inventory
+
+- **WHEN** a resource or tombstone is missing or repeated across segments
+- **THEN** activation fails without advancing the Epoch, Revision or Checkpoint.
+
+#### Scenario: Expired or unauthorized staging
+
+- **WHEN** the staging deadline passes or the issuer loses access
+- **THEN** further writes are refused and cleanup cannot remove active history.
+
 ## Detailed contract
 
 ### Storage and archive format
@@ -477,6 +496,7 @@ active content. A successful storage transaction confers no local trust.
 | Section | Fields | Order |
 | --- | --- | --- |
 | `namespace` | `id,name,epoch,head` | `id` |
+| `epoch_parts` | `epoch,part,descriptor,body` | `epoch,part` |
 | `publications` | `epoch,revision,commit_id,body,receipt` | `revision` |
 | `resources` | `epoch,id,revision,commit_id,change` | `epoch,id` |
 | `proposals` | `epoch,id,body,digest,decision` | `epoch,id` |
@@ -510,3 +530,13 @@ progress after reclamation. Never release retired UUIDs for provisioning.
 ### Handoff version 1
 
 The Namespace `/handoff` resource returns the publication ETag and phase. Conditional POST accepts `prepare`, `seal`, `cancel` or `release`. Bind each proof to the canonical plan using the JCS digest of the array containing its canonical string and the private random proof. Expose the source proof only after sealing and target proof only after cancellation. Activation consumes `X-Handoff-Seal` in the import transaction. A sealed source rejects ordinary writes including Root retirement.
+
+### Staging lifecycle
+
+Namespace `/epoch-staging` GET reports limits and up to 128 descriptors per
+zero-based page. Conditional POST reserves a single target for 24 hours.
+PUT to the indexed child stores one immutable segment under the reservation
+ETag. DELETE cancels it. POST to `/activate` rechecks authority, generation,
+expiry, manifest, complete predecessor coverage and quota. Only the final
+transaction exposes prepared indexes. Include committed segments in archives
+immediately before publications. Exclude uncommitted segments and resources.

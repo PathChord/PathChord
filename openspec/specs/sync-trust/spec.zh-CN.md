@@ -245,6 +245,25 @@ Genesis 必须保留原配置、授权、永久拒绝、待审提案和未签名
 - **WHEN** 未签名恢复含此前未知的撤销报告
 - **THEN** 接收方请求手动审核，执行本机已确认的永久拒绝，要求显式确认任何 Epoch 切换。
 
+### Requirement: Whole-continuation approval
+
+签名分段恢复的 Commit 和 Checkpoint 批准均须绑定完整有序承诺及已审核决定。各设备恢复前须独立验证连续性、拒绝覆盖及显式确认。受限证明只披露获准叶子和必要承诺。
+
+#### Scenario: Substitution after review
+
+- **WHEN** 签名后分段被重排或替换
+- **THEN** 即使替换分段自身摘要有效也拒绝验证。
+
+#### Scenario: Restricted device
+
+- **WHEN** 读取者只能看到一个延续成员
+- **THEN** 可以对照签名承诺核验成员，无需隐藏资源名称和载荷。
+
+#### Scenario: Unsigned continuation
+
+- **WHEN** 设备收到未签名的分段恢复
+- **THEN** 须人工审核且不安装签名权限。
+
 ## Detailed contract
 
 ### SSHSIG 声明登记表
@@ -263,3 +282,10 @@ Genesis 必须保留原配置、授权、永久拒绝、待审提案和未签名
 已签名转换须在所选前任权限下具备两种 SSHSIG 用途的签名，覆盖配置和设备。
 记录决定前核验父项、状态、权限及撤销承诺。未签名转换须使用空签名列表和空 Checkpoint。
 每台设备切换前须确认精确的方案摘要。确认或验证失败时保留原 Epoch 及全部本地拒绝。
+
+### 分段承诺
+
+对 JCS 数组使用 SHA-256。叶子哈希输入为 `["epoch-segment-v1", descriptor]`，
+父项输入为含小写十六进制子摘要的 `["epoch-pair-v1", left, right]`，未配对节点原样提升。
+两层均须核验精确兄弟数量。签名根为 `["epoch-continuation-v1", manifest, transition]` 的摘要。
+Checkpoint 绑定相同根，Commit 声明包含清单和总成员数。

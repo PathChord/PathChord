@@ -142,3 +142,14 @@ the new digest, then repeat with its own `--preview-id`. Fetch a new baseline.
 If verification is pending, restore the independent device anchor first.
 A damaged Genesis requires its original signed bytes. For a frozen source,
 enroll a fresh UUID separately. Never release old submissions by retrying them.
+
+## Resume a large recovery
+
+Use the full-scope Admin API to inspect `/epoch-staging` under the Namespace
+before sending data. Verify the advertised format and prepare a reviewed
+manifest using the [protocol](../../openspec/specs/sync-protocol/spec.md#segmented-continuation-encoding).
+Reserve against the prior ETag. Save the returned staging ETag and request
+IDs privately. On interruption compare every returned descriptor page to
+the original plan and upload only missing segments. Stop on any mismatch.
+Activate once, then verify the receipt and require each device to review
+the transition. Cancel stale staging before starting over.

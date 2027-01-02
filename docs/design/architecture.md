@@ -488,3 +488,5 @@ Namespace retirement invalidates access in one durable generation change. Bounde
 A trusted operator coordinates host handoff across two independent HTTPS sessions. Each host durably records its local phase. The old writer remains sealed through uncertainty. Device review remains independent.
 
 The local recovery controller reads trusted evidence independently of remote storage. Binding, Epoch, catalog and outbox decisions share one transaction. An earlier Epoch retains its delivery identities for investigation.
+
+Large Epoch recovery validates immutable segments against a single source generation. The destination Epoch isolates prepared indexes until one transaction publishes the head. Ordinary publishing retains its existing limits.

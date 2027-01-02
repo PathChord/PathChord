@@ -245,6 +245,25 @@ Only a full-scope Namespace Admin Token holder MAY initiate unsigned recovery wi
 - **WHEN** an unsigned recovery includes a previously unknown revocation report
 - **THEN** the recipient requests manual review while enforcing its own confirmed permanent denials and requiring explicit confirmation of any Epoch switch.
 
+### Requirement: Whole-continuation approval
+
+For signed segmented recovery, both Commit and Checkpoint approvals SHALL bind the complete ordered commitment and reviewed decision. Each device SHALL independently verify continuity, denial coverage and its explicit confirmation before resuming. Restricted proofs SHALL disclose only authorized leaves and necessary commitments.
+
+#### Scenario: Substitution after review
+
+- **WHEN** a segment is reordered or replaced after signing
+- **THEN** verification fails even if the substituted segment has a valid individual digest.
+
+#### Scenario: Restricted device
+
+- **WHEN** a reader can see only one carried member
+- **THEN** it can verify membership against the signed commitment without hidden resource names or payloads.
+
+#### Scenario: Unsigned continuation
+
+- **WHEN** a device receives an unsigned segmented recovery
+- **THEN** it requires manual review and installs no signing authority.
+
 ## Detailed contract
 
 ### SSHSIG statement registry
@@ -272,3 +291,12 @@ state, authority and revocation commitments before recording a decision.
 Unsigned transitions require empty signatures and a null Checkpoint.
 Every device must confirm the exact plan digest before switching. Preserve
 the previous Epoch and all local denials if confirmation or verification fails.
+
+### Segment commitments
+
+Use SHA-256 on JCS arrays. Hash `["epoch-segment-v1", descriptor]` for
+each leaf and `["epoch-pair-v1", left, right]` for lowercase hexadecimal
+child digests, promoting odd nodes unchanged. Verify exact sibling counts at
+both levels. The signed root is the digest of
+`["epoch-continuation-v1", manifest, transition]`. Bind the same root to
+the Checkpoint and include the manifest and total count in the Commit statement.

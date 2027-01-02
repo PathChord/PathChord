@@ -264,12 +264,38 @@ impl Verifier<'_> {
         if item["revision"] != checkpoint["revision"] {
             return Err(Error::Binding);
         }
-        self.link(
-            &json!(statement),
-            &item["signatures"],
-            checkpoint,
-            Operation::Approve(scope),
-        )
+        let mut signed = json!(statement);
+        let operation = if let Some(transition) = item.get("transition") {
+            if transition["revision"] != item["revision"] || transition["incomplete"] != true {
+                return Err(Error::Binding);
+            }
+            signed["transition"] = transition.clone();
+            if let Some(segment) = item.get("segment") {
+                let descriptor: crate::segments::Descriptor =
+                    serde_json::from_value(segment["descriptor"].clone())
+                        .map_err(|_| Error::Proof)?;
+                let siblings: Vec<String> = serde_json::from_value(segment["siblings"].clone())
+                    .map_err(|_| Error::Proof)?;
+                let index = &segment["manifest"];
+                if descriptor.root != statement.root
+                    || descriptor.count != proof.count
+                    || !crate::segments::verify_descriptor(&descriptor, &siblings, index)
+                {
+                    return Err(Error::Proof);
+                }
+                signed["manifest"] = index.clone();
+                signed["count"] = index["count"].clone();
+                signed["root"] =
+                    json!(crate::segments::commitment(index, transition).ok_or(Error::Proof)?);
+            }
+            Operation::Approve(Scope::Both)
+        } else {
+            if item.get("segment").is_some() {
+                return Err(Error::Proof);
+            }
+            Operation::Approve(scope)
+        };
+        self.link(&signed, &item["signatures"], checkpoint, operation)
     }
 
     /// Verify a complete publication. Classify every ordinary change locally,
