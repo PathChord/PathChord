@@ -1563,3 +1563,42 @@ async fn interrupted_confirmation_retains_the_old_outbox_until_one_atomic_retry(
     );
     assert!(Outbox::open(&db, NS, EPOCH).is_ok());
 }
+
+#[tokio::test]
+async fn recovery_on_one_device_never_approves_another_device_or_replays_old_work() {
+    let (_first, mut a, _) = setup();
+    let (_second, mut b, _) = setup();
+    for c in [&mut a, &mut b] {
+        configure(c).await;
+        let mut db = c.open().unwrap();
+        let base = Binding::load(&db, NS).unwrap();
+        let content = json!({"resource":{"kind":"TransitProxy"}});
+        let commit = json!({"namespaceId":NS,"epoch":EPOCH,"commitId":NS,"signatures":[],"changes":[{"groupId":NS,"resourceId":EPOCH,"kind":"TransitProxy","metadata":{"namespace":"default","name":"offline"},"operation":"create","base":null,"content":content,"digest":hash(&content).unwrap(),"nonce":"01".repeat(16)}]});
+        base.outbox(&db).unwrap().enqueue(&mut db, commit).unwrap();
+        c.remote = Arc::new(RecoveredHost);
+    }
+    let stale = recovery_request(&b, "confirm", 1).await;
+    assert!(send(&b, recovery_request(&b, "defer", 1).await).await.ok);
+    assert!(send(&a, recovery_request(&a, "confirm", 1).await).await.ok);
+    assert!(!send(&b, stale).await.ok);
+    for (c, epoch) in [(&a, NEXT_EPOCH), (&b, EPOCH)] {
+        let db = c.open().unwrap();
+        assert_eq!(Binding::load(&db, NS).unwrap().epoch, epoch);
+        assert!(
+            Outbox::open(&db, NS, EPOCH)
+                .unwrap()
+                .queue()
+                .commit(NS)
+                .is_some()
+        );
+    }
+    assert!(
+        Outbox::open(&a.open().unwrap(), NS, NEXT_EPOCH)
+            .unwrap()
+            .queue()
+            .commit(NS)
+            .is_none()
+    );
+    let request = recovery_request(&b, "confirm", 2).await;
+    assert!(send(&b, request).await.ok);
+}
