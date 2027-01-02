@@ -1353,3 +1353,92 @@ async fn queued_disclosure_stops_on_revocation_rotation_or_changed_target() {
     );
     assert_eq!(host.publications.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn two_local_clients_require_independent_subscription_consent_and_keep_fetches_local() {
+    use crate::projection::{Origin, PrivateStore};
+    let (_one, alice, _) = setup();
+    let (two, bob, _) = setup();
+    let alice = alice.with_private_provider(|slot| {
+        (slot == "upstream").then(|| [("bearer_token".into(), "test-private-bearer".into())].into())
+    });
+    let folder = two.path().join("slots");
+    let read = folder.clone();
+    let bob = bob
+        .with_slot_directory(folder)
+        .with_private_provider(move |slot| {
+            serde_json::from_slice(&std::fs::read(read.join(slot)).ok()?).ok()
+        });
+    let grant =
+        |direction: &str| json!({"class":"subscription","direction":direction,"enabled":true});
+    for c in [&alice, &bob] {
+        configure(c).await
+    }
+    let db = alice.open().unwrap();
+    let receiver = bob.open().unwrap();
+    let settings = Binding::load(&db, NS).unwrap();
+    let doc = json!({"apiVersion":"pathchord.io/v1","kind":"Subscription","metadata":{"name":"office"},"spec":{"source":{"type":"clash","url":"https://provider.invalid/list","credentialsRef":"upstream"},"refresh":{"intervalSeconds":3600},"cache":{"path":"local.snapshot","maxAgeSeconds":86400}}});
+    let denied = settings.projection(Role::Ingress, "send").unwrap();
+    assert!(
+        denied
+            .project(Origin::Declaration, &doc, &alice.references)
+            .is_err()
+    );
+    credentials::Sharing::parse(&grant("send"))
+        .unwrap()
+        .apply(&db, &settings)
+        .unwrap();
+    let p = Binding::load(&db, NS)
+        .unwrap()
+        .projection(Role::Ingress, "send")
+        .unwrap();
+    let outbound = p
+        .project(Origin::Declaration, &doc, &alice.references)
+        .unwrap();
+    let payload = outbound.content(&p).unwrap();
+    assert!(!payload.to_string().contains("upstream"));
+    assert!(!payload.to_string().contains("local.snapshot"));
+    let before = Binding::load(&receiver, NS).unwrap();
+    assert!(
+        before
+            .projection(Role::Ingress, "receive")
+            .unwrap()
+            .receive(payload, None, &bob.references)
+            .is_err()
+    );
+    credentials::Sharing::parse(&grant("receive"))
+        .unwrap()
+        .apply(&receiver, &before)
+        .unwrap();
+    let after = Binding::load(&receiver, NS).unwrap();
+    let mut slots = credentials::Slots {
+        controller: &bob,
+        db: &receiver,
+    };
+    let local = after
+        .projection(Role::Ingress, "receive")
+        .unwrap()
+        .receive(payload, None, &slots)
+        .unwrap()
+        .materialize(&mut slots, || false)
+        .unwrap();
+    assert_eq!(local["spec"]["source"]["url"], doc["spec"]["source"]["url"]);
+    let reference = local["spec"]["source"]["credentialsRef"].as_str().unwrap();
+    assert_ne!(reference, "upstream");
+    assert_eq!(
+        slots.resolve(reference).unwrap()["bearer_token"],
+        "test-private-bearer"
+    );
+    assert_ne!(local["spec"]["cache"]["path"], "local.snapshot");
+    assert!(
+        after
+            .projection(Role::Ingress, "send")
+            .unwrap()
+            .project(Origin::Declaration, &local, &slots)
+            .is_err()
+    );
+    assert!(
+        p.project(Origin::SubscriptionCache, &local, &slots)
+            .is_err()
+    );
+}

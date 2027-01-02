@@ -10,7 +10,7 @@
 
 - [x] 2.1 Recheck scope and consent immediately before sending drafts, retries and publications. Test changed TLS conditions, host, port, authentication and provider origin against queued work.
 - [x] 2.2 Expose trusted CLI and native review paths. Verify Web denial and absence of secrets from previews, logs, receipts and generated credential references.
-- [ ] 2.3 Exercise approved and declined transfers with two isolated clients in QEMU. Verify local subscription fetching, independent receiving consent and no onward forwarding.
+- [x] 2.3 Exercise approved and declined transfers with two isolated clients in QEMU. Verify local subscription fetching, independent receiving consent and no onward forwarding.
 - [ ] 2.4 Record native provider behavior separately. Confirm unsupported providers hold the whole group without authentication downgrade.
 
 ## 3. Integration evidence
