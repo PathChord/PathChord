@@ -795,8 +795,9 @@ async fn run(
         sync_controller = sync_controller.with_shared_profile(profile);
     } else {
         let provider = Arc::clone(&credentials);
-        sync_controller =
-            sync_controller.with_private_provider(move |slot| provider.private_fields(slot));
+        sync_controller = sync_controller
+            .with_slot_directory(credentials_dir.clone())
+            .with_private_provider(move |slot| provider.private_fields(slot));
     }
     dispatcher.set_sync_dispatcher(Arc::new(sync_controller.clone()));
     dispatcher.set_subscription_data_plane(Arc::clone(&data_plane));

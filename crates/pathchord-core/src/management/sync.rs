@@ -200,7 +200,7 @@ impl SyncOperation {
                 .ok_or_else(|| error(ErrorCode::ValidationFailed, "invalid sync preview target"))?;
             return target.authorize_body(actor, role, source, &body["body"]);
         }
-        if body.get("credentials").is_some() {
+        if body.get("credentials").is_some() || body.get("accept_sensitive").is_some() {
             if self != Self::Review
                 || role != SyncRole::Ingress
                 || source != ManagementSource::Local

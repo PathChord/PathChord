@@ -1224,3 +1224,73 @@ async fn consented_projection_resolves_only_allowed_fields_from_the_local_provid
     assert!(projected("raw").is_err());
     assert!(projected("missing").is_err());
 }
+
+#[tokio::test]
+async fn incoming_secret_uses_a_private_slot_and_rollback_keeps_the_previous_file() {
+    let (dir, c, _) = setup();
+    let root = dir.path().join("credentials");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("original"), "old").unwrap();
+    let read = root.clone();
+    let c = c
+        .with_slot_directory(root.clone())
+        .with_private_provider(move |slot| {
+            serde_json::from_slice(&std::fs::read(read.join(slot)).ok()?).ok()
+        });
+    configure(&c).await;
+    assert!(send(&c, sharing(&c, "receive", true, 1).await).await.ok);
+    let content = json!({"resource":{"apiVersion":"pathchord.io/v1","kind":"TransitProxy","metadata":{"name":"office","namespace":"default"},"spec":{"protocol":"socks5","host":"proxy.invalid","port":1080}},"credentials":{"password":"sensitive-value"}});
+    let item = json!({"revision":1,"commitId":NS,"groupEnd":true,"truncated":false,"change":{"groupId":EPOCH,"resourceId":NS,"kind":"TransitProxy","operation":"create","metadata":content["resource"]["metadata"],"digest":hash(&content).unwrap(),"content":content}});
+    let db = c.open().unwrap();
+    db.execute(
+        "INSERT INTO sync_inbox VALUES(?,?,1,?,?)",
+        params![NS, EPOCH, NS, item.to_string()],
+    )
+    .unwrap();
+    let mut body = json!({"source":NS,"commit_id":NS,"group_id":EPOCH,"accept_sensitive":true});
+    let preview = send(
+        &c,
+        request(
+            Op::Preview,
+            json!({"operation":"sync.review","body":body}),
+            2,
+        ),
+    )
+    .await
+    .result
+    .unwrap();
+    assert!(!preview.to_string().contains("sensitive-value"));
+    body["preview_id"] = preview["preview_id"].clone();
+    let execute = request(Op::Review, body, 2);
+    assert!(
+        !c.dispatch_sync(execute.clone(), ManagementSource::Web)
+            .await
+            .ok
+    );
+    db.execute_batch("CREATE TRIGGER interrupt BEFORE INSERT ON sync_receipts BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    assert!(!send(&c, execute.clone()).await.ok);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    let result = send(&c, execute).await;
+    assert!(result.ok, "{result:?}");
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("sensitive-value")
+    );
+    let yaml =
+        std::fs::read_to_string(c.config.join("synced/default/transit-proxy/office.yaml")).unwrap();
+    assert!(!yaml.contains("sensitive-value"));
+    let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+    let slot = doc["spec"]["credentialsRef"].as_str().unwrap();
+    assert!(slot.starts_with("sync-"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("original")).unwrap(),
+        "old"
+    );
+    assert!(
+        std::fs::read_to_string(root.join(slot))
+            .unwrap()
+            .contains("sensitive-value")
+    );
+}

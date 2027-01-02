@@ -161,3 +161,83 @@ impl Binding {
         Ok(p)
     }
 }
+
+impl Controller {
+    pub fn with_slot_directory(mut self, path: PathBuf) -> Self {
+        self.slots = Some(path);
+        self
+    }
+
+    // A committed workspace receipt wins over a later interrupted YAML write.
+    // Only uncommitted, locally allocated random names may be reclaimed.
+    pub(super) fn recover_slots(&self, db: &Connection) -> Result<()> {
+        let Some(root) = &self.slots else {
+            return Ok(());
+        };
+        let mut q = db.prepare("SELECT slot FROM sync_slot_journal")?;
+        for row in q.query_map([], |r| r.get::<_, String>(0))? {
+            let slot = row?;
+            if !slot.strip_prefix("sync-").is_some_and(valid_id) {
+                return Err(STORE);
+            }
+            if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+                return Err(STORE);
+            }
+            match std::fs::remove_file(root.join(&slot)) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(STORE),
+            }
+            db.execute("DELETE FROM sync_slot_journal WHERE slot=?", [slot])?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Slots<'a> {
+    pub controller: &'a Controller,
+    pub db: &'a Connection,
+}
+impl PrivateStore for Slots<'_> {
+    fn resolve(&self, reference: &str) -> Option<Credential> {
+        self.controller.references.resolve(reference)
+    }
+    fn stage(&mut self, fields: Credential) -> Option<String> {
+        use std::io::Write;
+        let root = self.controller.slots.as_ref()?;
+        let mut dir = std::fs::DirBuilder::new();
+        dir.recursive(true);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            dir.mode(0o700);
+            options.mode(0o600);
+        }
+        dir.create(root).ok()?;
+        if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+            return None;
+        }
+        let slot = format!("sync-{}", uuid().ok()?);
+        let path = root.join(&slot);
+        let mut file = options.open(&path).ok()?;
+        if self
+            .db
+            .execute("INSERT INTO sync_slot_journal VALUES(?)", [&slot])
+            .is_err()
+        {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        let data = Zeroizing::new(serde_json::to_vec(&fields).ok()?);
+        file.write_all(&data).ok()?;
+        file.sync_all().ok()?;
+        drop(file);
+        if self.resolve(&slot)? != fields {
+            return None;
+        }
+        Some(slot)
+    }
+}

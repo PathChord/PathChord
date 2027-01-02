@@ -369,8 +369,11 @@ fn envelope(
     if op == Op::Review && body.get("group_id").is_some() {
         caps.push("config:apply");
     }
-    if op == Op::Review && body.get("credentials").is_some()
-        || op == Op::Preview && body["body"].get("credentials").is_some()
+    if op == Op::Review
+        && (body.get("credentials").is_some() || body.get("accept_sensitive").is_some())
+        || op == Op::Preview
+            && (body["body"].get("credentials").is_some()
+                || body["body"].get("accept_sensitive").is_some())
     {
         caps.push("sync:write");
     }

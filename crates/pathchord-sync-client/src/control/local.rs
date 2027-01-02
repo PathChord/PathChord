@@ -278,11 +278,36 @@ impl Controller {
                             return Err(INVALID);
                         }
                         definition
+                    } else if projection::plain_update(self.role, &change["content"]) {
+                        Definition::projected(&change["content"], None)?
                     } else {
-                        if !projection::plain_update(self.role, &change["content"]) {
+                        if op != Op::Review
+                            || body["accept_sensitive"] != true
+                            || self.slots.is_none()
+                        {
                             return Err(REVIEW);
                         }
-                        Definition::projected(&change["content"], None)?
+                        let policy = b.projection(self.role, "receive")?;
+                        let staged = policy
+                            .receive(&change["content"], None, &self.references)
+                            .map_err(|_| REVIEW)?;
+                        let document = staged
+                            .materialize(
+                                &mut credentials::Slots {
+                                    controller: self,
+                                    db,
+                                },
+                                || false,
+                            )
+                            .map_err(|_| REVIEW)?;
+                        if bindings.insert(key.clone(), document).is_some() {
+                            return Err(INVALID);
+                        }
+                        let identity = format!("{}:{}", ns, incoming.pair.resource_id);
+                        Definition::projected(
+                            &change["content"],
+                            Some(credentials::binding(&identity)),
+                        )?
                     };
                     if definition.key()? != key {
                         return Err(INVALID);
@@ -403,6 +428,7 @@ impl Controller {
                         == Some(stamp)
                 },
                 |tx, version| {
+                    tx.execute("DELETE FROM sync_slot_journal", [])?;
                     if let Some(receipt) = receipt {
                         let mut result = workspace_result(version, changes.len());
                         if let [Change::Detach(request)] = changes {
