@@ -349,8 +349,23 @@ shared metered byte allowance (64 KiB ahead reservation). See
   skipped release and container publication. Reconstructing the grouped
   summary from the hosted inventory resolved 28 direct links. All 27
   payloads matched SHA256SUMS and all 28 aggregate entries matched the
-  separate downloads. The latest stable tag v0.4.1 predates the new resolver,
-  so this run provides no tagged verification of the new workflow.
+  separate downloads.
+  The [v0.4.2 verification](https://github.com/PathChord/PathChord/actions/runs/53304231616)
+  and [Nightly verification](https://github.com/PathChord/PathChord/actions/runs/53303998777)
+  each skipped publication. Each reconstructed summary resolved 28 direct
+  downloads, all 27 payload checksums matched and all 28 aggregate entries
+  matched the individual downloads. Local x86-64 Linux QEMU confirmed
+  distinct CLI identities. The two daemons still printed the base version
+  in those builds. After the fix, the [0.4.3 Nightly check](https://github.com/PathChord/PathChord/actions/runs/53310538069)
+  verified the full diagnostic version on native x86-64 Linux, Windows and
+  macOS and arm64 macOS.
+  The [v0.4.2 publication](https://github.com/PathChord/PathChord/actions/runs/53308806170)
+  succeeded on retry after a delayed artifact listing. All 28 downloaded
+  release assets matched the publishing run and all 27 payloads passed
+  SHA256SUMS. Both role images passed hosted amd64 and arm64 forwarding
+  checks before GHCR promotion. The local QEMU check of the published
+  Linux x86-64 portable archive confirmed CLI identity `0.4.2+b62e2949a489`
+  and daemon version `0.4.2`.
 - **Docker distribution:** Separate Alpine images assembled from verified musl
   role archives run as UID 10001 with all capabilities dropped (except opt-in
   TUN/TPROXY profiles). Local Compose, TUN namespace capture, VM TPROXY/

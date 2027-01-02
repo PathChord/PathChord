@@ -17,4 +17,4 @@
 ## 3. Integration
 
 - [x] 3.1 Run workspace formatting, locked Clippy, binary builds and all-target tests. Record local results in the status snapshot.
-- [ ] 3.2 Exercise tagged and nightly verification on GitHub Actions. Check summary links, downloaded hashes and absence of publication. Record hosted and native evidence separately from local results.
+- [x] 3.2 Exercise tagged and nightly verification on GitHub Actions. Check summary links, downloaded hashes and absence of publication. Record hosted and native evidence separately from local results.
