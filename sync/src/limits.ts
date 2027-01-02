@@ -85,6 +85,10 @@ export function limits<P extends string>(
       },
       assertChanged(),
       {
+        sql: "INSERT INTO sync_guard SELECT 0 WHERE EXISTS(SELECT 1 FROM handoffs WHERE ns=? AND phase IN ('prepared','sealed'))",
+        args: [ns],
+      },
+      {
         sql: "INSERT INTO retirements(ns,request,fingerprint,recorded) VALUES(?,?,?,?)",
         args: [ns, request, fingerprint, Date.now()],
       },
@@ -133,6 +137,10 @@ export function limits<P extends string>(
         args: [ns, current.epoch, current.generation],
       },
       assertChanged(),
+      {
+        sql: "INSERT INTO sync_guard SELECT 0 WHERE EXISTS(SELECT 1 FROM handoffs WHERE ns=? AND phase IN ('prepared','sealed'))",
+        args: [ns],
+      },
       {
         sql:
           branch +
@@ -196,6 +204,10 @@ export function limits<P extends string>(
         args: [body.quotaBytes, ns, current.epoch, current.generation],
       },
       assertChanged(),
+      {
+        sql: "INSERT INTO sync_guard SELECT 0 WHERE EXISTS(SELECT 1 FROM handoffs WHERE ns=? AND phase IN ('prepared','sealed'))",
+        args: [ns],
+      },
       {
         sql: "INSERT INTO emergency(ns,capacity,used) VALUES(?,?,0) ON CONFLICT(ns) DO UPDATE SET capacity=excluded.capacity",
         args: [ns, body.reserveBytes],

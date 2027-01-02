@@ -20,6 +20,7 @@ const tables = [
   "imported_audit",
   "audit",
   "receipts",
+  "handoffs",
   "namespaces",
 ];
 export async function reclaim(db: Database) {

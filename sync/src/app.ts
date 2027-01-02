@@ -84,7 +84,9 @@ export function createApp(db: Database, root: string) {
   const app = router.basePath("/api/v1");
   app.onError((e) => {
     if (e instanceof Conflict) return failure(e.status);
-    if (/UNIQUE constraint failed|retired namespace/.test(e.message))
+    if (
+      /UNIQUE constraint failed|retired namespace|sealed writer/.test(e.message)
+    )
       return failure(409);
     if (/sync_precondition/.test(e.message)) return failure(412);
     return failure(503);

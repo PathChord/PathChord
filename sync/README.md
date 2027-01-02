@@ -10,7 +10,7 @@ npm test
 ```
 
 The test command builds `dist/node.mjs`, `dist/worker.mjs` and
-the ordered migrations `dist/0001.sql` through `dist/0005.sql`.
+the ordered migrations `dist/0001.sql` through `dist/0006.sql`.
 Tests use temporary SQLite files and local Miniflare D1.
 The Worker expects a `DB` binding and a `SYNC_ROOT_TOKEN` secret. Apply all
 migrations in order on a new D1 database. For an existing database apply each

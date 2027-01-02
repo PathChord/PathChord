@@ -50,7 +50,20 @@ export const retirement = [
   "CREATE TRIGGER retired_uuid BEFORE INSERT ON namespaces WHEN EXISTS(SELECT 1 FROM retirements WHERE ns=NEW.id) BEGIN SELECT RAISE(ABORT,'retired namespace'); END",
   "UPDATE sync_schema SET version=5 WHERE version=4",
 ];
-export const migrations = [initial, upgrade, recovery, imports, retirement];
+export const handoff = [
+  "INSERT INTO sync_guard SELECT 0 WHERE (SELECT count(*) FROM sync_schema)<>1 OR NOT EXISTS(SELECT 1 FROM sync_schema WHERE version=5)",
+  "CREATE TABLE handoffs(ns TEXT PRIMARY KEY,plan TEXT NOT NULL,side TEXT NOT NULL,phase TEXT NOT NULL,proof TEXT NOT NULL,peer TEXT,FOREIGN KEY(ns) REFERENCES namespaces(id))",
+  "CREATE TRIGGER sealed_writer BEFORE UPDATE ON namespaces WHEN EXISTS(SELECT 1 FROM handoffs WHERE ns=OLD.id AND phase='sealed') BEGIN SELECT RAISE(ABORT,'sealed writer'); END",
+  "UPDATE sync_schema SET version=6 WHERE version=5",
+];
+export const migrations = [
+  initial,
+  upgrade,
+  recovery,
+  imports,
+  retirement,
+  handoff,
+];
 export const schema = migrations.flat();
 export const schemaVersion = migrations.length;
 export async function checkSchema(db: Database) {
