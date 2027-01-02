@@ -1,8 +1,15 @@
+import {
+  manifest,
+  describe as describeSegment,
+  type Descriptor,
+  commitment,
+} from "./segments.ts";
+import type { EpochPublication } from "./epochs.ts";
 import type { Hono } from "hono";
 import validators from "../dist/validate.js";
 import { active, matches, type Selector, visibleRevision } from "./grants.ts";
 import { uuid } from "./http.ts";
-import { parseStrict } from "./jcs.ts";
+import { canonicalize, parseStrict } from "./jcs.ts";
 import { digest, tree } from "./merkle.ts";
 import {
   maxChangePageBytes,
@@ -81,15 +88,16 @@ async function* projection(
       prior: string;
       current: string | null;
     }>(
-      `SELECT p.revision, p.commit_id, item.key AS position,
+      `SELECT p.revision, p.commit_id, COALESCE(part.part,0)*1024+item.key AS position,
        json_remove(item.value,'$.content') AS prior,
        json_remove(r.change,'$.content') AS current
-       FROM publications p JOIN json_each(p.body,'$.commit.changes') item
+       FROM publications p LEFT JOIN epoch_parts part ON p.ns=part.ns AND p.epoch=part.epoch AND json_type(p.body,'$.commit.manifest')='object'
+       JOIN json_each(COALESCE(part.body,json_extract(p.body,'$.commit.changes'))) item
        LEFT JOIN resources r ON r.ns=p.ns AND r.epoch=p.epoch
           AND r.id=json_extract(item.value,'$.resourceId')
        WHERE p.ns=? AND p.epoch=? AND json_extract(p.body,'$.pruned') IS NULL
-       AND (p.revision,item.key)>(?,?)
-       ORDER BY p.revision,item.key LIMIT 256`,
+       AND (p.revision,COALESCE(part.part,0)*1024+item.key)>(?,?)
+       ORDER BY p.revision,position LIMIT 256`,
       row.id,
       row.epoch,
       revision,
@@ -176,7 +184,16 @@ async function pageItems(db: Database, access: Access, entries: IndexEntry[]) {
   const { row, actor } = access;
   const items = [];
   let bytes = 1024; // Namespace, Epoch, next cursor, JSON delimiters.
-  let current: Publication | undefined;
+  let current: Publication | EpochPublication | undefined;
+  let segment:
+    | {
+        index: number;
+        changes: Change[];
+        descriptor: Descriptor;
+        siblings: string[];
+      }
+    | undefined;
+  let indexTree: Awaited<ReturnType<typeof manifest>> | undefined;
   let merkle: Awaited<ReturnType<typeof tree>> | undefined;
   for (const ref of entries) {
     if (current?.commit.commitId !== ref.commitId) {
@@ -197,13 +214,57 @@ async function pageItems(db: Database, access: Access, entries: IndexEntry[]) {
         current.candidate.revision !== ref.revision
       )
         throw new Error("publication mismatch");
-      merkle = commit.signatures.length
-        ? await tree(commit.changes)
-        : undefined;
-      if (current.checkpoint && current.checkpoint.root !== merkle?.root)
-        throw new Error("invalid checkpoint root");
+      segment = undefined;
+      indexTree = undefined;
+      merkle = undefined;
+      if ("manifest" in commit && commit.manifest) {
+        const ds = await db.read<{ descriptor: string }>(
+          "SELECT descriptor FROM epoch_parts WHERE ns=? AND epoch=? ORDER BY part LIMIT 1024",
+          row.id,
+          row.epoch,
+        );
+        indexTree = await manifest(ds.map((d) => JSON.parse(d.descriptor)));
+        if (
+          canonicalize(indexTree.value) !== canonicalize(commit.manifest) ||
+          (current.checkpoint &&
+            current.checkpoint.root !==
+              (await commitment(
+                indexTree.value,
+                (commit as EpochPublication["commit"]).transition,
+              )))
+        )
+          throw new Error("manifest mismatch");
+      } else {
+        merkle = commit.signatures.length
+          ? await tree(commit.changes)
+          : undefined;
+        if (current.checkpoint && current.checkpoint.root !== merkle?.root)
+          throw new Error("invalid checkpoint root");
+      }
     }
-    const change = current.commit.changes[ref.index];
+    const part = Math.floor(ref.index / 1024);
+    if (indexTree && segment?.index !== part) {
+      const [stored] = await db.read<{ descriptor: string; body: string }>(
+        "SELECT descriptor,body FROM epoch_parts WHERE ns=? AND epoch=? AND part=?",
+        row.id,
+        row.epoch,
+        part,
+      );
+      const changes = JSON.parse(stored.body);
+      const descriptor = await describeSegment(part, changes);
+      if (canonicalize(descriptor) !== stored.descriptor)
+        throw new Error("segment mismatch");
+      segment = {
+        index: part,
+        changes,
+        descriptor,
+        siblings: indexTree.proof(part),
+      };
+      merkle = await tree(changes);
+    }
+    const change = (segment?.changes ?? current.commit.changes)[
+      ref.index % 1024
+    ];
     if (!change || !matches(actor.grant.scope, change))
       throw new Error("invalid scope");
     const item = {
@@ -216,7 +277,18 @@ async function pageItems(db: Database, access: Access, entries: IndexEntry[]) {
       ...("transition" in current.commit
         ? { transition: current.commit.transition }
         : {}),
-      ...(merkle ? { root: merkle.root, proof: merkle.proof(ref.index) } : {}),
+      ...(segment && indexTree
+        ? {
+            segment: {
+              descriptor: segment.descriptor,
+              siblings: segment.siblings,
+              manifest: indexTree.value,
+            },
+          }
+        : {}),
+      ...(merkle
+        ? { root: merkle.root, proof: merkle.proof(ref.index % 1024) }
+        : {}),
     };
     bytes += new TextEncoder().encode(JSON.stringify(item)).length + 1;
     if (bytes > maxChangePageBytes) {

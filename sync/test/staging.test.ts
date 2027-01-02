@@ -227,3 +227,214 @@ test("final activation is atomic, conditional and replayable", async (t) => {
     assert.equal((await (await race.send("")).json()).epoch, race.epoch);
   }
 });
+import { transfer } from "../tools/import.ts";
+import { verifyDescriptor } from "../src/segments.ts";
+import { verifyInclusion } from "../src/merkle.ts";
+import { issueDevice, authenticate } from "../src/storage/access.ts";
+
+test("segmented history carries scoped proofs and survives complete export and import", async (t) => {
+  const [db, to] = await hosts(t);
+  const f = await fixture(db, [3, 3, 3]);
+  const reader = await issueDevice(
+    db,
+    await authenticate(db, f.namespaceId, f.admin.token),
+    id(),
+    {
+      name: "limited",
+      permission: "read",
+      scope: { names: ["test-1-0"] },
+      expiresAt: null,
+    },
+  );
+  const tag = await f.stage();
+  for (const i of [2, 0, 1]) assert.equal((await f.put(tag, i)).status, 200);
+  assert.equal(
+    (await f.send("/epoch-staging/activate", "POST", undefined, tag)).status,
+    200,
+  );
+  const response = await createApp(db, secret()).request(f.path + "/changes", {
+    headers: { Authorization: "Bearer " + reader.token },
+  });
+  assert.equal(response.status, 200);
+  const { items } = await response.json();
+  assert.equal(items.length, 1);
+  const item = items[0];
+  assert(!JSON.stringify(item).includes("test-2-1"));
+  const { descriptor, siblings, manifest: m } = item.segment;
+  assert(await verifyDescriptor(descriptor, siblings, m));
+  assert(await verifyInclusion(item.change, item.proof, descriptor));
+  const archive = await (
+    await f.send("/exports", "POST", { epoch: f.next, confirmed: true })
+  ).json();
+  const chunks = [];
+  for (const i of archive.chunks.keys())
+    chunks.push(
+      Buffer.from(
+        await (
+          await f.send("/exports/" + archive.digest + "/chunks/" + i)
+        ).arrayBuffer(),
+      ).toString("base64"),
+    );
+  const dest = await createNamespace(
+    to,
+    { namespaceId: f.namespaceId, name: "new" },
+    id(),
+    true,
+  );
+  const app = createApp(to, secret());
+  const send: typeof fetch = async (url, init) =>
+    app.request(String(url), init);
+  assert(
+    await transfer(
+      "https://new.invalid",
+      JSON.stringify({ archive, chunks }),
+      dest.admin.token,
+      async () => true,
+      send,
+    ),
+  );
+  const copy = await app.request(f.path + "/changes", {
+    headers: { Authorization: "Bearer " + dest.admin.token },
+  });
+  assert.equal((await copy.json()).items.length, 9);
+});
+
+import { readFileSync } from "node:fs";
+import { epochStatement, type EpochPublication } from "../src/epochs.ts";
+test("signed segment archives preserve Genesis and conditional approval evidence", async (t) => {
+  const [db, to] = await hosts(t);
+  const vectors = JSON.parse(
+    readFileSync(
+      new URL("../fixtures/publications.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  const { namespaceId, epoch } = vectors.legacy.body.candidate;
+  const { admin } = await createNamespace(
+    db,
+    { namespaceId, name: "signed" },
+    id(),
+  );
+  await db.batch([
+    {
+      sql: "UPDATE namespaces SET epoch=?,head=json_set(head,'$.epoch',?) WHERE id=?",
+      args: [epoch, epoch, namespaceId],
+    },
+  ]);
+  const path = "/api/v1/namespaces/" + namespaceId;
+  const app = createApp(db, secret());
+  const headers = {
+    Authorization: "Bearer " + admin.token,
+    "Content-Type": "application/json",
+  };
+  const head = async () =>
+    (await app.request(path, { headers })).headers.get("etag")!;
+  const send = async (
+    route: string,
+    method: string,
+    body?: unknown,
+    tag?: string,
+  ) =>
+    app.request(path + route, {
+      method,
+      headers: {
+        ...headers,
+        "If-Match": tag ?? (await head()),
+        "Idempotency-Key": id(),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  for (const v of [vectors.legacy, vectors.populated])
+    assert.equal((await send("/publications", "POST", v.body)).status, 201);
+  const previous = vectors.populated.head;
+  const changes = vectors.legacy.body.commit.changes.map((c: Change) => ({
+    ...c,
+    nonce: nonce(),
+    operation: "update",
+    base: { commitId: vectors.legacy.body.commit.commitId },
+  }));
+  const next = id(),
+    commitId = id(),
+    candidate = { namespaceId, epoch: next, revision: 3 };
+  const commit = {
+    namespaceId,
+    epoch: next,
+    commitId,
+    signatures: vectors.populated.body.commit.signatures,
+    changes: [],
+    manifest: (await manifest([await describe(0, changes)])).value,
+    transition: {
+      incomplete: true as const,
+      revision: 3,
+      previousEpoch: epoch,
+      previousRevision: 2,
+      previousDigest: previous.digest,
+      previousCheckpoint: previous.checkpoint,
+      covered: [{ revision: 2, digest: previous.checkpoint }],
+      decisionDigest: "ab".repeat(32),
+    },
+  };
+  const checkpoint = {
+    ...vectors.populated.body.checkpoint,
+    ...candidate,
+    commitId,
+    parentDigest: previous.checkpoint,
+    root: (await epochStatement(commit)).root,
+  };
+  delete checkpoint.genesis;
+  const body: EpochPublication = {
+    operation: "epoch",
+    commit,
+    candidate,
+    checkpoint,
+  };
+  const start = await send("/epoch-staging", "POST", body);
+  assert.equal(start.status, 200);
+  const tag = start.headers.get("etag")!;
+  assert.equal(
+    (await send("/epoch-staging/0", "PUT", changes, tag)).status,
+    200,
+  );
+  assert.equal(
+    (await send("/epoch-staging/activate", "POST", undefined, tag)).status,
+    200,
+  );
+  const archive = await (
+    await send("/exports", "POST", { epoch: next, confirmed: true })
+  ).json();
+  const chunks = [];
+  for (const i of archive.chunks.keys())
+    chunks.push(
+      Buffer.from(
+        await (
+          await app.request(
+            path + "/exports/" + archive.digest + "/chunks/" + i,
+            { headers },
+          )
+        ).arrayBuffer(),
+      ).toString("base64"),
+    );
+  const dest = await createNamespace(
+    to,
+    { namespaceId, name: "restore" },
+    id(),
+    true,
+  );
+  const restored = createApp(to, secret());
+  assert(
+    await transfer(
+      "https://new.invalid",
+      JSON.stringify({ archive, chunks }),
+      dest.admin.token,
+      async () => true,
+      async (url, init) => restored.request(String(url), init),
+    ),
+  );
+  const evidence = await restored.request(path + "/trust-evidence", {
+    headers: { Authorization: "Bearer " + dest.admin.token },
+  });
+  assert.deepEqual(
+    (await evidence.json()).items.map((i: { type: string }) => i.type),
+    ["genesis", "epoch"],
+  );
+});

@@ -1681,6 +1681,17 @@ components:
         commitId: {$ref: '#/components/schemas/UUID'}
         change: {$ref: '#/components/schemas/Change'}
         groupEnd: {type: boolean}
+        segment:
+          type: object
+          additionalProperties: false
+          required: [manifest, descriptor, siblings]
+          properties:
+            manifest: {$ref: '#/components/schemas/SegmentManifest'}
+            descriptor: {$ref: '#/components/schemas/SegmentDescriptor'}
+            siblings:
+              type: array
+              maxItems: 10
+              items: {$ref: '#/components/schemas/Digest'}
         transition: {$ref: '#/components/schemas/EpochTransition'}
         truncated: {type: boolean}
         signatures: {$ref: '#/components/schemas/CommitSignatures'}

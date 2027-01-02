@@ -19,6 +19,11 @@ const encoder = new TextEncoder();
 const sections = [
   ["namespace", "SELECT id,name,epoch,head FROM namespaces WHERE id=?", 1],
   [
+    "epoch_parts",
+    "SELECT epoch,part,descriptor,body FROM epoch_parts r WHERE ns=? AND NOT EXISTS(SELECT 1 FROM epoch_stages s WHERE s.ns=r.ns AND s.epoch=r.epoch) ORDER BY epoch,part",
+    1,
+  ],
+  [
     "publications",
     "SELECT epoch,revision,commit_id,body,receipt FROM publications WHERE ns=? ORDER BY revision",
     4,

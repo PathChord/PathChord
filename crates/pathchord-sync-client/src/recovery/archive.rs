@@ -8,6 +8,7 @@ use pathchord_sync_protocol::{
     merkle::commit_statement,
     offline::Version,
     recovery::{Access, BranchId, DirectoryHead, History, TrustStore},
+    segments::{Descriptor, manifest},
     trust::Head,
 };
 use serde_json::{Value, json};
@@ -355,6 +356,7 @@ struct Inventory {
     checkpoint: Option<[u8; 32]>,
     epoch: Option<String>,
     epochs: BTreeSet<String>,
+    segments: BTreeMap<String, (Vec<Descriptor>, Vec<Value>)>,
     archived: BTreeMap<(String, String), ResourceEvidence>,
     carried: BTreeMap<String, [u8; 32]>,
     commits: BTreeSet<(String, String)>,
@@ -368,6 +370,7 @@ struct Inventory {
 }
 const SECTIONS: &[(&str, &[&str])] = &[
     ("namespace", &["id", "name", "epoch", "head"]),
+    ("epoch_parts", &["epoch", "part", "descriptor", "body"]),
     (
         "publications",
         &["epoch", "revision", "commit_id", "body", "receipt"],
@@ -422,7 +425,8 @@ impl Inventory {
         let r = &row["record"];
         fields(r, SECTIONS[index].1)?;
         let h = &expected.version;
-        if section != "publications"
+        if section != "epoch_parts"
+            && section != "publications"
             && r.get("epoch").is_some_and(|e| {
                 *e != h.epoch && !e.as_str().is_some_and(|v| self.epochs.contains(v))
             })
@@ -445,6 +449,27 @@ impl Inventory {
                     return Err(Error::History);
                 }
                 self.declared = true;
+            }
+            "epoch_parts" => {
+                let epoch = string(r, "epoch")?;
+                let (ds, changes) = self.segments.entry(epoch.into()).or_default();
+                let d: Descriptor =
+                    serde_json::from_value(parse(r, "descriptor")?).map_err(|_| Error::Archive)?;
+                let v = parse(r, "body")?;
+                let members = v.as_array().ok_or(Error::Archive)?;
+                let statement=commit_statement(&json!({"changes":members,"namespaceId":h.namespace_id,"epoch":epoch,"commitId":epoch})).ok_or(Error::History)?;
+                if ds.len() >= 1024
+                    || d.index != ds.len()
+                    || number(r, "part")? != d.index as u64
+                    || d.count != members.len()
+                    || d.root != statement["root"]
+                    || d.bytes != canonicalize(&v).map_err(|_| Error::Archive)?.len()
+                    || d.digest != hex(commitment(&v)?)
+                {
+                    return Err(Error::History);
+                }
+                ds.push(d);
+                changes.extend(members.iter().cloned());
             }
             "publications" => self.publication(r, h, verify)?,
             "resources" => {
@@ -608,8 +633,16 @@ impl Inventory {
         let c = &body["commit"];
         let id = string(c, "commitId")?;
         let transition = body["operation"] == "epoch";
+        let mut expanded = c.clone();
+        if let Some(index) = c.get("manifest") {
+            let (ds, changes) = self.segments.remove(&epoch).ok_or(Error::History)?;
+            if !transition || manifest(&ds).as_ref() != Some(index) || c["changes"] != json!([]) {
+                return Err(Error::History);
+            }
+            expanded["changes"] = Value::Array(changes);
+        }
         if transition {
-            self.transition(c, &epoch, rev)?;
+            self.transition(&expanded, &epoch, rev)?;
         } else if c.get("transition").is_some()
             || self.epoch.as_ref().is_some_and(|s| s != &epoch)
             || rev != self.revision + 1
@@ -707,7 +740,7 @@ impl Inventory {
             return Err(Error::History);
         }
         let mut members = BTreeSet::new();
-        for ch in c["changes"].as_array().ok_or(Error::History)? {
+        for ch in expanded["changes"].as_array().ok_or(Error::History)? {
             let rid = string(ch, "resourceId")?;
             if !uuid(rid) || !members.insert(rid) {
                 return Err(Error::History);
@@ -756,6 +789,7 @@ impl Inventory {
                 .epoch
                 .as_ref()
                 .is_some_and(|s| s != &expected.version.epoch)
+            || !self.segments.is_empty()
             || !self.archived.is_empty()
             || self.revision != expected.version.revision
             || self.tip != expected.publication

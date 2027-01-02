@@ -1,3 +1,10 @@
+import {
+  describe as segmentDescriptor,
+  manifest,
+  type Descriptor,
+} from "./segments.ts";
+import { validateCarry } from "./epochs.ts";
+import type { Change } from "./protocol.ts";
 import { state as handoff, type Plan } from "./handoff.ts";
 // A Root-provisioned empty UUID stays isolated until a full Namespace Admin
 // has staged every chunk and the complete inventory commits in one batch.
@@ -50,6 +57,7 @@ const invalid = () => new Conflict("incomplete or inconsistent migration", 409);
 
 const columns = {
   namespace: "id,name,epoch,head",
+  epoch_parts: "epoch,part,descriptor,body",
   publications: "epoch,revision,commit_id,body,receipt",
   resources: "epoch,id,revision,commit_id,change",
   proposals: "epoch,id,body,digest,decision",
@@ -142,6 +150,10 @@ async function inventory(db: Database, m: Manifest) {
   const writes: Statement[] = [];
   const resources = new Map<string, ResourceHead>();
   const current = new Map<string, string>();
+  const segments = new Map<
+    string,
+    { changes: Change[]; descriptors: Descriptor[] }
+  >();
   const epochs = new Set<string>();
   const historical = new Map<string, string>();
   const publications = new Set<string>();
@@ -177,6 +189,7 @@ async function inventory(db: Database, m: Manifest) {
     if (
       "epoch" in r &&
       section !== "publications" &&
+      section !== "epoch_parts" &&
       r.epoch !== m.epoch &&
       !epochs.has(text(r.epoch))
     )
@@ -197,7 +210,17 @@ async function inventory(db: Database, m: Manifest) {
       continue;
     }
     if (!expected) throw invalid();
-    if (section === "publications") {
+    if (section === "epoch_parts") {
+      const epoch = text(r.epoch);
+      const part = segments.get(epoch) ?? { changes: [], descriptors: [] };
+      if (r.part !== part.descriptors.length || r.part >= 1024) throw invalid();
+      const changes = parse(r.body) as Change[];
+      const descriptor = await segmentDescriptor(r.part, changes);
+      if (canonicalize(descriptor) !== r.descriptor) throw invalid();
+      part.changes.push(...changes);
+      part.descriptors.push(descriptor);
+      segments.set(epoch, part);
+    } else if (section === "publications") {
       const body = parse(r.body) as Publication | EpochPublication;
       if (!head.revision) {
         head.epoch = text(r.epoch);
@@ -278,6 +301,7 @@ async function inventory(db: Database, m: Manifest) {
       )
         throw invalid();
       let plan;
+      let members = body.commit.changes;
       if (body.operation === "epoch") {
         if (epochs.has(text(r.epoch))) throw invalid();
         const previous = new Map<
@@ -296,10 +320,29 @@ async function inventory(db: Database, m: Manifest) {
             canonicalize([resource.revision, resource.commitId, change]),
           );
         }
-        plan = await planEpoch(head, body, previous, {
-          position,
-          digest: directory,
-        });
+        if (body.commit.manifest) {
+          const parts = segments.get(body.candidate.epoch);
+          if (
+            !parts ||
+            members.length ||
+            canonicalize((await manifest(parts.descriptors)).value) !==
+              canonicalize(body.commit.manifest) ||
+            previous.size !== parts.changes.length
+          )
+            throw invalid();
+          validateCarry(body.commit.commitId, parts.changes, previous);
+          members = parts.changes;
+          segments.delete(body.candidate.epoch);
+        }
+        plan = await planEpoch(
+          head,
+          body,
+          body.commit.manifest ? new Map() : previous,
+          {
+            position,
+            digest: directory,
+          },
+        );
         epochs.add(text(r.epoch));
         checkpoints.clear();
         current.clear();
@@ -337,13 +380,13 @@ async function inventory(db: Database, m: Manifest) {
       if (body.operation === "genesis") genesis = receipt;
       head = plan.head;
       receipts.set(canonicalize(receipt), body.operation);
-      for (const c of body.commit.changes)
+      for (const c of members)
         resources.set(c.resourceId, {
           revision: head.revision,
           commitId,
           deleted: c.operation === "delete",
         });
-      for (const change of body.commit.changes)
+      for (const change of members)
         current.set(change.resourceId, canonicalize(change));
     } else if (section === "resources") {
       const id = text(r.id);
@@ -515,6 +558,7 @@ async function inventory(db: Database, m: Manifest) {
     !expected ||
     canonicalize(expected) !== canonicalize(head) ||
     head.epoch !== m.epoch ||
+    segments.size ||
     historical.size ||
     current.size ||
     receipts.size ||
