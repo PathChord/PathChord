@@ -384,6 +384,14 @@ impl Controller {
         let ns = id(input, "source")?;
         let b = Binding::load(db, ns)?;
         let mut result = json!({"source":ns,"epoch":b.epoch});
+        if target == Op::Trust
+            && let Some(input) = input.get("sharing")
+        {
+            result["sharing"] = json!(credentials::Sharing::parse(input)?);
+            result["origin"] = json!(b.settings.origin);
+            result["warning"] = json!(crate::projection::Disclosure::WARNING);
+            return Ok(result);
+        }
         if matches!(target, Op::Review | Op::Link | Op::Merge | Op::Restore) {
             let items = local::approved_group(db, &b, input)?;
             if target == Op::Review && input["identity"] == true {
@@ -572,6 +580,7 @@ impl Controller {
             }
             recovery::begin_migration(tx, &b.settings, &next.settings, &b.epoch, &next.token)?;
             tx.execute("DELETE FROM sync_poll WHERE ns=?", [ns])?;
+            tx.execute("DELETE FROM sync_sharing WHERE ns=?", [ns])?;
             tx.execute(
                 "UPDATE sync_bindings SET settings=?,token=? WHERE ns=?",
                 params![

@@ -1143,3 +1143,53 @@ async fn retired_source_preserves_private_state_while_another_source_fetches() {
             .contains(&denial)
     );
 }
+
+async fn sharing(c: &Controller, direction: &str, enabled: bool, n: u64) -> RequestEnvelope {
+    let mut input = json!({"source":NS,"sharing":{"class":"proxy_credentials","direction":direction,"enabled":enabled}});
+    let preview = request(
+        Op::Preview,
+        json!({"operation":"sync.trust","body":input}),
+        n,
+    );
+    let details = send(c, preview).await.result.unwrap();
+    assert_eq!(details["warning"], crate::projection::Disclosure::WARNING);
+    assert_eq!(details["origin"], "https://sync.invalid");
+    input["preview_id"] = details["preview_id"].clone();
+    request(Op::Trust, input, n)
+}
+#[tokio::test]
+async fn sharing_requires_local_approval_and_is_cleared_on_migration() {
+    let (_dir, c, _) = setup();
+    configure(&c).await;
+    let opt = sharing(&c, "send", true, 1).await;
+    let permissions = || {
+        let db = c.open().unwrap();
+        credentials::permissions(&db, &Binding::load(&db, NS).unwrap().settings).unwrap()
+    };
+    assert!(permissions().is_empty());
+    assert!(!c.dispatch_sync(opt.clone(), ManagementSource::Web).await.ok);
+    assert!(send(&c, opt).await.ok);
+    assert_eq!(permissions().len(), 1);
+    assert!(send(&c, sharing(&c, "receive", true, 2).await).await.ok);
+    assert!(send(&c, sharing(&c, "send", false, 3).await).await.ok);
+    assert!(
+        permissions()
+            .iter()
+            .all(|p| p.enabled == (p.direction == "receive"))
+    );
+    let mut input = json!({"source":NS,"settings":{"namespaceId":NS,"origin":"https://replacement.invalid","direction":"manual"},"token":SECRET});
+    let p = send(
+        &c,
+        request(
+            Op::Preview,
+            json!({"operation":"sync.migrate","body":input}),
+            4,
+        ),
+    )
+    .await
+    .result
+    .unwrap();
+    input["preview_id"] = p["preview_id"].clone();
+    assert!(send(&c, request(Op::Migrate, input, 4)).await.ok);
+    assert!(permissions().is_empty());
+}

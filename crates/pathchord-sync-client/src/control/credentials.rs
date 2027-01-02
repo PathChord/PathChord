@@ -89,3 +89,50 @@ pub(super) fn materialize(
         document,
     ))
 }
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Sharing {
+    pub class: projection::Sensitive,
+    pub direction: String,
+    pub enabled: bool,
+}
+
+impl Sharing {
+    pub fn parse(input: &Value) -> Result<Self> {
+        let s: Self = serde_json::from_value(input.clone())?;
+        if !matches!(s.direction.as_str(), "send" | "receive") {
+            return Err(INVALID);
+        }
+        Ok(s)
+    }
+    pub fn apply(&self, db: &Connection, b: &Binding) -> Result<Value> {
+        let ns = &b.settings.namespace_id;
+        let class = serde_json::to_string(&self.class)?;
+        db.execute("INSERT INTO sync_sharing(ns,origin,direction,class,enabled) VALUES(?,?,?,?,?) ON CONFLICT(ns,origin,direction,class) DO UPDATE SET enabled=excluded.enabled",params![ns,b.settings.origin,self.direction,class,self.enabled])?;
+        if self.direction == "receive" && !self.enabled {
+            db.execute("DELETE FROM sync_inbox WHERE ns=?", [ns])?;
+        }
+        db.execute("INSERT INTO sync_poll(ns,serial) VALUES(?,1) ON CONFLICT(ns) DO UPDATE SET serial=serial+1",[ns])?;
+        Ok(json!({"source":ns,"sharing":self}))
+    }
+}
+pub(super) fn permissions(db: &Connection, settings: &Settings) -> Result<Vec<Sharing>> {
+    let mut stmt=db.prepare("SELECT class,direction,enabled FROM sync_sharing WHERE ns=? AND origin=? ORDER BY direction,class")?;
+    let mut result = Vec::new();
+    for row in stmt.query_map(params![settings.namespace_id, settings.origin], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (class, direction, enabled) = row?;
+        result.push(Sharing {
+            class: serde_json::from_str(&class)?,
+            direction,
+            enabled,
+        });
+    }
+    Ok(result)
+}

@@ -273,6 +273,8 @@ impl Controller {
         CREATE TABLE IF NOT EXISTS local_sync(singleton INTEGER PRIMARY KEY CHECK(singleton=1), generation INTEGER NOT NULL);
         INSERT OR IGNORE INTO local_sync VALUES(1,0);
         CREATE TABLE IF NOT EXISTS sync_bindings(ns TEXT PRIMARY KEY,settings TEXT NOT NULL,epoch TEXT NOT NULL,token TEXT NOT NULL,baseline TEXT,mode TEXT NOT NULL,owner TEXT);
+        CREATE TABLE IF NOT EXISTS sync_sharing(ns TEXT,origin TEXT,direction TEXT,class TEXT,enabled INTEGER NOT NULL,PRIMARY KEY(ns,origin,direction,class));
+        CREATE TRIGGER IF NOT EXISTS clear_sharing AFTER DELETE ON sync_bindings BEGIN DELETE FROM sync_sharing WHERE ns=OLD.ns; END;
         CREATE TABLE IF NOT EXISTS sync_poll(ns TEXT PRIMARY KEY, serial INTEGER NOT NULL DEFAULT 0, status TEXT, last_success INTEGER, next_attempt INTEGER);
         CREATE TRIGGER IF NOT EXISTS sync_poll_cleanup AFTER DELETE ON sync_bindings BEGIN DELETE FROM sync_poll WHERE ns=OLD.ns; END;
         CREATE TABLE IF NOT EXISTS sync_directory(ns TEXT PRIMARY KEY,pages TEXT NOT NULL);
@@ -536,7 +538,11 @@ impl Controller {
                     }
                     Op::Trust => {
                         let tx = db.transaction()?;
-                        let result = local::trust(&tx, ns, body)?;
+                        let result = if let Some(input) = body.get("sharing") {
+                            credentials::Sharing::parse(input)?.apply(&tx, &binding)?
+                        } else {
+                            local::trust(&tx, ns, body)?
+                        };
                         receipt.commit(tx, &result)?;
                         return Ok((current + 1, result));
                     }
@@ -619,6 +625,7 @@ impl Controller {
                 Op::parse(&request.operation),
                 Some(
                     Op::Configure
+                        | Op::Trust
                         | Op::Join
                         | Op::Migrate
                         | Op::Recover
