@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn metadata(change: &Value) -> Value {
     json!({"group_id":change["groupId"],"resource_id":change["resourceId"],"kind":change["kind"],"name":change["metadata"]["name"],
-        "namespace":change["metadata"]["namespace"],"operation":change["operation"],"digest":change["digest"],"needs_private_binding":change["content"].get("requires").is_some()})
+        "namespace":change["metadata"]["namespace"],"operation":change["operation"],"digest":change["digest"],"sensitive": change["kind"]=="Subscription" || change["content"].get("credentials").is_some() || (change["operation"]!="delete" && !projection::plain_update(Role::Ingress,&change["content"]) && change["kind"]!="DeviceGrant" && change["content"].get("requires").is_none()),"needs_private_binding":change["content"].get("requires").is_some()})
 }
 
 pub(super) fn read(db: &Connection, op: Op, body: &Value) -> Result<Value> {

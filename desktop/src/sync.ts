@@ -17,9 +17,15 @@ type Item = {
   applied: number;
   truncated: boolean;
   unlinked: boolean;
-  change: Key & { group_id: string; operation: string; digest: string };
+  change: Key & {
+    sensitive?: boolean;
+    group_id: string;
+    operation: string;
+    digest: string;
+  };
 };
 type Source = {
+  sharing?: { class: string; direction: string; enabled: boolean }[];
   source: string;
   origin: string;
   epoch: string;
@@ -59,6 +65,7 @@ const identity = (k: Key) =>
 const label = (op: string) =>
   (
     ({
+      trust: t("Change sharing", "更改共享许可"),
       diff: t("Pending changes", "待处理变更"),
       history: t("History", "历史记录"),
       fetch: t("Fetch", "获取更新"),
@@ -230,6 +237,15 @@ export function syncSection(writable: boolean) {
               );
             else if (writable && group_id) {
               const groupBody = { ...src, commit_id: item.commit_id, group_id };
+              const sensitive = items.some(
+                (i) =>
+                  i.commit_id === item.commit_id &&
+                  i.change.group_id === group_id &&
+                  i.change.sensitive,
+              );
+              const approval = sensitive
+                ? { ...groupBody, accept_sensitive: true }
+                : groupBody;
               const buttons = actions();
               const deleting = items.some(
                 (i) =>
@@ -253,8 +269,8 @@ export function syncSection(writable: boolean) {
                     action(
                       "review",
                       deleting
-                        ? { ...groupBody, confirm_delete: true }
-                        : groupBody,
+                        ? { ...approval, confirm_delete: true }
+                        : approval,
                       identity(key),
                     ),
                   );
@@ -285,6 +301,7 @@ export function syncSection(writable: boolean) {
         if (op === "invite")
           body.expires_at = new Date(Date.now() + 600000).toISOString();
         const detail = [
+          "trust",
           "review",
           "merge",
           "restore",
@@ -301,6 +318,16 @@ export function syncSection(writable: boolean) {
           node("strong", subject),
           node("code", String(body.source)),
         );
+        if (body.sharing || body.accept_sensitive)
+          review.append(
+            node(
+              "p",
+              t(
+                "The server and authorized readers can see shared values, including old revisions. Signatures do not encrypt them.",
+                "服务端和授权读者可见共享值，包括历史版本。签名不会加密这些值。",
+              ),
+            ),
+          );
         if (body.confirm_delete)
           review.append(
             node(
@@ -501,7 +528,44 @@ export function syncSection(writable: boolean) {
       if (item.uploads_paused)
         card.append(node("p", t("Uploads paused", "上传已暂停")));
       if (writable) {
-        buttons.append(action("fetch", src, item.origin));
+        const sharing = document.createElement("details");
+        sharing.append(
+          node("summary", t("Sensitive data sharing", "敏感数据共享")),
+        );
+        for (const [kind, title] of [
+          ["proxy_credentials", t("Proxy credentials", "代理凭据")],
+          ["subscription", t("Whole subscriptions", "完整订阅")],
+          ["headers", t("Headers", "请求头")],
+          ["transport", t("Transport options", "传输选项")],
+          [
+            "authentication_identities",
+            t("Authentication identities", "认证身份"),
+          ],
+        ]) {
+          for (const direction of ["send", "receive"]) {
+            const enabled = !item.sharing?.some(
+              (s) => s.class === kind && s.direction === direction && s.enabled,
+            );
+            const description = [
+              title,
+              direction === "send" ? t("Send", "发送") : t("Receive", "接收"),
+              enabled ? t("Enable", "启用") : t("Disable", "禁用"),
+            ].join(" · ");
+            sharing.append(
+              actions(
+                node("span", description),
+                action(
+                  "trust",
+                  { ...src, sharing: { class: kind, direction, enabled } },
+                  item.origin + " · " + description,
+                ),
+              ),
+            );
+          }
+        }
+        card.append(sharing);
+        if (item.direction !== "push")
+          buttons.append(action("fetch", src, item.origin));
         if (item.direction !== "push")
           buttons.append(action("pull", src, item.origin));
         if (!item.uploads_paused)

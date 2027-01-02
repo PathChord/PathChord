@@ -1951,6 +1951,11 @@ test("sync reviews the whole group before restoring, and attached services stay 
   });
   await btn("Settings").click();
   await btn("Manage sync").click();
+  await page.getByText("Sensitive data sharing").click();
+  await btn("Change sharing").first().click();
+  await page.getByText(/Signatures do not encrypt/).waitFor();
+  await btn("Cancel").click();
+  assert.deepEqual(await page.evaluate(()=>window.syncWrites),[]);
   await btn("History").click();
   await btn("Restore locally").click();
   await page.getByText("default/DNSPolicy/second",{exact:false}).waitFor();

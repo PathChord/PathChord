@@ -35,12 +35,14 @@ impl NativeSync {
             Op::Join => (&["invitation"], false),
             Op::Configure => (&["settings", "token"], false),
             Op::Detach => (&["source"], true),
+            Op::Trust if fields.contains_key("sharing") => (&["source", "sharing"], true),
             Op::Review => (
                 &[
                     "source",
                     "commit_id",
                     "group_id",
                     "confirm_delete",
+                    "accept_sensitive",
                     "identity",
                 ],
                 true,
@@ -80,6 +82,9 @@ impl NativeSync {
         let mut caps = op.capabilities().to_vec();
         if op == Op::Review {
             caps.push("config:apply");
+            if fields.contains_key("accept_sensitive") {
+                caps.push("sync:write");
+            }
             if self.body["identity"] == true {
                 caps.push("enrollment:write");
             }
